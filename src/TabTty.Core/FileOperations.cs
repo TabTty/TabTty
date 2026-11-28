@@ -42,6 +42,8 @@ internal interface IFileOperationIo
         Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size = null);
     Task<bool> TrySetStagedTimeAsync(TransferPath temporary, TransferAttributes? staged, DateTimeOffset modified,
         CancellationToken token) => Task.FromResult(false);
+    Task<TransferAttributes?> ReadStagedHandleAttributesAsync(TransferPath temporary, CancellationToken token) =>
+        Task.FromResult<TransferAttributes?>(null);
     Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token,
         TransferReadEvidence? size = null);
     bool SupportsHistory => false;

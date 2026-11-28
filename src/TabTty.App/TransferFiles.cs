@@ -459,8 +459,12 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         bool applied;
         try
         {
-            CheckRemoteSource(current, await client.GetAttributesAsync(handle, token));
-            try { await client.SetTimeAsync(handle, modified, accessed: null, token); applied = true; }
+            try
+            {
+                CheckRemoteSource(current, await client.GetAttributesAsync(handle, token));
+                await client.SetTimeAsync(handle, modified, accessed: null, token);
+                applied = true;
+            }
             catch (SftpException error) when (IsMetadataRefusal(error)) { applied = false; }
             catch (OverflowException) { applied = false; }
         }
@@ -474,6 +478,21 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
 
         static bool IsMetadataRefusal(SftpException error) =>
             error.Failure is SftpFailure.Permission or SftpFailure.Unsupported or SftpFailure.ServerError;
+    }
+
+    public async Task<TransferAttributes?> ReadStagedHandleAttributesAsync(TransferPath temporary, CancellationToken token)
+    {
+        await RequireRemoteDirectoryAsync(Parent(temporary), token);
+        byte[] handle = await client.OpenAsync(temporary.Remote!, write: false, token);
+        TransferAttributes attributes;
+        try { attributes = await client.GetAttributesAsync(handle, token); }
+        catch
+        {
+            await client.TryCloseAsync(handle);
+            throw;
+        }
+        await client.CloseAsync(handle, CancellationToken.None);
+        return attributes;
     }
 
     public async Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,

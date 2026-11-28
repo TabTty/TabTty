@@ -404,6 +404,7 @@ internal static partial class Program
             foreach (var (mode, name, reason, published) in new[]
             {
                 ("metadata-refused", "publish-refusal.bin", "TransferMetadataWarning", true),
+                ("metadata-fstat", "publish-fstat.bin", "TransferMetadataWarning", true),
                 ("metadata-close", "publish-close.bin", "SftpServerError", false),
                 ("metadata-mismatch", "publish-mismatch.bin", "TransferMetadataWarning", true),
             })
@@ -419,6 +420,30 @@ internal static partial class Program
                     throw new InvalidOperationException($"Incorrect outcome for the staged timestamp fixture {mode}.");
                 await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
             }
+
+            const string uploadName = "handle-time-upload.bin";
+            string uploadPath = Path.Combine(localDestination, uploadName);
+            await File.WriteAllBytesAsync(uploadPath, new byte[60], token);
+            File.SetLastWriteTimeUtc(uploadPath, DateTimeOffset.FromUnixTimeSeconds(901).UtcDateTime);
+            TransferItem upload = (await files.ListAsync(local, token)).Single(item => item.Name == uploadName);
+            await client.StatAsync("/fixture-undo-listing-handle-time-mismatch"u8.ToArray(), token);
+            await operations.Move([upload], metadataFolder, Approve)!;
+            if (!File.Exists(uploadPath) || operations.Results.Any(entry => entry.Reason == "TransferMoved") ||
+                !operations.Results.Any(entry => entry.Reason == "TransferMetadataWarning") ||
+                (await files.StatAsync(files.Child(metadataFolder, uploadName), token))?.Size != 60)
+                throw new InvalidOperationException("Move removed its source despite a timestamp mismatch reported by the staged handle.");
+
+            await client.StatAsync("/fixture-undo-listing-staged-replaced"u8.ToArray(), token);
+            TransferItem replaceStage = items.Single(item => item.Name == "replace-stage.bin");
+            await operations.Copy([replaceStage], metadataFolder, Approve)!;
+            if ((await client.StatAsync("/fixture-replaced-stage-removals"u8.ToArray(), token))?.Size != 0 ||
+                await files.StatAsync(files.Child(metadataFolder, replaceStage.Name!), token) is not null ||
+                !(await files.ListAsync(metadataFolder, token)).Any(item =>
+                    item.Name?.EndsWith(".part", StringComparison.Ordinal) == true && item.Attributes.Size == 67) ||
+                !operations.Results.Any(entry => entry.Reason == "SftpSourceChanged") ||
+                !operations.Results.Any(entry => entry.Reason == "TransferTemporaryRemains"))
+                throw new InvalidOperationException("Cleanup removed a different file placed at the old staging path.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");

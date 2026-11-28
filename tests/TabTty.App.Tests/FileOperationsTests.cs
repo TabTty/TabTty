@@ -336,7 +336,8 @@ internal static partial class Program
         await planningOps.Copy([empty, b], source, Approve)!;
         planningIo.Children = Enumerable.Repeat(newChild, SftpClient.MaxEntries).ToArray();
         if (await planningOps.Retry(Approve)! != "SftpCapacity" || planningOps.Results is not
-            [{ Path: "out/empty", Reason: "SftpCapacity" }, { Path: "out/b", Reason: "TransferUnfinished" }])
+            [{ Path: "out/empty", Reason: "SftpCapacity" }, { Path: "out/b", Reason: "TransferUnfinished" },
+             { Reason: "TransferResultsLimit" }])
             throw new InvalidOperationException("A retry planning limit hid the failing target or later work.");
 
         var secondFolder = new TransferItem(new TransferPath("second"), "second", "second", ControlledFiles.Directory);
@@ -375,7 +376,7 @@ internal static partial class Program
         planningIo.ListOverride = (path, _) => Task.FromResult(path.Local == "empty" ? new[] { newChild } : overLimit);
         if (await planningOps.Retry(Approve)! != "SftpCapacity" || planningOps.Results is not
             [{ Path: "out/second", Reason: "SftpCapacity" }, { Path: "out/empty", Reason: "TransferUnfinished" },
-             { Path: "out/empty/new", Reason: "TransferUnfinished" }])
+             { Path: "out/empty/new", Reason: "TransferUnfinished" }, { Reason: "TransferResultsLimit" }])
             throw new InvalidOperationException("The planning limit hid a child discovered in an earlier retry target.");
 
         planningIo.ListOverride = (_, _) => Task.FromResult<TransferItem[]>([]);
@@ -389,7 +390,7 @@ internal static partial class Program
         planningIo.ListOverride = (path, _) => Task.FromResult(path.Local == "empty" ? overLimit : new[] { oldChild });
         if (await planningOps.Retry(Approve)! != "SftpCapacity" || planningOps.Results is not
             [{ Path: "out/empty", Reason: "SftpCapacity" }, { Path: "out/second", Reason: "TransferUnfinished" },
-             { Path: "out/second/old", Reason: "TransferUnfinished" }])
+             { Path: "out/second/old", Reason: "TransferUnfinished" }, { Reason: "TransferResultsLimit" }])
             throw new InvalidOperationException("The planning limit hid a failed child of a folder whose retry had not started.");
 
         static TransferItem[] FilesIn(string directory, int count) => Enumerable.Range(0, count)
@@ -742,6 +743,7 @@ internal static partial class Program
         await CheckInitialFolderEvidenceAsync();
         await CheckMoveUsesReadEvidenceAsync();
         await CheckRetryListingTimesAndCapacityAsync();
+        await CheckRetryMetadataEvidenceAsync();
         Console.WriteLine("PASS CheckFileOperations");
     }
 
@@ -1376,6 +1378,72 @@ internal static partial class Program
             throw new InvalidOperationException("The initial plan's byte limit did not show its failed item and omitted selections.");
     }
 
+    private static async Task CheckRetryMetadataEvidenceAsync()
+    {
+        static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var parent = new TransferPath("/source"u8.ToArray());
+        var path = new TransferPath("/source/file"u8.ToArray()) { ParentPath = parent };
+        var output = new TransferPath("out");
+        var unknown = ControlledFiles.File with { Size = null };
+        var selected = new TransferItem(path, "file", "file", unknown);
+        var io = new ControlledFiles
+        {
+            Inspect = candidate => candidate.SamePath(path) ? unknown : ControlledFiles.File,
+            StageBytes = 60, EnforceStagedLength = true,
+            BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
+        };
+        var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        await operations.Copy([selected], output, Approve)!;
+        io.Inspect = candidate => candidate.SamePath(path) ? unknown with { Size = 100 } : ControlledFiles.File;
+        io.ListOverride = (_, _) => Task.FromException<TransferItem[]>(new SftpException(SftpFailure.Timeout));
+        if (await operations.Retry(Approve)! != "SftpTimeout" || !operations.CanRetry)
+            throw new InvalidOperationException("The parent listing did not interrupt retry preparation.");
+        io.ListOverride = (_, _) => Task.FromResult(new[] { selected });
+        io.Inspect = candidate => candidate.SamePath(path) ? unknown : ControlledFiles.File;
+        io.BeforeFinishingStage = null;
+        await operations.Retry(Approve)!;
+        if (io.CommitCount != 0 || io.SizeBeforeStage != (null, 100L))
+            throw new InvalidOperationException("A timeout getting the parent timestamp discarded the known length.");
+
+        var original = ControlledFiles.File with { Modified = DateTimeOffset.UnixEpoch };
+        io.Inspect = candidate => candidate.SamePath(path) ? original : null;
+        io.FingerprintOverride = (_, _, _) => Task.FromResult(new byte[] { 1 });
+        io.BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission));
+        ClipboardEntry[] clipboard = await operations.CaptureClipboardAsync([selected with { Attributes = original }], CancellationToken.None);
+        await operations.Paste(Task.FromResult(clipboard), output, false, false, "copy", Approve, _ => { })!;
+        if (!operations.CanRetry) throw new InvalidOperationException("The paste did not prepare a failed copy for retry.");
+        io.Staged.Clear();
+        io.BeforeFinishingStage = null;
+        io.Inspect = candidate => candidate.SamePath(path) ? original with { Modified = null } : null;
+        io.ListOverride = (_, _) => Task.FromResult(new[] { selected with
+            { Attributes = original with { Modified = original.Modified!.Value.AddSeconds(1) } } });
+        await operations.Retry(Approve)!;
+        if (io.Staged.Count != 0 || io.CommitCount != 0 ||
+            operations.Results is not [{ Reason: "SftpSourceChanged" }])
+            throw new InvalidOperationException("Clipboard retry accepted a changed timestamp from the parent listing.");
+
+        var root = new TransferItem(new TransferPath("root"), "root", "root", ControlledFiles.Directory);
+        var longDestination = new TransferPath(new string('d', 2_091));
+        int targetPaths = 0;
+        io = new ControlledFiles
+        {
+            Inspect = candidate => candidate.SamePath(root.Path) ? ControlledFiles.Directory : null,
+            CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+            ChildOverride = (directory, name) =>
+            {
+                if (name != "root") targetPaths++;
+                return new TransferPath(directory.Local + "/" + name) { ParentPath = directory };
+            },
+        };
+        operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        await operations.Copy([root], longDestination, Approve)!;
+        io.Children = Enumerable.Range(0, 18_000).Select(index => new TransferItem(new TransferPath($"root/{index}"),
+            index.ToString(), index.ToString(), ControlledFiles.File)).ToArray();
+        if (await operations.Retry(Approve)! != "SftpCapacity" || targetPaths >= io.Children.Length ||
+            operations.Results.Count(entry => entry.Reason == "TransferResultsLimit") != 1)
+            throw new InvalidOperationException("The retry budget failed to charge long destination paths.");
+    }
+
     private static async Task CheckInterruptedRetryBudgetAsync()
     {
         static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
@@ -1634,6 +1702,8 @@ internal static partial class Program
         public Func<TransferPath, TransferAttributes?>? Inspect;
         public Func<TransferPath, CancellationToken, Task<TransferAttributes?>>? InspectAsync;
         public Func<TransferPath, CancellationToken, Task<TransferItem[]>>? ListOverride;
+        public Func<TransferPath, string, TransferPath>? ChildOverride;
+        public Func<TransferPath, TransferAttributes, CancellationToken, Task<byte[]>>? FingerprintOverride;
         public Func<TransferPath, CancellationToken, Task>? CreateFolder;
         public Func<TransferPath, TransferPath, CancellationToken, Task>? RenameOverride;
         public Func<CancellationToken, Task>? BeforeFinishingStage;
@@ -1647,7 +1717,11 @@ internal static partial class Program
             return FailManyCleanups && value.StartsWith("out/ordinary", StringComparison.Ordinal)
                 ? value + new string('x', 100_000) : value;
         }
-        public TransferPath Child(TransferPath path, string name) => new(Display(path) + "/" + name) { ParentPath = path };
+        public TransferPath Child(TransferPath path, string name) => ChildOverride?.Invoke(path, name) ??
+            new(Display(path) + "/" + name) { ParentPath = path };
+        public Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
+            TransferReadEvidence? size = null) => FingerprintOverride?.Invoke(path, expected, token) ??
+            Task.FromException<byte[]>(new SftpException(SftpFailure.Unsupported));
         public TransferPath Parent(TransferPath path) => path.ParentPath!;
         public Task<TransferItem[]> ListAsync(TransferPath path, CancellationToken token) =>
             ListOverride?.Invoke(path, token) ?? Task.FromResult(Children);
