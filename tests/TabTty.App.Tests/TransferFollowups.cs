@@ -136,7 +136,8 @@ internal static partial class Program
             await client.StatAsync("/fixture-undo-listing-folder-link"u8.ToArray(), token);
             string folderUndo = await operations.Undo(Approve)!;
             await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
-            if (folderUndo != "SftpSourceChanged" || !File.Exists(pastedChild))
+            if (folderUndo != "SftpSourceChanged" || !File.Exists(pastedChild) ||
+                operations.Results is not [{ Path: "/home/listed-folder/listed-only.bin", Reason: "SftpSourceChanged" }])
                 throw new InvalidOperationException("Undo removed a folder copy after the source listing reported a link.");
 
             foreach (string destinationName in new[] { "listed-destination", "size-hidden-destination" })
@@ -250,22 +251,30 @@ internal static partial class Program
 
             TransferPath undoConflictSource = await files.ResolveAsync(true, "undo-conflict", home, token);
             TransferItem[] undoConflictItems = (await files.ListAsync(undoConflictSource, token)).OrderBy(item => item.Name).ToArray();
-            foreach (string mismatch in new[] { "size", "missing", "link" })
+            foreach (string mismatch in new[] { "size", "missing", "link", "mtime" })
             foreach (bool reverse in new[] { false, true })
             {
                 string directory = Directory.CreateDirectory(Path.Combine(root, $"undo-conflict-{mismatch}-{reverse}")).FullName;
                 TransferPath undoConflictTarget = await files.ResolveAsync(false, directory, null, token);
                 await operations.Copy(reverse ? undoConflictItems.Reverse().ToArray() : undoConflictItems, undoConflictTarget, Approve)!;
-                if (!operations.CanUndo || operations.Results.Count(entry => entry.Reason == "TransferDone") != 2)
-                    throw new InvalidOperationException("The Undo conflict test did not create both copies and their history.");
+                if (!operations.CanUndo || operations.Results.Count(entry => entry.Reason == "TransferDone") != 3)
+                    throw new InvalidOperationException("The Undo conflict test did not create all copies and their history.");
                 await client.StatAsync(System.Text.Encoding.ASCII.GetBytes($"/fixture-undo-listing-{mismatch}"), token);
                 string undoState = await operations.Undo(Approve)!;
                 await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
-                if (undoState != "SftpSourceChanged" ||
+                if (undoState != "SftpSourceChanged" || !operations.CanUndo ||
                     operations.Results is not [{ Reason: "SftpSourceChanged", Path: "/home/undo-conflict/b.bin" }] ||
-                    !File.Exists(Path.Combine(directory, "a.bin")) || !File.Exists(Path.Combine(directory, "b.bin")))
+                    undoConflictItems.Any(item => !File.Exists(Path.Combine(directory, item.Name!))))
                     throw new InvalidOperationException($"Undo ignored a {mismatch} conflict in the shared listing (reverse: {reverse}).");
             }
+
+            TransferItem listedTime = undoConflictItems.Single(item => item.Name == "b.bin");
+            await operations.Copy([listedTime], local, Approve)!;
+            await client.StatAsync("/fixture-undo-listing-omitted-stat"u8.ToArray(), token);
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished" ||
+                File.Exists(Path.Combine(localDestination, listedTime.Name!)))
+                throw new InvalidOperationException("Undo rejected the unchanged file whose size and time were available only in the listing.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");

@@ -70,17 +70,20 @@ internal sealed partial class FileOperations
         }
     }
 
-    private async Task CheckAsync(TransferPath path, TransferSnapshot? expected, CancellationToken token,
+    private async Task<TransferAttributes?> CheckAsync(TransferPath path, TransferSnapshot? expected, CancellationToken token,
         TransferFileListings? listings = null)
     {
+        TransferPath checkedPath = path;
         try
         {
-            if (expected is not null) await expected.VerifyAsync(files, path, token, listings: listings);
-            else if (await files.StatAsync(path, token) is not null) throw new SftpException(SftpFailure.CannotReplace);
+            if (expected is not null)
+                return await expected.VerifyAsync(files, path, token, listings: listings, checkingPath: child => checkedPath = child);
+            if (await files.StatAsync(path, token) is not null) throw new SftpException(SftpFailure.CannotReplace);
+            return null;
         }
         catch (Exception error) when (TransferBatch.IsFileError(error))
         {
-            AddResult(files.Display(path), TransferBatch.ErrorKey(error));
+            AddResult(files.Display(checkedPath), TransferBatch.ErrorKey(error));
             throw;
         }
     }
@@ -131,13 +134,13 @@ internal sealed partial class FileOperations
     private async Task RemoveCopyAsync(TransferChange change, TransferRun run, CancellationToken token)
     {
         // A parent snapshot is still exact before its children are removed.
-        await CheckAsync(change.Target, change.After, token);
+        TransferAttributes verified = (await CheckAsync(change.Target, change.After, token))!;
         foreach (TransferChange child in change.Children) await RemoveCopyAsync(child, run, token);
         if (change.After.Attributes.Kind == TransferKind.Directory && (await files.ListAsync(change.Target, token)).Length != 0)
             throw new SftpException(SftpFailure.SourceChanged);
         try
         {
-            await files.DeleteMovedSourceAsync(change.Target, change.After.Attributes, token,
+            await files.DeleteMovedSourceAsync(change.Target, verified, token,
                 contentVerified: change.After.Fingerprint is not null);
         }
         catch (Exception error) when (TransferBatch.IsFileError(error))
@@ -158,7 +161,7 @@ internal sealed partial class FileOperations
         {
             try { snapshot = await TransferSnapshot.CaptureTreeAsync(files, item.Path, token, run.Budget, listed: item.Attributes); }
             catch (Exception error) when (!run.StopOnFailure && TransferBatch.IsFileError(error) &&
-                error is not SftpException { Failure: SftpFailure.SourceChanged })
+                error is not SftpException { Failure: SftpFailure.SourceChanged or SftpFailure.Missing })
             {
                 run.DescribesChanges = false;
                 run.HistoryUnavailable = true;

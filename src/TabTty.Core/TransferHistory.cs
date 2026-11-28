@@ -41,40 +41,44 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         return snapshot with { Members = children.Keys.ToArray(), Children = children };
     }
 
-    public async Task VerifyAsync(IFileOperationIo files, TransferPath path, CancellationToken token,
-        TransferAttributes? listed = null, TransferFileListings? listings = null)
+    public async Task<TransferAttributes> VerifyAsync(IFileOperationIo files, TransferPath path, CancellationToken token,
+        TransferAttributes? listed = null, TransferFileListings? listings = null, Action<TransferPath>? checkingPath = null)
     {
+        checkingPath?.Invoke(path);
         TransferAttributes? current = await files.StatAsync(path, token);
-        if (current is null || !MatchesAttributes(path, Attributes, current))
+        if (current is null || current.Kind != Attributes.Kind)
             throw new SftpException(SftpFailure.SourceChanged);
-        if (Fingerprint is not null && listed is null && path.Remote is not null && current.Kind == TransferKind.File && current.Size is null)
+        if (Fingerprint is not null && listed is null && path.Remote is not null &&
+            (current.Size is null || current.Modified is null))
             listed = listings is null ? await TryReadRemoteFileListingAsync(files, path, token) : await listings.ReadAsync(path, token);
-        listings?.RecordSize(path, current.Size);
         current = WithListedAttributes(path, current, listed);
+        if (!MatchesAttributes(path, Attributes, current)) throw new SftpException(SftpFailure.SourceChanged);
+        listings?.RecordAttributes(path, current);
         if (Fingerprint is not null)
         {
             current = WithRemoteFileSize(path, current, Attributes.Size);
             byte[] actualFingerprint = await files.FingerprintAsync(path, current, token);
             if (!Fingerprint.AsSpan().SequenceEqual(actualFingerprint)) throw new SftpException(SftpFailure.SourceChanged);
         }
-        if (Members is null && Children is null) return;
+        if (Members is null && Children is null) return current;
         var actual = (await files.ListAsync(path, token)).ToDictionary(item => NameOf(item.Path), StringComparer.Ordinal);
         if (Members is not null && (Members.Length != actual.Count || Members.Any(name => !actual.ContainsKey(name))))
             throw new SftpException(SftpFailure.SourceChanged);
-        if (Children is null) return;
-        foreach (var (name, child) in Children)
-        {
-            if (!actual.TryGetValue(name, out TransferItem? entry)) throw new SftpException(SftpFailure.SourceChanged);
-            await child.VerifyAsync(files, entry.Path, token, entry.Attributes);
-        }
+        if (Children is not null)
+            foreach (var (name, child) in Children)
+            {
+                if (!actual.TryGetValue(name, out TransferItem? entry)) throw new SftpException(SftpFailure.SourceChanged);
+                await child.VerifyAsync(files, entry.Path, token, entry.Attributes, checkingPath: checkingPath);
+            }
+        return current;
     }
 
     internal static bool MatchesAttributes(TransferPath path, TransferAttributes expected, TransferAttributes current)
     {
         if (path.Remote is not null && expected.Kind == TransferKind.File && current.Kind == TransferKind.File)
         {
-            if (expected.Size.HasValue && current.Size.HasValue && expected.Size != current.Size) return false;
-            current = current with { Size = expected.Size };
+            if (ConflictsWithListing(expected, current)) return false;
+            current = current with { Size = expected.Size, Modified = expected.Modified };
         }
         return TransferAttributes.SameOverwriteTarget(expected, current);
     }
@@ -89,12 +93,16 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
     internal static TransferAttributes WithListedAttributes(TransferPath path, TransferAttributes current, TransferAttributes? listed)
     {
         if (path.Remote is null || listed is null) return current;
-        if (current.Kind != TransferKind.Unknown && listed.Kind != TransferKind.Unknown && current.Kind != listed.Kind ||
-            current.Kind == TransferKind.File && current.Modified is { } modified &&
-            listed.Modified is { } listedModified && modified != listedModified)
-            throw new SftpException(SftpFailure.SourceChanged);
-        return WithRemoteFileSize(path, current, listed.Size);
+        if (ConflictsWithListing(current, listed)) throw new SftpException(SftpFailure.SourceChanged);
+        return current.Kind == TransferKind.File
+            ? current with { Size = current.Size ?? listed.Size, Modified = current.Modified ?? listed.Modified } : current;
     }
+
+    internal static bool ConflictsWithListing(TransferAttributes current, TransferAttributes listed) =>
+        current.Kind != TransferKind.Unknown && listed.Kind != TransferKind.Unknown && current.Kind != listed.Kind ||
+        current.Kind == TransferKind.File &&
+        (current.Size is { } size && listed.Size is { } listedSize && size != listedSize ||
+         current.Modified is { } modified && listed.Modified is { } listedModified && modified != listedModified);
 
     internal static async Task<TransferAttributes?> TryReadRemoteFileListingAsync(IFileOperationIo files, TransferPath path,
         CancellationToken token)
@@ -127,7 +135,7 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
     }
 }
 
-// Share parent listings within one read-only phase. Retain attributes only for requested files.
+// Share parent listings within one read-only phase. Retain attributes only for requested paths.
 internal sealed class TransferFileListings
 {
     private readonly IFileOperationIo files;
@@ -137,10 +145,9 @@ internal sealed class TransferFileListings
     private sealed class Entry(TransferPath path)
     {
         public TransferPath Path { get; } = path;
-        public long? StatSize;
+        public TransferAttributes? Observed;
         public TransferAttributes? Listed;
         public long? ListedSize => TransferSnapshot.IsListedFile(Listed) ? Listed?.Size : null;
-        public bool HasSizeConflict => StatSize is { } stat && ListedSize is { } size && stat != size;
     }
 
     public TransferFileListings(IFileOperationIo files, IEnumerable<TransferPath> requested)
@@ -150,19 +157,19 @@ internal sealed class TransferFileListings
             if (path.Remote is { } wire) entries.TryAdd(wire, new(path));
     }
 
-    public void RecordSize(TransferPath path, long? size)
+    public void RecordAttributes(TransferPath path, TransferAttributes attributes)
     {
-        if (path.Remote is { } wire && size is not null && entries.TryGetValue(wire, out Entry? entry))
-            entry.StatSize = size;
+        if (path.Remote is { } wire && entries.TryGetValue(wire, out Entry? entry))
+            entry.Observed = attributes;
     }
 
     public long? ListedSize(TransferPath path) => entries.GetValueOrDefault(path.Remote!)?.ListedSize;
     public bool HasConflict(TransferPath path) => entries.TryGetValue(path.Remote!, out Entry? entry) && HasConflict(entry);
     public TransferPath? FindVerificationConflict() => entries.Values.FirstOrDefault(HasConflict)?.Path;
 
-    private bool HasConflict(Entry entry) => entry.HasSizeConflict ||
-        (entry.Listed is { } listed ? !TransferSnapshot.IsListedFile(listed) :
-            parents.Count != 0 && files.Parent(entry.Path)?.Remote is { } parent && parents.GetValueOrDefault(parent));
+    private bool HasConflict(Entry entry) => entry.Listed is { } listed
+        ? entry.Observed is { } observed && TransferSnapshot.ConflictsWithListing(observed, listed)
+        : parents.Count != 0 && files.Parent(entry.Path)?.Remote is { } parent && parents.GetValueOrDefault(parent);
 
     public async Task<TransferAttributes?> ReadAsync(TransferPath path, CancellationToken token)
     {

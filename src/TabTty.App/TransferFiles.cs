@@ -257,7 +257,8 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         await RequireRemoteDirectoryAsync(Parent(path), token);
         var actual = await client.StatAsync(path.Remote!, token);
         bool directoryEntry = expected.Kind == TransferKind.Directory;
-        if (!directoryEntry && actual is { Kind: TransferKind.File, Size: null } && expected.Size.HasValue)
+        if (!directoryEntry && actual is { Kind: TransferKind.File } &&
+            (actual.Size is null && expected.Size.HasValue || actual.Modified is null && expected.Modified.HasValue))
         {
             TransferAttributes? listed = await TransferSnapshot.TryReadRemoteFileListingAsync(this, path, token);
             actual = TransferSnapshot.WithListedAttributes(path, actual, listed);
