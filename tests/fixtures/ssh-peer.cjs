@@ -161,6 +161,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         directories.add('/home/size-hidden-destination');
         directories.add('/home/undo-shared');
         directories.add('/home/undo-conflict');
+        directories.add('/home/undo-conflict/tree');
+        data.set('/home/undo-conflict/tree/file.bin', Buffer.alloc(60, 0x64));
         directories.add('/home/undo-race');
         data.set('/home/undo-conflict/a.bin', Buffer.alloc(100, 0x61));
         data.set('/home/undo-conflict/b.bin', Buffer.alloc(60, 0x62));
@@ -218,6 +220,10 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         if (transferFollowups && path === '/home/undo-conflict/a.bin')
           return channel.attrs(id, file(undefined, path));
         if (transferFollowups && path === '/home/undo-conflict/b.bin' && undoListingConflict === 'omitted-stat')
+          return channel.attrs(id, withoutTime(file(undefined, path)));
+        if (path === '/home/undo-conflict/c.bin' && undoListingConflict.startsWith('handle-time'))
+          return channel.attrs(id, withoutTime(file(60, path)));
+        if (path === '/home/listed-folder/listed-only.bin' && undoListingConflict.startsWith('child-time'))
           return channel.attrs(id, withoutTime(file(undefined, path)));
         if (transferFollowups && path === '/fixture-history-short-opens')
           return channel.attrs(id, file(cases.get('/home/history-short-once.bin').opens));
@@ -320,7 +326,13 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         const parent = require('node:path').posix.dirname;
         const basename = require('node:path').posix.basename;
         channel.name(id, [{ filename: '.', attrs: directory }, ...Array.from(directories)
-          .filter(name => name !== path && parent(name) === path).map(name => ({ filename: basename(name), attrs: directory })),
+          .filter(name => name !== path && parent(name) === path &&
+            !(name === '/home/undo-conflict/tree' && undoListingConflict === 'shared-folder-missing'))
+          .map(name => ({ filename: basename(name), attrs:
+            name === '/home/undo-conflict/tree' && undoListingConflict === 'shared-folder-link'
+              ? { ...directory, mode: 0o120777 } : directory })),
+          ...(path === '/home/undo-conflict' && undoListingConflict === 'redo-collision'
+            ? [{ filename: 'b-copy.bin', attrs: file(60) }] : []),
           ...Array.from(data).filter(([name]) => parent(name) === path &&
             !(name === '/home/undo-conflict/b.bin' && undoListingConflict === 'missing')).map(([name]) => {
             let attrs = isSizeHidden(name) || hideClipboardSize && name === '/home/listed-folder/listed-only.bin'
@@ -330,6 +342,10 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
               if (undoListingConflict === 'link') attrs = { ...attrs, mode: 0o120777 };
               if (undoListingConflict === 'mtime') attrs = { ...attrs, mtime: attrs.mtime + 1 };
             }
+            if (name === '/home/undo-conflict/c.bin' && undoListingConflict.startsWith('handle-time'))
+              attrs = withoutTime(attrs);
+            if (name === '/home/listed-folder/listed-only.bin' && undoListingConflict === 'child-time-changed')
+              attrs = { ...attrs, mtime: attrs.mtime + 1 };
             if (name === '/home/listed-folder/listed-only.bin' && undoListingConflict === 'folder-link')
               attrs = { ...attrs, mode: 0o120777 };
             return { filename: basename(name), attrs };
@@ -385,6 +401,12 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       channel.on('FSTAT', (id, handle) => {
         const path = handle.toString();
         const content = data.get(path);
+        if (content && path === '/home/undo-conflict/c.bin' && undoListingConflict === 'handle-time-changed') {
+          const attrs = file(content.length, path);
+          return channel.attrs(id, { ...attrs, mtime: attrs.mtime + 1 });
+        }
+        if (content && path === '/home/listed-folder/listed-only.bin' && undoListingConflict.startsWith('child-time'))
+          return channel.attrs(id, withoutTime(file(undefined, path)));
         if (content && transferFollowups && path.startsWith('/home/undo-race/'))
           return channel.attrs(id, withoutTime(file(undefined, path)));
         if (content && (isSizeHidden(path) || transferFollowups && path.startsWith('/home/listed-destination/')))

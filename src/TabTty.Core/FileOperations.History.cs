@@ -48,7 +48,7 @@ internal sealed partial class FileOperations
 
     private async Task CheckHistoryBatchAsync(TransferChange[] changes, bool checkCopies, CancellationToken token)
     {
-        var listings = new TransferFileListings(files, FilePaths());
+        var listings = new TransferFileListings(files, changes.SelectMany(change => new[] { change.Source, change.Target }));
         foreach (TransferChange change in changes)
         {
             await CheckAsync(change.Source, change.Before, token, listings);
@@ -56,17 +56,9 @@ internal sealed partial class FileOperations
         }
         if (listings.FindVerificationConflict() is { } conflict)
         {
-            AddResult(files.Display(conflict), "SftpSourceChanged");
-            throw new SftpException(SftpFailure.SourceChanged);
-        }
-
-        IEnumerable<TransferPath> FilePaths()
-        {
-            foreach (TransferChange change in changes)
-            {
-                if (change.Before.Fingerprint is not null) yield return change.Source;
-                if (checkCopies && change.After.Fingerprint is not null) yield return change.Target;
-            }
+            var error = new SftpException(conflict.Failure);
+            AddResult(files.Display(conflict.Path), TransferBatch.ErrorKey(error));
+            throw error;
         }
     }
 
@@ -79,6 +71,7 @@ internal sealed partial class FileOperations
             if (expected is not null)
                 return await expected.VerifyAsync(files, path, token, listings: listings, checkingPath: child => checkedPath = child);
             if (await files.StatAsync(path, token) is not null) throw new SftpException(SftpFailure.CannotReplace);
+            listings?.RecordAbsent(path);
             return null;
         }
         catch (Exception error) when (TransferBatch.IsFileError(error))

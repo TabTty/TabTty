@@ -262,7 +262,8 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         {
             TransferAttributes? listed = await TransferSnapshot.TryReadRemoteFileListingAsync(this, path, token);
             actual = TransferSnapshot.WithListedAttributes(path, actual, listed);
-            if (actual.Size is null && contentVerified) actual = actual with { Size = expected.Size };
+            if (contentVerified)
+                actual = actual with { Size = actual.Size ?? expected.Size, Modified = actual.Modified ?? expected.Modified };
         }
         if (directoryEntry ? actual?.Kind != TransferKind.Directory : !TransferAttributes.SameOverwriteTarget(expected, actual))
             throw new SftpException(SftpFailure.SourceChanged);
@@ -492,6 +493,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         TransferAttributes opened = await client.GetAttributesAsync(handle, token);
         long? previousSize = size.Observed;
         size.Observe(opened.Size);
+        size.ObserveModified(opened.Modified);
         CheckRemoteSource(expected, opened);
         if (previousSize != size.Observed) progress?.Invoke(0, size.Observed);
         return opened;
@@ -520,6 +522,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         {
             long? previousSize = size.Observed;
             size.Observe(observed.Size);
+            size.ObserveModified(observed.Modified);
             CheckRemoteSource(expected, observed);
             CheckRemoteSource(opened, observed);
             if (size.Observed is { } total && total != offset) throw new SftpException(SftpFailure.SourceChanged);
@@ -532,6 +535,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
     {
         TransferAttributes? actual = await StatAsync(source, token);
         size?.Observe(actual?.Size);
+        size?.ObserveModified(actual?.Modified);
         if (actual is null || Changed(expected, actual) ||
             (length.HasValue && (size?.Value ?? expected.Size ?? actual.Size) is { } total && length != total))
             throw new SftpException(SftpFailure.SourceChanged);

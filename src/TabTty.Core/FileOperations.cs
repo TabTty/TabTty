@@ -58,6 +58,7 @@ internal sealed class TransferReadSize(long? observed, long? fallback = null, lo
     public long? Observed { get; private set; } = observed;
     public long? ReadLimit => Observed ?? required;
     public long? Value => ReadLimit ?? fallback;
+    public DateTimeOffset? Modified { get; private set; }
     public bool HasConflict { get; private set; }
 
     public void Observe(long? size)
@@ -69,6 +70,13 @@ internal sealed class TransferReadSize(long? observed, long? fallback = null, lo
             throw new SftpException(SftpFailure.SourceChanged);
         }
         Observed = size;
+    }
+
+    public void ObserveModified(DateTimeOffset? modified)
+    {
+        if (modified is null) return;
+        if (Modified is { } known && known != modified) throw new SftpException(SftpFailure.SourceChanged);
+        Modified = modified;
     }
 }
 internal sealed record TransferQuestion(TransferQuestionKind Kind, TransferPath Path,

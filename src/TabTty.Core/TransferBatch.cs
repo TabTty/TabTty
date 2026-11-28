@@ -46,6 +46,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         var traversal = new Traversal(run, warn);
         var listings = new TransferFileListings(files, retry.Select(item => item.Source.Path));
         var rebuilt = new bool[retry.Length];
+        var rebuildRemote = new bool[retry.Length];
         Plan[] prepared;
         int preparing = -1;
         try
@@ -53,25 +54,12 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             for (int index = 0; index < retry.Length; index++)
             {
                 preparing = index;
-                traversal.RetrySizes = null;
+                ClearDiscovery();
                 token.ThrowIfCancellationRequested();
                 Plan item = retry[index];
                 ChargePlan(item.Source, traversal);
                 progress(files.Display(item.Target), 0, null);
-                var checkpoint = (traversal.Entries, traversal.Bytes, run.RetryItems.Count);
-                traversal.CoveredRetryChildren = coveredByRoot.GetValueOrDefault(item.Target);
-                if (item.Source.Attributes.Kind is TransferKind.Directory or TransferKind.Unknown)
-                {
-                    traversal.RetrySizes = new(item.Target);
-                    traversal.RetrySizes.Load(item);
-                    if (traversal.CoveredRetryChildren is { } children)
-                        foreach (Plan child in children.Values)
-                        {
-                            traversal.RetrySizes.Load(child);
-                            traversal.RememberRetrySize(child.Target, child.Source.Path, child.Source.Attributes.Size ?? child.Retry.PreviousSize,
-                                replace: false);
-                        }
-                }
+                var checkpoint = traversal.Checkpoint;
                 try
                 {
                     TransferKind originalKind = item.Source.Attributes.Kind;
@@ -98,33 +86,29 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                         {
                             Source = item.Source with { Attributes = item.Source.Attributes with { Kind = TransferKind.File } },
                             Children = null,
-                            Retry = item.Retry with { RetainedSizes = null, Deferred = false, IsRootFile = true, ObservedSize = current?.Size },
+                            Retry = item.Retry with
+                            {
+                                RetainedSizes = null, Deferred = false, IsRootFile = true,
+                                ObservedSize = current?.Size, ObservedModified = current?.Modified,
+                            },
                         };
                         continue;
                     }
-                    traversal.RetryChildren = new(TransferPathComparer.Instance);
-                    if (item.Expected is { } expected && !TransferAttributes.SameOverwriteTarget(expected.Attributes, current))
-                        throw new SftpException(SftpFailure.SourceChanged);
-                    retry[index] = await ExpandDirectoryAsync(item with { Source = item.Source with { Attributes = current } },
-                        0, traversal, result, token, item.Children);
-                    rebuilt[index] = true;
-                    ReportAbsentCovered(item, traversal.RetryChildren);
+                    if (item.Source.Path.Remote is not null)
+                    {
+                        retry[index] = item with { Source = item.Source with { Attributes = current } };
+                        rebuildRemote[index] = true;
+                        continue;
+                    }
+                    await RebuildAsync(index, item, current);
                 }
                 catch (Exception error) when (IsFileError(error) && error is not SftpException { Failure: SftpFailure.Capacity })
                 {
-                    var sizes = traversal.RetrySizes?.Get(item.Target) ?? item.Retry.RetainedSizes;
-                    RestorePlanningBudget(traversal, checkpoint, item.Children, sizes);
-                    item = retry[index] = item with { Retry = item.Retry with { RetainedSizes = sizes } };
-                    traversal.Run.Failed = true;
-                    ReportFailure(item, traversal, result, error);
+                    ReportPreparationFailure(index, item, checkpoint, error);
                     if (StopsTraversal(error)) throw;
-                    ReportCoveredUnfinished(item, traversal.RetryChildren);
                 }
-                // Keep the discovery list until an interruption handler can report it.
-                traversal.RetryChildren = null;
-                traversal.CoveredRetryChildren = null;
-                traversal.RetrySizes = null;
             }
+            ClearDiscovery();
             preparing = retry.Length;
             // A later item can cause a listing that also describes an earlier retry target.
             for (int index = 0; index < retry.Length; index++)
@@ -133,15 +117,40 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 if (traversal.Reported.Contains(item) || item.Source.Path.Remote is null) continue;
                 if (listings.HasConflict(item.Source.Path))
                 {
-                    run.Failed = true;
-                    ReportFailure(item, traversal, result, new SftpException(SftpFailure.SourceChanged));
-                    if (item.Children is { } children)
-                        foreach (Plan child in children) ReportTree(child, traversal, result);
+                    preparing = index;
+                    ReportPreparationFailure(index, item, traversal.Checkpoint, new SftpException(SftpFailure.SourceChanged));
+                    ClearDiscovery();
                     continue;
                 }
-                if (item.Retry.IsRootFile && listings.ListedSize(item.Source.Path) is { } listedSize)
-                    retry[index] = item with { Retry = item.Retry with { ObservedSize = listedSize } };
+                if (item.Retry.IsRootFile)
+                    retry[index] = item with
+                    {
+                        Retry = item.Retry with
+                        {
+                            ObservedSize = item.Retry.ObservedSize ?? listings.ListedSize(item.Source.Path),
+                            ObservedModified = item.Retry.ObservedModified ?? listings.ListedModified(item.Source.Path),
+                        },
+                    };
             }
+            // Consult listings shared by sibling files before traversing any remote retry folder.
+            for (int index = 0; index < retry.Length; index++)
+            {
+                Plan item = retry[index];
+                if (!rebuildRemote[index] || traversal.Reported.Contains(item)) continue;
+                preparing = index;
+                ClearDiscovery();
+                token.ThrowIfCancellationRequested();
+                progress(files.Display(item.Target), 0, null);
+                var checkpoint = traversal.Checkpoint;
+                try { await RebuildAsync(index, item, item.Source.Attributes); }
+                catch (Exception error) when (IsFileError(error) && error is not SftpException { Failure: SftpFailure.Capacity })
+                {
+                    ReportPreparationFailure(index, item, checkpoint, error);
+                    if (StopsTraversal(error)) throw;
+                }
+            }
+            preparing = retry.Length;
+            ClearDiscovery();
             prepared = retry.Where(item => !traversal.Reported.Contains(item)).ToArray();
             await WarnBeforeChangesAsync(prepared, traversal, token, progress, (item, error) =>
             {
@@ -159,7 +168,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                     ReportDiscovered(discovered, result);
                     ReportCoveredUnfinished(retry[index], discovered);
                 }
-                else if (index < preparing && (rebuilt[index] || !traversal.Reported.Contains(retry[index])))
+                else if (index < preparing && (rebuilt[index] || !rebuildRemote[index] && !traversal.Reported.Contains(retry[index])))
                     ReportTree(retry[index], traversal, result);
                 else
                 {
@@ -179,7 +188,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 if (!ReferenceEquals(item, failed) && !traversal.Reported.Contains(item))
                     result(new(files.Display(item.Target), "TransferUnfinished"));
             for (int index = 0; index < preparing; index++)
-                if (!traversal.Reported.Contains(retry[index]) && retry[index].Children is { } children)
+                if (rebuilt[index] && !traversal.Reported.Contains(retry[index]) && retry[index].Children is { } children)
                     foreach (Plan child in children) ReportTree(child, traversal, result);
             if (traversal.RetryChildren is { } discovered) ReportDiscovered(discovered, result);
             ReportCoveredUnfinished(failed, traversal.RetryChildren);
@@ -199,6 +208,51 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             }
         }
         await RunPlansAsync(prepared, traversal, conflict, result, progress, run.Changes, token);
+
+        void ClearDiscovery()
+        {
+            traversal.RetryChildren = null;
+            traversal.CoveredRetryChildren = null;
+            traversal.RetrySizes = null;
+        }
+
+        async Task RebuildAsync(int index, Plan item, TransferAttributes current)
+        {
+            traversal.RetryChildren = new(TransferPathComparer.Instance);
+            LoadRetryEvidence(item);
+            if (item.Expected is { } expected && !TransferAttributes.SameOverwriteTarget(expected.Attributes, current))
+                throw new SftpException(SftpFailure.SourceChanged);
+            retry[index] = await ExpandDirectoryAsync(item with { Source = item.Source with { Attributes = current } },
+                0, traversal, result, token, item.Children);
+            rebuilt[index] = true;
+            ReportAbsentCovered(item, traversal.RetryChildren);
+        }
+
+        void LoadRetryEvidence(Plan item)
+        {
+            traversal.CoveredRetryChildren = coveredByRoot.GetValueOrDefault(item.Target);
+            traversal.RetrySizes = new(item.Target);
+            traversal.RetrySizes.Load(item);
+            if (traversal.CoveredRetryChildren is { } children)
+                foreach (Plan child in children.Values)
+                {
+                    traversal.RetrySizes.Load(child);
+                    traversal.RememberRetrySize(child.Target, child.Source.Path, child.Source.Attributes.Size ?? child.Retry.PreviousSize,
+                        replace: false);
+                }
+        }
+
+        void ReportPreparationFailure(int index, Plan item, PlanningCheckpoint checkpoint, Exception error)
+        {
+            if (traversal.RetrySizes is null && item.Source.Attributes.Kind is (TransferKind.Directory or TransferKind.Unknown))
+                LoadRetryEvidence(item);
+            var sizes = traversal.RetrySizes?.Get(item.Target) ?? item.Retry.RetainedSizes;
+            RestorePlanningBudget(traversal, checkpoint, item.Children, sizes);
+            item = retry[index] = item with { Retry = item.Retry with { RetainedSizes = sizes } };
+            run.Failed = true;
+            ReportFailure(item, traversal, result, error);
+            if (!StopsTraversal(error)) ReportCoveredUnfinished(item, traversal.RetryChildren);
+        }
 
         void ReportCoveredUnfinished(Plan root, Dictionary<TransferPath, bool>? discovered = null)
         {
@@ -358,7 +412,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                         earlier?.Source.Attributes.Size ?? earlier?.Retry.PreviousSize,
                 },
             };
-            var checkpoint = (traversal.Entries, traversal.Bytes, traversal.Run.RetryItems.Count);
+            var checkpoint = traversal.Checkpoint;
             try
             {
                 token.ThrowIfCancellationRequested();
@@ -373,7 +427,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                     continue;
                 }
                 if (item.Expected is null || depth > 0)
-                    current = TransferSnapshot.WithRemoteFileSize(item.Source.Path, current, item.Source.Attributes.Size);
+                    current = TransferSnapshot.WithListedAttributes(item.Source.Path, current, item.Source.Attributes);
                 if (item.Expected is { } snapshot && !TransferSnapshot.MatchesAttributes(item.Source.Path, snapshot.Attributes, current))
                     throw new SftpException(SftpFailure.SourceChanged);
                 if (traversal.Run.Move && item.Expected is null && !StillMatchesListing(item.Source.Attributes, current))
@@ -399,6 +453,8 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                     ReportFailure(item, traversal, result, error);
                     if (StopsTraversal(error)) throw;
                 }
+                else if (item.Source.Attributes.Kind is TransferKind.File or TransferKind.Unknown)
+                    ReportFailure(item, traversal, result, error);
                 else result(new(item.Source.Label, ErrorKey(error)));
             }
         }
@@ -429,7 +485,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 if (charged.Add(target)) ChargePath(size?.Source ?? target, traversal);
     }
 
-    private void RestorePlanningBudget(Traversal traversal, (int Entries, long Bytes, int RetryItems) checkpoint, Plan[]? retained,
+    private void RestorePlanningBudget(Traversal traversal, PlanningCheckpoint checkpoint, Plan[]? retained,
         RetryEvidence? sizes = null)
     {
         (traversal.Entries, traversal.Bytes) = (checkpoint.Entries, checkpoint.Bytes);
@@ -480,6 +536,10 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                     throw new SftpException(SftpFailure.SourceChanged);
                 if (current.Kind == TransferKind.File)
                 {
+                    DateTimeOffset? plannedTime = item.Retry.IsRootFile ? item.Retry.ObservedModified : item.Source.Attributes.Modified;
+                    if (plannedTime is { } knownTime && current.Modified is { } actualTime && knownTime != actualTime)
+                        throw new SftpException(SftpFailure.SourceChanged);
+                    current = current with { Modified = current.Modified ?? plannedTime };
                     readSize.Observe(current.Size);
                     if (readSize.Observed != plannedSize) progress(label, 0, readSize.Observed);
                 }
@@ -588,7 +648,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         {
             TransferSnapshot? source = item.Expected ?? await SnapshotAsync(item.Source.Path, expected, traversal, token, readSize);
             if (readSize.Observed != expected.Size) progress(label, 0, readSize.Observed);
-            expected = expected with { Size = readSize.Observed };
+            expected = expected with { Size = readSize.Observed, Modified = source?.Attributes.Modified ?? expected.Modified };
             StagedCopy copy = await files.StageAsync(item.Source.Path, temporary, expected,
                 (count, total) => progress(label, count, total), state => creation = state, token, readSize);
             TransferAttributes? staged = (!copy.MetadataWarning && traversal.Run.Move || source is not null)
@@ -834,6 +894,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
     }
 
     internal readonly record struct RetryState(bool IsRootFile = false, long? ObservedSize = null, long? PreviousSize = null,
+        DateTimeOffset? ObservedModified = null,
         bool Deferred = false, RetryEvidence? RetainedSizes = null);
 
     internal sealed record RetrySize(TransferPath Source, long Size);
@@ -919,6 +980,8 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
 
     private sealed record CopyCommit(TransferAttributes? Staged, TransferSnapshot? Before, TransferSnapshot? After);
 
+    private readonly record struct PlanningCheckpoint(int Entries, long Bytes, int RetryItems);
+
     private sealed class Traversal(TransferRun run, Func<TransferPath, ValueTask> warn)
     {
         public Dictionary<TransferPath, bool>? RetryChildren { get; set; }
@@ -938,5 +1001,6 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         public readonly HashSet<Plan> Reported = new(ReferenceEqualityComparer.Instance);
         public int Entries;
         public long Bytes;
+        public PlanningCheckpoint Checkpoint => new(Entries, Bytes, Run.RetryItems.Count);
     }
 }

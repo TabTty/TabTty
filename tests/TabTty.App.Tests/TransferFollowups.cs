@@ -140,6 +140,16 @@ internal static partial class Program
                 operations.Results is not [{ Path: "/home/listed-folder/listed-only.bin", Reason: "SftpSourceChanged" }])
                 throw new InvalidOperationException("Undo removed a folder copy after the source listing reported a link.");
 
+            string listingTimeDirectory = Directory.CreateDirectory(Path.Combine(root, "listing-time")).FullName;
+            TransferPath listingTimeTarget = await files.ResolveAsync(false, listingTimeDirectory, null, token);
+            await client.StatAsync("/fixture-undo-listing-child-time-initial"u8.ToArray(), token);
+            await operations.Copy([completeFolder], listingTimeTarget, Approve)!;
+            await client.StatAsync("/fixture-undo-listing-child-time-changed"u8.ToArray(), token);
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "SftpSourceChanged" ||
+                !File.Exists(Path.Combine(listingTimeDirectory, "listed-folder", "listed-only.bin")))
+                throw new InvalidOperationException("Copy history lost the child's time supplied by its parent listing.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+
             foreach (string destinationName in new[] { "listed-destination", "size-hidden-destination" })
             {
                 TransferPath remoteDestination = await files.ResolveAsync(true, destinationName, home, token);
@@ -250,7 +260,9 @@ internal static partial class Program
                 throw new InvalidOperationException("Multi-file undo did not share one parent listing during preflight.");
 
             TransferPath undoConflictSource = await files.ResolveAsync(true, "undo-conflict", home, token);
-            TransferItem[] undoConflictItems = (await files.ListAsync(undoConflictSource, token)).OrderBy(item => item.Name).ToArray();
+            TransferItem[] undoConflictEntries = await files.ListAsync(undoConflictSource, token);
+            TransferItem[] undoConflictItems = undoConflictEntries.Where(item => item.Attributes.Kind == TransferKind.File)
+                .OrderBy(item => item.Name).ToArray();
             foreach (string mismatch in new[] { "size", "missing", "link", "mtime" })
             foreach (bool reverse in new[] { false, true })
             {
@@ -274,6 +286,43 @@ internal static partial class Program
             if (!operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished" ||
                 File.Exists(Path.Combine(localDestination, listedTime.Name!)))
                 throw new InvalidOperationException("Undo rejected the unchanged file whose size and time were available only in the listing.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+
+            TransferItem tree = undoConflictEntries.Single(item => item.Name == "tree");
+            foreach (string mismatch in new[] { "shared-folder-missing", "shared-folder-link" })
+            {
+                string directory = Directory.CreateDirectory(Path.Combine(root, mismatch)).FullName;
+                TransferPath target = await files.ResolveAsync(false, directory, null, token);
+                await operations.Copy([undoConflictItems[0], tree], target, Approve)!;
+                await client.StatAsync(System.Text.Encoding.ASCII.GetBytes($"/fixture-undo-listing-{mismatch}"), token);
+                if (!operations.CanUndo || await operations.Undo(Approve)! != "SftpSourceChanged" || !operations.CanUndo ||
+                    !File.Exists(Path.Combine(directory, "a.bin")) || !Directory.Exists(Path.Combine(directory, "tree")) ||
+                    operations.Results is not [{ Path: "/home/undo-conflict/tree", Reason: "SftpSourceChanged" }])
+                    throw new InvalidOperationException("Undo mutated a copy despite a conflicting folder in its shared listing.");
+                await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            }
+
+            var redoClipboard = await operations.CaptureClipboardAsync(undoConflictItems[..2], token);
+            await operations.Paste(Task.FromResult(redoClipboard), undoConflictSource, false, true, "-copy", Approve, _ => { })!;
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished" || !operations.CanRedo)
+                throw new InvalidOperationException("The Redo test could not prepare two absent duplicate names.");
+            await client.StatAsync("/fixture-undo-listing-redo-collision"u8.ToArray(), token);
+            if (await operations.Redo(Approve)! != "SftpCannotReplace" || !operations.CanRedo ||
+                await files.StatAsync(files.Child(undoConflictSource, "a-copy.bin"), token) is not null ||
+                operations.Results is not [{ Path: "/home/undo-conflict/b-copy.bin", Reason: "SftpCannotReplace" }])
+                throw new InvalidOperationException("Redo created an earlier copy despite a later destination in the shared listing.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+
+            string historyTimeDirectory = Directory.CreateDirectory(Path.Combine(root, "history-time")).FullName;
+            TransferPath historyTimeTarget = await files.ResolveAsync(false, historyTimeDirectory, null, token);
+            await client.StatAsync("/fixture-undo-listing-handle-time-initial"u8.ToArray(), token);
+            TransferItem handleTime = (await files.ListAsync(undoConflictSource, token)).Single(item => item.Name == "c.bin");
+            await operations.Copy([handleTime], historyTimeTarget, Approve)!;
+            await client.StatAsync("/fixture-undo-listing-handle-time-changed"u8.ToArray(), token);
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "SftpSourceChanged" ||
+                !File.Exists(Path.Combine(historyTimeDirectory, "c.bin")))
+                throw new InvalidOperationException("Undo ignored a changed time visible only on the open file handle.");
+
             await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);

@@ -737,6 +737,7 @@ internal static partial class Program
         await CheckInterruptedRetryBudgetAsync();
         await CheckMoveHistoryConflictAsync();
         await CheckRetryDirectoryListingAsync();
+        await CheckCopyPreparationTimesAsync();
         Console.WriteLine("PASS CheckFileOperations");
     }
 
@@ -1096,11 +1097,13 @@ internal static partial class Program
         foreach (TransferItem[] selection in new[] { new[] { folder, sibling }, new[] { sibling, folder } })
         {
             TransferItem[] listing = link ? [sibling, folder with { Attributes = new(TransferKind.Link, null, null) }] : [sibling];
+            int folderReads = 0;
             var io = new ControlledFiles
             {
                 Inspect = path => path.SamePath(dir) ? ControlledFiles.Directory : path.Local == "out/dir" ? null :
                     path.SamePath(file) ? ControlledFiles.File with { Size = null } : ControlledFiles.File,
-                ListOverride = (path, _) => Task.FromResult(path.SamePath(parent) ? listing : [nested]),
+                ListOverride = (path, _) => path.SamePath(parent) ? Task.FromResult(listing) : ++folderReads == 1
+                    ? Task.FromResult(new[] { nested }) : Task.FromException<TransferItem[]>(new SftpException(SftpFailure.Capacity)),
                 CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
                 BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
             };
@@ -1110,10 +1113,56 @@ internal static partial class Program
             io.BeforeFinishingStage = null;
             io.Staged.Clear();
             await operations.Retry(Approve)!;
-            if (!io.Staged.SequenceEqual(["/source/file"]) || io.CommitCount != 1 ||
+            if (!io.Staged.SequenceEqual(["/source/file"]) || io.CommitCount != 1 || folderReads != 1 ||
                 !operations.Results.Any(entry => entry.Path == "out/dir" && entry.Reason == "SftpSourceChanged"))
                 throw new InvalidOperationException("Retry copied a directory that the shared parent listing no longer showed as a directory.");
         }
+    }
+
+    private static async Task CheckCopyPreparationTimesAsync()
+    {
+        static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var parent = new TransferPath("/source"u8.ToArray());
+        var path = new TransferPath("/source/file"u8.ToArray()) { ParentPath = parent };
+        var attributes = ControlledFiles.File with { Modified = DateTimeOffset.UnixEpoch };
+        var item = new TransferItem(path, "file", "file", attributes);
+        var destination = new TransferPath("out");
+        foreach (bool retry in new[] { false, true })
+        {
+            var io = new ControlledFiles { Inspect = _ => attributes };
+            var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+            if (retry)
+            {
+                io.BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission));
+                await operations.Copy([item], destination, Approve)!;
+                io.BeforeFinishingStage = null;
+                io.Staged.Clear();
+            }
+            int sourceQueries = 0;
+            io.Inspect = candidate => candidate.SamePath(path) && ++sourceQueries > 1
+                ? attributes with { Modified = attributes.Modified!.Value.AddSeconds(1) } : attributes;
+            await (retry ? operations.Retry(Approve) : operations.Copy([item], destination, Approve))!;
+            if (io.Staged.Count != 0 || io.CommitCount != 0 ||
+                operations.Results is not [{ Reason: "SftpSourceChanged" }])
+                throw new InvalidOperationException("Copy execution ignored a source time that changed after planning.");
+        }
+
+        var listed = new ControlledFiles { Inspect = _ => attributes with { Size = 3 } };
+        var listedOperations = new FileOperations(listed, new FileOperationOwnership(), CancellationToken.None);
+        await listedOperations.Copy([item], destination, Approve)!;
+        if (!listedOperations.CanRetry || listed.CommitCount != 0 ||
+            listedOperations.Results is not [{ Reason: "SftpSourceChanged" }])
+            throw new InvalidOperationException("A file whose size conflicted during initial planning could not be retried.");
+        listed.Children = [item with { Attributes = item.Attributes with { Size = 3 } }];
+        listed.Inspect = candidate => candidate.SamePath(path) ? attributes with { Size = null, Modified = null } : attributes;
+        DateTimeOffset? confirmedTime = null;
+        await listedOperations.Retry(question =>
+        {
+            if (question.Kind == TransferQuestionKind.Overwrite) confirmedTime = question.Source?.Attributes.Modified;
+            return Approve(question);
+        })!;
+        if (confirmedTime != attributes.Modified || listed.CommitCount != 1)
+            throw new InvalidOperationException("Retry did not use the current listing's time in overwrite confirmation.");
     }
 
     private static async Task CheckInterruptedRetryBudgetAsync()
