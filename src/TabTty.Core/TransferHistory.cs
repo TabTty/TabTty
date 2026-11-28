@@ -11,38 +11,49 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         : Convert.ToHexString(path.Remote.AsSpan(Array.LastIndexOf(path.Remote!, (byte)'/') + 1));
 
     public static async Task<TransferSnapshot> CaptureAsync(IFileOperationIo files, TransferPath path,
-        TransferAttributes attributes, CancellationToken token)
+        TransferAttributes attributes, CancellationToken token, TransferReadSize? size = null)
     {
         if (attributes.Kind is not (TransferKind.File or TransferKind.Directory) ||
             path.Local is not null && attributes.LocalIdentity is null)
             throw new SftpException(SftpFailure.Unsupported);
-        byte[]? fingerprint = attributes.Kind == TransferKind.File ? await files.FingerprintAsync(path, attributes, token) : null;
-        return new(attributes, fingerprint);
+        if (attributes.Kind == TransferKind.Directory) return new(attributes, null);
+        size ??= new(attributes.Size);
+        byte[] fingerprint = await files.FingerprintAsync(path, attributes, token, size);
+        return new(attributes with { Size = size.Value }, fingerprint);
     }
 
     public static async Task<TransferSnapshot> CaptureTreeAsync(IFileOperationIo files, TransferPath path,
-        CancellationToken token, TransferSnapshotBudget budget, int depth = 0, bool allowUnsupportedChildren = false)
+        CancellationToken token, TransferSnapshotBudget budget, int depth = 0, bool allowUnsupportedChildren = false,
+        TransferAttributes? listed = null)
     {
         budget.Add(path, depth);
         TransferAttributes attributes = await files.StatAsync(path, token) ?? throw new SftpException(SftpFailure.Missing);
+        attributes = WithRemoteFileSize(path, attributes, listed?.Size);
         if (allowUnsupportedChildren && depth != 0 && attributes.Kind is not (TransferKind.File or TransferKind.Directory))
             return new(attributes, null);
         TransferSnapshot snapshot = await CaptureAsync(files, path, attributes, token);
         if (attributes.Kind != TransferKind.Directory) return snapshot;
         var children = new Dictionary<string, TransferSnapshot>(StringComparer.Ordinal);
         foreach (TransferItem child in await files.ListAsync(path, token))
-            children.Add(NameOf(child.Path), await CaptureTreeAsync(files, child.Path, token, budget, depth + 1, allowUnsupportedChildren));
+            children.Add(NameOf(child.Path), await CaptureTreeAsync(files, child.Path, token, budget, depth + 1,
+                allowUnsupportedChildren, child.Attributes));
         await files.RecheckAsync(path, attributes, null, token);
         return snapshot with { Members = children.Keys.ToArray(), Children = children };
     }
 
-    public async Task VerifyAsync(IFileOperationIo files, TransferPath path, CancellationToken token)
+    public async Task VerifyAsync(IFileOperationIo files, TransferPath path, CancellationToken token,
+        TransferAttributes? listed = null)
     {
         TransferAttributes? current = await files.StatAsync(path, token);
-        if (!TransferAttributes.SameOverwriteTarget(Attributes, current)) throw new SftpException(SftpFailure.SourceChanged);
+        if (current is null || !MatchesAttributes(path, Attributes, current))
+            throw new SftpException(SftpFailure.SourceChanged);
         if (Fingerprint is not null)
         {
-            byte[] actualFingerprint = await files.FingerprintAsync(path, current!, token);
+            if (listed is null && path.Remote is not null && current.Kind == TransferKind.File && current.Size is null)
+                listed = await ReadRemoteFileListingAsync(files, path, token);
+            current = WithRemoteFileSize(path, current, Attributes.Size);
+            current = WithRemoteFileSize(path, current, listed?.Size);
+            byte[] actualFingerprint = await files.FingerprintAsync(path, current, token);
             if (!Fingerprint.AsSpan().SequenceEqual(actualFingerprint)) throw new SftpException(SftpFailure.SourceChanged);
         }
         if (Members is null && Children is null) return;
@@ -53,8 +64,34 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         foreach (var (name, child) in Children)
         {
             if (!actual.TryGetValue(name, out TransferItem? entry)) throw new SftpException(SftpFailure.SourceChanged);
-            await child.VerifyAsync(files, entry.Path, token);
+            await child.VerifyAsync(files, entry.Path, token, entry.Attributes);
         }
+    }
+
+    internal static bool MatchesAttributes(TransferPath path, TransferAttributes expected, TransferAttributes current)
+    {
+        if (path.Remote is not null && expected.Kind == TransferKind.File && current.Kind == TransferKind.File)
+        {
+            if (expected.Size.HasValue && current.Size.HasValue && expected.Size != current.Size) return false;
+            current = current with { Size = expected.Size };
+        }
+        return TransferAttributes.SameOverwriteTarget(expected, current);
+    }
+
+    internal static TransferAttributes WithRemoteFileSize(TransferPath path, TransferAttributes current, long? known)
+    {
+        if (path.Remote is null || current.Kind != TransferKind.File || known is null || current.Size == known) return current;
+        if (current.Size is { } observed && observed != known) throw new SftpException(SftpFailure.SourceChanged);
+        return current with { Size = known };
+    }
+
+    internal static async Task<TransferAttributes> ReadRemoteFileListingAsync(IFileOperationIo files, TransferPath path,
+        CancellationToken token)
+    {
+        TransferItem? entry = (await files.ListAsync(files.Parent(path), token)).FirstOrDefault(item => item.Path.SamePath(path));
+        if (entry is null || entry.Attributes.Kind is not (TransferKind.File or TransferKind.Unknown))
+            throw new SftpException(SftpFailure.SourceChanged);
+        return entry.Attributes;
     }
 }
 

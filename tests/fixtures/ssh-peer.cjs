@@ -143,12 +143,24 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const directory = { mode: 0o40755, uid: 0, gid: 0, size: 0, atime: 1, mtime: 1 };
       const file = (size, path) => ({ ...directory, ...fileTimes.get(path), mode: 0o100644, size });
       const cases = new Map();
+      let listedFolderReads = 0;
       if (transferFollowups) {
-        for (const name of ['complete', 'short', 'omitted-short', 'late', 'late-short', 'unknown', 'extra', 'conflict']) {
+        directories.add('/home/listed');
+        directories.add('/home/listed-folder');
+        directories.add('/home/listed-destination');
+        for (const name of ['complete', 'short', 'omitted-short', 'first-handle-short', 'late', 'late-short', 'unknown', 'extra', 'conflict']) {
           const path = '/home/' + name + '.bin';
           cases.set(path, { name, eof: false, eofCount: 0, stats: 0 });
           data.set(path, Buffer.alloc(name === 'extra' ? 101 : 100, 0x61));
         }
+        for (const name of ['listed-complete', 'listed-short']) {
+          const path = '/home/listed/' + name + '.bin';
+          cases.set(path, { name, eof: false, eofCount: 0 });
+          data.set(path, Buffer.alloc(100, 0x61));
+        }
+        const listedOnly = '/home/listed-folder/listed-only.bin';
+        cases.set(listedOnly, { name: 'listed-only', eof: false, eofCount: 0 });
+        data.set(listedOnly, Buffer.alloc(100, 0x61));
       }
       const pathAttrs = path => {
         const test = cases.get(path);
@@ -164,6 +176,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: resolved, attrs: directory }]);
       });
       channel.on('LSTAT', (id, path) => {
+        if (transferFollowups && path === '/fixture-listed-folder-reads')
+          return channel.attrs(id, file(listedFolderReads));
         if (transferFollowups && path === '/fixture-delay-close') {
           reopenRequests = 0;
           const close = client._protocol.channelClose;
@@ -201,7 +215,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         if (directories.has(path)) channel.attrs(id, directory);
         else if (cases.get(path)?.name === 'omitted-short' && cases.get(path).stats++ === 0)
           channel.attrs(id, file(100, path));
-        else if (data.has(path)) channel.attrs(id, pathAttrs(path));
+        else if (data.has(path)) channel.attrs(id, transferFollowups && path.startsWith('/home/listed-destination/')
+          ? file(undefined, path) : pathAttrs(path));
         else status(id, 2);
       });
       channel.on('MKDIR', (id, path, attrs) => {
@@ -222,6 +237,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const lists = new Map();
       let nextList = 0;
       channel.on('OPENDIR', (id, path) => {
+        if (transferFollowups && path === '/home/listed') listedFolderReads++;
         if (failNextRemoteListing && path === '/home/lost-rename') {
           failNextRemoteListing = false;
           return status(id, 3);
@@ -240,7 +256,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: '.', attrs: directory }, ...Array.from(directories)
           .filter(name => name !== path && parent(name) === path).map(name => ({ filename: basename(name), attrs: directory })),
           ...Array.from(data).filter(([name]) => parent(name) === path).map(([name, content]) =>
-            ({ filename: basename(name), attrs: pathAttrs(name) }))]);
+            ({ filename: basename(name), attrs: cases.get(name)?.name.startsWith('listed-') ? file(100, name) : pathAttrs(name) }))]);
       });
       channel.on('OPEN', (id, path, flags, attrs) => {
         if (flags & 8) {
@@ -284,9 +300,13 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       channel.on('FSTAT', (id, handle) => {
         const path = handle.toString();
         const content = data.get(path);
+        if (transferFollowups && content && path.startsWith('/home/listed-destination/'))
+          return channel.attrs(id, file(undefined, path));
         const test = cases.get(path);
+        if (test?.name === 'first-handle-short')
+          return channel.attrs(id, file(test.stats++ === 0 ? 100 : undefined, path));
         if (test) return channel.attrs(id, file(
-          test.name.startsWith('late') || test.name === 'unknown' || test.name === 'omitted-short'
+          test.name.startsWith('late') || test.name.startsWith('listed-') || test.name === 'unknown' || test.name === 'omitted-short'
             ? undefined : test.name === 'conflict' ? 101 : 100, path));
         if (content) channel.attrs(id, file(content.length, path));
         else status(id, 2);

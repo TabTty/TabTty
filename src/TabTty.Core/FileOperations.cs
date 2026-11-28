@@ -39,10 +39,12 @@ internal interface IFileOperationIo
     Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token);
     Task RecycleAsync(TransferPath path, CancellationToken token);
     Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
-        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token);
-    Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token);
+        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadSize? size = null);
+    Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token,
+        TransferReadSize? size = null);
     bool SupportsHistory => false;
-    Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token) =>
+    Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
+        TransferReadSize? size = null) =>
         Task.FromException<byte[]>(new SftpException(SftpFailure.Unsupported));
     Task<TransferPath> ResolveDirectoryAsync(TransferPath path, CancellationToken token) => Task.FromResult(path);
 }
@@ -51,6 +53,17 @@ internal enum TransferQuestionKind { Overwrite, Delete, PermanentDelete, Irrever
 internal enum FileMutation { CreateFolder, Rename, Delete }
 internal enum StageCreation { Confirmed, Unconfirmed }
 internal readonly record struct StagedCopy(bool MetadataWarning, long Bytes);
+internal sealed class TransferReadSize(long? size)
+{
+    public long? Value { get; private set; } = size;
+
+    public void Observe(long? observed)
+    {
+        if (observed is null) return;
+        if (Value is { } known && known != observed) throw new SftpException(SftpFailure.SourceChanged);
+        Value = observed;
+    }
+}
 internal sealed record TransferQuestion(TransferQuestionKind Kind, TransferPath Path,
     TransferItem? Source = null, TransferAttributes? Existing = null, IReadOnlyList<TransferItem>? Selection = null,
     CancellationToken Lifetime = default, bool Permanent = false);

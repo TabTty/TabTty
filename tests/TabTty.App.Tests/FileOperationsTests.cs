@@ -295,6 +295,104 @@ internal static partial class Program
         io.InspectAsync = null;
         io.SupportsHistory = false;
 
+        var planningIo = new ControlledFiles
+        {
+            Inspect = path => path.Local == "empty" ? ControlledFiles.Directory : ControlledFiles.File,
+            CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+            FailStageFor = "b",
+        };
+        var planningOps = new FileOperations(planningIo, new FileOperationOwnership(), CancellationToken.None);
+        // The folder target must be absent so its initial creation really fails.
+        planningIo.Inspect = path => path.Local switch
+        {
+            "empty" => ControlledFiles.Directory,
+            "out/empty" => null,
+            _ => ControlledFiles.File,
+        };
+        var newChild = new TransferItem(new TransferPath("empty/new"), "new", "new", ControlledFiles.File);
+        await planningOps.Copy([empty, b], source, Approve)!;
+        planningIo.Children = [newChild];
+        var childStat = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        planningIo.InspectAsync = async (path, token) =>
+        {
+            if (path.SamePath(newChild.Path))
+            {
+                childStat.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+            }
+            return planningIo.Inspect(path);
+        };
+        Task<string> cancelledPlanning = planningOps.Retry(Approve)!;
+        await childStat.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        planningOps.Cancel();
+        if (await cancelledPlanning != "TransferCancelled" || planningOps.Results is not
+            [{ Path: "out/empty", Reason: "TransferUnfinished" },
+             { Path: "out/empty/new", Reason: "TransferUnfinished" },
+             { Path: "out/b", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("Cancellation during retry planning omitted a newly listed child.");
+
+        planningIo.Children = [];
+        planningIo.InspectAsync = null;
+        await planningOps.Copy([empty, b], source, Approve)!;
+        planningIo.Children = Enumerable.Repeat(newChild, SftpClient.MaxEntries).ToArray();
+        if (await planningOps.Retry(Approve)! != "SftpCapacity" || planningOps.Results is not
+            [{ Path: "out/empty", Reason: "SftpCapacity" }, { Path: "out/b", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("A retry planning limit hid the failing target or later work.");
+
+        var secondFolder = new TransferItem(new TransferPath("second"), "second", "second", ControlledFiles.Directory);
+        var oldChild = new TransferItem(new TransferPath("second/old"), "old", "old", ControlledFiles.File);
+        planningIo.Inspect = path => path.Local switch
+        {
+            "empty" or "second" => ControlledFiles.Directory,
+            "out/empty" or "out/second" => null,
+            _ => ControlledFiles.File,
+        };
+        planningIo.ListOverride = (path, _) => Task.FromResult(path.Local == "second" ? new[] { oldChild } : []);
+        await planningOps.Copy([empty, secondFolder], source, Approve)!;
+        planningIo.ListOverride = (path, _) => Task.FromResult(path.Local == "empty" ? new[] { newChild } : []);
+        var retryChildStat = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        planningIo.InspectAsync = async (path, token) =>
+        {
+            if (path.SamePath(newChild.Path))
+            {
+                retryChildStat.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+            }
+            return planningIo.Inspect(path);
+        };
+        Task<string> cancelledBeforeSecond = planningOps.Retry(Approve)!;
+        await retryChildStat.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        planningOps.Cancel();
+        if (await cancelledBeforeSecond != "TransferCancelled" ||
+            planningOps.Results.Count(entry => entry.Path == "out/second/old") != 1 ||
+            !planningOps.Results.Any(entry => entry.Path == "out/second" && entry.Reason == "TransferUnfinished"))
+            throw new InvalidOperationException("Cancellation reported stale children of a directory not reached by this retry.");
+
+        planningIo.InspectAsync = null;
+        planningIo.ListOverride = (_, _) => Task.FromResult<TransferItem[]>([]);
+        await planningOps.Copy([empty, secondFolder], source, Approve)!;
+        TransferItem[] overLimit = Enumerable.Repeat(oldChild, SftpClient.MaxEntries).ToArray();
+        planningIo.ListOverride = (path, _) => Task.FromResult(path.Local == "empty" ? new[] { newChild } : overLimit);
+        if (await planningOps.Retry(Approve)! != "SftpCapacity" || planningOps.Results is not
+            [{ Path: "out/second", Reason: "SftpCapacity" }, { Path: "out/empty", Reason: "TransferUnfinished" },
+             { Path: "out/empty/new", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("The planning limit hid a child discovered in an earlier retry target.");
+
+        static TransferItem[] FilesIn(string directory, int count) => Enumerable.Range(0, count)
+            .Select(index => new TransferItem(new TransferPath($"{directory}/{index}"), index.ToString(),
+                index.ToString(), ControlledFiles.File)).ToArray();
+        TransferItem[] retainedChildren = FilesIn("empty", 30_000);
+        TransferItem[] freshChildren = FilesIn("second", 30_000);
+        planningIo.ListOverride = (path, _) => Task.FromResult(path.Local == "empty" ? retainedChildren : []);
+        await planningOps.Copy([empty, secondFolder], source, Approve)!;
+        planningIo.ListOverride = (path, _) => path.Local == "empty"
+            ? Task.FromException<TransferItem[]>(new SftpException(SftpFailure.Permission))
+            : Task.FromResult(freshChildren);
+        if (await planningOps.Retry(Approve)! != "SftpCapacity" ||
+            !planningOps.Results.Any(entry => entry.Path == "out/empty" && entry.Reason == "SftpPermission") ||
+            !planningOps.Results.Any(entry => entry.Path == "out/second" && entry.Reason == "SftpCapacity"))
+            throw new InvalidOperationException("Retry did not charge retained children against its combined planning limit.");
+
         var stagedBeforeCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         io.BeforeFinishingStage = async token =>
         {
@@ -500,6 +598,7 @@ internal static partial class Program
         public Queue<TransferAttributes> CopyTargetVersions = new();
         public Func<TransferPath, TransferAttributes?>? Inspect;
         public Func<TransferPath, CancellationToken, Task<TransferAttributes?>>? InspectAsync;
+        public Func<TransferPath, CancellationToken, Task<TransferItem[]>>? ListOverride;
         public Func<TransferPath, CancellationToken, Task>? CreateFolder;
         public Func<CancellationToken, Task>? BeforeFinishingStage;
         public bool LoseTemporaryDelete;
@@ -514,7 +613,8 @@ internal static partial class Program
         }
         public TransferPath Child(TransferPath path, string name) => new(Display(path) + "/" + name) { ParentPath = path };
         public TransferPath Parent(TransferPath path) => path.ParentPath!;
-        public Task<TransferItem[]> ListAsync(TransferPath path, CancellationToken token) => Task.FromResult(Children);
+        public Task<TransferItem[]> ListAsync(TransferPath path, CancellationToken token) =>
+            ListOverride?.Invoke(path, token) ?? Task.FromResult(Children);
         public Task<TransferAttributes?> StatAsync(TransferPath path, CancellationToken token) =>
             InspectAsync?.Invoke(path, token) ?? Task.FromResult<TransferAttributes?>(Inspect is not null ? Inspect(path) : path.Local == "/remote/renamed" ? null : path.Local == "tree" ? Directory :
                 path.Local == "out/a" && CopyTargetVersions.Count > 0 ?
@@ -553,7 +653,7 @@ internal static partial class Program
             throw new SftpException(SftpFailure.UnknownOutcome);
         }
         public async Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
-            Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token)
+            Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadSize? size = null)
         {
             Staged.Add(Display(source));
             LastStagedAttributes = snapshot;
@@ -567,7 +667,8 @@ internal static partial class Program
                 throw new IOException("Synthetic interruption after creating a temporary path.");
             return new(false, 1);
         }
-        public Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token) =>
+        public Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token,
+            TransferReadSize? size = null) =>
             FailRecheck ? throw new IOException("Synthetic recheck failure.") : Task.CompletedTask;
     }
 }

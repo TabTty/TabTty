@@ -47,6 +47,61 @@ internal static partial class Program
             if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
                 !File.ReadAllBytes(omittedDestination).SequenceEqual(original))
                 throw new InvalidOperationException("A short read replaced the destination after later attributes omitted the planning size.");
+            await operations.Retry(Approve)!;
+            if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
+                !File.ReadAllBytes(omittedDestination).SequenceEqual(original))
+                throw new InvalidOperationException("Retry lost the source size learned by the original path query.");
+
+            string handleDestination = Path.Combine(localDestination, "first-handle-short.bin");
+            await File.WriteAllBytesAsync(handleDestination, original, token);
+            await operations.Copy([items.Single(item => item.Name == "first-handle-short.bin")], local, Approve)!;
+            if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
+                !File.ReadAllBytes(handleDestination).SequenceEqual(original))
+                throw new InvalidOperationException("The copy lost the size learned by the history hash before staging.");
+            await operations.Retry(Approve)!;
+            if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
+                !File.ReadAllBytes(handleDestination).SequenceEqual(original))
+                throw new InvalidOperationException("Retry lost the size learned from the original open handle.");
+            string listedDestination = Directory.CreateDirectory(Path.Combine(localDestination, "listed")).FullName;
+            string listedShort = Path.Combine(listedDestination, "listed-short.bin");
+            await File.WriteAllBytesAsync(listedShort, original, token);
+            await operations.Copy([items.Single(item => item.Name == "listed")], local, Approve)!;
+            if (!File.ReadAllBytes(listedShort).SequenceEqual(original) ||
+                !operations.Results.Any(entry => entry.Path == listedShort && entry.Reason == "SftpSourceChanged") ||
+                !File.ReadAllBytes(Path.Combine(listedDestination, "listed-complete.bin")).SequenceEqual(expected))
+                throw new InvalidOperationException("Recursive copy lost the size supplied only by READDIR.");
+            long? listingCount = (await client.StatAsync("/fixture-listed-folder-reads"u8.ToArray(), token))?.Size;
+            await operations.Retry(Approve)!;
+            if (!File.ReadAllBytes(listedShort).SequenceEqual(original) ||
+                !operations.Results.Any(entry => entry.Path == listedShort && entry.Reason == "SftpSourceChanged") ||
+                (await client.StatAsync("/fixture-listed-folder-reads"u8.ToArray(), token))?.Size != listingCount + 1)
+                throw new InvalidOperationException("Retry failed to consult the current parent listing or protect the destination.");
+
+            TransferItem listedFolder = items.Single(item => item.Name == "listed");
+            ClipboardEntry capturedFolder = (await operations.CaptureClipboardAsync([listedFolder], token)).Single();
+            if (capturedFolder is not { Snapshot: null, Error: "SftpSourceChanged" })
+                throw new InvalidOperationException("A directory history hash ignored the size of a child from READDIR.");
+            TransferItem[] listedChildren = await files.ListAsync(listedFolder.Path, token);
+            ClipboardEntry[] capturedChildren = await operations.CaptureClipboardAsync(listedChildren, token);
+            if (!capturedChildren.Any(entry => entry.Item.Name == "listed-complete.bin" &&
+                    entry.Snapshot?.Fingerprint?.SequenceEqual(SHA256.HashData(expected)) == true) ||
+                !capturedChildren.Any(entry => entry.Item.Name == "listed-short.bin" &&
+                    entry is { Snapshot: null, Error: "SftpSourceChanged" }))
+                throw new InvalidOperationException("History capture lost a selected file's listed size.");
+
+            TransferItem completeFolder = items.Single(item => item.Name == "listed-folder");
+            var capturedComplete = await operations.CaptureClipboardAsync([completeFolder], token);
+            await operations.Paste(Task.FromResult(capturedComplete), local, false, false, "copy", Approve, _ => { })!;
+            string pastedChild = Path.Combine(localDestination, "listed-folder", "listed-only.bin");
+            if (!File.Exists(pastedChild) || !File.ReadAllBytes(pastedChild).SequenceEqual(expected) || !operations.CanUndo)
+                throw new InvalidOperationException("Paste did not copy the complete child described by READDIR.");
+
+            TransferPath listedRemoteDestination = await files.ResolveAsync(true, "listed-destination", home, token);
+            await operations.Copy([completeFolder], listedRemoteDestination, Approve)!;
+            TransferPath remoteFolderCopy = files.Child(listedRemoteDestination, "listed-folder");
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished" ||
+                await files.StatAsync(remoteFolderCopy, token) is not null || !operations.CanRedo)
+                throw new InvalidOperationException("Undo failed to verify and remove a complete copy with listing-only sizes.");
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");
             byte[] originalHandle = await client.OpenAsync(remoteShort.Remote!, write: true, token);
@@ -94,8 +149,8 @@ internal static partial class Program
             operations.Changed -= ObserveLate;
             if (operations.Results is not [{ Reason: "TransferDone" }] ||
                 lateProgress.Count == 0 || lateProgress[0].Total is not null ||
-                lateProgress.FirstOrDefault(item => item.Total.HasValue) != (100L, 100L) || lateProgress[^1] != (100L, 100L))
-                throw new InvalidOperationException("A copy with only a final known size did not update its existing byte count.");
+                lateProgress.FirstOrDefault(item => item.Total.HasValue) != (0L, 100L) || lateProgress[^1] != (100L, 100L))
+                throw new InvalidOperationException("A copy did not reuse the size learned at the end of its history read.");
 
             if (!File.ReadAllBytes(Path.Combine(localDestination, "complete.bin")).SequenceEqual(expected) ||
                 !(await files.FingerprintAsync(files.Child(copies, "complete.bin"), complete.Attributes, token)).SequenceEqual(SHA256.HashData(expected)))
@@ -185,7 +240,6 @@ internal static partial class Program
                 await HoldChannelCloseAsync();
                 refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Task originalDeadline = CurrentReopen();
-                await Task.Delay(500, token);
                 refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 if (!ReferenceEquals(CurrentReopen(), originalDeadline))
                     throw new InvalidOperationException("Repeated Refresh restarted the pending channel deadline.");

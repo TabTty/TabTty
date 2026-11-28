@@ -135,7 +135,7 @@ internal sealed partial class FileOperations
     {
         if (run.DescribesChanges && snapshot is null)
         {
-            try { snapshot = await TransferSnapshot.CaptureTreeAsync(files, item.Path, token, run.Budget); }
+            try { snapshot = await TransferSnapshot.CaptureTreeAsync(files, item.Path, token, run.Budget, listed: item.Attributes); }
             catch (Exception error) when (!run.StopOnFailure && TransferBatch.IsFileError(error))
             {
                 run.DescribesChanges = false;
@@ -164,7 +164,7 @@ internal sealed partial class FileOperations
             try
             {
                 TransferSnapshot snapshot = await TransferSnapshot.CaptureTreeAsync(files, item.Path, token, budget,
-                    allowUnsupportedChildren: true);
+                    allowUnsupportedChildren: true, listed: item.Attributes);
                 if (ChangedAttributes(item.Attributes, snapshot.Attributes)) throw new SftpException(SftpFailure.SourceChanged);
                 captured.Add(new(item, snapshot));
             }
