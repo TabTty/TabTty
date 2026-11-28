@@ -80,6 +80,7 @@ internal sealed record TransferChange(TransferPath Source, TransferPath Target, 
 internal sealed class TransferRun(bool describesChanges)
 {
     public List<TransferChange> Changes { get; } = [];
+    public List<TransferBatch.RetryItem> RetryItems { get; } = [];
     public bool Modified { get; set; }
     public bool Failed { get; set; }
     public bool Uncertain { get; set; }

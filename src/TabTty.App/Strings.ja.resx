@@ -520,6 +520,7 @@
   <data name="TransferFinished" xml:space="preserve"><value>処理が終了しました</value></data>
   <data name="TransferCancelled" xml:space="preserve"><value>処理を中止しました</value></data>
   <data name="TransferProgress" xml:space="preserve"><value>{0} · {1} / {2} バイト</value></data>
+  <data name="TransferProgressUnknownTotal" xml:space="preserve"><value>{0} · {1} バイト</value></data>
   <data name="TransferUnavailable" xml:space="preserve"><value>取得できません</value></data>
   <data name="TransferConflict" xml:space="preserve"><value>転送先に同名のファイルがあります。</value></data>
   <data name="TransferOverwrite" xml:space="preserve"><value>上書き</value></data>
@@ -539,6 +540,8 @@
   <data name="TransferUnfinished" xml:space="preserve"><value>未処理</value></data>
   <data name="TransferMetadataWarning" xml:space="preserve"><value>完了 · 最終更新日時を維持できませんでした</value></data>
   <data name="TransferTemporaryRemains" xml:space="preserve"><value>一時ファイルの削除を確認できませんでした</value></data>
+  <data name="TransferTemporaryCreationUnknown" xml:space="preserve"><value>一時ファイルの作成を確認できませんでした</value></data>
+  <data name="TransferTemporaryCreationDetails" xml:space="preserve"><value>{0} の一時ファイルの作成を確認できませんでした。一時ファイルのパスは {1} です。</value></data>
   <data name="SftpChannelRefused" xml:space="preserve"><value>サーバーが追加の SSH チャネルを拒否しました。</value></data>
   <data name="SftpSubsystemRefused" xml:space="preserve"><value>サーバーが SFTP を拒否しました。</value></data>
   <data name="SftpVersion" xml:space="preserve"><value>サーバーと SFTP v3 で接続できませんでした。</value></data>

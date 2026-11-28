@@ -220,7 +220,7 @@ internal static partial class Program
                 "--tab-interactions" or "--profile-editor-heading" or "--profile-log-collision" or "--macro-profile-connect" or
                     "--macro-launch" or "--macro-network" or "--macro-cloud" or "--profile-trust" or "--vault-first-use" or "--vault-rename" or
                     "--post-connection-macro" or "--post-connection-editor"] or
-                ["--transfer-window-close" or "--fullscreen-vim" or "--overload-controls" or "--sftp-batch", _] or
+                ["--transfer-window-close" or "--fullscreen-vim" or "--overload-controls" or "--sftp-batch" or "--transfer-followups", _] or
                 ["--macro-reset-relaunch", _, _])
             {
                 RunScenario(application.Dispatcher, () => args[0] switch
@@ -246,6 +246,7 @@ internal static partial class Program
                     "--fullscreen-vim" => CheckFullScreenApplicationAsync(application, settingsDirectory, args[1]),
                     "--overload-controls" => CheckOverloadControlsAsync(application, settingsDirectory, args[1]),
                     "--sftp-batch" => SftpBatchCopiesFolderTrees(int.Parse(args[1]), settingsDirectory),
+                    "--transfer-followups" => CheckTransferFollowupsAsync(settingsDirectory, int.Parse(args[1])),
                     _ => CheckTransferWindowClose(settingsDirectory, int.Parse(args[1])),
                 });
                 Console.WriteLine($"PASS {args[0]}");

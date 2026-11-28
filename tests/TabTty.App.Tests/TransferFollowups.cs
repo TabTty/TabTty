@@ -1,0 +1,313 @@
+using System.IO;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Input;
+using TabTty.App;
+using TabTty.Core;
+
+internal static partial class Program
+{
+    // Run against tests/fixtures/ssh-peer.cjs with TABTTY_TRANSFER_FOLLOWUPS=1.
+    private static async Task CheckTransferFollowupsAsync(string root, int port)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        CancellationToken token = deadline.Token;
+        string profile = Path.Combine(root, "transfer-followups.ttty");
+        var settings = ConnectionProfile.CreateSsh("Transfer follow-ups", "127.0.0.1", "tabtty-sftp", port);
+        JsonNode profileJson = JsonNode.Parse(settings.ToEditorJson())!;
+        profileJson["connection"]!["waitSeconds"] = 3;
+        await settings.Edit(profileJson.ToJsonString()).SaveNewAsync(profile, token);
+        var interaction = new SshInteraction((_, _) => Task.FromResult(true),
+            (_, _) => Task.FromResult<VaultSecret?>(new VaultSecret("local-test-password"u8.ToArray())));
+        await using var session = await TerminalSession.ConnectAsync(profile, token, interaction);
+        string localSource = Directory.CreateDirectory(Path.Combine(root, "source")).FullName;
+        string localDestination = Directory.CreateDirectory(Path.Combine(root, "destination")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(localSource, "report.csv"), "example", token);
+        byte[] expected = Enumerable.Repeat((byte)'a', 100).ToArray();
+        ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+
+        using (var client = await session.OpenFileTransferAsync(token))
+        {
+            var files = new TransferFiles(client, session.FileTransferWait);
+            var operations = new FileOperations(files, new FileOperationOwnership(), token);
+            TransferPath home = await files.ResolveAsync(true, ".", null, token);
+            TransferPath copies = await files.ResolveAsync(true, "copies", home, token);
+            TransferPath local = await files.ResolveAsync(false, localDestination, null, token);
+            TransferItem[] items = await files.ListAsync(home, token);
+            TransferItem complete = items.Single(item => item.Name == "complete.bin");
+            TransferItem shortFile = items.Single(item => item.Name == "short.bin");
+            byte[] original = "original destination"u8.ToArray();
+            string omittedDestination = Path.Combine(localDestination, "omitted-short.bin");
+            await File.WriteAllBytesAsync(omittedDestination, original, token);
+            await operations.Copy([items.Single(item => item.Name == "omitted-short.bin")], local, Approve)!;
+            if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
+                !File.ReadAllBytes(omittedDestination).SequenceEqual(original))
+                throw new InvalidOperationException("A short read replaced the destination after later attributes omitted the planning size.");
+            await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
+            TransferPath remoteShort = files.Child(copies, "short.bin");
+            byte[] originalHandle = await client.OpenAsync(remoteShort.Remote!, write: true, token);
+            await client.WriteAsync(originalHandle, 0, original, token);
+            await client.CloseAsync(originalHandle, token);
+            if (complete.Attributes.Size is not null || shortFile.Attributes.Size is not null)
+                throw new InvalidOperationException("The initial source attributes disclosed the handle-only size.");
+
+            foreach (TransferPath destination in new[] { local, copies })
+            {
+                var progress = new List<(long Bytes, long? Total)>();
+                void Observe(FileOperationUpdate update)
+                {
+                    if (update is FileOperationUpdate.Progress item) progress.Add((item.Bytes, item.Total));
+                }
+                operations.Changed += Observe;
+                await operations.Copy([complete], destination, Approve)!;
+                operations.Changed -= Observe;
+                if (operations.Results is not [{ Reason: "TransferDone" }] ||
+                    progress.Count == 0 || progress[0].Total is not null ||
+                    progress.FirstOrDefault(item => item.Total.HasValue) != (0L, 100L) || progress[^1] != (100L, 100L))
+                    throw new InvalidOperationException("A complete copy did not disclose the handle size or track each short read.");
+                if (!operations.CanUndo) throw new InvalidOperationException("The completed copy did not record Undo.");
+                var skipped = Task.FromResult(new ClipboardEntry[] { new(shortFile, null, "SftpSourceChanged") });
+                await operations.Paste(skipped, destination, false, destination.Remote is not null, "copy", Approve, _ => { })!;
+                if (!operations.CanUndo || operations.Results is not [{ Reason: "SftpSourceChanged" }])
+                    throw new InvalidOperationException("A Paste with no changes discarded Undo.");
+                await operations.Copy([shortFile], destination, Approve)!;
+                TransferPath unchanged = files.Child(destination, "short.bin");
+                TransferAttributes? unchangedAttributes = await files.StatAsync(unchanged, token);
+                if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
+                    unchangedAttributes is null ||
+                    !(await files.FingerprintAsync(unchanged, unchangedAttributes, token)).SequenceEqual(SHA256.HashData(original)) ||
+                    (await files.ListAsync(destination, token)).Any(item => item.Label.EndsWith(".part", StringComparison.Ordinal)))
+                    throw new InvalidOperationException("A prematurely ended copy published its file or left a temporary file.");
+            }
+
+            var lateProgress = new List<(long Bytes, long? Total)>();
+            void ObserveLate(FileOperationUpdate update)
+            {
+                if (update is FileOperationUpdate.Progress item) lateProgress.Add((item.Bytes, item.Total));
+            }
+            operations.Changed += ObserveLate;
+            await operations.Copy([items.Single(item => item.Name == "late.bin")], local, Approve)!;
+            operations.Changed -= ObserveLate;
+            if (operations.Results is not [{ Reason: "TransferDone" }] ||
+                lateProgress.Count == 0 || lateProgress[0].Total is not null ||
+                lateProgress.FirstOrDefault(item => item.Total.HasValue) != (100L, 100L) || lateProgress[^1] != (100L, 100L))
+                throw new InvalidOperationException("A copy with only a final known size did not update its existing byte count.");
+
+            if (!File.ReadAllBytes(Path.Combine(localDestination, "complete.bin")).SequenceEqual(expected) ||
+                !(await files.FingerprintAsync(files.Child(copies, "complete.bin"), complete.Attributes, token)).SequenceEqual(SHA256.HashData(expected)))
+                throw new InvalidOperationException("The completed copies had different bytes.");
+
+            foreach (string name in new[] { "complete", "late", "unknown" })
+            {
+                TransferItem file = items.Single(item => item.Name == name + ".bin");
+                var hash = await TransferSnapshot.CaptureAsync(files, file.Path, file.Attributes, token);
+                if (hash.Fingerprint is null || !hash.Fingerprint.SequenceEqual(SHA256.HashData(expected)))
+                    throw new InvalidOperationException($"The history hash did not read the complete {name} file.");
+            }
+            foreach (string name in new[] { "short", "late-short", "extra", "conflict" })
+            {
+                TransferItem file = items.Single(item => item.Name == name + ".bin");
+                try
+                {
+                    await TransferSnapshot.CaptureAsync(files, file.Path, file.Attributes, token);
+                    throw new InvalidOperationException($"The history hash accepted the invalid size of the {name} file.");
+                }
+                catch (SftpException error) when (error.Failure == SftpFailure.SourceChanged) { }
+            }
+            if ((await client.StatAsync("/fixture-complete-read-eofs"u8.ToArray(), token))?.Size != 5)
+                throw new InvalidOperationException("A complete read skipped explicit EOF.");
+
+            TransferPath source = await files.ResolveAsync(false, localSource, null, token);
+            TransferPath refused = await files.ResolveAsync(true, "refuse-create", home, token);
+            await operations.Copy(await files.ListAsync(source, token), refused, Approve)!;
+            if (operations.Results is not [{ Reason: "SftpPermission" }] || operations.UnresolvedForClose().Length != 0)
+                throw new InvalidOperationException("An explicit OPEN refusal became an unresolved creation.");
+
+            TransferPath lostCleanup = await files.ResolveAsync(true, "lost-cleanup", home, token);
+            string cleanupStatus = await operations.Copy(await files.ListAsync(source, token), lostCleanup, Approve)!;
+            if (cleanupStatus != "SftpUnknownOutcome" || operations.Results is not
+                [{ Reason: "SftpPermission", Path: "/home/lost-cleanup/report.csv" }, { Reason: "TransferTemporaryRemains", Path: var temporary }] ||
+                !temporary.StartsWith("/home/lost-cleanup/.tabtty-", StringComparison.Ordinal) || operations.CanRetry)
+                throw new InvalidOperationException("An unresolved cleanup hid the explicit write refusal.");
+        }
+
+        await CheckLostReplyAsync("lost-create", "TransferTemporaryCreationUnknown");
+        await CheckLostReplyAsync("lost-rename", "SftpUnknownOutcome");
+        await CheckBrowseReopenAsync();
+
+        using var inspection = await session.OpenFileTransferAsync(token);
+        if (await inspection.StatAsync("/home/lost-create/report.csv"u8.ToArray(), token) is not null ||
+            (await inspection.ListAsync("/home/lost-create"u8.ToArray(), token)).Length != 1 ||
+            await inspection.StatAsync("/home/lost-rename/report.csv"u8.ToArray(), token) is null ||
+            (await inspection.StatAsync("/fixture-final-renames"u8.ToArray(), token))?.Size != 1)
+            throw new InvalidOperationException("An unresolved creation was cleaned up or mistaken for a final commit.");
+
+        async Task CheckBrowseReopenAsync()
+        {
+            var owner = new FileOperationOwnership();
+            var window = new FileTransferWindow(session, owner) { ShowActivated = false, ShowInTaskbar = false };
+            var provider = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            int nextProbe = 0;
+            window.Show();
+            window.UpdateLayout();
+            try
+            {
+                TextBox path = FindControls<TextBox>(window).Last();
+                Button refresh = FindControls<Button>(window).Last(button => Equals(button.Content, App.Text("TransferRefresh")));
+                var list = FindControls<ListView>(window).Last();
+                while (!list.IsEnabled) await Task.Delay(10, token);
+                await HoldChannelCloseAsync();
+                refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Task reopen = CurrentReopen();
+                if (reopen.IsCompleted) throw new InvalidOperationException("The peer did not defer channel retirement.");
+                path.Text = "/home/copies";
+                try
+                {
+                    await reopen.WaitAsync(TimeSpan.FromSeconds(1), token);
+                    throw new InvalidOperationException("The cancelled listing opened a replacement SFTP channel.");
+                }
+                catch (OperationCanceledException) when (reopen.IsCanceled) { }
+                await CheckPeerOpensAsync("release-close", 0);
+                await CheckPeerOpensAsync("count-opens", 0);
+
+                owner.Track(provider.Task);
+                Enter(path, "/home/copies");
+                while (!list.IsEnabled || list.Items.Count != 2) await Task.Delay(10, token);
+                await CheckPeerOpensAsync("count-opens", 1);
+                if (!owner.IsBusy || owner.TryEnter())
+                    throw new InvalidOperationException("Browsing did not preserve the pending file-operation restriction.");
+
+                await HoldChannelCloseAsync();
+                refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Task originalDeadline = CurrentReopen();
+                await Task.Delay(500, token);
+                refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if (!ReferenceEquals(CurrentReopen(), originalDeadline))
+                    throw new InvalidOperationException("Repeated Refresh restarted the pending channel deadline.");
+                try
+                {
+                    await originalDeadline.WaitAsync(token);
+                    throw new InvalidOperationException("The unreleased channel unexpectedly reopened.");
+                }
+                catch (SftpException error) when (error.Failure == SftpFailure.Timeout) { }
+                await CheckPeerOpensAsync("release-close", 0);
+                await CheckPeerOpensAsync("count-opens", 0);
+
+                async Task HoldChannelCloseAsync()
+                {
+                    var old = (SftpClient)typeof(FileTransferWindow).GetField("client", fields)!.GetValue(window)!;
+                    await old.StatAsync("/fixture-delay-close"u8.ToArray(), token);
+                    old.Dispose();
+                }
+
+                Task CurrentReopen() => (Task)typeof(FileTransferWindow).GetField("reopenChannel", fields)!.GetValue(window)!;
+
+                async Task CheckPeerOpensAsync(string action, int count)
+                {
+                    string probe = (++nextProbe).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    string prefix = $"opens-{probe}: ";
+                    await session.DeliverInputAsync(new(TerminalInputKind.Text, $"{action} {probe}"), token);
+                    while (await session.ReadOutputAsync(token) is { } rows)
+                    {
+                        string? match = rows.Select(row => row.Trim()).FirstOrDefault(row => row.StartsWith(prefix, StringComparison.Ordinal));
+                        if (match is null) continue;
+                        if (match != prefix + count)
+                            throw new InvalidOperationException($"Expected {count} new SFTP channel requests from the peer, got {match}.");
+                        return;
+                    }
+                    throw new InvalidOperationException("The peer did not report its SFTP channel requests.");
+                }
+            }
+            finally
+            {
+                provider.TrySetResult();
+                await WaitForRetirement(owner);
+                window.Close();
+            }
+        }
+
+        async Task CheckLostReplyAsync(string folder, string reason)
+        {
+            var owner = new FileOperationOwnership();
+            var window = new FileTransferWindow(session, owner) { ShowActivated = false, ShowInTaskbar = false };
+            window.Show();
+            window.UpdateLayout();
+            var editors = FindControls<TextBox>(window).ToArray();
+            var lists = FindControls<ListView>(window).ToArray();
+            var upload = FindControls<Button>(window).Single(button => AutomationProperties.GetName(button) == App.Text("TransferUpload"));
+            var refresh = FindControls<Button>(window).Where(button => Equals(button.Content, App.Text("TransferRefresh"))).ToArray();
+            var create = FindControls<Button>(window).Where(button => Equals(button.Content, App.Text("TransferNewFolder"))).ToArray();
+            string remotePath = "/home/" + folder;
+            while (!create[1].IsEnabled) await Task.Delay(10, token);
+            Enter(editors[0], localSource);
+            Enter(editors[1], remotePath);
+            while (!lists[0].IsEnabled || lists[0].Items.Count != 1 || !lists[1].IsEnabled) await Task.Delay(10, token);
+            lists[0].SelectedIndex = 0;
+            upload.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var resultList = FindControls<ListBox>(window).Single(list => AutomationProperties.GetName(list) == App.Text("TransferResults"));
+            while (!owner.NeedsRefresh || owner.IsBusy || !lists[0].IsEnabled) await Task.Delay(10, token);
+            var rows = resultList.Items.OfType<FileOperationUpdate.Entry>().ToArray();
+            string final = remotePath + "/report.csv";
+            string temporary = reason == "TransferTemporaryCreationUnknown" ? rows.Single().TemporaryPath! : rows[0].Path;
+            if (!temporary.StartsWith(remotePath + "/.tabtty-", StringComparison.Ordinal) || !temporary.EndsWith(".part", StringComparison.Ordinal) ||
+                (reason == "TransferTemporaryCreationUnknown"
+                    ? rows is not [{ Reason: "TransferTemporaryCreationUnknown", Path: var intended }] || intended != final
+                    : rows is not [{ Reason: "TransferTemporaryRemains" }, { Reason: "SftpUnknownOutcome", Path: var committed }] || committed != final))
+                throw new InvalidOperationException("The unresolved operation lost its step or full path.");
+
+            if (reason == "SftpUnknownOutcome")
+            {
+                lists[0].SelectedIndex = 0;
+                object localSelection = lists[0].SelectedItem;
+                object localListing = lists[0].ItemsSource;
+                string draft = Path.Combine(localSource, "draft");
+                editors[0].Text = draft;
+                refresh[1].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                while (!FindControls<TextBlock>(window).Any(text => text.Text == App.Text("SftpPermission")))
+                    await Task.Delay(10, token);
+                if (!owner.NeedsRefresh || create[1].IsEnabled)
+                    throw new InvalidOperationException("A failed remote listing released mutation admission.");
+                Enter(editors[1], remotePath);
+                while (!create[1].IsEnabled) await Task.Delay(10, token);
+                if (!ReferenceEquals(localListing, lists[0].ItemsSource) || !ReferenceEquals(localSelection, lists[0].SelectedItem) ||
+                    editors[0].Text != draft || !rows.SequenceEqual(resultList.Items.OfType<FileOperationUpdate.Entry>()))
+                    throw new InvalidOperationException("One-sided recovery replaced the other pane, its draft, selection or retained results.");
+            }
+
+            string? report = null;
+            var acknowledge = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+            acknowledge.Tick += (_, _) =>
+            {
+                Window? dialog = window.OwnedWindows.Cast<Window>().FirstOrDefault(item => item.IsVisible);
+                if (dialog is null) return;
+                string[] fields = FindControls<DialogText>(dialog).Select(text => text.Text).ToArray();
+                if (fields.Length < 2) return;
+                report = string.Join("\n", fields);
+                dialog.Close();
+            };
+            acknowledge.Start();
+            try
+            {
+                if (!(await window.CloseWithTerminalAsync().WaitAsync(token)).Dismissed || report is null ||
+                    !report.Contains($"{App.Text(reason)}  ({1:N0})", StringComparison.Ordinal) ||
+                    !report.Contains(final, StringComparison.Ordinal) || !report.Contains(temporary, StringComparison.Ordinal))
+                    throw new InvalidOperationException("The close report omitted the unresolved step or path.");
+            }
+            finally { acknowledge.Stop(); }
+        }
+
+        static void Enter(TextBox field, string path)
+        {
+            field.Text = path;
+            field.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(field), 0, Key.Enter)
+            {
+                RoutedEvent = Keyboard.KeyDownEvent
+            });
+        }
+    }
+}

@@ -38,8 +38,8 @@ internal interface IFileOperationIo
     Task DeleteAsync(TransferPath path, TransferKind kind, CancellationToken token);
     Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token);
     Task RecycleAsync(TransferPath path, CancellationToken token);
-    Task<bool> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
-        Action<long> progress, Action created, CancellationToken token);
+    Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
+        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token);
     Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token);
     bool SupportsHistory => false;
     Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token) =>
@@ -49,6 +49,8 @@ internal interface IFileOperationIo
 
 internal enum TransferQuestionKind { Overwrite, Delete, PermanentDelete, Irreversible }
 internal enum FileMutation { CreateFolder, Rename, Delete }
+internal enum StageCreation { Confirmed, Unconfirmed }
+internal readonly record struct StagedCopy(bool MetadataWarning, long Bytes);
 internal sealed record TransferQuestion(TransferQuestionKind Kind, TransferPath Path,
     TransferItem? Source = null, TransferAttributes? Existing = null, IReadOnlyList<TransferItem>? Selection = null,
     CancellationToken Lifetime = default, bool Permanent = false);
@@ -58,7 +60,9 @@ internal abstract record FileOperationUpdate
     internal sealed record Entry(string Path, string Reason, FileMutation? Mutation = null, string? Destination = null) : FileOperationUpdate
     {
         public string DisplayPath => Destination is null ? Path : $"{Path} → {Destination}";
-        internal int DetailLength => Path.Length + Reason.Length + (Destination?.Length ?? 0);
+        internal int DetailLength => Path.Length + Reason.Length + (Destination?.Length ?? 0) + (TemporaryPath?.Length ?? 0);
+        internal string? TemporaryPath { get; init; }
+        internal object? RetryId { get; init; }
     }
     internal sealed record Progress(string Path, long Bytes, long? Total) : FileOperationUpdate;
 }
@@ -72,6 +76,8 @@ internal sealed class FileOperationOwnership
     private int pending;
     private long revision;
     private long refreshGeneration;
+    private object? listingWindow;
+    private ListingRead? localRead, remoteRead;
     public event Action? Changed;
     public bool IsBusy { get { lock (gate) return active || pending != 0; } }
     public bool NeedsRefresh { get { lock (gate) return needsRefresh; } }
@@ -87,27 +93,82 @@ internal sealed class FileOperationOwnership
         }
     }
     public void Leave() { lock (gate) active = false; Changed?.Invoke(); }
-    public void RequireRefresh() { lock (gate) { needsRefresh = true; refreshGeneration++; } }
+    public void RequireRefresh()
+    {
+        lock (gate)
+        {
+            needsRefresh = true;
+            InvalidateListings();
+        }
+    }
     public long? RefreshRevision
     {
         get { lock (gate) return needsRefresh && !active && pending == 0 ? refreshGeneration : null; }
     }
-    public void Refreshed()
-    {
-        if (RefreshRevision is { } observed) Refreshed(observed);
-    }
-    public void Refreshed(long observed)
+    public void OpenListings(object window)
     {
         lock (gate)
         {
-            if (!needsRefresh || active || pending != 0 || observed != refreshGeneration) return;
+            listingWindow = window;
+            localRead = remoteRead = null;
+        }
+    }
+
+    public void CloseListings(object window)
+    {
+        lock (gate)
+        {
+            if (listingWindow != window) return;
+            listingWindow = null;
+            localRead = remoteRead = null;
+        }
+    }
+
+    public ListingRead? BeginListing(object window, bool remote)
+    {
+        lock (gate)
+        {
+            if (listingWindow != window) return null;
+            var read = needsRefresh && !active && pending == 0 ? new ListingRead(remote, refreshGeneration) : null;
+            if (remote) remoteRead = read;
+            else localRead = read;
+            return read;
+        }
+    }
+
+    public void DisplayListing(object window, ListingRead? read)
+    {
+        lock (gate)
+        {
+            if (listingWindow != window || read is null || (read.Remote ? remoteRead : localRead) != read ||
+                !needsRefresh || active || pending != 0) return;
+            read.Displayed = true;
+            if (localRead?.Displayed != true || remoteRead?.Displayed != true) return;
             needsRefresh = false;
+            localRead = remoteRead = null;
         }
         Changed?.Invoke();
     }
+
+    private void InvalidateListings()
+    {
+        refreshGeneration++;
+        localRead = remoteRead = null;
+    }
+
+    internal sealed class ListingRead(bool remote, long revision)
+    {
+        public bool Remote { get; } = remote;
+        public long Revision { get; } = revision;
+        internal bool Displayed { get; set; }
+    }
     public void Track(Task task)
     {
-        lock (gate) pending++;
+        lock (gate)
+        {
+            pending++;
+            if (needsRefresh) InvalidateListings();
+        }
         _ = RetireAsync(task);
     }
     private async Task RetireAsync(Task task)
@@ -127,9 +188,11 @@ internal sealed partial class FileOperations
     private static readonly SemaphoreSlim Batches = new(4);
     private TransferBatch? transferBatch;
     private TransferBatch batch => transferBatch ??= new(files, ReserveUnresolved);
+    private IReadOnlyList<TransferBatch.RetryItem> retryItems = [];
     private const int DetailCharacters = 2_000_000;
     private const string Omission = "TransferResultsLimit";
     private const int DetailEntries = SftpClient.MaxEntries - 1;
+    private static readonly int LongestFailureKey = "Sftp".Length + Enum.GetNames<SftpFailure>().Max(name => name.Length);
     private readonly IFileOperationIo files;
     private readonly FileOperationOwnership ownership;
     private readonly CancellationToken lifetime;
@@ -142,7 +205,7 @@ internal sealed partial class FileOperations
 
     public bool IsRunning => running is not null;
     public bool CanStart => !lifetime.IsCancellationRequested && files.IsOpen && !ownership.IsBusy && !ownership.NeedsRefresh;
-    public bool CanRetry => CanStart && batch.CanRetry;
+    public bool CanRetry => CanStart && retryItems.Count != 0;
     public ReadOnlyObservableCollection<FileOperationUpdate.Entry> Results { get; }
     private int DetailCount => current.Count - (omitted ? 1 : 0);
 
@@ -189,29 +252,12 @@ internal sealed partial class FileOperations
     public Task<string>? Retry(Func<TransferQuestion, ValueTask<TransferChoice>> confirm)
     {
         if (!CanRetry) return null;
-        var previous = current.ToArray();
+        var previous = retryItems;
         var effects = new TransferRun(files.SupportsHistory);
-        return Start(async token =>
-        {
-            var updated = new HashSet<string>(StringComparer.Ordinal);
-            try
-            {
-                await batch.RetryAsync(
-                    (item, path, attributes) => AskAsync(new(TransferQuestionKind.Overwrite, path, item, attributes), confirm, token),
-                    path => WarnIrreversibleAsync(path, confirm, token),
-                    (path, key) =>
-                    {
-                        updated.Add(path);
-                        AddResult(path, key);
-                    }, Report, effects, token);
-            }
-            finally
-            {
-                foreach (var entry in previous)
-                    if (entry.Reason == Omission) MarkOmitted();
-                    else if (IsUnresolved(entry.Reason) || !updated.Contains(entry.Path)) AddResult(entry);
-            }
-        }, transfer: true, effects: effects);
+        return Start(token => batch.RetryAsync(previous,
+            (item, path, attributes) => AskAsync(new(TransferQuestionKind.Overwrite, path, item, attributes), confirm, token),
+            path => WarnIrreversibleAsync(path, confirm, token), AddResult, Report, effects, token),
+            transfer: true, effects: effects, retry: previous);
     }
 
     public Task<string>? Create(TransferPath parent, string name) => Start(async token =>
@@ -313,7 +359,7 @@ internal sealed partial class FileOperations
     });
 
     private Task<string>? Start(Func<CancellationToken, Task> execute, bool transfer = false, TransferRun? effects = null,
-        Func<TransferRun, HistoryEntry>? nextHistory = null)
+        Func<TransferRun, HistoryEntry>? nextHistory = null, IReadOnlyList<TransferBatch.RetryItem>? retry = null)
     {
         if (!CanStart || !ownership.TryEnter()) return null;
         if (transfer && !Batches.Wait(0))
@@ -325,9 +371,7 @@ internal sealed partial class FileOperations
         var run = effects ?? new TransferRun(false);
         activeEffects = run;
         running = source;
-        characters = 0;
-        omitted = false;
-        if (!transfer) batch.ClearRetry();
+        retryItems = [];
         return RunAsync();
 
         async Task<string> RunAsync()
@@ -335,7 +379,22 @@ internal sealed partial class FileOperations
             bool finished = false;
             try
             {
-                current.Clear();
+                if (retry is null)
+                {
+                    characters = 0;
+                    omitted = false;
+                    current.Clear();
+                }
+                else
+                {
+                    var failures = retry.Select(item => item.FailureId).ToHashSet();
+                    for (int index = DetailCount - 1; index >= 0; index--)
+                    {
+                        if (current[index].RetryId is not { } id || !failures.Contains(id)) continue;
+                        characters -= current[index].DetailLength;
+                        current.RemoveAt(index);
+                    }
+                }
                 Changed?.Invoke(new FileOperationUpdate.Started());
                 await execute(source.Token);
                 finished = true;
@@ -360,6 +419,7 @@ internal sealed partial class FileOperations
                         ? nextHistory?.Invoke(run) ?? new(run.Changes.ToArray(), run.Move, Redo: false) : null;
                 if (finished && run.Modified && run.HistoryUnavailable && !lifetime.IsCancellationRequested)
                     AddResult("", "TransferHistoryUnavailable");
+                retryItems = run.RetryItems;
                 activeEffects = null;
                 running = null;
                 source.Dispose();
@@ -406,7 +466,8 @@ internal sealed partial class FileOperations
         Changed?.Invoke(entry);
     }
 
-    private static bool IsUnresolved(string key) => key is "TransferTemporaryRemains" or "SftpUnknownOutcome";
+    private static bool IsUnresolved(string key) =>
+        key is "TransferTemporaryRemains" or "TransferTemporaryCreationUnknown" or "SftpUnknownOutcome";
 
     private void MarkOmitted()
     {
@@ -434,7 +495,8 @@ internal sealed partial class FileOperations
     private IDisposable ReserveUnresolved(string temporary, string destination)
     {
         const int entries = 2;
-        int size = temporary.Length + destination.Length + "TransferTemporaryRemains".Length + "SftpUnknownOutcome".Length;
+        int size = temporary.Length + destination.Length +
+            Math.Max("TransferTemporaryCreationUnknown".Length, "TransferTemporaryRemains".Length + LongestFailureKey);
         MakeRoom(entries, size);
         if (DetailCount + entries > DetailEntries || characters + size > DetailCharacters - Omission.Length)
             throw new SftpException(SftpFailure.Capacity);

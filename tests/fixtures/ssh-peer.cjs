@@ -30,6 +30,15 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
   let ownedSessions = 0;
   let delayedSessionCount = 0;
   let openLate, closeLate, delayedTerminal;
+  const transferFollowups = process.env.TABTTY_TRANSFER_FOLLOWUPS === '1';
+  const followupFiles = new Map();
+  const followupTimes = new Map();
+  const followupDirectories = new Set(['/', '/home', '/home/copies', '/home/lost-create', '/home/refuse-create', '/home/lost-rename', '/home/lost-cleanup']);
+  let failNextRemoteListing = false;
+  let finalRenameCalls = 0;
+  let reopenRequests = 0;
+  let heldTransferClose;
+  let requestedCloseRelease;
   client.on('error', error => console.error(error.message));
   client.on('authentication', ctx => {
     username = ctx.username;
@@ -71,6 +80,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
     } else ctx.reject(['password']);
   });
   client.on('ready', () => client.on('session', function acceptSession(accept, reject, openingLate = false) {
+    if (transferFollowups) reopenRequests++;
     const ownership = username === 'tabtty-ownership';
     const clipboard = username === 'tabtty-clipboard';
     const pasteProgress = username === 'tabtty-paste-progress';
@@ -125,13 +135,26 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         });
       }
       session.on('close', () => channel.destroy());
-      const data = new Map();
-      const fileTimes = new Map();
+      const data = transferFollowups ? followupFiles : new Map();
+      const fileTimes = transferFollowups ? followupTimes : new Map();
       const heldReads = [];
       if (ownership) data.set('/home/held-reads', Buffer.from('01234567'));
-      const directories = new Set(['/', '/home']);
+      const directories = transferFollowups ? followupDirectories : new Set(['/', '/home']);
       const directory = { mode: 0o40755, uid: 0, gid: 0, size: 0, atime: 1, mtime: 1 };
       const file = (size, path) => ({ ...directory, ...fileTimes.get(path), mode: 0o100644, size });
+      const cases = new Map();
+      if (transferFollowups) {
+        for (const name of ['complete', 'short', 'omitted-short', 'late', 'late-short', 'unknown', 'extra', 'conflict']) {
+          const path = '/home/' + name + '.bin';
+          cases.set(path, { name, eof: false, eofCount: 0, stats: 0 });
+          data.set(path, Buffer.alloc(name === 'extra' ? 101 : 100, 0x61));
+        }
+      }
+      const pathAttrs = path => {
+        const test = cases.get(path);
+        const size = !test || test.name === 'conflict' || test.eof && test.name.startsWith('late') ? data.get(path).length : undefined;
+        return file(size, path);
+      };
       const status = (id, code) => channel.status(id, code);
       channel.on('REALPATH', (id, path) => {
         if (username === 'tabtty-sftp' && path === '/fixture-oversize-frame')
@@ -141,6 +164,27 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: resolved, attrs: directory }]);
       });
       channel.on('LSTAT', (id, path) => {
+        if (transferFollowups && path === '/fixture-delay-close') {
+          reopenRequests = 0;
+          const close = client._protocol.channelClose;
+          client._protocol.channelClose = function (recipient) {
+            if (recipient !== channel.outgoing.id) return close.call(this, recipient);
+            client._protocol.channelClose = close;
+            if (requestedCloseRelease) {
+              close.call(this, recipient);
+              const acknowledge = requestedCloseRelease;
+              requestedCloseRelease = undefined;
+              acknowledge();
+            } else {
+              heldTransferClose = () => close.call(this, recipient);
+            }
+          };
+          return channel.attrs(id, file(0));
+        }
+        if (transferFollowups && path === '/fixture-complete-read-eofs')
+          return channel.attrs(id, file(cases.get('/home/complete.bin').eofCount));
+        if (transferFollowups && path === '/fixture-final-renames')
+          return channel.attrs(id, file(finalRenameCalls));
         if (ownership && path === '/fixture-held-read-count')
           return channel.attrs(id, file(heldReads.length));
         if (clipboard && path === '/fixture-await-first-paste-unit') {
@@ -155,7 +199,9 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           return channel.attrs(id, file(pasted.equals(expected) ? expected.length : 0));
         }
         if (directories.has(path)) channel.attrs(id, directory);
-        else if (data.has(path)) channel.attrs(id, file(data.get(path).length, path));
+        else if (cases.get(path)?.name === 'omitted-short' && cases.get(path).stats++ === 0)
+          channel.attrs(id, file(100, path));
+        else if (data.has(path)) channel.attrs(id, pathAttrs(path));
         else status(id, 2);
       });
       channel.on('MKDIR', (id, path, attrs) => {
@@ -176,6 +222,10 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const lists = new Map();
       let nextList = 0;
       channel.on('OPENDIR', (id, path) => {
+        if (failNextRemoteListing && path === '/home/lost-rename') {
+          failNextRemoteListing = false;
+          return status(id, 3);
+        }
         if (!directories.has(path)) return status(id, 2);
         const handle = `dir:${++nextList}`;
         lists.set(handle, path);
@@ -190,19 +240,23 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: '.', attrs: directory }, ...Array.from(directories)
           .filter(name => name !== path && parent(name) === path).map(name => ({ filename: basename(name), attrs: directory })),
           ...Array.from(data).filter(([name]) => parent(name) === path).map(([name, content]) =>
-            ({ filename: basename(name), attrs: file(content.length, name) }))]);
+            ({ filename: basename(name), attrs: pathAttrs(name) }))]);
       });
       channel.on('OPEN', (id, path, flags, attrs) => {
         if (flags & 8) {
           if (!(flags & 32) || attrs.mode !== 0o600) return status(id, 3);
+          if (transferFollowups && path.startsWith('/home/refuse-create/')) return status(id, 3);
           if (data.has(path)) return status(id, 4);
           data.set(path, Buffer.alloc(0));
+          if (transferFollowups && path.startsWith('/home/lost-create/')) return channel.end();
         }
         if (!data.has(path)) return status(id, 2);
+        if (cases.has(path)) cases.get(path).eof = false;
         channel.handle(id, Buffer.from(path));
       });
       channel.on('WRITE', (id, handle, offset, chunk) => {
         const path = handle.toString();
+        if (transferFollowups && path.startsWith('/home/lost-cleanup/')) return status(id, 3);
         if (offset !== data.get(path).length) return status(id, 4);
         data.set(path, Buffer.concat([data.get(path), chunk]));
         status(id, 0);
@@ -210,6 +264,15 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       channel.on('READ', (id, handle, offset, count) => {
         const content = data.get(handle.toString());
         if (!content) return status(id, 2);
+        const test = cases.get(handle.toString());
+        if (test) {
+          if (offset === 0) return channel.data(id, content.subarray(0, 60));
+          if (offset === 60 && !test.name.endsWith('short')) return channel.data(id, content.subarray(60));
+          if (offset !== (test.name.endsWith('short') ? 60 : content.length)) return status(id, 4);
+          test.eof = true;
+          test.eofCount++;
+          return status(id, 1);
+        }
         if (offset >= content.length) return status(id, 1);
         if (ownership && handle.toString() === '/home/held-reads') {
           heldReads.push(() => channel.data(id, content.subarray(offset, offset + count)));
@@ -219,8 +282,13 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       });
       channel.on('CLOSE', (id) => status(id, 0));
       channel.on('FSTAT', (id, handle) => {
-        const content = data.get(handle.toString());
-        if (content) channel.attrs(id, file(content.length, handle.toString()));
+        const path = handle.toString();
+        const content = data.get(path);
+        const test = cases.get(path);
+        if (test) return channel.attrs(id, file(
+          test.name.startsWith('late') || test.name === 'unknown' || test.name === 'omitted-short'
+            ? undefined : test.name === 'conflict' ? 101 : 100, path));
+        if (content) channel.attrs(id, file(content.length, path));
         else status(id, 2);
       });
       channel.on('FSETSTAT', (id, handle, attrs) => {
@@ -230,6 +298,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         status(id, 0);
       });
       channel.on('RENAME', (id, from, to) => {
+        const loseReply = transferFollowups && to.startsWith('/home/lost-rename/');
+        if (loseReply) finalRenameCalls++;
         if (!data.has(from) || data.has(to)) return status(id, 4);
         data.set(to, data.get(from));
         data.delete(from);
@@ -237,9 +307,14 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           fileTimes.set(to, fileTimes.get(from));
           fileTimes.delete(from);
         }
+        if (loseReply) {
+          failNextRemoteListing = true;
+          return channel.end();
+        }
         status(id, 0);
       });
       channel.on('REMOVE', (id, path) => {
+        if (transferFollowups && path.startsWith('/home/lost-cleanup/')) return channel.end();
         fileTimes.delete(path);
         status(id, data.delete(path) ? 0 : 2);
       });
@@ -339,6 +414,20 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         }
         if (username.startsWith('tabtty-sftp')) {
           channel.on('data', data => {
+            const probe = /^(release-close|count-opens) ([0-9]+)$/.exec(data.toString());
+            if (transferFollowups && probe) {
+              const report = () => channel.write(`\r\nopens-${probe[2]}: ${reopenRequests}\r\n`);
+              if (probe[1] === 'release-close') {
+                if (!heldTransferClose) {
+                  requestedCloseRelease = report;
+                  return;
+                }
+                heldTransferClose();
+                heldTransferClose = undefined;
+              }
+              report();
+              return;
+            }
             channel.write(data);
             client.rekey(error => { if (error) channel.destroy(error); });
           });

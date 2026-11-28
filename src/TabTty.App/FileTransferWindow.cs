@@ -40,14 +40,18 @@ internal sealed class FileTransferWindow : Window
     private readonly List<(GridViewColumn Column, string Key)> columns = [];
     private TextBlock? localHeading;
     private readonly FileOperationOwnership ownership;
+    private readonly object listingWindow = new();
     private SftpClient? client;
+    private Task? reopenChannel;
     private TransferFiles? files;
+    private TransferFiles? operationFiles;
     private FileOperations? operations;
     private Task work = Task.CompletedTask;
     private bool disconnected, closing, closed;
     private bool dismissalApproved, closeReportFailed;
     private Task<TransferWindowCloseResult>? closeRequest;
     private long lastProgress;
+    private long? lastProgressTotal;
     private Point dragStart;
     private Row? dragRow;
     private MouseButton dragButton;
@@ -148,20 +152,18 @@ internal sealed class FileTransferWindow : Window
             SftpClient connected = await session.OpenFileTransferAsync(connection.Token);
             if (closing || disconnected) { connected.Dispose(); return; }
             client = connected;
-            files = new TransferFiles(client, session.FileTransferWait, ownership, new WindowInteropHelper(this).Handle);
-            operations = new FileOperations(files, ownership, connection.Token);
+            nint windowHandle = new WindowInteropHelper(this).Handle;
+            files = new TransferFiles(client, session.FileTransferWait, ownership, windowHandle);
+            operationFiles = new TransferFiles(client, session.FileTransferWait, ownership, windowHandle);
+            ownership.OpenListings(listingWindow);
+            operations = new FileOperations(operationFiles, ownership, connection.Token);
             results.ItemsSource = operations.Results;
             operations.Changed += OperationChanged;
             SetOperationStatus("");
             string documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
             local.Path.Text = documents;
             remote.Path.Text = ".";
-            refreshingAfterOperation = true;
-            long? initialRevision = ownership.RefreshRevision;
-            try { await Task.WhenAll(NavigateAsync(local, documents), NavigateAsync(remote, ".")); }
-            finally { refreshingAfterOperation = false; }
-            if (initialRevision is null && ownership.RefreshRevision is not null && local.IsListed && remote.IsListed)
-                await RefreshAfterOperationAsync();
+            await Task.WhenAll(NavigateAsync(local, documents), NavigateAsync(remote, "."));
         }
         catch (OperationCanceledException) { }
         catch (Exception error) when (TransferBatch.IsFileError(error)) { SetOperationStatus(Text(TransferBatch.ErrorKey(error))); }
@@ -205,11 +207,7 @@ internal sealed class FileTransferWindow : Window
         header.Children.Add(actions);
         pane.Parent = Button("TransferParent", () => OpenParent(pane));
         actions.Children.Add(pane.Parent);
-        actions.Children.Add(Button("TransferRefresh", () =>
-        {
-            if (ownership.NeedsRefresh) _ = RefreshAfterOperationAsync();
-            else _ = RefreshAsync(pane);
-        }));
+        actions.Children.Add(Button("TransferRefresh", () => _ = RefreshAsync(pane)));
         pane.NewFolder = Button("TransferNewFolder", () => StartCreate(pane));
         actions.Children.Add(pane.NewFolder);
 
@@ -404,13 +402,15 @@ internal sealed class FileTransferWindow : Window
         AutomationProperties.SetName(button, label);
     }
 
-    private Task NavigateAsync(Pane pane, string path) => BrowseAsync(pane, token => files!.ResolveAsync(pane.Remote, path, pane.Directory, token));
+    private Task<bool> NavigateAsync(Pane pane, string path, bool preserveDraft = false, bool allowReopen = true) =>
+        BrowseAsync(pane, token => files!.ResolveAsync(pane.Remote, path, pane.Directory, token), preserveDraft, allowReopen: allowReopen);
 
-    private Task<bool> RefreshAsync(Pane pane) => pane.Directory is { } path
-        ? BrowseAsync(pane, _ => Task.FromResult(path), preserveDraft: pane.Path.Text != pane.ListedPath)
-        : pane.ListedPath == "" ? BrowseAsync(pane, null, preserveDraft: pane.Path.Text.Length != 0) : Task.FromResult(false);
+    private Task<bool> RefreshAsync(Pane pane, bool allowReopen = true) => pane.Directory is { } path
+        ? BrowseAsync(pane, _ => Task.FromResult(path), preserveDraft: pane.Path.Text != pane.ListedPath, allowReopen: allowReopen)
+        : pane.ListedPath == "" ? BrowseAsync(pane, null, preserveDraft: pane.Path.Text.Length != 0)
+        : NavigateAsync(pane, pane.InitialPath, preserveDraft: pane.Path.Text != pane.InitialPath, allowReopen: allowReopen);
 
-    private bool CanOpenParent(Pane pane) => IsConnected && pane.HasDirectory && !pane.NoRemoteParent &&
+    private bool CanOpenParent(Pane pane) => CanBrowse && pane.HasDirectory && !pane.NoRemoteParent &&
         (pane.Directory?.Local is not { } path || IsDriveRoot(path) || GetLocalParent(path) is not null);
 
     private static string? GetLocalParent(string path) => Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(path));
@@ -430,18 +430,30 @@ internal sealed class FileTransferWindow : Window
     }
 
     private async Task<bool> BrowseAsync(Pane pane, Func<CancellationToken, Task<TransferPath>>? resolveDirectory,
-        bool preserveDraft = false, bool remoteParent = false)
+        bool preserveDraft = false, bool remoteParent = false, bool allowReopen = true)
     {
-        if (files is null || client?.IsOpen != true || disconnected || closing) return false;
+        if (files is not { } provider || !CanBrowse || pane.Remote && client?.IsOpen != true && !allowReopen) return false;
+        // Repeated requests while this pane waits for the same channel share its original deadline.
+        if (pane.Remote && reopenChannel is { IsCompleted: false } && pane.Load is { IsCancellationRequested: false })
+            return false;
         pane.Load?.Cancel();
         using var load = CancellationTokenSource.CreateLinkedTokenSource(connection.Token);
         pane.Load = load;
-        pane.RefreshRevision = null;
+        pane.RecoveryReadFailed = false;
+        var read = ownership.BeginListing(listingWindow, pane.Remote);
+        if (read is not null) pane.RecoveryRevision = read.Revision;
+        string draftAtStart = pane.Path.Text;
         activeDrag = null;
         dragRow = null;
         UpdateActions();
         try
         {
+            if (pane.Remote && client?.IsOpen != true)
+            {
+                reopenChannel = ReopenChannelAsync(reopenChannel, load.Token);
+                await reopenChannel;
+                load.Token.ThrowIfCancellationRequested();
+            }
             TransferPath? path = resolveDirectory is null ? null : await resolveDirectory(load.Token);
             if (pane.Load != load || load.IsCancellationRequested) return false;
             if (remoteParent && path?.Remote is { } resolved && resolved.AsSpan().SequenceEqual(pane.Directory?.Remote))
@@ -449,10 +461,9 @@ internal sealed class FileTransferWindow : Window
                 pane.NoRemoteParent = true;
                 return false;
             }
-            long? refreshRevision = ownership.RefreshRevision;
-            Row[] rows = path is null ? (await files.ListDrivesAsync(load.Token))
+            Row[] rows = path is null ? (await provider.ListDrivesAsync(load.Token))
                 .Order(StringComparer.OrdinalIgnoreCase).Select(drive => new Row(null, drive)).ToArray()
-                : (await files.ListAsync(path, load.Token)).OrderByDescending(item => item.Attributes.Kind == TransferKind.Directory)
+                : (await provider.ListAsync(path, load.Token)).OrderByDescending(item => item.Attributes.Kind == TransferKind.Directory)
                     .ThenBy(item => item.Label, StringComparer.CurrentCultureIgnoreCase).Select(item => new Row(item)).ToArray();
             if (pane.Load != load || load.IsCancellationRequested) return false;
             pane.List.ItemsSource = rows;
@@ -460,21 +471,47 @@ internal sealed class FileTransferWindow : Window
             if (!ReferenceEquals(pane.Directory, path))
                 pane.NoRemoteParent = path?.Remote is { } wire && wire.AsSpan().SequenceEqual("/"u8);
             pane.Directory = path;
-            pane.ListedPath = path is null ? "" : files.Display(path);
+            pane.ListedPath = path is null ? "" : provider.Display(path);
             pane.Load = null;
-            if (!preserveDraft) pane.Path.Text = pane.ListedPath;
-            pane.RefreshRevision = refreshRevision;
-            if (refreshRevision is { } observed && local.RefreshRevision == observed && remote.RefreshRevision == observed)
-                ownership.Refreshed(observed);
+            if (!preserveDraft && pane.Path.Text == draftAtStart) pane.Path.Text = pane.ListedPath;
+            ownership.DisplayListing(listingWindow, read);
             return true;
         }
         catch (OperationCanceledException) { return false; }
         catch (Exception error) when (TransferBatch.IsFileError(error))
         {
-            if (pane.Load == load) SetOperationStatus(Text(TransferBatch.ErrorKey(error)));
+            if (pane.Load == load)
+            {
+                if (ownership.NeedsRefresh) pane.RecoveryReadFailed = true;
+                SetOperationStatus(Text(TransferBatch.ErrorKey(error)));
+            }
             return false;
         }
-        finally { if (pane.Load == load) pane.Load = null; UpdateActions(); }
+        finally
+        {
+            if (pane.Load == load) pane.Load = null;
+            UpdateActions();
+            if (ownership.NeedsRefresh) _ = RefreshAfterOperationAsync();
+        }
+    }
+
+    private async Task ReopenChannelAsync(Task? previous, CancellationToken token)
+    {
+        if (previous is not null)
+        {
+            try { await previous.WaitAsync(token); }
+            catch (Exception error) when (error is OperationCanceledException || TransferBatch.IsFileError(error)) { }
+        }
+        token.ThrowIfCancellationRequested();
+        if (client?.IsOpen == true) return;
+        SftpClient reopened = await session.OpenFileTransferAsync(token);
+        if (token.IsCancellationRequested || !CanBrowse)
+        {
+            reopened.Dispose();
+            throw new OperationCanceledException();
+        }
+        client = reopened;
+        files!.UseClient(reopened);
     }
 
     private void OpenFolder(Pane pane, Row? row)
@@ -656,8 +693,8 @@ internal sealed class FileTransferWindow : Window
             : operations?.Copy(selection, target, PresentQuestion));
     }
 
-    private bool IsConnected => files is not null && client?.IsOpen == true && !disconnected && !closing;
-    private bool CanStart => IsConnected && operations?.CanStart == true;
+    private bool CanBrowse => files is not null && !disconnected && !closing;
+    private bool CanStart => CanBrowse && operations?.CanStart == true;
     private bool CanTransfer(int selected) => CanStart && local.HasDirectory && remote.HasDirectory && selected > 0;
     private bool CanMutate(Pane pane) => CanStart && pane.HasDirectory;
     private bool CanCapture(Pane pane) => CanMutate(pane) && pane.List.SelectedItems.Count != 0;
@@ -713,6 +750,7 @@ internal sealed class FileTransferWindow : Window
         switch (update)
         {
             case FileOperationUpdate.Started:
+                local.RecoveryReadFailed = remote.RecoveryReadFailed = false;
                 SetOperationStatus(Text("TransferWorking"));
                 progress.IsIndeterminate = true;
                 UpdateActions();
@@ -734,17 +772,30 @@ internal sealed class FileTransferWindow : Window
 
     private async Task RefreshAfterOperationAsync()
     {
-        if (closed || closing || disconnected || ownership.IsBusy || refreshingAfterOperation) return;
+        if (!CanBrowse || ownership.IsBusy) return;
+        if (ownership.NeedsRefresh)
+        {
+            if (ownership.RefreshRevision is { } revision)
+                await Task.WhenAll(RefreshRecoveryPaneAsync(local, revision), RefreshRecoveryPaneAsync(remote, revision));
+            return;
+        }
+        if (refreshingAfterOperation) return;
         refreshingAfterOperation = true;
         try
         {
-            await Task.WhenAll(RefreshAsync(local), RefreshAsync(remote));
+            await Task.WhenAll(RefreshAsync(local, allowReopen: false), RefreshAsync(remote, allowReopen: false));
         }
         finally { refreshingAfterOperation = false; UpdateActions(); }
+
+        Task<bool> RefreshRecoveryPaneAsync(Pane pane, long revision) =>
+            pane.Load is null && !pane.RecoveryReadFailed && pane.RecoveryRevision != revision
+                ? RefreshAsync(pane, allowReopen: false) : Task.FromResult(false);
     }
 
     private void UpdateActions()
     {
+        // Browsing may reopen a channel while an operation still owns the old one.
+        if (client is { } currentClient && operations?.IsRunning == false) operationFiles!.UseClient(currentClient);
         if (activeDrag is not { PreviewPane: { } target } drag || !CanDrop(drag, target)) ClearDropPreview();
         if (dropMenu is not null && !CanTransfer(1)) CloseDropMenu();
         upload.IsEnabled = CanTransfer(local.List.SelectedItems.Count);
@@ -755,7 +806,7 @@ internal sealed class FileTransferWindow : Window
         remote.NewFolder.IsEnabled = CanMutate(remote);
         local.Parent.IsEnabled = CanOpenParent(local);
         remote.Parent.IsEnabled = CanOpenParent(remote);
-        local.Path.IsEnabled = remote.Path.IsEnabled = IsConnected;
+        local.Path.IsEnabled = remote.Path.IsEnabled = CanBrowse;
         local.List.IsEnabled = local.IsListed;
         remote.List.IsEnabled = remote.IsListed;
         CommandManager.InvalidateRequerySuggested();
@@ -775,9 +826,12 @@ internal sealed class FileTransferWindow : Window
     private void ReportProgress(string label, long bytes, long? total)
     {
         long now = Environment.TickCount64;
-        if (bytes != 0 && bytes != total && now - lastProgress < 60) return;
+        if (bytes != 0 && bytes != total && total == lastProgressTotal && now - lastProgress < 60) return;
         lastProgress = now;
-        SetOperationStatus(Format("TransferProgress", label, bytes.ToString("N0"), total?.ToString("N0") ?? Text("TransferUnavailable")));
+        lastProgressTotal = total;
+        SetOperationStatus(total is { } known
+            ? Format("TransferProgress", label, bytes.ToString("N0"), known.ToString("N0"))
+            : Format("TransferProgressUnknownTotal", label, bytes.ToString("N0")));
         progress.IsIndeterminate = total is null;
         progress.Value = total > 0 ? Math.Min(100, 100d * bytes / total.Value) : 0;
     }
@@ -999,7 +1053,8 @@ internal sealed class FileTransferWindow : Window
     }
 
     private static string ResultDetails(FileOperationUpdate.Entry entry) =>
-        entry.Path.Length == 0 ? Text(entry.Reason) : $"{ResultLabel(entry)}  {entry.DisplayPath}";
+        entry.TemporaryPath is { } temporary ? Format("TransferTemporaryCreationDetails", entry.Path, temporary)
+        : entry.Path.Length == 0 ? Text(entry.Reason) : $"{ResultLabel(entry)}  {entry.DisplayPath}";
 
     private static string ResultLabel(FileOperationUpdate.Entry entry) => entry.Mutation is { } mutation
         ? $"{Text(mutation switch
@@ -1028,6 +1083,7 @@ internal sealed class FileTransferWindow : Window
         CloseDropMenu();
         ClearClipboard();
         ownership.Changed -= OwnershipChanged;
+        ownership.CloseListings(listingWindow);
         if (operations is not null)
         {
             operations.ClearHistory();
@@ -1056,7 +1112,9 @@ internal sealed class FileTransferWindow : Window
         public bool NoRemoteParent;
         public CancellationTokenSource? Load;
         public int Revision;
-        public long? RefreshRevision;
+        public long? RecoveryRevision;
+        public bool RecoveryReadFailed;
+        public string InitialPath => Remote ? "." : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
     }
 
     private sealed record Row(TransferItem? Item, string? Drive = null)

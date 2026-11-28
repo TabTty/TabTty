@@ -4,9 +4,12 @@ using TabTty.Core;
 
 namespace TabTty.App;
 
-internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperationOwnership? ownership = null,
+internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, FileOperationOwnership? ownership = null,
     nint recycleOwner = 0, Func<ReadOnlyMemory<byte>, Task>? beforeLocalWrite = null) : IFileOperationIo
 {
+    private SftpClient client = initialClient;
+    public void UseClient(SftpClient replacement) => client = replacement;
+
     private static readonly SemaphoreSlim LocalCalls = new(8);
     private static readonly SemaphoreSlim LocalCommit = new(1);
 
@@ -258,16 +261,17 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
         await client.RemoveAsync(path.Remote!, directoryEntry, token);
     }
 
-    public async Task<bool> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
-        Action<long> progress, Action created, CancellationToken token)
+    public async Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
+        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if ((source.Local is null) == (temporary.Local is null))
-            return await StageSameSideAsync(source, temporary, snapshot, progress, created, token);
+            return await StageSameSideAsync(source, temporary, snapshot, progress, creation, token);
         // The provider owns its block and stream workspace until local I/O
         // and stream disposal actually return, including after channel close.
         using var storage = SftpClient.ReserveProviderStorage(2 * SftpClient.BlockSize);
         bool metadataWarning = false;
+        long bytes;
         byte[]? handle = null;
         FileStream? stream = null;
         try
@@ -282,8 +286,8 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
                 if (snapshot.Size is { } listedSize && listedSize != expectedSize)
                     throw new SftpException(SftpFailure.SourceChanged);
                 await RequireRemoteDirectoryAsync(Parent(temporary), token);
-                handle = await client.OpenAsync(temporary.Remote!, write: true, token);
-                created();
+                if (snapshot.Size is null) progress(0, expectedSize);
+                handle = await OpenRemoteStageAsync(temporary, creation, token);
                 byte[] buffer = new byte[SftpClient.BlockSize];
                 long offset = 0;
                 while (true)
@@ -293,9 +297,10 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
                     long next = NextOffset(offset, count, expectedSize);
                     await client.WriteAsync(handle, offset, buffer.AsMemory(0, count), token);
                     offset = next;
-                    progress(offset);
+                    progress(offset, expectedSize);
                 }
                 if (offset != expectedSize) throw new SftpException(SftpFailure.SourceChanged);
+                bytes = offset;
                 await RecheckAsync(source, snapshot, offset, token);
                 if (snapshot.Modified is { } modified)
                 {
@@ -311,35 +316,23 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
             {
                 await RequireRemoteDirectoryAsync(Parent(source), token);
                 handle = await client.OpenAsync(source.Remote!, write: false, token);
-                TransferAttributes opened = await client.GetAttributesAsync(handle, token);
-                if (Changed(snapshot, opened)) throw new SftpException(SftpFailure.SourceChanged);
-                long? expectedSize = opened.Size ?? snapshot.Size;
+                TransferAttributes opened = await InspectRemoteReadAsync(handle, snapshot, progress, token);
                 stream = await OpenLocalAsync(temporary, FileMode.CreateNew, token);
                 temporary.DownloadStage = true;
-                created();
+                creation(StageCreation.Confirmed);
                 await LocalStreamAsync(inner => Task.Run(() =>
                 {
                     using var directory = OpenDirectory(Parent(temporary));
                     TransferWindowsPath.MarkDownload(temporary.Local!, stream);
                     return true;
                 }, inner), token);
-                long offset = 0;
-                while (await client.ReadAsync(handle, offset, SftpClient.BlockSize, token) is { } data)
-                {
-                    long next = NextOffset(offset, data.Length, expectedSize);
-                    await LocalStreamAsync(async inner =>
+                bytes = await ReadRemoteAsync(source, handle, snapshot, opened, (_, data) =>
+                    LocalStreamAsync(async inner =>
                     {
                         if (beforeLocalWrite is not null) await beforeLocalWrite(data);
                         await stream.WriteAsync(data, inner);
                         return true;
-                    }, token);
-                    offset = next;
-                    progress(offset);
-                }
-                TransferAttributes completed = await client.GetAttributesAsync(handle, token);
-                if (Changed(opened, completed) || (expectedSize ?? completed.Size) is { } size && offset != size)
-                    throw new SftpException(SftpFailure.SourceChanged);
-                await RecheckAsync(source, snapshot, offset, token);
+                    }, token), progress, token);
                 await LocalStreamAsync(async inner => { await stream.FlushAsync(inner); return true; }, token);
                 if ((opened.Modified ?? snapshot.Modified) is { } modified)
                 {
@@ -352,7 +345,7 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
                     { metadataWarning = true; }
                 }
             }
-            return metadataWarning;
+            return new(metadataWarning, bytes);
         }
         finally
         {
@@ -361,8 +354,8 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
         }
     }
 
-    private async Task<bool> StageSameSideAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
-        Action<long> progress, Action created, CancellationToken token)
+    private async Task<StagedCopy> StageSameSideAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
+        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token)
     {
         using var storage = SftpClient.ReserveProviderStorage(2 * SftpClient.BlockSize);
         if (source.Local is { } local)
@@ -371,7 +364,7 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
             if (!TransferAttributes.SameOverwriteTarget(snapshot, TransferWindowsPath.ReadAttributesFrom(input.SafeFileHandle)))
                 throw new SftpException(SftpFailure.SourceChanged);
             await using var output = await OpenLocalAsync(temporary, FileMode.CreateNew, token);
-            created();
+            creation(StageCreation.Confirmed);
             var block = new byte[SftpClient.BlockSize];
             long offset = 0;
             while (true)
@@ -384,11 +377,11 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
                     await output.WriteAsync(block.AsMemory(0, count), inner);
                     return true;
                 }, token);
-                progress(offset);
+                progress(offset, snapshot.Size);
             }
             await RecheckAsync(source, snapshot, offset, token);
             await LocalStreamAsync(async inner => { await output.FlushAsync(inner); return true; }, token);
-            return await LocalStreamAsync(inner => Task.Run(() =>
+            bool warning = await LocalStreamAsync(inner => Task.Run(() =>
             {
                 using var directory = OpenDirectory(Parent(temporary));
                 TransferWindowsPath.CopyLocalZone(local, input, temporary.Local!, output);
@@ -397,6 +390,7 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
                 { return true; }
             }, inner), token);
+            return new(warning, offset);
         }
 
         await RequireRemoteDirectoryAsync(Parent(source), token);
@@ -405,21 +399,10 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
         byte[]? writer = null;
         try
         {
-            TransferAttributes opened = await client.GetAttributesAsync(reader, token);
-            if (Changed(snapshot, opened)) throw new SftpException(SftpFailure.SourceChanged);
-            writer = await client.OpenAsync(temporary.Remote!, write: true, token);
-            created();
-            long offset = 0;
-            while (await client.ReadAsync(reader, offset, SftpClient.BlockSize, token) is { } block)
-            {
-                long next = NextOffset(offset, block.Length, opened.Size ?? snapshot.Size);
-                await client.WriteAsync(writer, offset, block, token);
-                offset = next;
-                progress(offset);
-            }
-            if (Changed(opened, await client.GetAttributesAsync(reader, token)))
-                throw new SftpException(SftpFailure.SourceChanged);
-            await RecheckAsync(source, snapshot, offset, token);
+            TransferAttributes opened = await InspectRemoteReadAsync(reader, snapshot, progress, token);
+            writer = await OpenRemoteStageAsync(temporary, creation, token);
+            long bytes = await ReadRemoteAsync(source, reader, snapshot, opened,
+                (offset, block) => client.WriteAsync(writer, offset, block, token), progress, token);
             bool warning = false;
             if ((opened.Modified ?? snapshot.Modified) is { } modified)
             {
@@ -429,7 +412,7 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
             byte[] completed = writer;
             writer = null;
             await client.CloseAsync(completed, CancellationToken.None);
-            return warning;
+            return new(warning, bytes);
         }
         finally
         {
@@ -455,6 +438,7 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
                 offset = NextOffset(offset, count, expected.Size);
                 digest.AppendData(buffer, 0, count);
             }
+            await RecheckAsync(path, expected, offset, token);
         }
         else
         {
@@ -462,20 +446,75 @@ internal sealed class TransferFiles(SftpClient client, TimeSpan wait, FileOperat
             byte[] handle = await client.OpenAsync(path.Remote!, write: false, token);
             try
             {
-                TransferAttributes opened = await client.GetAttributesAsync(handle, token);
-                if (Changed(expected, opened)) throw new SftpException(SftpFailure.SourceChanged);
-                while (await client.ReadAsync(handle, offset, SftpClient.BlockSize, token) is { } block)
+                TransferAttributes opened = await InspectRemoteReadAsync(handle, expected, null, token);
+                await ReadRemoteAsync(path, handle, expected, opened, (_, block) =>
                 {
-                    offset = NextOffset(offset, block.Length, opened.Size ?? expected.Size);
                     digest.AppendData(block);
-                }
-                if (Changed(opened, await client.GetAttributesAsync(handle, token)))
-                    throw new SftpException(SftpFailure.SourceChanged);
+                    return Task.CompletedTask;
+                }, null, token);
             }
             finally { await client.TryCloseAsync(handle); }
         }
-        await RecheckAsync(path, expected, offset, token);
         return digest.GetHashAndReset();
+    }
+
+    private async Task<byte[]> OpenRemoteStageAsync(TransferPath temporary, Action<StageCreation> creation, CancellationToken token)
+    {
+        byte[] handle;
+        try { handle = await client.OpenAsync(temporary.Remote!, write: true, token); }
+        catch (SftpException error) when (error.Failure == SftpFailure.UnknownOutcome)
+        {
+            creation(StageCreation.Unconfirmed);
+            throw;
+        }
+        creation(StageCreation.Confirmed);
+        return handle;
+    }
+
+    private static void CheckRemoteSource(TransferAttributes expected, TransferAttributes observed)
+    {
+        if (Changed(expected, observed)) throw new SftpException(SftpFailure.SourceChanged);
+    }
+
+    private async Task<TransferAttributes> InspectRemoteReadAsync(byte[] handle, TransferAttributes expected,
+        Action<long, long?>? progress, CancellationToken token)
+    {
+        TransferAttributes opened = await client.GetAttributesAsync(handle, token);
+        CheckRemoteSource(expected, opened);
+        if (expected.Size is null && opened.Size is { } size) progress?.Invoke(0, size);
+        return opened;
+    }
+
+    private async Task<long> ReadRemoteAsync(TransferPath path, byte[] handle, TransferAttributes expected, TransferAttributes opened,
+        Func<long, byte[], Task> consume, Action<long, long?>? progress, CancellationToken token)
+    {
+        long? size = opened.Size ?? expected.Size;
+        long offset = 0;
+        while (await client.ReadAsync(handle, offset, SftpClient.BlockSize, token) is { } block)
+        {
+            long next = NextOffset(offset, block.Length, size);
+            await consume(offset, block);
+            offset = next;
+            progress?.Invoke(offset, size);
+        }
+        TransferAttributes completed = await client.GetAttributesAsync(handle, token);
+        Reconcile(completed);
+        TransferAttributes final = await StatAsync(path, token) ?? throw new SftpException(SftpFailure.SourceChanged);
+        CheckRemoteSource(completed, final);
+        Reconcile(final);
+        return offset;
+
+        void Reconcile(TransferAttributes observed)
+        {
+            CheckRemoteSource(expected, observed);
+            CheckRemoteSource(opened, observed);
+            if ((size ?? observed.Size) is { } total && total != offset) throw new SftpException(SftpFailure.SourceChanged);
+            if (size is null && observed.Size is not null)
+            {
+                size = observed.Size;
+                progress?.Invoke(offset, size);
+            }
+        }
     }
 
     public async Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token)

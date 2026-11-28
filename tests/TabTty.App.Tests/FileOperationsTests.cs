@@ -112,7 +112,7 @@ internal static partial class Program
         if (unclearRecycle != "SftpUnknownOutcome" || !questions.SequenceEqual([TransferQuestionKind.Delete]) ||
             io.RecycleCalls != 1 || !owner.NeedsRefresh)
             throw new InvalidOperationException("Unknown recycling permitted another destructive operation.");
-        owner.Refreshed();
+        DisplayFreshListings(owner);
 
         int recycled = io.RecycleCalls;
         int permanentQuestions = 0;
@@ -144,11 +144,15 @@ internal static partial class Program
             if (action is null || await action != "SftpUnknownOutcome" ||
                 uncertain.UnresolvedForClose() is not [{ } result] || result != new FileOperationUpdate.Entry(path, "SftpUnknownOutcome", kind, destination))
                 throw new InvalidOperationException("An uncertain mutation lost its operation kind or full paths.");
-            long stale = uncertainOwner.RefreshRevision!.Value;
+            object window = new();
+            uncertainOwner.OpenListings(window);
+            var stale = uncertainOwner.BeginListing(window, remote: false);
             uncertainOwner.RequireRefresh();
-            uncertainOwner.Refreshed(stale);
+            uncertainOwner.DisplayListing(window, stale);
+            uncertainOwner.DisplayListing(window, uncertainOwner.BeginListing(window, remote: true));
             if (!uncertainOwner.NeedsRefresh) throw new InvalidOperationException("A stale listing cleared a newer unknown outcome.");
-            uncertainOwner.Refreshed();
+            uncertainOwner.DisplayListing(window, uncertainOwner.BeginListing(window, remote: false));
+            if (uncertainOwner.NeedsRefresh) throw new InvalidOperationException("One pane could not complete the current listing pair.");
             if (uncertain.UnresolvedForClose() is not [{ } after] || after != result)
                 throw new InvalidOperationException("Refreshing changed the retained uncertain mutation result.");
         }
@@ -183,16 +187,137 @@ internal static partial class Program
             throw new InvalidOperationException("A partial batch did not retain its results and retryable item.");
         io.Staged.Clear();
         io.FailStageFor = null;
-        await ops.Retry(_ => ValueTask.FromResult(TransferChoice.Overwrite))!;
+        var stagingB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        TransferAttributes updatedB = ControlledFiles.File with { Size = 2, Modified = DateTimeOffset.UnixEpoch };
+        io.Inspect = path => path.Local == "b" ? updatedB : ControlledFiles.File;
+        io.WaitForStage = stagingB.Task;
+        FileOperationUpdate.Progress? retryProgress = null;
+        ops.Changed += update => { if (update is FileOperationUpdate.Progress report) retryProgress = report; };
+        Task<string> retry = ops.Retry(question =>
+        {
+            if (question.Source?.Attributes != updatedB)
+                throw new InvalidOperationException("Retry confirmation displayed stale source attributes.");
+            return ValueTask.FromResult(TransferChoice.Overwrite);
+        })!;
+        if (retry.IsCompleted || retryProgress?.Path != "out/b" ||
+            !ops.Results.Select(entry => entry.Path).SequenceEqual(["out/a", "out/c"]))
+            throw new InvalidOperationException("Retry did not keep completed rows visible while B was running.");
+        stagingB.SetResult();
+        await retry;
+        io.WaitForStage = null;
+        io.Inspect = null;
         if (!io.Staged.SequenceEqual(["b"]) || ops.CanRetry || ops.Results.Count != 3 ||
+            !ops.Results.Select(entry => entry.Path).SequenceEqual(["out/a", "out/c", "out/b"]) ||
             ops.Results.Any(entry => entry.Reason != "TransferDone"))
             throw new InvalidOperationException("Retry copied completed files or discarded their results.");
 
+        ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var changed = Task.FromResult(new ClipboardEntry[] { new(b, null, "SftpSourceChanged") });
+        io.FailStageFor = "a";
+        await ops.Copy([a], source, Approve)!;
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        owner.Track(blocked.Task);
+        if (ops.Paste(changed, source, false, true, "copy", Approve, _ => { }) is not null ||
+            ops.Results is not [{ Path: "out/a", Reason: "SftpServerError" }])
+            throw new InvalidOperationException("A rejected Paste replaced the failed copy result.");
+        blocked.SetResult();
+        await WaitForRetirement(owner);
+        if (!ops.CanRetry || await ops.Paste(changed, source, false, true, "copy", Approve, _ => { })! != "TransferFinished" ||
+            ops.CanRetry || ops.Results is not [{ Path: "b", Reason: "SftpSourceChanged" }])
+            throw new InvalidOperationException("An accepted Paste that skipped every item kept a stale copy retry.");
+
+        io.FailStageFor = "a";
+        io.SecondStageFailure = "b";
+        await ops.Copy([a, b, c], source, Approve)!;
+        io.SecondStageFailure = null;
+        io.WaitForStage = new TaskCompletionSource().Task;
+        Task<string> cancelledRetry = ops.Retry(Approve)!;
+        ops.Cancel();
+        if (await cancelledRetry != "TransferCancelled" || !ops.CanRetry ||
+            !ops.Results.Select(entry => (entry.Path, entry.Reason)).SequenceEqual([
+                ("out/c", "TransferDone"), ("out/a", "SftpServerError"), ("out/b", "TransferUnfinished")]))
+            throw new InvalidOperationException("A cancelled retry retained obsolete failures or lost unfinished items.");
+        io.WaitForStage = null;
+        io.FailStageFor = null;
+        io.Staged.Clear();
+        await ops.Retry(Approve)!;
+        if (!io.Staged.SequenceEqual(["a"]) || ops.CanRetry)
+            throw new InvalidOperationException("A retry repeated an unfinished copy.");
+
+        var cleanup = new TransferItem(new TransferPath("cleanup"), "cleanup", "cleanup", ControlledFiles.File);
+        io.FailManyCleanups = true;
+        await ops.Copy([a, cleanup, c], source, Approve)!;
+        var retained = ops.Results.Where(entry => entry.RetryId is null).ToArray();
+        io.FailManyCleanups = false;
+        await ops.Retry(Approve)!;
+        if (retained is not [{ Path: "out/a" }, { Reason: "TransferTemporaryRemains" }, { Path: "out/c" }] ||
+            !ops.Results.Take(retained.Length).SequenceEqual(retained) ||
+            ops.Results.Last() is not { Path: "out/cleanup", Reason: "TransferDone" })
+            throw new InvalidOperationException("Retry replaced an unresolved temporary path or reordered retained results.");
+
+        var empty = new TransferItem(new TransferPath("empty"), "empty", "empty", ControlledFiles.Directory);
+        io.Children = [];
+        io.Inspect = path => path.Local switch
+        {
+            "empty" => ControlledFiles.Directory,
+            "empty/new" => ControlledFiles.File,
+            _ => null,
+        };
+        io.CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission));
+        await ops.Copy([empty], source, Approve)!;
+        io.Children = [new(new TransferPath("empty/new"), "new", "new", ControlledFiles.File)];
+        io.Staged.Clear();
+        io.SupportsHistory = true;
+        var collisionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishCollision = new TaskCompletionSource<TransferAttributes?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int childStats = 0;
+        io.InspectAsync = (path, token) =>
+        {
+            if (path.Local == "empty/new" && ++childStats > 1)
+                return Task.FromResult<TransferAttributes?>(ControlledFiles.File with { Size = null });
+            if (path.Local != "out/empty") return Task.FromResult(io.Inspect(path));
+            collisionStarted.TrySetResult();
+            return finishCollision.Task.WaitAsync(token);
+        };
+        io.CreateFolder = null;
+        retryProgress = null;
+        Task<string> folderRetry = ops.Retry(Approve)!;
+        await collisionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (folderRetry.IsCompleted || retryProgress?.Path != "out/empty" || ops.Results.Count != 0)
+            throw new InvalidOperationException("Retry did not identify the folder during its destination collision check.");
+        finishCollision.SetResult(null);
+        await folderRetry;
+        if (!io.Staged.SequenceEqual(["empty/new"]) || io.LastStagedAttributes?.Size != 1 ||
+            !ops.Results.Any(entry => entry.Path == "out/empty/new" && entry.Reason == "TransferDone"))
+            throw new InvalidOperationException("Retry did not copy a file added to the source folder.");
+        io.CreateFolder = null;
+        io.Inspect = null;
+        io.InspectAsync = null;
+        io.SupportsHistory = false;
+
+        var stagedBeforeCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        io.BeforeFinishingStage = async token =>
+        {
+            stagedBeforeCancel.SetResult();
+            await Task.Delay(Timeout.Infinite, token);
+        };
+        io.LoseTemporaryDelete = true;
+        Task<string> cancelledCopy = ops.Copy([a, b], source, Approve)!;
+        await stagedBeforeCancel.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        ops.Cancel();
+        if (await cancelledCopy != "SftpUnknownOutcome" || ops.CanRetry || ops.Results is not
+            [{ Path: "out/a", Reason: "TransferUnfinished" }, { Reason: "TransferTemporaryRemains" }, { Path: "out/b", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("Unresolved cleanup hid the cancelled copy or its unfinished successor.");
+        DisplayFreshListings(owner);
+        io.BeforeFinishingStage = null;
+        io.LoseTemporaryDelete = false;
+
         io.LoseCommit = true;
         if (await ops.Copy([a], source, _ => ValueTask.FromResult(TransferChoice.Overwrite))! != "SftpUnknownOutcome" ||
-            ops.CanRetry || !owner.NeedsRefresh || io.Removed.Any(path => path.EndsWith(".part")))
+            ops.CanRetry || !owner.NeedsRefresh || io.Removed.Any(path => path.EndsWith(".part")) ||
+            ops.UnresolvedForClose() is not [{ Reason: "TransferTemporaryRemains" }, { Path: "out/a", Reason: "SftpUnknownOutcome" }])
             throw new InvalidOperationException("Uncertain commit effects were retried or cleaned up.");
-        owner.Refreshed();
+        DisplayFreshListings(owner);
         var provider = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         owner.Track(provider.Task);
         var reopened = new FileOperations(io, owner, CancellationToken.None);
@@ -233,7 +358,83 @@ internal static partial class Program
             liveResults.Last().Reason != "TransferResultsLimit")
             throw new InvalidOperationException("The latest result budget omitted an unresolved path.");
         await CheckMoveSafetyAsync(root);
+        await CheckListingRecoveryAsync();
         Console.WriteLine("PASS CheckFileOperations");
+    }
+
+    private static void DisplayFreshListings(FileOperationOwnership owner)
+    {
+        object window = new();
+        owner.OpenListings(window);
+        owner.DisplayListing(window, owner.BeginListing(window, remote: false));
+        owner.DisplayListing(window, owner.BeginListing(window, remote: true));
+        owner.CloseListings(window);
+    }
+
+    private static async Task WaitForRetirement(FileOperationOwnership owner)
+    {
+        var retired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Changed() { if (!owner.IsBusy) retired.TrySetResult(); }
+        owner.Changed += Changed;
+        try
+        {
+            Changed();
+            await retired.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { owner.Changed -= Changed; }
+    }
+
+    private static async Task CheckListingRecoveryAsync()
+    {
+        var owner = new FileOperationOwnership();
+        var provider = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        object oldWindow = new(), newWindow = new();
+        owner.OpenListings(oldWindow);
+        owner.RequireRefresh();
+        owner.Track(provider.Task);
+        var early = owner.BeginListing(oldWindow, remote: false);
+        provider.SetResult();
+        await WaitForRetirement(owner);
+        var local = owner.BeginListing(oldWindow, remote: false);
+        var remote = owner.BeginListing(oldWindow, remote: true);
+        owner.DisplayListing(oldWindow, early);
+        owner.DisplayListing(oldWindow, remote);
+        if (!owner.NeedsRefresh || owner.TryEnter())
+            throw new InvalidOperationException("A listing started during pending I/O qualified after retirement.");
+        var replacement = owner.BeginListing(oldWindow, remote: true);
+        owner.DisplayListing(oldWindow, local);
+        owner.DisplayListing(oldWindow, remote);
+        if (!owner.NeedsRefresh) throw new InvalidOperationException("A superseded remote listing qualified.");
+        owner.DisplayListing(oldWindow, replacement);
+        if (owner.NeedsRefresh || !owner.TryEnter())
+            throw new InvalidOperationException("Replacing one pane could not recover admission.");
+        owner.RequireRefresh();
+        owner.Leave();
+        local = owner.BeginListing(oldWindow, remote: false);
+        owner.DisplayListing(oldWindow, local);
+        owner.CloseListings(oldWindow);
+        owner.OpenListings(newWindow);
+        owner.DisplayListing(newWindow, owner.BeginListing(newWindow, remote: true));
+        owner.DisplayListing(oldWindow, local);
+        owner.DisplayListing(newWindow, local);
+        if (!owner.NeedsRefresh) throw new InvalidOperationException("Evidence carried over from a closed window.");
+        owner.DisplayListing(newWindow, owner.BeginListing(newWindow, remote: false));
+        if (owner.NeedsRefresh) throw new InvalidOperationException("The new window's pair could not recover admission.");
+
+        owner.RequireRefresh();
+        local = owner.BeginListing(newWindow, remote: false);
+        remote = owner.BeginListing(newWindow, remote: true);
+        var lateProvider = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        owner.Track(lateProvider.Task);
+        owner.DisplayListing(newWindow, local);
+        owner.DisplayListing(newWindow, remote);
+        lateProvider.SetResult();
+        await WaitForRetirement(owner);
+        if (!owner.NeedsRefresh || owner.TryEnter())
+            throw new InvalidOperationException("Listings begun before late provider retirement released mutation admission.");
+        owner.DisplayListing(newWindow, owner.BeginListing(newWindow, remote: false));
+        owner.DisplayListing(newWindow, owner.BeginListing(newWindow, remote: true));
+        if (owner.NeedsRefresh) throw new InvalidOperationException("Fresh reads could not recover after late provider retirement.");
     }
 
     private static async Task CheckMoveSafetyAsync(string root)
@@ -292,11 +493,19 @@ internal static partial class Program
         public bool FailRecheck;
         public bool FailManyCleanups;
         public string? FailStageFor;
+        public string? SecondStageFailure;
+        public Task? WaitForStage;
         public List<string> Staged { get; } = [];
+        public TransferAttributes? LastStagedAttributes;
         public Queue<TransferAttributes> CopyTargetVersions = new();
         public Func<TransferPath, TransferAttributes?>? Inspect;
+        public Func<TransferPath, CancellationToken, Task<TransferAttributes?>>? InspectAsync;
+        public Func<TransferPath, CancellationToken, Task>? CreateFolder;
+        public Func<CancellationToken, Task>? BeforeFinishingStage;
+        public bool LoseTemporaryDelete;
         public int RecycleCalls;
         public bool IsOpen => true;
+        public bool SupportsHistory { get; set; }
         public string Display(TransferPath path)
         {
             string value = path.Local ?? System.Text.Encoding.UTF8.GetString(path.Remote!);
@@ -307,14 +516,14 @@ internal static partial class Program
         public TransferPath Parent(TransferPath path) => path.ParentPath!;
         public Task<TransferItem[]> ListAsync(TransferPath path, CancellationToken token) => Task.FromResult(Children);
         public Task<TransferAttributes?> StatAsync(TransferPath path, CancellationToken token) =>
-            Task.FromResult<TransferAttributes?>(Inspect is not null ? Inspect(path) : path.Local == "/remote/renamed" ? null : path.Local == "tree" ? Directory :
+            InspectAsync?.Invoke(path, token) ?? Task.FromResult<TransferAttributes?>(Inspect is not null ? Inspect(path) : path.Local == "/remote/renamed" ? null : path.Local == "tree" ? Directory :
                 path.Local == "out/a" && CopyTargetVersions.Count > 0 ?
                     (CopyTargetVersions.Count == 1 ? CopyTargetVersions.Peek() : CopyTargetVersions.Dequeue()) : File);
         public Task<bool> IsCaseSensitiveAsync(TransferPath path, CancellationToken token) => Task.FromResult(true);
         public Task CreateAsync(TransferPath path, CancellationToken token)
         {
             if (LoseMutation) return UnknownMutation();
-            return Task.CompletedTask;
+            return CreateFolder?.Invoke(path, token) ?? Task.CompletedTask;
         }
         public Task RenameAsync(TransferPath source, TransferPath target, bool replace, CancellationToken token) =>
             LoseMutation ? UnknownMutation() : throw new NotSupportedException();
@@ -324,6 +533,8 @@ internal static partial class Program
         public Task DeleteAsync(TransferPath path, TransferKind kind, CancellationToken token)
         {
             if (LoseMutation) return UnknownMutation();
+            if (LoseTemporaryDelete && path.Local?.EndsWith(".part", StringComparison.Ordinal) == true)
+                throw new SftpException(SftpFailure.UnknownOutcome);
             if (path.Local == "tree/fail" || FailManyCleanups && path.Local?.EndsWith(".part") == true)
                 throw new SftpException(SftpFailure.Permission);
             Removed.Add(Display(path));
@@ -341,15 +552,20 @@ internal static partial class Program
             RecycleCalls++;
             throw new SftpException(SftpFailure.UnknownOutcome);
         }
-        public Task<bool> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot, Action<long> progress, Action created, CancellationToken token)
+        public async Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
+            Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token)
         {
             Staged.Add(Display(source));
-            if (FailStageFor is not null && source.Local == FailStageFor) throw new IOException("Synthetic staging failure.");
-            if (FailManyCleanups && source.Local == "unknown") return Task.FromResult(false);
-            created();
+            LastStagedAttributes = snapshot;
+            if (source.Local is { } name && (name == FailStageFor || name == SecondStageFailure))
+                throw new IOException("Synthetic staging failure.");
+            if (FailManyCleanups && source.Local == "unknown") return new(false, 1);
+            if (WaitForStage is not null) await WaitForStage.WaitAsync(token);
+            creation(StageCreation.Confirmed);
+            if (BeforeFinishingStage is not null) await BeforeFinishingStage(token);
             if (FailManyCleanups && source.Local?.StartsWith("cleanup", StringComparison.Ordinal) == true)
                 throw new IOException("Synthetic interruption after creating a temporary path.");
-            return Task.FromResult(false);
+            return new(false, 1);
         }
         public Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token) =>
             FailRecheck ? throw new IOException("Synthetic recheck failure.") : Task.CompletedTask;

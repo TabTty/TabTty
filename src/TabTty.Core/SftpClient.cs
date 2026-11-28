@@ -166,7 +166,7 @@ public sealed class SftpClient : IDisposable
 
     public async Task<SftpEntry[]> ListAsync(byte[] path, CancellationToken token)
     {
-        byte[] handle = Handle(await RequestAsync(11, writer => writer.String(path), 102, token).ConfigureAwait(false));
+        byte[] handle = await RequestAsync(11, writer => writer.String(path), 102, token).ConfigureAwait(false);
         var entries = new List<SftpEntry>();
         int receivedEntries = 0;
         long bytes = 0;
@@ -195,15 +195,15 @@ public sealed class SftpClient : IDisposable
         return entries.ToArray();
     }
 
-    public async Task<byte[]> OpenAsync(byte[] path, bool write, CancellationToken token) =>
-        Handle(await RequestAsync(3, request =>
+    public Task<byte[]> OpenAsync(byte[] path, bool write, CancellationToken token) =>
+        RequestAsync(3, request =>
         {
             request.String(path);
             request.Number(write ? 2u | 8u | 32u : 1u);
             // Supply owner read/write permissions at exclusive creation, before any upload bytes.
             request.Number(write ? 4u : 0u); // SSH_FILEXFER_ATTR_PERMISSIONS
             if (write) request.Number((uint)(UnixFileMode.UserRead | UnixFileMode.UserWrite));
-        }, 102, token).ConfigureAwait(false));
+        }, 102, token, mutation: write);
 
     public async Task<TransferAttributes> GetAttributesAsync(byte[] handle, CancellationToken token) =>
         ReadAttributes(await RequestAsync(8, writer => writer.String(handle), 105, token).ConfigureAwait(false));
@@ -319,7 +319,8 @@ public sealed class SftpClient : IDisposable
                 };
             }
             if (result != expected || expected == 101) throw InvalidReply();
-            return frame[5..];
+            byte[] payload = frame[5..];
+            return expected == 102 ? Handle(payload) : payload;
         }
         catch (SshFrameSubmissionUncertainException error)
         {

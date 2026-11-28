@@ -520,6 +520,7 @@
   <data name="TransferFinished" xml:space="preserve"><value>Operation finished</value></data>
   <data name="TransferCancelled" xml:space="preserve"><value>Operation cancelled</value></data>
   <data name="TransferProgress" xml:space="preserve"><value>{0} · {1} / {2} bytes</value></data>
+  <data name="TransferProgressUnknownTotal" xml:space="preserve"><value>{0} · {1} bytes</value></data>
   <data name="TransferUnavailable" xml:space="preserve"><value>Unavailable</value></data>
   <data name="TransferConflict" xml:space="preserve"><value>A file already exists at the destination.</value></data>
   <data name="TransferOverwrite" xml:space="preserve"><value>Overwrite</value></data>
@@ -539,6 +540,8 @@
   <data name="TransferUnfinished" xml:space="preserve"><value>Unprocessed</value></data>
   <data name="TransferMetadataWarning" xml:space="preserve"><value>Completed · could not preserve last-modified time</value></data>
   <data name="TransferTemporaryRemains" xml:space="preserve"><value>Temporary file cleanup could not be confirmed</value></data>
+  <data name="TransferTemporaryCreationUnknown" xml:space="preserve"><value>Temporary file creation could not be confirmed</value></data>
+  <data name="TransferTemporaryCreationDetails" xml:space="preserve"><value>Temporary file creation for {0} could not be confirmed. The temporary path is {1}.</value></data>
   <data name="SftpChannelRefused" xml:space="preserve"><value>The server refused an additional SSH channel.</value></data>
   <data name="SftpSubsystemRefused" xml:space="preserve"><value>The server refused SFTP.</value></data>
   <data name="SftpVersion" xml:space="preserve"><value>Could not connect to the server using SFTP version 3.</value></data>

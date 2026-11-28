@@ -111,7 +111,7 @@ internal static partial class Program
             if (!FindControls<TextBlock>(unresolvedWindow).Any(label => label.Text == App.Text("SftpCloseReportFailed")))
                 throw new InvalidOperationException("Late operation cleanup hid the reason the transfer window stayed open.");
             interruptTransferReportFor = null;
-            unresolvedOwner.Refreshed();
+            DisplayFreshListings(unresolvedOwner);
             if (!(await unresolvedWindow.CloseWithTerminalAsync().WaitAsync(deadline.Token)).Dismissed)
                 throw new InvalidOperationException("The transfer window could not be closed after late cleanup.");
         }
@@ -119,7 +119,7 @@ internal static partial class Program
         {
             lateWork.TrySetResult("SftpDisconnected");
             interruptTransferReportFor = null;
-            unresolvedOwner.Refreshed();
+            DisplayFreshListings(unresolvedOwner);
             if (unresolvedWindow.IsVisible) unresolvedWindow.Close();
         }
 
