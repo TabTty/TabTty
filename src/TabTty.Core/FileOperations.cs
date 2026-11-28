@@ -53,15 +53,21 @@ internal enum TransferQuestionKind { Overwrite, Delete, PermanentDelete, Irrever
 internal enum FileMutation { CreateFolder, Rename, Delete }
 internal enum StageCreation { Confirmed, Unconfirmed }
 internal readonly record struct StagedCopy(bool MetadataWarning, long Bytes);
-internal sealed class TransferReadSize(long? observed, long? fallback = null)
+internal sealed class TransferReadSize(long? observed, long? fallback = null, long? required = null)
 {
     public long? Observed { get; private set; } = observed;
-    public long? Value => Observed ?? fallback;
+    public long? ReadLimit => Observed ?? required;
+    public long? Value => ReadLimit ?? fallback;
+    public bool HasConflict { get; private set; }
 
     public void Observe(long? size)
     {
         if (size is null) return;
-        if (Observed is { } known && known != size) throw new SftpException(SftpFailure.SourceChanged);
+        if (Observed is { } known && known != size || required is { } saved && saved != size)
+        {
+            HasConflict = true;
+            throw new SftpException(SftpFailure.SourceChanged);
+        }
         Observed = size;
     }
 }

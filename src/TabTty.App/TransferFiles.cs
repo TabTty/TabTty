@@ -502,7 +502,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         long offset = 0;
         while (await client.ReadAsync(handle, offset, SftpClient.BlockSize, token) is { } block)
         {
-            long next = NextOffset(offset, block.Length, size.Observed);
+            long next = NextOffset(offset, block.Length, size.ReadLimit);
             await consume(offset, block);
             offset = next;
             progress?.Invoke(offset, size.Observed);

@@ -154,6 +154,27 @@ internal static partial class Program
             if (!operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished" ||
                 await files.StatAsync(files.Child(hiddenDestinationRoot, completeChild.Name!), token) is not null)
                 throw new InvalidOperationException("Undo could not verify and remove a file whose parent listing was denied.");
+
+            string clipboardDestination = Path.Combine(localDestination, completeChild.Name!);
+            await File.WriteAllBytesAsync(clipboardDestination, original, token);
+            var clipboard = await operations.CaptureClipboardAsync([completeChild], token);
+            await operations.Paste(Task.FromResult(clipboard), local, false, false, "copy",
+                question => question.Kind == TransferQuestionKind.Overwrite
+                    ? ValueTask.FromException<TransferChoice>(new SftpException(SftpFailure.Permission)) : Approve(question),
+                _ => { })!;
+            if (!operations.CanRetry) throw new InvalidOperationException("The clipboard copy did not leave a retry candidate.");
+            await client.StatAsync("/fixture-hide-clipboard-size"u8.ToArray(), token);
+            var clipboardProgress = new List<FileOperationUpdate.Progress>();
+            void RecordClipboardProgress(FileOperationUpdate update)
+            {
+                if (update is FileOperationUpdate.Progress item) clipboardProgress.Add(item);
+            }
+            operations.Changed += RecordClipboardProgress;
+            await operations.Retry(Approve)!;
+            operations.Changed -= RecordClipboardProgress;
+            if (!File.ReadAllBytes(clipboardDestination).SequenceEqual(expected) ||
+                !clipboardProgress.Any(item => item.Bytes == 100) || clipboardProgress.Any(item => item.Total.HasValue))
+                throw new InvalidOperationException("Clipboard retry displayed a saved length as the current transfer total.");
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");
             byte[] originalHandle = await client.OpenAsync(remoteShort.Remote!, write: true, token);

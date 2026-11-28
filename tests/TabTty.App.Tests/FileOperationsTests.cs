@@ -463,6 +463,28 @@ internal static partial class Program
             sharedOps.Results.Count != remoteSelection.Length || sharedOps.Results.Any(entry => entry.Reason != "TransferDone"))
             throw new InvalidOperationException("Retry requested an oversized parent despite sufficient file attributes.");
 
+        TransferItem[] conflictingSelection = remoteSelection.Take(2)
+            .Select(item => item with { Attributes = item.Attributes with { Size = 100 } }).ToArray();
+        foreach (TransferItem[] selection in new[] { conflictingSelection, conflictingSelection.Reverse().ToArray() })
+        {
+            var checkedIo = new ControlledFiles
+            {
+                Inspect = path => path.Remote is not null ? ControlledFiles.File with { Size = 100 } : ControlledFiles.File,
+                ListOverride = (_, _) => Task.FromResult(conflictingSelection),
+                BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
+            };
+            var checkedOps = new FileOperations(checkedIo, new FileOperationOwnership(), CancellationToken.None);
+            await checkedOps.Copy(selection, source, Approve)!;
+            checkedIo.BeforeFinishingStage = null;
+            checkedIo.Staged.Clear();
+            checkedIo.Inspect = path => path.Remote is null ? ControlledFiles.File :
+                ControlledFiles.File with { Size = path.SamePath(conflictingSelection[0].Path) ? 1 : null };
+            await checkedOps.Retry(Approve)!;
+            if (!checkedIo.Staged.SequenceEqual(["/retry-shared/file-1"]) ||
+                !checkedOps.Results.Any(entry => entry.Path == "out/file-0" && entry.Reason == "SftpSourceChanged"))
+                throw new InvalidOperationException("Retry ignored conflicting listing and path sizes.");
+        }
+
         var remoteFolderPath = new TransferPath("/replan"u8.ToArray());
         var remoteFolder = new TransferItem(remoteFolderPath, "replan", "replan", ControlledFiles.Directory);
         var remoteChild = new TransferItem(new TransferPath("/replan/child"u8.ToArray()) { ParentPath = remoteFolderPath },

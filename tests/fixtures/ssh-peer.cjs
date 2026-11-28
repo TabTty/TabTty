@@ -145,6 +145,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const cases = new Map();
       let listedFolderReads = 0;
       let denyUndoParent = false;
+      let hideClipboardSize = false;
       const isSizeHidden = path => transferFollowups && path.startsWith('/home/size-hidden-destination/');
       if (transferFollowups) {
         directories.add('/home/listed');
@@ -179,6 +180,10 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: resolved, attrs: directory }]);
       });
       channel.on('LSTAT', (id, path) => {
+        if (transferFollowups && path === '/fixture-hide-clipboard-size') {
+          hideClipboardSize = true;
+          return channel.attrs(id, file(0));
+        }
         if (transferFollowups && path === '/fixture-deny-undo-parent') {
           denyUndoParent = true;
           return channel.attrs(id, file(0));
@@ -275,7 +280,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: '.', attrs: directory }, ...Array.from(directories)
           .filter(name => name !== path && parent(name) === path).map(name => ({ filename: basename(name), attrs: directory })),
           ...Array.from(data).filter(([name]) => parent(name) === path).map(([name, content]) =>
-            ({ filename: basename(name), attrs: isSizeHidden(name) ? file(undefined, name)
+            ({ filename: basename(name), attrs: isSizeHidden(name) || hideClipboardSize && name === '/home/listed-folder/listed-only.bin'
+              ? file(undefined, name)
               : cases.get(name)?.name.startsWith('listed-') ? file(100, name) : pathAttrs(name) }))]);
       });
       channel.on('OPEN', (id, path, flags, attrs) => {
