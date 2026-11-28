@@ -466,7 +466,7 @@ internal static partial class Program
         sharedIo.BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission));
         await sharedOps.Copy(remoteSelection, source, Approve)!;
         sharedIo.BeforeFinishingStage = null;
-        sharedIo.Inspect = _ => ControlledFiles.File;
+        sharedIo.Inspect = _ => ControlledFiles.File with { Modified = DateTimeOffset.UnixEpoch };
         parentReads = 0;
         sharedIo.ListOverride = (_, _) =>
         {
@@ -741,6 +741,7 @@ internal static partial class Program
         await CheckCopyPlanningFailuresAsync();
         await CheckInitialFolderEvidenceAsync();
         await CheckMoveUsesReadEvidenceAsync();
+        await CheckRetryListingTimesAndCapacityAsync();
         Console.WriteLine("PASS CheckFileOperations");
     }
 
@@ -1324,6 +1325,57 @@ internal static partial class Program
         }
     }
 
+    private static async Task CheckRetryListingTimesAndCapacityAsync()
+    {
+        static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var parent = new TransferPath("/shared"u8.ToArray());
+        var file = new TransferPath("/shared/file"u8.ToArray()) { ParentPath = parent };
+        var folder = new TransferPath("/shared/folder"u8.ToArray()) { ParentPath = parent };
+        var listedTime = DateTimeOffset.FromUnixTimeSeconds(901);
+        var selected = new TransferItem(file, "file", "file", ControlledFiles.File with { Modified = listedTime });
+        var selectedFolder = new TransferItem(folder, "folder", "folder", ControlledFiles.Directory with { Modified = listedTime });
+        var output = new TransferPath("out");
+        int folderStats = 0;
+        var io = new ControlledFiles
+        {
+            Inspect = path => path.Local == "out/folder" ? null : path.SamePath(folder) ?
+                ControlledFiles.Directory : ControlledFiles.File,
+            ListOverride = (path, _) => Task.FromResult(path.SamePath(parent) ? new[] { selected, selectedFolder } : []),
+            BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
+            CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+        };
+        var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        await operations.Copy([selectedFolder, selected], output, Approve)!;
+        io.BeforeFinishingStage = null;
+        io.Inspect = path => path.SamePath(folder)
+            ? ControlledFiles.Directory with { Modified = ++folderStats == 1 ? null : listedTime.AddMinutes(1) }
+            : path.Local == "out/folder" ? null : ControlledFiles.File;
+        int creates = 0;
+        io.CreateFolder = (_, _) => { creates++; return Task.CompletedTask; };
+        await operations.Retry(Approve)!;
+        if (creates != 0 || io.CommitCount != 1 || io.LastStagedAttributes?.Modified != listedTime ||
+            !operations.Results.Any(entry => entry is { Path: "out/folder", Reason: "SftpSourceChanged" }))
+            throw new InvalidOperationException("Retry lost a parent listing's timestamp for the file or folder.");
+
+        io.Inspect = path => path.SamePath(folder) ? ControlledFiles.Directory : null;
+        ClipboardEntry[] clipboard = await operations.CaptureClipboardAsync([selectedFolder], CancellationToken.None);
+        io.CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission));
+        await operations.Paste(Task.FromResult(clipboard), output, false, false, "copy", Approve, _ => { })!;
+        io.CreateFolder = (_, _) => { creates++; return Task.CompletedTask; };
+        if (!operations.CanRetry || await operations.Retry(Approve)! != "TransferFinished" || creates != 1 ||
+            operations.Results is not [{ Path: "out/folder", Reason: "TransferDone" }])
+            throw new InvalidOperationException("Retry treated an omitted path timestamp as a change to a pasted directory.");
+
+        io.Inspect = _ => ControlledFiles.File;
+        string longParent = new('p', 20_900);
+        TransferItem[] many = Enumerable.Range(0, 460).Select(index =>
+            new TransferItem(new TransferPath($"{longParent}/{index}"), index.ToString(), index.ToString(), ControlledFiles.File)).ToArray();
+        if (await operations.Copy(many, output, Approve)! != "SftpCapacity" ||
+            operations.Results.Count(entry => entry.Reason == "SftpCapacity") != 1 ||
+            operations.Results.Count(entry => entry.Reason == "TransferResultsLimit") != 1)
+            throw new InvalidOperationException("The initial plan's byte limit did not show its failed item and omitted selections.");
+    }
+
     private static async Task CheckInterruptedRetryBudgetAsync()
     {
         static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
@@ -1420,6 +1472,7 @@ internal static partial class Program
         };
         var single = new FileOperations(beforeDestinationTimeout, new FileOperationOwnership(), CancellationToken.None);
         TransferItem withoutSize = childItem with { Attributes = childItem.Attributes with { Size = null } };
+        beforeDestinationTimeout.Children = [withoutSize];
         await single.Copy([withoutSize], target, Approve)!;
         beforeDestinationTimeout.InspectAsync = (path, _) => path.SamePath(child)
             ? Task.FromResult<TransferAttributes?>(ControlledFiles.File with { Size = 100 })
@@ -1428,7 +1481,6 @@ internal static partial class Program
             throw new InvalidOperationException("The destination timeout did not leave the copy eligible for retry.");
         beforeDestinationTimeout.InspectAsync = null;
         beforeDestinationTimeout.BeforeFinishingStage = null;
-        beforeDestinationTimeout.Children = [withoutSize];
         await single.Retry(Approve)!;
         if (beforeDestinationTimeout.SizeBeforeStage != (null, 100L) || beforeDestinationTimeout.CommitCount != 0 ||
             single.Results is not [{ Path: "out/child", Reason: "SftpSourceChanged" }])

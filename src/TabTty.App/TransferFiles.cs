@@ -453,16 +453,27 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         if (await StatAsync(temporary, token) is not { Kind: TransferKind.File } current ||
             staged is not null && Changed(staged, current))
             throw new SftpException(SftpFailure.SourceChanged);
-        byte[] handle = await client.OpenAsync(temporary.Remote!, write: false, token);
+        byte[] handle;
+        try { handle = await client.OpenAsync(temporary.Remote!, write: false, token); }
+        catch (SftpException error) when (IsMetadataRefusal(error)) { return false; }
+        bool applied;
         try
         {
             CheckRemoteSource(current, await client.GetAttributesAsync(handle, token));
-            try { await client.SetTimeAsync(handle, modified, accessed: null, token); return true; }
-            catch (SftpException error) when (error.Failure is SftpFailure.Permission or SftpFailure.Unsupported or SftpFailure.ServerError)
-            { return false; }
-            catch (OverflowException) { return false; }
+            try { await client.SetTimeAsync(handle, modified, accessed: null, token); applied = true; }
+            catch (SftpException error) when (IsMetadataRefusal(error)) { applied = false; }
+            catch (OverflowException) { applied = false; }
         }
-        finally { await client.TryCloseAsync(handle); }
+        catch
+        {
+            await client.TryCloseAsync(handle);
+            throw;
+        }
+        await client.CloseAsync(handle, CancellationToken.None);
+        return applied;
+
+        static bool IsMetadataRefusal(SftpException error) =>
+            error.Failure is SftpFailure.Permission or SftpFailure.Unsupported or SftpFailure.ServerError;
     }
 
     public async Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,

@@ -150,6 +150,10 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       let historyTreeReads = 0;
       let conflictingHashOpens = 0;
       const lateCopyTimes = new Map();
+      const stageReopens = new Map();
+      const stageCloseErrors = new Set();
+      const moveTimePath = '/home/move-time.bin';
+      let moveTimeRemovals = 0;
       const undoRacePath = '/home/undo-race/listed-only.bin';
       let undoRaceCloses;
       let undoRaceRemovals = 0;
@@ -168,7 +172,9 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         directories.add('/home/undo-conflict/tree/nested');
         data.set('/home/undo-conflict/tree/file.bin', Buffer.alloc(60, 0x64));
         directories.add('/home/undo-race');
-        for (const name of ['late-download-time.bin', 'late-remote-copy-time.bin', 'publish-time.bin', 'publish-remote-time.bin']) {
+        directories.add('/home/late-metadata');
+        for (const name of ['late-download-time.bin', 'late-remote-copy-time.bin', 'publish-time.bin', 'publish-remote-time.bin',
+          'publish-refusal.bin', 'publish-close.bin', 'publish-mismatch.bin', 'move-time.bin']) {
           const path = '/home/' + name;
           lateCopyTimes.set(path, { opens: 0, closes: 0, eof: false, afterClose: name.startsWith('publish-') });
           data.set(path, Buffer.alloc(60, 0x65));
@@ -224,14 +230,19 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           return channel.attrs(id, file(undoSharedReads));
         if (transferFollowups && path === '/fixture-history-tree-reads')
           return channel.attrs(id, file(historyTreeReads));
+        if (transferFollowups && path === '/fixture-move-time-removals')
+          return channel.attrs(id, file(moveTimeRemovals));
         if (transferFollowups && path === '/fixture-conflicting-hash-opens')
           return channel.attrs(id, file(conflictingHashOpens));
         if (lateCopyTimes.has(path)) {
           const timing = lateCopyTimes.get(path);
           const attrs = file(data.get(path).length, path);
+          if (path === moveTimePath) return channel.attrs(id, timing.closes < 2 ? attrs : withoutTime(attrs));
           return channel.attrs(id, timing.afterClose && timing.closes >= 2 ? attrs : withoutTime(attrs));
         }
         if (path === '/home/undo-conflict/tree/nested' && undoListingConflict.startsWith('nested-time'))
+          return channel.attrs(id, withoutTime(directory));
+        if (path === '/home/undo-conflict/tree' && undoListingConflict.startsWith('root-time'))
           return channel.attrs(id, withoutTime(directory));
         if (transferFollowups && path.startsWith('/fixture-undo-listing-')) {
           undoListingConflict = path.slice('/fixture-undo-listing-'.length);
@@ -352,7 +363,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           .map(name => ({ filename: basename(name), attrs:
             name === '/home/undo-conflict/tree' && undoListingConflict === 'shared-folder-link'
               ? { ...directory, mode: 0o120777 } :
-            name === '/home/undo-conflict/tree' && undoListingConflict === 'shared-folder-mtime'
+            name === '/home/undo-conflict/tree' && ['shared-folder-mtime', 'root-time-changed'].includes(undoListingConflict)
               ? { ...directory, mtime: directory.mtime + 1 } :
             name === '/home/undo-conflict/tree/nested' && undoListingConflict === 'nested-time-changed'
               ? { ...directory, mtime: directory.mtime + 60 } : directory })),
@@ -374,11 +385,19 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
               attrs = { ...attrs, mtime: attrs.mtime + 1 };
             if (name === '/home/listed-folder/listed-only.bin' && undoListingConflict === 'folder-link')
               attrs = { ...attrs, mode: 0o120777 };
-            if (lateCopyTimes.has(name)) attrs = withoutTime(attrs);
+            if (name === moveTimePath) {
+              const closes = lateCopyTimes.get(name).closes;
+              attrs = closes < 2 ? attrs : closes === 2 ? withoutTime(attrs) : { ...attrs, mtime: attrs.mtime + 1 };
+            } else if (lateCopyTimes.has(name)) attrs = withoutTime(attrs);
             return { filename: basename(name), attrs };
           })]);
       });
       channel.on('OPEN', (id, path, flags, attrs) => {
+        if (!(flags & 8) && path.startsWith('/home/late-metadata/.tabtty-') && undoListingConflict === 'metadata-refused') {
+          const count = (stageReopens.get(path) ?? 0) + 1;
+          stageReopens.set(path, count);
+          if (count > 1) return status(id, 3);
+        }
         if (flags & 8) {
           if (!(flags & 32) || attrs.mode !== 0o600) return status(id, 3);
           if (transferFollowups && path.startsWith('/home/refuse-create/')) return status(id, 3);
@@ -435,6 +454,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         if (undoRaceCloses !== undefined && handle.toString() === undoRacePath) undoRaceCloses++;
         const lateCopy = lateCopyTimes.get(handle.toString());
         if (lateCopy) lateCopy.closes++;
+        if (stageCloseErrors.delete(handle.toString())) return status(id, 4);
         status(id, 0);
       });
       channel.on('FSTAT', (id, handle) => {
@@ -473,7 +493,10 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       channel.on('FSETSTAT', (id, handle, attrs) => {
         const path = handle.toString();
         if (!data.has(path)) return status(id, 2);
-        fileTimes.set(path, { atime: attrs.atime, mtime: attrs.mtime });
+        const lateMetadata = path.startsWith('/home/late-metadata/.tabtty-');
+        if (lateMetadata && undoListingConflict === 'metadata-close') stageCloseErrors.add(path);
+        fileTimes.set(path, { atime: attrs.atime,
+          mtime: lateMetadata && undoListingConflict === 'metadata-mismatch' ? attrs.mtime + 60 : attrs.mtime });
         status(id, 0);
       });
       channel.on('RENAME', (id, from, to) => {
@@ -493,6 +516,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         status(id, 0);
       });
       channel.on('REMOVE', (id, path) => {
+        if (path === moveTimePath) moveTimeRemovals++;
         if (transferFollowups && path === undoRacePath) undoRaceRemovals++;
         if (transferFollowups && path.startsWith('/home/lost-cleanup/')) return channel.end();
         fileTimes.delete(path);

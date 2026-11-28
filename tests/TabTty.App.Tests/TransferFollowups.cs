@@ -289,6 +289,19 @@ internal static partial class Program
             await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
             TransferItem tree = undoConflictEntries.Single(item => item.Name == "tree");
+            foreach (bool withSibling in new[] { false, true })
+            {
+                string rootTimeDirectory = Directory.CreateDirectory(Path.Combine(root, $"root-time-{withSibling}")).FullName;
+                TransferPath rootTimeTarget = await files.ResolveAsync(false, rootTimeDirectory, null, token);
+                await client.StatAsync("/fixture-undo-listing-root-time-initial"u8.ToArray(), token);
+                await operations.Copy(withSibling ? [undoConflictItems[0], tree] : [tree], rootTimeTarget, Approve)!;
+                await client.StatAsync("/fixture-undo-listing-root-time-changed"u8.ToArray(), token);
+                if (!operations.CanUndo || await operations.Undo(Approve)! != "SftpSourceChanged" || !operations.CanUndo ||
+                    !Directory.Exists(Path.Combine(rootTimeDirectory, "tree")) ||
+                    withSibling && !File.Exists(Path.Combine(rootTimeDirectory, "a.bin")))
+                    throw new InvalidOperationException("Undo ignored the selected folder's new time supplied only by its parent listing.");
+                await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            }
             string nestedTimeDirectory = Directory.CreateDirectory(Path.Combine(root, "nested-time")).FullName;
             TransferPath nestedTimeTarget = await files.ResolveAsync(false, nestedTimeDirectory, null, token);
             await client.StatAsync("/fixture-undo-listing-nested-time-initial"u8.ToArray(), token);
@@ -379,6 +392,33 @@ internal static partial class Program
             if (operations.Results is not [{ Reason: "TransferDone" }] ||
                 (await files.ListAsync(undoRaceFolder, token)).Single(item => item.Name == publishRemote.Name).Attributes.Modified != learnedTime)
                 throw new InvalidOperationException("A remote copy did not apply the timestamp first observed before publication.");
+
+            TransferItem moveTime = items.Single(item => item.Name == "move-time.bin");
+            await operations.Move([moveTime], historyTimeTarget, Approve)!;
+            if (!operations.Results.Any(entry => entry is { Path: "/home/move-time.bin", Reason: "SftpSourceChanged" }) ||
+                (await client.StatAsync("/fixture-move-time-removals"u8.ToArray(), token))?.Size != 0 ||
+                await files.StatAsync(moveTime.Path, token) is null)
+                throw new InvalidOperationException("Move deleted its source after the deletion-time listing contradicted the verified time.");
+
+            TransferPath metadataFolder = await files.ResolveAsync(true, "late-metadata", home, token);
+            foreach (var (mode, name, reason, published) in new[]
+            {
+                ("metadata-refused", "publish-refusal.bin", "TransferMetadataWarning", true),
+                ("metadata-close", "publish-close.bin", "SftpServerError", false),
+                ("metadata-mismatch", "publish-mismatch.bin", "TransferMetadataWarning", true),
+            })
+            {
+                TransferItem item = items.Single(entry => entry.Name == name);
+                await client.StatAsync(System.Text.Encoding.ASCII.GetBytes($"/fixture-undo-listing-{mode}"), token);
+                await (mode == "metadata-mismatch" ? operations.Move([item], metadataFolder, Approve) :
+                    operations.Copy([item], metadataFolder, Approve))!;
+                TransferAttributes? destination = await files.StatAsync(files.Child(metadataFolder, name), token);
+                if (!operations.Results.Any(entry => entry.Reason == reason) ||
+                    (destination?.Size == 60) != published || await files.StatAsync(item.Path, token) is null ||
+                    operations.Results.Any(entry => entry.Reason == "TransferMoved"))
+                    throw new InvalidOperationException($"Incorrect outcome for the staged timestamp fixture {mode}.");
+                await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            }
 
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");

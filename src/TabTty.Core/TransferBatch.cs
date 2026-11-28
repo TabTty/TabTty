@@ -96,7 +96,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                     }
                     if (current?.Kind != TransferKind.Directory)
                     {
-                        if (current?.Size is null && item.Source.Path.Remote is not null)
+                        if (item.Source.Path.Remote is not null && (current?.Size is null || current.Modified is null))
                             await listings.LoadParentAsync(item.Source.Path, token);
                         retry[index] = item with
                         {
@@ -112,6 +112,8 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                     }
                     if (item.Source.Path.Remote is not null)
                     {
+                        if (current.Modified is null && (item.Expected?.Attributes.Modified ?? item.Source.Attributes.Modified) is not null)
+                            await listings.LoadParentAsync(item.Source.Path, token);
                         retry[index] = item with { Source = item.Source with { Attributes = current } };
                         rebuildRemote[index] = true;
                         continue;
@@ -147,6 +149,10 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                             ObservedModified = item.Retry.ObservedModified ?? listings.ListedModified(item.Source.Path),
                         },
                     };
+                else if (rebuildRemote[index])
+                    retry[index] = item with { Source = item.Source with
+                        { Attributes = TransferSnapshot.WithListedAttributes(item.Source.Path, item.Source.Attributes,
+                            listings.ListedAttributes(item.Source.Path)) } };
             }
             // Consult listings shared by sibling files before traversing any remote retry folder.
             for (int index = 0; index < retry.Length; index++)
@@ -236,7 +242,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         {
             traversal.RetryChildren = new(TransferPathComparer.Instance);
             LoadRetryEvidence(item);
-            if (item.Expected is { } expected && !TransferAttributes.SameOverwriteTarget(expected.Attributes, current))
+            if (item.Expected is { } expected && !TransferSnapshot.MatchesAttributes(item.Source.Path, expected.Attributes, current))
                 throw new SftpException(SftpFailure.SourceChanged);
             retry[index] = await ExpandDirectoryAsync(item with { Source = item.Source with { Attributes = current } },
                 0, traversal, result, token, item.Children);
@@ -364,11 +370,28 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         IReadOnlyDictionary<string, TransferSnapshot>? expected = null, IReadOnlyDictionary<string, Plan>? previous = null)
     {
         if (depth > MaxDepth || items.Length > SftpClient.MaxEntries - traversal.Entries)
-            throw new SftpException(SftpFailure.Capacity);
-        var paths = new List<Plan>();
-        foreach (TransferItem item in items)
         {
-            ChargePlan(item, traversal);
+            if (traversal.InitialChildren is not null && items.Length != 0) result(new("", FileOperations.Omission));
+            throw new SftpException(SftpFailure.Capacity);
+        }
+        var paths = new List<Plan>();
+        for (int index = 0; index < items.Length; index++)
+        {
+            TransferItem item = items[index];
+            try { ChargePlan(item, traversal); }
+            catch (SftpException error) when (error.Failure == SftpFailure.Capacity && traversal.InitialChildren is not null)
+            {
+                traversal.InitialCapacityReported = true;
+                string label = item.Label;
+                if (item.Name is { } name)
+                {
+                    try { label = files.Display(files.Child(target, names?.GetValueOrDefault(item) ?? name)); }
+                    catch (Exception pathError) when (IsFileError(pathError)) { }
+                }
+                result(new(label, ErrorKey(error)));
+                if (index + 1 < items.Length) result(new("", FileOperations.Omission));
+                throw;
+            }
             if (item.Attributes.Kind == TransferKind.Link)
             {
                 if (traversal.RetryChildren is not null && item.Name is { } name)
@@ -525,7 +548,8 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         Action<FileOperationUpdate.Entry> result, CancellationToken token, Plan[]? previous = null)
     {
         TransferItem[] children = await files.ListAsync(item.Source.Path, token);
-        string[]? members = files.SupportsHistory ? children.Select(child => TransferSnapshot.NameOf(child.Path)).ToArray() : null;
+        string[]? members = files.SupportsHistory || item.Expected?.Members is not null
+            ? children.Select(child => TransferSnapshot.NameOf(child.Path)).ToArray() : null;
         if (item.Expected?.Members is { } expectedMembers &&
             (members is null || !expectedMembers.ToHashSet(StringComparer.Ordinal).SetEquals(members)))
             throw new SftpException(SftpFailure.SourceChanged);
@@ -684,6 +708,9 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             TransferAttributes? staged = (!copy.MetadataWarning && traversal.Run.Move || source is not null)
                 ? await files.StatAsync(temporary, token) : null;
             if (staged is not null) staged = TransferSnapshot.WithRemoteFileSize(temporary, staged, copy.Bytes);
+            if (appliedModified is { } initialTime && staged?.Modified is { } initialReadback &&
+                initialReadback != StagedTime(initialTime))
+                metadataWarning = true;
             TransferSnapshot? target = staged is not null && source is not null ? await SnapshotAsync(temporary, staged, traversal, token) : null;
             if (item.Expected is { Fingerprint: not null } && target is null)
             {
@@ -702,16 +729,19 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 {
                     metadataWarning = !await files.TrySetStagedTimeAsync(temporary, staged, lateTime, token);
                     appliedModified = lateTime;
-                    if (!metadataWarning && staged is not null)
+                    if (!metadataWarning)
                     {
                         TransferAttributes latest = await files.StatAsync(temporary, token)
                             ?? throw new SftpException(SftpFailure.SourceChanged);
                         latest = TransferSnapshot.WithRemoteFileSize(temporary, latest, copy.Bytes);
-                        if (!TransferAttributes.SameOverwriteTarget(staged with { Modified = latest.Modified }, latest))
+                        if (latest.Kind != TransferKind.File || latest.Size != copy.Bytes ||
+                            staged is not null && staged.LocalIdentity != latest.LocalIdentity)
                             throw new SftpException(SftpFailure.SourceChanged);
+                        DateTimeOffset intended = StagedTime(lateTime);
+                        metadataWarning = latest.Modified is { } observedTime && observedTime != intended;
                         staged = latest;
                         if (target is not null)
-                            target = target with { Attributes = latest with { Modified = latest.Modified ?? lateTime } };
+                            target = target with { Attributes = latest with { Modified = latest.Modified ?? intended } };
                     }
                     continue;
                 }
@@ -807,6 +837,9 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             if (choice == TransferChoice.Cancel) throw new OperationCanceledException();
             return choice == TransferChoice.Overwrite;
         }
+
+        DateTimeOffset StagedTime(DateTimeOffset time) => temporary.Remote is null ? time :
+            DateTimeOffset.FromUnixTimeSeconds(time.ToUnixTimeSeconds());
 
         void ReportTemporary()
         {

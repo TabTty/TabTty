@@ -220,7 +220,7 @@ internal sealed partial class FileOperations
     private TransferBatch batch => transferBatch ??= new(files, ReserveUnresolved);
     private IReadOnlyList<TransferBatch.RetryItem> retryItems = [];
     private const int DetailCharacters = 2_000_000;
-    private const string Omission = "TransferResultsLimit";
+    internal const string Omission = "TransferResultsLimit";
     private const int DetailEntries = SftpClient.MaxEntries - 1;
     private static readonly int LongestFailureKey = "Sftp".Length + Enum.GetNames<SftpFailure>().Max(name => name.Length);
     private readonly IFileOperationIo files;
@@ -482,6 +482,7 @@ internal sealed partial class FileOperations
 
     private void AddResult(FileOperationUpdate.Entry entry)
     {
+        if (entry.Reason == Omission) { MarkOmitted(); return; }
         bool priority = IsUnresolved(entry.Reason);
         int size = entry.DetailLength;
         if (priority) MakeRoom(1, size);
