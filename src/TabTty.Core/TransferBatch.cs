@@ -131,15 +131,15 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             for (int index = 0; index < retry.Length; index++)
             {
                 Plan item = retry[index];
-                if (!item.Retry.IsRootFile || traversal.Reported.Contains(item) ||
-                    item.Source.Path.Remote is null || listings.ListedSize(item.Source.Path) is not { } listedSize) continue;
-                if (listings.HasSizeConflict(item.Source.Path))
+                if (!item.Retry.IsRootFile || traversal.Reported.Contains(item) || item.Source.Path.Remote is null) continue;
+                if (listings.HasConflict(item.Source.Path))
                 {
                     run.Failed = true;
                     ReportFailure(item, traversal, result, new SftpException(SftpFailure.SourceChanged));
                     continue;
                 }
-                retry[index] = item with { Retry = item.Retry with { ObservedSize = listedSize } };
+                if (listings.ListedSize(item.Source.Path) is { } listedSize)
+                    retry[index] = item with { Retry = item.Retry with { ObservedSize = listedSize } };
             }
             prepared = retry.Where(item => !traversal.Reported.Contains(item)).ToArray();
             await WarnBeforeChangesAsync(prepared, traversal, token, progress, (item, error) =>
@@ -193,7 +193,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 RetryItem failed = run.RetryItems[index];
                 TransferPath path = failed.Plan.Source.Path;
                 if (failed.Plan.Source.Attributes.Kind is (TransferKind.File or TransferKind.Unknown) && path.Remote is not null &&
-                    listings.ListedSize(path) is { } size && !listings.HasSizeConflict(path))
+                    listings.ListedSize(path) is { } size && !listings.HasConflict(path))
                     run.RetryItems[index] = failed with { Plan = failed.Plan.WithKnownSize(size) };
             }
         }
@@ -424,8 +424,8 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         if (children is not null)
             foreach (Plan child in children) ChargeRetainedPlan(child, traversal, charged);
         if (sizes is not null)
-            foreach (var (target, evidence) in sizes.DescendantSizes())
-                if (charged.Add(target)) ChargePath(evidence.Source, traversal);
+            foreach (var (target, size) in sizes.Descendants())
+                if (charged.Add(target)) ChargePath(size?.Source ?? target, traversal);
     }
 
     private void RestorePlanningBudget(Traversal traversal, (int Entries, long Bytes) checkpoint, Plan[]? retained,
@@ -839,13 +839,13 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         public RetrySize? Size;
         public Dictionary<TransferPath, RetryEvidence>? Children;
 
-        public IEnumerable<(TransferPath Target, RetrySize Size)> DescendantSizes()
+        public IEnumerable<(TransferPath Target, RetrySize? Size)> Descendants()
         {
             if (Children is null) yield break;
             foreach (var (path, child) in Children)
             {
-                if (child.Size is { } size) yield return (path, size);
-                foreach (var descendant in child.DescendantSizes()) yield return descendant;
+                yield return (path, child.Size);
+                foreach (var descendant in child.Descendants()) yield return descendant;
             }
         }
     }
@@ -873,7 +873,8 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         public void Load(Plan item)
         {
             if (item.Retry.RetainedSizes is { } retained)
-                foreach (var (path, size) in retained.DescendantSizes()) Record(path, size.Source, size.Size, replace: false);
+                foreach (var (path, size) in retained.Descendants())
+                    if (size is not null) Record(path, size.Source, size.Size, replace: false);
             if (item.Children is { } children)
                 foreach (Plan child in children) Load(child);
         }

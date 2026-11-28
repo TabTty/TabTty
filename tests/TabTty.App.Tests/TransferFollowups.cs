@@ -133,6 +133,11 @@ internal static partial class Program
             string pastedChild = Path.Combine(localDestination, "listed-folder", "listed-only.bin");
             if (!File.Exists(pastedChild) || !File.ReadAllBytes(pastedChild).SequenceEqual(expected) || !operations.CanUndo)
                 throw new InvalidOperationException("Paste did not copy the complete child described by READDIR.");
+            await client.StatAsync("/fixture-undo-listing-folder-link"u8.ToArray(), token);
+            string folderUndo = await operations.Undo(Approve)!;
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            if (folderUndo != "SftpSourceChanged" || !File.Exists(pastedChild))
+                throw new InvalidOperationException("Undo removed a folder copy after the source listing reported a link.");
 
             foreach (string destinationName in new[] { "listed-destination", "size-hidden-destination" })
             {
@@ -145,6 +150,20 @@ internal static partial class Program
             }
 
             TransferItem completeChild = (await files.ListAsync(completeFolder.Path, token)).Single();
+            TransferPath undoRaceFolder = await files.ResolveAsync(true, "undo-race", home, token);
+            await operations.Copy([completeChild], undoRaceFolder, Approve)!;
+            TransferAttributes raceBefore = (await files.ListAsync(undoRaceFolder, token)).Single().Attributes;
+            if (!operations.CanUndo || await operations.Undo(async question =>
+                {
+                    if (question.Kind == TransferQuestionKind.Delete)
+                        await client.StatAsync("/fixture-arm-undo-race"u8.ToArray(), token);
+                    return TransferChoice.Overwrite;
+                })! != "SftpSourceChanged" ||
+                (await client.StatAsync("/fixture-undo-race-removals"u8.ToArray(), token))?.Size != 0 ||
+                (await files.ListAsync(undoRaceFolder, token)).SingleOrDefault()?.Attributes is not { Size: 100 } raceAfter ||
+                raceAfter.Modified == raceBefore.Modified)
+                throw new InvalidOperationException("Undo did not protect the same-size file updated after its final hash check.");
+
             TransferPath listedDestinationRoot = await files.ResolveAsync(true, "listed-destination", home, token);
             await operations.Copy([completeChild], listedDestinationRoot, Approve)!;
             TransferPath changedCopy = files.Child(listedDestinationRoot, completeChild.Name!);
@@ -381,6 +400,7 @@ internal static partial class Program
             {
                 TextBox path = FindControls<TextBox>(window).Last();
                 Button refresh = FindControls<Button>(window).Last(button => Equals(button.Content, App.Text("TransferRefresh")));
+                Button parent = FindControls<Button>(window).Last(button => Equals(button.Content, App.Text("TransferParent")));
                 var list = FindControls<ListView>(window).Last();
                 while (!list.IsEnabled) await Task.Delay(10, token);
                 await HoldChannelCloseAsync();
@@ -418,6 +438,26 @@ internal static partial class Program
                 if (!list.IsEnabled || list.Items.Count <= 2 || path.Text != "/home")
                     throw new InvalidOperationException("Enter did not navigate to the requested path.");
                 await CheckPeerOpensAsync("count-opens", 1);
+
+                foreach (bool enter in new[] { true, false })
+                {
+                    Enter(path, "/home/copies");
+                    while (!list.IsEnabled || list.Items.Count != 2) await Task.Delay(10, token);
+                    await HoldChannelCloseAsync();
+                    previousRows = list.ItemsSource;
+                    parent.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Task pendingParent = CurrentReopen();
+                    if (enter) Enter(path, "/home/copies");
+                    else refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    if (pendingParent.IsCompleted || !ReferenceEquals(CurrentReopen(), pendingParent))
+                        throw new InvalidOperationException("An explicit browse request replaced the pending channel deadline.");
+                    await CheckPeerOpensAsync("release-close", 0);
+                    await pendingParent.WaitAsync(token);
+                    while (ReferenceEquals(list.ItemsSource, previousRows)) await Task.Delay(10, token);
+                    if (!list.IsEnabled || list.Items.Count != 2 || path.Text != "/home/copies")
+                        throw new InvalidOperationException("An older parent request overrode the latest explicit browse request.");
+                    await CheckPeerOpensAsync("count-opens", 1);
+                }
 
                 await HoldChannelCloseAsync();
                 refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));

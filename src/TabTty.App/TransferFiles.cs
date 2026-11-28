@@ -259,9 +259,9 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         bool directoryEntry = expected.Kind == TransferKind.Directory;
         if (!directoryEntry && actual is { Kind: TransferKind.File, Size: null } && expected.Size.HasValue)
         {
-            long? size = (await TransferSnapshot.TryReadRemoteFileListingAsync(this, path, token))?.Size;
-            if (size is null && contentVerified) size = expected.Size;
-            actual = TransferSnapshot.WithRemoteFileSize(path, actual, size);
+            TransferAttributes? listed = await TransferSnapshot.TryReadRemoteFileListingAsync(this, path, token);
+            actual = TransferSnapshot.WithListedAttributes(path, actual, listed);
+            if (actual.Size is null && contentVerified) actual = actual with { Size = expected.Size };
         }
         if (directoryEntry ? actual?.Kind != TransferKind.Directory : !TransferAttributes.SameOverwriteTarget(expected, actual))
             throw new SftpException(SftpFailure.SourceChanged);

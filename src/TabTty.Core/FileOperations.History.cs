@@ -157,7 +157,8 @@ internal sealed partial class FileOperations
         if (run.DescribesChanges && snapshot is null)
         {
             try { snapshot = await TransferSnapshot.CaptureTreeAsync(files, item.Path, token, run.Budget, listed: item.Attributes); }
-            catch (Exception error) when (!run.StopOnFailure && TransferBatch.IsFileError(error))
+            catch (Exception error) when (!run.StopOnFailure && TransferBatch.IsFileError(error) &&
+                error is not SftpException { Failure: SftpFailure.SourceChanged })
             {
                 run.DescribesChanges = false;
                 run.HistoryUnavailable = true;

@@ -499,6 +499,31 @@ internal static partial class Program
                 throw new InvalidOperationException("Retry ignored conflicting listing and path sizes.");
         }
 
+        foreach (TransferKind? listedKind in new TransferKind?[] { TransferKind.Link, TransferKind.Directory, null })
+        foreach (TransferItem[] selection in new[] { conflictingSelection, conflictingSelection.Reverse().ToArray() })
+        {
+            TransferItem changedSource = conflictingSelection[0];
+            TransferItem unchanged = conflictingSelection[1];
+            TransferItem[] listing = listedKind is { } kind
+                ? [changedSource with { Attributes = changedSource.Attributes with { Kind = kind } }, unchanged] : [unchanged];
+            var checkedIo = new ControlledFiles
+            {
+                Inspect = path => path.Remote is null ? ControlledFiles.File : changedSource.Attributes,
+                ListOverride = (_, _) => Task.FromResult(listing),
+                BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
+            };
+            var checkedOps = new FileOperations(checkedIo, new FileOperationOwnership(), CancellationToken.None);
+            await checkedOps.Copy(selection, source, Approve)!;
+            checkedIo.BeforeFinishingStage = null;
+            checkedIo.Staged.Clear();
+            checkedIo.Inspect = path => path.Remote is null ? ControlledFiles.File :
+                (path.SamePath(changedSource.Path) ? changedSource.Attributes : unchanged.Attributes with { Size = null });
+            await checkedOps.Retry(Approve)!;
+            if (checkedIo.CommitCount != 1 || !checkedIo.Staged.SequenceEqual(["/retry-shared/file-1"]) ||
+                !checkedOps.Results.Any(entry => entry.Path == "out/file-0" && entry.Reason == "SftpSourceChanged"))
+                throw new InvalidOperationException($"Retry overwrote a target after its source listing reported {listedKind?.ToString() ?? "absence"}.");
+        }
+
         TransferItem[] unknownSelection = conflictingSelection.Select(item => item with
             { Attributes = item.Attributes with { Size = null } }).ToArray();
         foreach (TransferItem[] selection in new[] { unknownSelection, unknownSelection.Reverse().ToArray() })
@@ -704,6 +729,8 @@ internal static partial class Program
         await CheckPartialDirectoryRebuildAsync();
         await CheckDeferredDirectorySizesAsync();
         await CheckRestoredRetryChildrenAsync();
+        await CheckRetainedDirectoryBudgetAsync();
+        await CheckMoveHistoryConflictAsync();
         Console.WriteLine("PASS CheckFileOperations");
     }
 
@@ -981,6 +1008,69 @@ internal static partial class Program
             throw new InvalidOperationException("The planning limit did not include the missing folder's retained children.");
     }
 
+    private static async Task CheckRetainedDirectoryBudgetAsync()
+    {
+        static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        static TransferItem Item(string path, TransferAttributes attributes) =>
+            new(new TransferPath(path), path[(path.LastIndexOf('/') + 1)..], path, attributes);
+        TransferItem other = Item("other", ControlledFiles.Directory);
+        TransferItem root = Item("root", ControlledFiles.Directory);
+        TransferItem[] directories = Enumerable.Range(0, 13_000).Select(index =>
+            Item($"root/d{index}", ControlledFiles.Directory)).Append(Item("root/stop", ControlledFiles.File)).ToArray();
+        TransferItem[] flat = Enumerable.Range(0, 26_000).Select(index => Item($"other/f{index}", ControlledFiles.File)).ToArray();
+        var io = new ControlledFiles
+        {
+            Inspect = path => path.Local switch
+            {
+                "out/other" or "out/root" => null,
+                "other" or "root" => ControlledFiles.Directory,
+                { } name when name.StartsWith("root/d", StringComparison.Ordinal) && !name.EndsWith("/file", StringComparison.Ordinal)
+                    => ControlledFiles.Directory,
+                _ => ControlledFiles.File,
+            },
+            CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+        };
+        var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        await operations.Copy([other, root], new TransferPath("out"), Approve)!;
+        io.ListOverride = (path, _) => path.Local switch
+        {
+            "other" => Task.FromException<TransferItem[]>(new SftpException(SftpFailure.Permission)),
+            "root" => Task.FromResult(directories),
+            _ => Task.FromResult(new[] { Item($"{path.Local}/file", ControlledFiles.File) }),
+        };
+        io.InspectAsync = (path, _) => path.Local == "root/stop"
+            ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Timeout))
+            : Task.FromResult(io.Inspect(path));
+        if (await operations.Retry(Approve)! != "SftpTimeout")
+            throw new InvalidOperationException("The evidence scan did not reach the final interrupted item.");
+        io.InspectAsync = null;
+        io.ListOverride = (path, _) => path.Local == "other" ? Task.FromResult(flat) :
+            Task.FromException<TransferItem[]>(new SftpException(SftpFailure.Permission));
+        if (await operations.Retry(Approve)! != "SftpCapacity" ||
+            !operations.Results.Any(entry => entry.Path == "out/root" && entry.Reason == "SftpCapacity"))
+            throw new InvalidOperationException("The retry budget excluded the directories retaining size evidence.");
+    }
+
+    private static async Task CheckMoveHistoryConflictAsync()
+    {
+        var root = new TransferPath("/move"u8.ToArray());
+        var child = new TransferPath("/move/file"u8.ToArray()) { ParentPath = root };
+        int renames = 0;
+        var io = new ControlledFiles
+        {
+            SupportsHistory = true,
+            Inspect = path => path.SamePath(root) ? ControlledFiles.Directory :
+                path.SamePath(child) ? ControlledFiles.File with { Size = 60 } : null,
+            Children = [new(child, "file", "file", ControlledFiles.File with { Size = 100 })],
+            RenameOverride = (_, _, _) => { renames++; return Task.CompletedTask; },
+        };
+        var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        await operations.MoveToFolder([new(root, "move", "move", ControlledFiles.Directory)],
+            new TransferPath("/target"u8.ToArray()))!;
+        if (renames != 0 || operations.Results is not [{ Reason: "SftpSourceChanged" }])
+            throw new InvalidOperationException("A same-pane move proceeded after history detected changed source attributes.");
+    }
+
     private static async Task CheckInterruptedRetryEvidenceAsync()
     {
         ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
@@ -1059,6 +1149,7 @@ internal static partial class Program
             throw new InvalidOperationException("The destination timeout did not leave the copy eligible for retry.");
         beforeDestinationTimeout.InspectAsync = null;
         beforeDestinationTimeout.BeforeFinishingStage = null;
+        beforeDestinationTimeout.Children = [withoutSize];
         await single.Retry(Approve)!;
         if (beforeDestinationTimeout.SizeBeforeStage != (null, 100L) || beforeDestinationTimeout.CommitCount != 0 ||
             single.Results is not [{ Path: "out/child", Reason: "SftpSourceChanged" }])
@@ -1211,6 +1302,7 @@ internal static partial class Program
         public Func<TransferPath, CancellationToken, Task<TransferAttributes?>>? InspectAsync;
         public Func<TransferPath, CancellationToken, Task<TransferItem[]>>? ListOverride;
         public Func<TransferPath, CancellationToken, Task>? CreateFolder;
+        public Func<TransferPath, TransferPath, CancellationToken, Task>? RenameOverride;
         public Func<CancellationToken, Task>? BeforeFinishingStage;
         public bool LoseTemporaryDelete;
         public int RecycleCalls;
@@ -1237,7 +1329,7 @@ internal static partial class Program
             return CreateFolder?.Invoke(path, token) ?? Task.CompletedTask;
         }
         public Task RenameAsync(TransferPath source, TransferPath target, bool replace, CancellationToken token) =>
-            LoseMutation ? UnknownMutation() : throw new NotSupportedException();
+            LoseMutation ? UnknownMutation() : RenameOverride?.Invoke(source, target, token) ?? throw new NotSupportedException();
         public Task<bool> TryCommitLocalAsync(TransferPath source, TransferPath target, TransferAttributes? approved, CancellationToken token)
         {
             CommitCount++;

@@ -146,6 +146,9 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       let listedFolderReads = 0;
       let undoSharedReads = 0;
       let undoListingConflict = '';
+      const undoRacePath = '/home/undo-race/listed-only.bin';
+      let undoRaceCloses;
+      let undoRaceRemovals = 0;
       let denyUndoParent = false;
       let hideClipboardSize = false;
       const isSizeHidden = path => transferFollowups &&
@@ -157,6 +160,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         directories.add('/home/size-hidden-destination');
         directories.add('/home/undo-shared');
         directories.add('/home/undo-conflict');
+        directories.add('/home/undo-race');
         data.set('/home/undo-conflict/a.bin', Buffer.alloc(100, 0x61));
         data.set('/home/undo-conflict/b.bin', Buffer.alloc(60, 0x62));
         for (const name of ['complete', 'short', 'omitted-short', 'first-handle-short', 'changed-handle-short', 'late', 'late-short', 'unknown', 'extra', 'conflict', 'history-conflict', 'history-short-once']) {
@@ -188,6 +192,21 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: resolved, attrs: directory }]);
       });
       channel.on('LSTAT', (id, path) => {
+        if (transferFollowups && path === '/fixture-arm-undo-race') {
+          undoRaceCloses = 0;
+          return channel.attrs(id, file(0));
+        }
+        if (transferFollowups && path === '/fixture-undo-race-removals')
+          return channel.attrs(id, file(undoRaceRemovals));
+        if (transferFollowups && path === undoRacePath && data.has(path)) {
+          const attrs = file(undefined, path);
+          if (undoRaceCloses === 3) {
+            undoRaceCloses = undefined;
+            data.set(path, Buffer.alloc(100, 0x62));
+            fileTimes.set(path, { atime: attrs.atime, mtime: attrs.mtime + 1 });
+          }
+          return channel.attrs(id, attrs);
+        }
         if (transferFollowups && path === '/fixture-undo-shared-reads')
           return channel.attrs(id, file(undoSharedReads));
         if (transferFollowups && path.startsWith('/fixture-undo-listing-')) {
@@ -306,6 +325,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
               if (undoListingConflict === 'size') attrs = file(100, name);
               if (undoListingConflict === 'link') attrs = { ...attrs, mode: 0o120777 };
             }
+            if (name === '/home/listed-folder/listed-only.bin' && undoListingConflict === 'folder-link')
+              attrs = { ...attrs, mode: 0o120777 };
             return { filename: basename(name), attrs };
           })]);
       });
@@ -352,7 +373,10 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         }
         channel.data(id, content.subarray(offset, offset + count));
       });
-      channel.on('CLOSE', (id) => status(id, 0));
+      channel.on('CLOSE', (id, handle) => {
+        if (undoRaceCloses !== undefined && handle.toString() === undoRacePath) undoRaceCloses++;
+        status(id, 0);
+      });
       channel.on('FSTAT', (id, handle) => {
         const path = handle.toString();
         const content = data.get(path);
@@ -394,6 +418,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         status(id, 0);
       });
       channel.on('REMOVE', (id, path) => {
+        if (transferFollowups && path === undoRacePath) undoRaceRemovals++;
         if (transferFollowups && path.startsWith('/home/lost-cleanup/')) return channel.end();
         fileTimes.delete(path);
         status(id, data.delete(path) ? 0 : 2);
