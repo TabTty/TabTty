@@ -39,12 +39,12 @@ internal interface IFileOperationIo
     Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token, bool contentVerified = false);
     Task RecycleAsync(TransferPath path, CancellationToken token);
     Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
-        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadSize? size = null);
+        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size = null);
     Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token,
-        TransferReadSize? size = null);
+        TransferReadEvidence? size = null);
     bool SupportsHistory => false;
     Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
-        TransferReadSize? size = null) =>
+        TransferReadEvidence? size = null) =>
         Task.FromException<byte[]>(new SftpException(SftpFailure.Unsupported));
     Task<TransferPath> ResolveDirectoryAsync(TransferPath path, CancellationToken token) => Task.FromResult(path);
 }
@@ -53,7 +53,7 @@ internal enum TransferQuestionKind { Overwrite, Delete, PermanentDelete, Irrever
 internal enum FileMutation { CreateFolder, Rename, Delete }
 internal enum StageCreation { Confirmed, Unconfirmed }
 internal readonly record struct StagedCopy(bool MetadataWarning, long Bytes);
-internal sealed class TransferReadSize(long? observed, long? fallback = null, long? required = null)
+internal sealed class TransferReadEvidence(long? observed, long? fallback = null, long? required = null)
 {
     public long? Observed { get; private set; } = observed;
     public long? ReadLimit => Observed ?? required;

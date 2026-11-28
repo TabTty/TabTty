@@ -271,7 +271,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
     }
 
     public async Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
-        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadSize? size = null)
+        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size = null)
     {
         token.ThrowIfCancellationRequested();
         size ??= new(snapshot.Size);
@@ -343,7 +343,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
                         return true;
                     }, token), size, progress, token);
                 await LocalStreamAsync(async inner => { await stream.FlushAsync(inner); return true; }, token);
-                if ((opened.Modified ?? snapshot.Modified) is { } modified)
+                if ((size.Modified ?? snapshot.Modified) is { } modified)
                 {
                     try { await LocalStreamAsync(inner => Task.Run(() =>
                     {
@@ -364,7 +364,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
     }
 
     private async Task<StagedCopy> StageSameSideAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
-        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadSize size)
+        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence size)
     {
         using var storage = SftpClient.ReserveProviderStorage(2 * SftpClient.BlockSize);
         if (source.Local is { } local)
@@ -413,7 +413,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             long bytes = await ReadRemoteAsync(source, reader, snapshot, opened,
                 (offset, block) => client.WriteAsync(writer, offset, block, token), size, progress, token);
             bool warning = false;
-            if ((opened.Modified ?? snapshot.Modified) is { } modified)
+            if ((size.Modified ?? snapshot.Modified) is { } modified)
             {
                 try { await client.SetTimeAsync(writer, modified, accessed: null, token); }
                 catch (Exception error) when (error is IOException or OverflowException) { warning = true; }
@@ -431,7 +431,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
     }
 
     public async Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
-        TransferReadSize? size = null)
+        TransferReadEvidence? size = null)
     {
         using var storage = SftpClient.ReserveProviderStorage(SftpClient.BlockSize);
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -488,7 +488,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
     }
 
     private async Task<TransferAttributes> InspectRemoteReadAsync(byte[] handle, TransferAttributes expected,
-        TransferReadSize size, Action<long, long?>? progress, CancellationToken token)
+        TransferReadEvidence size, Action<long, long?>? progress, CancellationToken token)
     {
         TransferAttributes opened = await client.GetAttributesAsync(handle, token);
         long? previousSize = size.Observed;
@@ -500,7 +500,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
     }
 
     private async Task<long> ReadRemoteAsync(TransferPath path, byte[] handle, TransferAttributes expected, TransferAttributes opened,
-        Func<long, byte[], Task> consume, TransferReadSize size, Action<long, long?>? progress, CancellationToken token)
+        Func<long, byte[], Task> consume, TransferReadEvidence size, Action<long, long?>? progress, CancellationToken token)
     {
         long offset = 0;
         while (await client.ReadAsync(handle, offset, SftpClient.BlockSize, token) is { } block)
@@ -531,7 +531,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
     }
 
     public async Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token,
-        TransferReadSize? size = null)
+        TransferReadEvidence? size = null)
     {
         TransferAttributes? actual = await StatAsync(source, token);
         size?.Observe(actual?.Size);

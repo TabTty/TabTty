@@ -289,16 +289,21 @@ internal static partial class Program
             await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
             TransferItem tree = undoConflictEntries.Single(item => item.Name == "tree");
-            foreach (string mismatch in new[] { "shared-folder-missing", "shared-folder-link" })
+            foreach (string mismatch in new[] { "shared-folder-missing", "shared-folder-link", "shared-folder-mtime" })
+            foreach (bool reverse in new[] { false, true })
             {
-                string directory = Directory.CreateDirectory(Path.Combine(root, mismatch)).FullName;
+                string directory = Directory.CreateDirectory(Path.Combine(root, $"{mismatch}-{reverse}")).FullName;
                 TransferPath target = await files.ResolveAsync(false, directory, null, token);
-                await operations.Copy([undoConflictItems[0], tree], target, Approve)!;
+                TransferItem[] selected = [undoConflictItems[0], tree, undoConflictItems[1]];
+                await operations.Copy(reverse ? [tree, undoConflictItems[0], undoConflictItems[1]] : selected, target, Approve)!;
+                long? treeReads = (await client.StatAsync("/fixture-history-tree-reads"u8.ToArray(), token))?.Size;
                 await client.StatAsync(System.Text.Encoding.ASCII.GetBytes($"/fixture-undo-listing-{mismatch}"), token);
                 if (!operations.CanUndo || await operations.Undo(Approve)! != "SftpSourceChanged" || !operations.CanUndo ||
                     !File.Exists(Path.Combine(directory, "a.bin")) || !Directory.Exists(Path.Combine(directory, "tree")) ||
+                    !File.Exists(Path.Combine(directory, "b.bin")) ||
+                    (await client.StatAsync("/fixture-history-tree-reads"u8.ToArray(), token))?.Size != treeReads ||
                     operations.Results is not [{ Path: "/home/undo-conflict/tree", Reason: "SftpSourceChanged" }])
-                    throw new InvalidOperationException("Undo mutated a copy despite a conflicting folder in its shared listing.");
+                    throw new InvalidOperationException("Undo mutated a copy or walked a conflicting folder in its shared listing.");
                 await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
             }
 
@@ -324,6 +329,22 @@ internal static partial class Program
                 throw new InvalidOperationException("Undo ignored a changed time visible only on the open file handle.");
 
             await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            TransferItem lateDownload = items.Single(item => item.Name == "late-download-time.bin");
+            string lateDownloadedPath = Path.Combine(historyTimeDirectory, lateDownload.Name!);
+            DateTimeOffset learnedTime = DateTimeOffset.FromUnixTimeSeconds(1);
+            await operations.Copy([lateDownload], historyTimeTarget, Approve)!;
+            if (operations.Results is not [{ Reason: "TransferDone" }] ||
+                File.GetLastWriteTimeUtc(lateDownloadedPath) != learnedTime.UtcDateTime)
+                throw new InvalidOperationException("A download did not apply the time first observed at the end of staging.");
+            await client.StatAsync("/fixture-undo-listing-late-download-time-changed"u8.ToArray(), token);
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "SftpSourceChanged" || !File.Exists(lateDownloadedPath))
+                throw new InvalidOperationException("Undo lost the source time observed after the download's final read.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            TransferItem lateRemoteCopy = items.Single(item => item.Name == "late-remote-copy-time.bin");
+            await operations.Copy([lateRemoteCopy], undoRaceFolder, Approve)!;
+            if (operations.Results is not [{ Reason: "TransferDone" }] ||
+                (await files.ListAsync(undoRaceFolder, token)).Single(item => item.Name == lateRemoteCopy.Name).Attributes.Modified != learnedTime)
+                throw new InvalidOperationException("A remote copy did not apply the time learned at the end of staging.");
 
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");

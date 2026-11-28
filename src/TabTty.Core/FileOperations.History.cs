@@ -60,19 +60,41 @@ internal sealed partial class FileOperations
             AddResult(files.Display(conflict.Path), TransferBatch.ErrorKey(error));
             throw error;
         }
+        foreach (TransferChange change in changes)
+        {
+            await CheckChildrenAsync(change.Source, change.Before, token);
+            if (checkCopies) await CheckChildrenAsync(change.Target, change.After, token);
+        }
     }
 
-    private async Task<TransferAttributes?> CheckAsync(TransferPath path, TransferSnapshot? expected, CancellationToken token,
-        TransferFileListings? listings = null)
+    private async Task CheckChildrenAsync(TransferPath path, TransferSnapshot expected, CancellationToken token)
+    {
+        if (expected.Members is null && expected.Children is null) return;
+        await CheckHistoryPathAsync(path, async checkingPath =>
+        {
+            await expected.VerifyChildrenAsync(files, path, token, checkingPath);
+            return null;
+        });
+    }
+
+    private Task<TransferAttributes?> CheckAsync(TransferPath path, TransferSnapshot? expected, CancellationToken token,
+        TransferFileListings? listings = null) =>
+        CheckHistoryPathAsync(path, async checkingPath =>
+        {
+            if (expected is not null)
+                return await expected.VerifyAsync(files, path, token, listings: listings, checkingPath: checkingPath);
+            if (await files.StatAsync(path, token) is not null) throw new SftpException(SftpFailure.CannotReplace);
+            listings?.RecordAbsent(path);
+            return null;
+        });
+
+    private async Task<TransferAttributes?> CheckHistoryPathAsync(TransferPath path,
+        Func<Action<TransferPath>, Task<TransferAttributes?>> check)
     {
         TransferPath checkedPath = path;
         try
         {
-            if (expected is not null)
-                return await expected.VerifyAsync(files, path, token, listings: listings, checkingPath: child => checkedPath = child);
-            if (await files.StatAsync(path, token) is not null) throw new SftpException(SftpFailure.CannotReplace);
-            listings?.RecordAbsent(path);
-            return null;
+            return await check(child => checkedPath = child);
         }
         catch (Exception error) when (TransferBatch.IsFileError(error))
         {

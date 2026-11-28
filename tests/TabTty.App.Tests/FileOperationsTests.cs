@@ -738,6 +738,7 @@ internal static partial class Program
         await CheckMoveHistoryConflictAsync();
         await CheckRetryDirectoryListingAsync();
         await CheckCopyPreparationTimesAsync();
+        await CheckCopyPlanningFailuresAsync();
         Console.WriteLine("PASS CheckFileOperations");
     }
 
@@ -1165,6 +1166,73 @@ internal static partial class Program
             throw new InvalidOperationException("Retry did not use the current listing's time in overwrite confirmation.");
     }
 
+    private static async Task CheckCopyPlanningFailuresAsync()
+    {
+        static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var output = new TransferPath("out");
+        var local = new TransferPath("source");
+        var stable = ControlledFiles.File with { Modified = DateTimeOffset.UnixEpoch, LocalIdentity = (1, Guid.NewGuid()) };
+        var replacement = stable with { LocalIdentity = (1, Guid.NewGuid()) };
+        var selected = new TransferItem(local, "source", "source", stable);
+        int sourceStats = 0;
+        var io = new ControlledFiles
+        {
+            Inspect = path => path.SamePath(local) ? (++sourceStats == 1 ? stable : replacement) : stable,
+        };
+        var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        await operations.Copy([selected], new TransferPath("/target"u8.ToArray()), Approve)!;
+        if (io.Staged.Count != 0 || io.CommitCount != 0 || operations.Results is not [{ Reason: "SftpSourceChanged" }])
+            throw new InvalidOperationException("Copy published a local source replaced with a different file ID.");
+
+        var remote = new TransferItem(new TransferPath("/source"u8.ToArray()), "source", "source", ControlledFiles.File);
+        bool appeared = false;
+        io = new ControlledFiles
+        {
+            Inspect = path => path.Local == "out/source" && !appeared ? null : ControlledFiles.File,
+            StageReportedModified = DateTimeOffset.UnixEpoch,
+            BeforeFinishingStage = _ => { appeared = true; return Task.CompletedTask; },
+        };
+        operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        DateTimeOffset? shown = null;
+        await operations.Copy([remote], output, question =>
+        {
+            if (question.Kind == TransferQuestionKind.Overwrite) shown = question.Source?.Attributes.Modified;
+            return Approve(question);
+        })!;
+        if (shown != io.StageReportedModified || io.CommitCount != 1)
+            throw new InvalidOperationException("Overwrite confirmation lost the timestamp learned during staging.");
+
+        var folder = new TransferItem(new TransferPath("/folder"u8.ToArray()), "folder", "folder", ControlledFiles.Directory);
+        io = new ControlledFiles
+        {
+            Inspect = path => path.SamePath(folder.Path) ? ControlledFiles.Directory : null,
+            ListOverride = (_, _) => Task.FromException<TransferItem[]>(new SftpException(SftpFailure.Permission)),
+        };
+        operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        await operations.Copy([folder], output, Approve)!;
+        if (!operations.CanRetry || operations.Results is not [{ Reason: "SftpPermission" }])
+            throw new InvalidOperationException("A folder denied during initial enumeration could not be retried.");
+        io.ListOverride = null;
+        if (await operations.Retry(Approve)! != "TransferFinished" ||
+            operations.Results is not [{ Path: "out/folder", Reason: "TransferDone" }])
+            throw new InvalidOperationException("Retry did not process the folder after enumeration access was restored.");
+
+        var firstStat = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        io.InspectAsync = async (_, token) =>
+        {
+            firstStat.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return null;
+        };
+        var second = new TransferItem(new TransferPath("second"), "second", "second", stable);
+        Task<string> pending = operations.Copy([selected, second], output, Approve)!;
+        await firstStat.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        operations.Cancel();
+        if (await pending != "TransferCancelled" || operations.Results is not
+            [{ Path: "out/source", Reason: "TransferUnfinished" }, { Path: "out/second", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("Cancelling initial planning did not retain both unfinished file results.");
+    }
+
     private static async Task CheckInterruptedRetryBudgetAsync()
     {
         static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
@@ -1414,6 +1482,7 @@ internal static partial class Program
         public List<string> Staged { get; } = [];
         public TransferAttributes? LastStagedAttributes;
         public long? StageReportedSize;
+        public DateTimeOffset? StageReportedModified;
         public long? StageBytes;
         public long? RecheckReportedSize;
         public (long? Observed, long? Effective) SizeBeforeStage;
@@ -1480,12 +1549,13 @@ internal static partial class Program
             throw new SftpException(SftpFailure.UnknownOutcome);
         }
         public async Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
-            Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadSize? size = null)
+            Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size = null)
         {
             Staged.Add(Display(source));
             LastStagedAttributes = snapshot;
             SizeBeforeStage = (size?.Observed, size?.Value);
             size?.Observe(StageReportedSize);
+            size?.ObserveModified(StageReportedModified);
             if (source.Local is { } name && (name == FailStageFor || name == SecondStageFailure))
                 throw new IOException("Synthetic staging failure.");
             if (FailManyCleanups && source.Local == "unknown") return new(false, 1);
@@ -1498,7 +1568,7 @@ internal static partial class Program
             return new(false, StageBytes ?? 1);
         }
         public Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token,
-            TransferReadSize? size = null)
+            TransferReadEvidence? size = null)
         {
             if (FailRecheck) throw new IOException("Synthetic recheck failure.");
             size?.Observe(RecheckReportedSize);
