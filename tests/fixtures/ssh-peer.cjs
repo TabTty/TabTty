@@ -144,11 +144,13 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const file = (size, path) => ({ ...directory, ...fileTimes.get(path), mode: 0o100644, size });
       const cases = new Map();
       let listedFolderReads = 0;
+      const isSizeHidden = path => transferFollowups && path.startsWith('/home/size-hidden-destination/');
       if (transferFollowups) {
         directories.add('/home/listed');
         directories.add('/home/listed-folder');
         directories.add('/home/listed-destination');
-        for (const name of ['complete', 'short', 'omitted-short', 'first-handle-short', 'late', 'late-short', 'unknown', 'extra', 'conflict']) {
+        directories.add('/home/size-hidden-destination');
+        for (const name of ['complete', 'short', 'omitted-short', 'first-handle-short', 'changed-handle-short', 'late', 'late-short', 'unknown', 'extra', 'conflict']) {
           const path = '/home/' + name + '.bin';
           cases.set(path, { name, eof: false, eofCount: 0, stats: 0 });
           data.set(path, Buffer.alloc(name === 'extra' ? 101 : 100, 0x61));
@@ -176,6 +178,12 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: resolved, attrs: directory }]);
       });
       channel.on('LSTAT', (id, path) => {
+        if (transferFollowups && path === '/fixture-change-handle-size') {
+          const source = '/home/changed-handle-short.bin';
+          cases.get(source).name = 'changed-handle';
+          data.set(source, Buffer.alloc(80, 0x62));
+          return channel.attrs(id, file(0));
+        }
         if (transferFollowups && path === '/fixture-listed-folder-reads')
           return channel.attrs(id, file(listedFolderReads));
         if (transferFollowups && path === '/fixture-delay-close') {
@@ -215,7 +223,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         if (directories.has(path)) channel.attrs(id, directory);
         else if (cases.get(path)?.name === 'omitted-short' && cases.get(path).stats++ === 0)
           channel.attrs(id, file(100, path));
-        else if (data.has(path)) channel.attrs(id, transferFollowups && path.startsWith('/home/listed-destination/')
+        else if (data.has(path)) channel.attrs(id, isSizeHidden(path) || transferFollowups && path.startsWith('/home/listed-destination/')
           ? file(undefined, path) : pathAttrs(path));
         else status(id, 2);
       });
@@ -256,7 +264,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: '.', attrs: directory }, ...Array.from(directories)
           .filter(name => name !== path && parent(name) === path).map(name => ({ filename: basename(name), attrs: directory })),
           ...Array.from(data).filter(([name]) => parent(name) === path).map(([name, content]) =>
-            ({ filename: basename(name), attrs: cases.get(name)?.name.startsWith('listed-') ? file(100, name) : pathAttrs(name) }))]);
+            ({ filename: basename(name), attrs: isSizeHidden(name) ? file(undefined, name)
+              : cases.get(name)?.name.startsWith('listed-') ? file(100, name) : pathAttrs(name) }))]);
       });
       channel.on('OPEN', (id, path, flags, attrs) => {
         if (flags & 8) {
@@ -300,9 +309,11 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       channel.on('FSTAT', (id, handle) => {
         const path = handle.toString();
         const content = data.get(path);
-        if (transferFollowups && content && path.startsWith('/home/listed-destination/'))
+        if (content && (isSizeHidden(path) || transferFollowups && path.startsWith('/home/listed-destination/')))
           return channel.attrs(id, file(undefined, path));
         const test = cases.get(path);
+        if (test?.name.startsWith('changed-handle'))
+          return channel.attrs(id, file(content.length, path));
         if (test?.name === 'first-handle-short')
           return channel.attrs(id, file(test.stats++ === 0 ? 100 : undefined, path));
         if (test) return channel.attrs(id, file(

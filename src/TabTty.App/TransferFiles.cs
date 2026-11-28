@@ -241,7 +241,8 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         return true;
     }, token, mutation: true);
 
-    public async Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token)
+    public async Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
+        bool contentVerified = false)
     {
         if (path.Local is { } local)
         {
@@ -258,8 +259,8 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         bool directoryEntry = expected.Kind == TransferKind.Directory;
         if (!directoryEntry && actual is { Kind: TransferKind.File, Size: null } && expected.Size.HasValue)
         {
-            TransferAttributes listed = await TransferSnapshot.ReadRemoteFileListingAsync(this, path, token);
-            actual = TransferSnapshot.WithRemoteFileSize(path, actual, listed.Size);
+            long? size = contentVerified ? expected.Size : (await TransferSnapshot.ReadRemoteFileListingAsync(this, path, token)).Size;
+            actual = TransferSnapshot.WithRemoteFileSize(path, actual, size);
         }
         if (directoryEntry ? actual?.Kind != TransferKind.Directory : !TransferAttributes.SameOverwriteTarget(expected, actual))
             throw new SftpException(SftpFailure.SourceChanged);
@@ -487,10 +488,10 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         TransferReadSize size, Action<long, long?>? progress, CancellationToken token)
     {
         TransferAttributes opened = await client.GetAttributesAsync(handle, token);
-        bool wasUnknown = size.Value is null;
+        long? previousSize = size.Value;
         size.Observe(opened.Size);
         CheckRemoteSource(expected, opened);
-        if (wasUnknown && size.Value is { } total) progress?.Invoke(0, total);
+        if (previousSize != size.Value) progress?.Invoke(0, size.Value);
         return opened;
     }
 
@@ -500,7 +501,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         long offset = 0;
         while (await client.ReadAsync(handle, offset, SftpClient.BlockSize, token) is { } block)
         {
-            long next = NextOffset(offset, block.Length, size.Value);
+            long next = NextOffset(offset, block.Length, size.Observed);
             await consume(offset, block);
             offset = next;
             progress?.Invoke(offset, size.Value);
@@ -510,16 +511,17 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         TransferAttributes final = await StatAsync(path, token) ?? throw new SftpException(SftpFailure.SourceChanged);
         CheckRemoteSource(completed, final);
         Reconcile(final);
+        if (size.Value is { } total && total != offset) throw new SftpException(SftpFailure.SourceChanged);
         return offset;
 
         void Reconcile(TransferAttributes observed)
         {
             CheckRemoteSource(expected, observed);
             CheckRemoteSource(opened, observed);
-            bool wasUnknown = size.Value is null;
+            long? previousSize = size.Value;
             size.Observe(observed.Size);
-            if (size.Value is { } total && total != offset) throw new SftpException(SftpFailure.SourceChanged);
-            if (wasUnknown && size.Value.HasValue) progress?.Invoke(offset, size.Value);
+            if (size.Observed is { } total && total != offset) throw new SftpException(SftpFailure.SourceChanged);
+            if (previousSize != size.Value) progress?.Invoke(offset, size.Value);
         }
     }
 

@@ -36,7 +36,7 @@ internal interface IFileOperationIo
     Task RenameAsync(TransferPath source, TransferPath target, bool replace, CancellationToken token);
     Task<bool> TryCommitLocalAsync(TransferPath source, TransferPath target, TransferAttributes? approved, CancellationToken token);
     Task DeleteAsync(TransferPath path, TransferKind kind, CancellationToken token);
-    Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token);
+    Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token, bool contentVerified = false);
     Task RecycleAsync(TransferPath path, CancellationToken token);
     Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
         Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadSize? size = null);
@@ -53,15 +53,16 @@ internal enum TransferQuestionKind { Overwrite, Delete, PermanentDelete, Irrever
 internal enum FileMutation { CreateFolder, Rename, Delete }
 internal enum StageCreation { Confirmed, Unconfirmed }
 internal readonly record struct StagedCopy(bool MetadataWarning, long Bytes);
-internal sealed class TransferReadSize(long? size)
+internal sealed class TransferReadSize(long? observed, long? fallback = null)
 {
-    public long? Value { get; private set; } = size;
+    public long? Observed { get; private set; } = observed;
+    public long? Value => Observed ?? fallback;
 
-    public void Observe(long? observed)
+    public void Observe(long? size)
     {
-        if (observed is null) return;
-        if (Value is { } known && known != observed) throw new SftpException(SftpFailure.SourceChanged);
-        Value = observed;
+        if (size is null) return;
+        if (Observed is { } known && known != size) throw new SftpException(SftpFailure.SourceChanged);
+        Observed = size;
     }
 }
 internal sealed record TransferQuestion(TransferQuestionKind Kind, TransferPath Path,

@@ -118,7 +118,11 @@ internal sealed partial class FileOperations
         foreach (TransferChange child in change.Children) await RemoveCopyAsync(child, run, token);
         if (change.After.Attributes.Kind == TransferKind.Directory && (await files.ListAsync(change.Target, token)).Length != 0)
             throw new SftpException(SftpFailure.SourceChanged);
-        try { await files.DeleteMovedSourceAsync(change.Target, change.After.Attributes, token); }
+        try
+        {
+            await files.DeleteMovedSourceAsync(change.Target, change.After.Attributes, token,
+                contentVerified: change.After.Fingerprint is not null);
+        }
         catch (Exception error) when (TransferBatch.IsFileError(error))
         {
             AddResult(error is SftpException { Failure: SftpFailure.UnknownOutcome }

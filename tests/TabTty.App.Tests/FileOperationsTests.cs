@@ -393,6 +393,61 @@ internal static partial class Program
             !planningOps.Results.Any(entry => entry.Path == "out/second" && entry.Reason == "SftpCapacity"))
             throw new InvalidOperationException("Retry did not charge retained children against its combined planning limit.");
 
+        planningIo.ListOverride = (_, _) => Task.FromResult<TransferItem[]>([]);
+        await planningOps.Copy([empty], source, Approve)!;
+        planningIo.Inspect = path => path.Local switch
+        {
+            "empty/new" => ControlledFiles.File,
+            "out/empty" => null,
+            _ => ControlledFiles.Directory,
+        };
+        planningIo.ListOverride = (path, _) =>
+        {
+            var nested = new TransferItem(new TransferPath($"{path.Local}/deep"), "deep", "deep", ControlledFiles.Directory);
+            return Task.FromResult(path.Local == "empty" ? new[] { newChild, nested } : new[] { nested });
+        };
+        if (await planningOps.Retry(Approve)! != "SftpCapacity" ||
+            planningOps.Results.Count(entry => entry.Path == "out/empty/new" && entry.Reason == "TransferUnfinished") != 1)
+            throw new InvalidOperationException("A retry depth limit omitted an already discovered file under the active folder.");
+
+        var remoteParent = new TransferPath("/retry-shared"u8.ToArray());
+        var remoteSelection = Enumerable.Range(0, 40).Select(index =>
+        {
+            string name = $"file-{index}";
+            var path = new TransferPath(System.Text.Encoding.UTF8.GetBytes($"/retry-shared/{name}")) { ParentPath = remoteParent };
+            return new TransferItem(path, name, name, ControlledFiles.File);
+        }).ToArray();
+        int parentReads = 0;
+        var sharedIo = new ControlledFiles
+        {
+            BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
+            ListOverride = (path, _) =>
+            {
+                if (!path.SamePath(remoteParent)) throw new InvalidOperationException("Expected the shared source parent.");
+                parentReads++;
+                return Task.FromException<TransferItem[]>(new SftpException(SftpFailure.Permission));
+            },
+        };
+        var sharedOps = new FileOperations(sharedIo, new FileOperationOwnership(), CancellationToken.None);
+        await sharedOps.Copy(remoteSelection, source, Approve)!;
+        sharedIo.BeforeFinishingStage = null;
+        if (await sharedOps.Retry(Approve)! != "TransferFinished" || parentReads != 1 ||
+            sharedOps.Results.Count != remoteSelection.Length || sharedOps.Results.Any(entry => entry.Reason != "TransferDone"))
+            throw new InvalidOperationException("Retry did not share denied parent lookups or continue with available file attributes.");
+
+        sharedIo.BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission));
+        await sharedOps.Copy(remoteSelection, source, Approve)!;
+        sharedIo.BeforeFinishingStage = null;
+        parentReads = 0;
+        sharedIo.ListOverride = (_, _) =>
+        {
+            parentReads++;
+            return Task.FromResult(remoteSelection);
+        };
+        if (await sharedOps.Retry(Approve)! != "TransferFinished" || parentReads != 1 ||
+            sharedOps.Results.Count != remoteSelection.Length || sharedOps.Results.Any(entry => entry.Reason != "TransferDone"))
+            throw new InvalidOperationException("Retry listed the same readable source parent more than once.");
+
         var stagedBeforeCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         io.BeforeFinishingStage = async token =>
         {
@@ -640,7 +695,7 @@ internal static partial class Program
             Removed.Add(Display(path));
             return Task.CompletedTask;
         }
-        public Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token) =>
+        public Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token, bool contentVerified = false) =>
             DeleteAsync(path, expected.Kind, token);
         private Task UnknownMutation()
         {
