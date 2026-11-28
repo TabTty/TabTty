@@ -654,7 +654,81 @@ internal static partial class Program
             throw new InvalidOperationException("The latest result budget omitted an unresolved path.");
         await CheckMoveSafetyAsync(root);
         await CheckListingRecoveryAsync();
+        await CheckDeferredRetryChildrenAsync();
         Console.WriteLine("PASS CheckFileOperations");
+    }
+
+    private static async Task CheckDeferredRetryChildrenAsync()
+    {
+        ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var target = new TransferPath("out");
+        var parent = new TransferPath("/retained"u8.ToArray());
+        var child = new TransferPath("/retained/child"u8.ToArray()) { ParentPath = parent };
+        var leaf = new TransferPath("/retained/child/leaf"u8.ToArray()) { ParentPath = child };
+        var folder = new TransferItem(parent, "retained", "retained", ControlledFiles.Directory);
+        var leafItem = new TransferItem(leaf, "leaf", "leaf", ControlledFiles.File);
+
+        foreach (bool failParentAgain in new[] { false, true })
+        {
+            var listedChild = new TransferItem(child, "child", "child", ControlledFiles.File with { Size = 100 });
+            var io = new ControlledFiles
+            {
+                StageBytes = failParentAgain ? 100 : 60,
+                EnforceStagedLength = true,
+                CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+                ListOverride = (_, _) => Task.FromResult(new[] { listedChild }),
+                Inspect = path => path.SamePath(parent) ? ControlledFiles.Directory :
+                    path.Local == "out/retained" ? null : ControlledFiles.File with { Size = null },
+            };
+            var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+            await operations.Copy([folder], target, Approve)!;
+            listedChild = listedChild with { Attributes = listedChild.Attributes with { Size = null } };
+            io.InspectAsync = (path, _) => path.SamePath(child)
+                ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Permission))
+                : Task.FromResult(io.Inspect(path));
+            if (!failParentAgain) io.CreateFolder = null;
+            await operations.Retry(Approve)!;
+            if (!operations.CanRetry || !operations.Results.Any(entry =>
+                    entry.Path == "out/retained/child" && entry.Reason == "SftpPermission"))
+                throw new InvalidOperationException("Retry planning did not retain the denied child.");
+
+            io.InspectAsync = null;
+            io.CreateFolder = null;
+            await operations.Retry(Approve)!;
+            if (!io.Staged.SequenceEqual(["/retained/child"]) || io.SizeBeforeStage != (null, 100L) ||
+                io.CommitCount != (failParentAgain ? 1 : 0) ||
+                operations.Results.Count(entry => entry.Path == "out/retained/child" &&
+                    entry.Reason == (failParentAgain ? "TransferDone" : "SftpSourceChanged")) != 1)
+                throw new InvalidOperationException("Retry lost the child's size or staged a child already covered by its parent.");
+        }
+
+        foreach (TransferKind recovered in new[] { TransferKind.File, TransferKind.Directory })
+        {
+            TransferItem[] entries = [];
+            var io = new ControlledFiles
+            {
+                CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+                ListOverride = (path, _) => Task.FromResult(path.SamePath(parent) ? entries : new[] { leafItem }),
+                Inspect = path => path.SamePath(parent) || path.SamePath(child) && recovered == TransferKind.Directory
+                    ? ControlledFiles.Directory
+                    : path.Local is "out/retained" or "out/retained/child" ? null : ControlledFiles.File,
+            };
+            var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+            await operations.Copy([folder], target, Approve)!;
+            entries = [new(child, "child", "child", new TransferAttributes(TransferKind.Unknown, null, null))];
+            io.CreateFolder = null;
+            io.InspectAsync = (path, _) => path.SamePath(child)
+                ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Permission))
+                : Task.FromResult(io.Inspect(path));
+            await operations.Retry(Approve)!;
+            if (!operations.CanRetry) throw new InvalidOperationException("Retry did not retain the child with an unknown kind.");
+            io.InspectAsync = null;
+            await operations.Retry(Approve)!;
+            string expectedSource = recovered == TransferKind.Directory ? "/retained/child/leaf" : "/retained/child";
+            if (!io.Staged.SequenceEqual([expectedSource]) || operations.CanRetry ||
+                !operations.Results.Any(entry => entry.Path == "out/retained/child" && entry.Reason == "TransferDone"))
+                throw new InvalidOperationException($"Retry could not copy a child resolved to {recovered}.");
+        }
     }
 
     private static void DisplayFreshListings(FileOperationOwnership owner)
@@ -785,7 +859,9 @@ internal static partial class Program
         public bool LoseCommit;
         public bool LoseMutation;
         public int MutationCalls;
+        public int CommitCount;
         public bool FailRecheck;
+        public bool EnforceStagedLength;
         public bool FailManyCleanups;
         public string? FailStageFor;
         public string? SecondStageFailure;
@@ -828,9 +904,13 @@ internal static partial class Program
         }
         public Task RenameAsync(TransferPath source, TransferPath target, bool replace, CancellationToken token) =>
             LoseMutation ? UnknownMutation() : throw new NotSupportedException();
-        public Task<bool> TryCommitLocalAsync(TransferPath source, TransferPath target, TransferAttributes? approved, CancellationToken token) =>
-            LoseCommit || FailManyCleanups && target.Local == "out/unknown"
-                ? throw new SftpException(SftpFailure.UnknownOutcome) : Task.FromResult(true);
+        public Task<bool> TryCommitLocalAsync(TransferPath source, TransferPath target, TransferAttributes? approved, CancellationToken token)
+        {
+            CommitCount++;
+            if (LoseCommit || FailManyCleanups && target.Local == "out/unknown")
+                throw new SftpException(SftpFailure.UnknownOutcome);
+            return Task.FromResult(true);
+        }
         public Task DeleteAsync(TransferPath path, TransferKind kind, CancellationToken token)
         {
             if (LoseMutation) return UnknownMutation();
@@ -876,6 +956,8 @@ internal static partial class Program
         {
             if (FailRecheck) throw new IOException("Synthetic recheck failure.");
             size?.Observe(RecheckReportedSize);
+            if (EnforceStagedLength && size?.Value is { } known && length != known)
+                throw new SftpException(SftpFailure.SourceChanged);
             return Task.CompletedTask;
         }
     }

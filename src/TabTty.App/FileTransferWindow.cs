@@ -26,6 +26,7 @@ internal readonly record struct TransferWindowCloseResult(TransferWindowCloseSta
 
 internal sealed class FileTransferWindow : Window
 {
+    private const int ProgressIntervalMilliseconds = 60;
     private const string DragDataFormat = "TabTty.FileTransfer";
 
     private readonly TerminalSession session;
@@ -52,7 +53,7 @@ internal sealed class FileTransferWindow : Window
     private Task<TransferWindowCloseResult>? closeRequest;
     private long lastProgress;
     private long? lastProgressTotal;
-    private readonly DispatcherTimer progressTimer = new() { Interval = TimeSpan.FromMilliseconds(60) };
+    private readonly DispatcherTimer progressTimer = new() { Interval = TimeSpan.FromMilliseconds(ProgressIntervalMilliseconds) };
     private FileOperationUpdate.Progress? pendingProgress;
     private Point dragStart;
     private Row? dragRow;
@@ -834,7 +835,8 @@ internal sealed class FileTransferWindow : Window
 
     private void ReportProgress(string label, long bytes, long? total)
     {
-        if (bytes != 0 && bytes != total && total == lastProgressTotal && Environment.TickCount64 - lastProgress < 60)
+        if (bytes != 0 && bytes != total && total == lastProgressTotal &&
+            Environment.TickCount64 - lastProgress < ProgressIntervalMilliseconds)
         {
             pendingProgress = new(label, bytes, total);
             if (!progressTimer.IsEnabled) progressTimer.Start();
