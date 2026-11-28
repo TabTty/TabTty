@@ -10,6 +10,7 @@ internal sealed class TransferPath
     public byte[]? Remote { get; }
     public TransferFileIdentity? DirectoryIdentity { get; set; }
     internal FileObjectIdentity? StagedIdentity { get; set; }
+    internal long? StagedWriteLimit { get; set; }
     internal bool DownloadStage { get; set; }
     public TransferPath? ParentPath { get; init; }
     public TransferPath(string local) => Local = local;

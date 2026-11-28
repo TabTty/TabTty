@@ -445,6 +445,38 @@ internal static partial class Program
                 throw new InvalidOperationException("Cleanup removed a different file placed at the old staging path.");
             await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
+            foreach (var (mode, reason, published) in new[]
+            {
+                ("listed-time-mismatch", "SftpSourceChanged", true),
+                ("write-replaced", "SftpPermission", false),
+                ("readback-close", "SftpPermission", false),
+            })
+            {
+                string name = mode + ".bin";
+                string inputPath = Path.Combine(localDestination, name);
+                await File.WriteAllBytesAsync(inputPath, new byte[60], token);
+                File.SetLastWriteTimeUtc(inputPath, DateTimeOffset.FromUnixTimeSeconds(901).UtcDateTime);
+                TransferItem input = (await files.ListAsync(local, token)).Single(item => item.Name == name);
+                await client.StatAsync(System.Text.Encoding.ASCII.GetBytes($"/fixture-undo-listing-{mode}"), token);
+                await operations.Move([input], metadataFolder, Approve)!;
+                if (!File.Exists(inputPath) || !operations.Results.Any(entry => entry.Reason == reason) ||
+                    (await files.StatAsync(files.Child(metadataFolder, name), token) is not null) != published ||
+                    operations.Results.Any(entry => entry.Reason == "TransferMoved") ||
+                    mode == "write-replaced" && !operations.Results.Any(entry => entry.Reason == "TransferTemporaryRemains"))
+                    throw new InvalidOperationException($"Move used unsafe evidence in the {mode} scenario.");
+                await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            }
+
+            TransferItem disappeared = items.Single(item => item.Name == "publish-disappeared.bin");
+            await client.StatAsync("/fixture-undo-listing-stage-disappeared"u8.ToArray(), token);
+            await operations.Copy([disappeared], metadataFolder, Approve)!;
+            if ((await client.StatAsync("/fixture-unowned-stage-removals"u8.ToArray(), token))?.Size != 0 ||
+                await files.StatAsync(files.Child(metadataFolder, disappeared.Name!), token) is not null ||
+                !operations.Results.Any(entry => entry.Reason == "SftpSourceChanged") ||
+                !operations.Results.Any(entry => entry.Reason == "TransferTemporaryRemains"))
+                throw new InvalidOperationException("Cleanup removed an object that appeared after staging was reported missing.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");
             byte[] originalHandle = await client.OpenAsync(remoteShort.Remote!, write: true, token);

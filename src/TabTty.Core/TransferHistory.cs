@@ -133,8 +133,26 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         if (files.Parent(path) is not { } parent) return null;
         TransferItem[]? listing = await TryListRemoteEvidenceAsync(files, parent, token);
         if (listing is null) return null;
-        TransferItem? entry = listing.FirstOrDefault(item => item.Path.SamePath(path));
-        return RequireListedKind(entry?.Attributes, kind);
+        TransferAttributes? evidence = null;
+        foreach (TransferItem entry in listing)
+            if (entry.Path.SamePath(path) && !TryMergeListing(ref evidence, entry.Attributes))
+                throw new SftpException(SftpFailure.SourceChanged);
+        return RequireListedKind(evidence, kind);
+    }
+
+    internal static bool TryMergeListing(ref TransferAttributes? evidence, TransferAttributes incoming)
+    {
+        if (evidence is null) { evidence = incoming; return true; }
+        if (ConflictsWithListing(evidence, incoming) || ConflictsWithListing(incoming, evidence) ||
+            evidence.Kind == TransferKind.Unknown && incoming.Kind == TransferKind.Unknown &&
+            ConflictsWithListing(evidence with { Kind = TransferKind.File }, incoming)) return false;
+        evidence = evidence with
+        {
+            Kind = evidence.Kind == TransferKind.Unknown ? incoming.Kind : evidence.Kind,
+            Size = evidence.Size ?? incoming.Size,
+            Modified = evidence.Modified ?? incoming.Modified,
+        };
+        return true;
     }
 
     internal static TransferAttributes RequireListedKind(TransferAttributes? attributes, TransferKind kind)
@@ -171,6 +189,7 @@ internal sealed class TransferFileListings
         public TransferPath Path { get; } = path;
         public TransferAttributes? Observed;
         public TransferAttributes? Listed;
+        public bool ListedConflict;
         public bool ExpectAbsent;
         public long? ListedSize => TransferSnapshot.IsListedFile(Listed) ? Listed?.Size : null;
     }
@@ -210,6 +229,7 @@ internal sealed class TransferFileListings
     private SftpFailure? Conflict(Entry entry)
     {
         if (entry.ExpectAbsent) return entry.Listed is null ? null : SftpFailure.CannotReplace;
+        if (entry.ListedConflict) return SftpFailure.SourceChanged;
         bool changed = entry.Listed is { } listed
         ? entry.Observed is { } observed && TransferSnapshot.ConflictsWithListing(observed, listed)
         : parents.Count != 0 && files.Parent(entry.Path)?.Remote is { } parent && parents.GetValueOrDefault(parent);
@@ -218,8 +238,9 @@ internal sealed class TransferFileListings
 
     public async Task<TransferAttributes?> ReadAsync(TransferPath path, TransferKind kind, CancellationToken token)
     {
-        return entries.TryGetValue(path.Remote!, out Entry? entry) && await LoadParentAsync(path, token)
-            ? TransferSnapshot.RequireListedKind(entry.Listed, kind) : null;
+        if (!entries.TryGetValue(path.Remote!, out Entry? entry) || !await LoadParentAsync(path, token)) return null;
+        if (entry.ListedConflict) throw new SftpException(SftpFailure.SourceChanged);
+        return TransferSnapshot.RequireListedKind(entry.Listed, kind);
     }
 
     public async Task<bool> LoadParentAsync(TransferPath path, CancellationToken token)
@@ -231,8 +252,9 @@ internal sealed class TransferFileListings
             parents.Add(wire, available = listing is not null);
             if (listing is not null)
                 foreach (TransferItem entry in listing)
-                    if (entry.Path.Remote is { } listed && entries.TryGetValue(listed, out Entry? requested))
-                        requested.Listed = entry.Attributes;
+                    if (entry.Path.Remote is { } listed && entries.TryGetValue(listed, out Entry? requested) &&
+                        !requested.ListedConflict && !TransferSnapshot.TryMergeListing(ref requested.Listed, entry.Attributes))
+                        requested.ListedConflict = true;
         }
         return available;
     }

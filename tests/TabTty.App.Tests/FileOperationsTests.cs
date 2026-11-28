@@ -744,6 +744,7 @@ internal static partial class Program
         await CheckMoveUsesReadEvidenceAsync();
         await CheckRetryListingTimesAndCapacityAsync();
         await CheckRetryMetadataEvidenceAsync();
+        await CheckRetryDuplicateListingsAndRetainedNamesAsync();
         Console.WriteLine("PASS CheckFileOperations");
     }
 
@@ -1444,6 +1445,80 @@ internal static partial class Program
             throw new InvalidOperationException("The retry budget failed to charge long destination paths.");
     }
 
+    private static async Task CheckRetryDuplicateListingsAndRetainedNamesAsync()
+    {
+        static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var parent = new TransferPath("/source"u8.ToArray());
+        var path = new TransferPath("/source/file"u8.ToArray()) { ParentPath = parent };
+        var output = new TransferPath("out");
+        TransferAttributes unknown = ControlledFiles.File with { Size = null };
+        var selected = new TransferItem(path, "file", "file", unknown);
+        var known = selected with { Attributes = unknown with { Size = 100 } };
+        foreach (bool reverse in new[] { false, true })
+        {
+            var io = new ControlledFiles
+            {
+                Inspect = candidate => candidate.SamePath(path) ? unknown : ControlledFiles.File,
+                StageBytes = 60, EnforceStagedLength = true,
+                BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
+                Children = reverse ? [selected, known] : [known, selected],
+            };
+            var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+            await operations.Copy([selected], output, Approve)!;
+            io.BeforeFinishingStage = null;
+            await operations.Retry(Approve)!;
+            if (io.CommitCount != 0 || io.SizeBeforeStage != (100L, 100L) ||
+                !operations.Results.Any(entry => entry.Reason == "SftpSourceChanged"))
+                throw new InvalidOperationException("A duplicate listing row erased a previous size observation.");
+        }
+
+        var folder = new TransferItem(parent, "source", "source", ControlledFiles.Directory);
+        var prep = new ControlledFiles
+        {
+            Inspect = candidate => candidate.SamePath(parent) ? ControlledFiles.Directory :
+                candidate.Local == "out/source" ? null : ControlledFiles.File,
+            Children = [known],
+            CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+        };
+        prep.InspectAsync = (candidate, _) => candidate.SamePath(path)
+            ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Permission))
+            : Task.FromResult(prep.Inspect(candidate));
+        var retry = new FileOperations(prep, new FileOperationOwnership(), CancellationToken.None);
+        await retry.Copy([folder], output, Approve)!;
+        prep.InspectAsync = null;
+        prep.CaseSensitivity = (candidate, _) => candidate.Local == "out/source"
+            ? Task.FromException<bool>(new SftpException(SftpFailure.InvalidName)) : Task.FromResult(true);
+        await retry.Retry(Approve)!;
+        if (retry.Results is not [{ Path: "out/source", Reason: "SftpInvalidName" },
+            { Path: "out/source/file", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("A preparation failure hid a child already discovered during retry.");
+
+        int childTargets = 0;
+        string prefix = new('n', 700);
+        var budget = new ControlledFiles
+        {
+            SupportsHistory = true,
+            Inspect = candidate => candidate.SamePath(parent) ? ControlledFiles.Directory : null,
+            CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+            ChildOverride = (directory, name) =>
+            {
+                if (name != "source") childTargets++;
+                return new TransferPath(directory.Local + "/" + name) { ParentPath = directory };
+            },
+        };
+        var limited = new FileOperations(budget, new FileOperationOwnership(), CancellationToken.None);
+        await limited.Copy([folder], output, Approve)!;
+        budget.Children = Enumerable.Range(0, 5_000).Select(index =>
+        {
+            string name = prefix + index;
+            return new TransferItem(new TransferPath(System.Text.Encoding.UTF8.GetBytes("/source/" + name)) { ParentPath = parent },
+                name, name, ControlledFiles.File);
+        }).ToArray();
+        if (await limited.Retry(Approve)! != "SftpCapacity" || childTargets >= budget.Children.Length ||
+            limited.Results.Count(entry => entry.Reason == "TransferResultsLimit") != 1)
+            throw new InvalidOperationException("Names and directory membership bypassed the retry planning budget.");
+    }
+
     private static async Task CheckInterruptedRetryBudgetAsync()
     {
         static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
@@ -1703,6 +1778,7 @@ internal static partial class Program
         public Func<TransferPath, CancellationToken, Task<TransferAttributes?>>? InspectAsync;
         public Func<TransferPath, CancellationToken, Task<TransferItem[]>>? ListOverride;
         public Func<TransferPath, string, TransferPath>? ChildOverride;
+        public Func<TransferPath, CancellationToken, Task<bool>>? CaseSensitivity;
         public Func<TransferPath, TransferAttributes, CancellationToken, Task<byte[]>>? FingerprintOverride;
         public Func<TransferPath, CancellationToken, Task>? CreateFolder;
         public Func<TransferPath, TransferPath, CancellationToken, Task>? RenameOverride;
@@ -1729,7 +1805,8 @@ internal static partial class Program
             InspectAsync?.Invoke(path, token) ?? Task.FromResult<TransferAttributes?>(Inspect is not null ? Inspect(path) : path.Local == "/remote/renamed" ? null : path.Local == "tree" ? Directory :
                 path.Local == "out/a" && CopyTargetVersions.Count > 0 ?
                     (CopyTargetVersions.Count == 1 ? CopyTargetVersions.Peek() : CopyTargetVersions.Dequeue()) : File);
-        public Task<bool> IsCaseSensitiveAsync(TransferPath path, CancellationToken token) => Task.FromResult(true);
+        public Task<bool> IsCaseSensitiveAsync(TransferPath path, CancellationToken token) =>
+            CaseSensitivity?.Invoke(path, token) ?? Task.FromResult(true);
         public Task CreateAsync(TransferPath path, CancellationToken token)
         {
             if (LoseMutation) return UnknownMutation();
