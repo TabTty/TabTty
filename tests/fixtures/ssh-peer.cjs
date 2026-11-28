@@ -145,7 +145,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const cases = new Map();
       let listedFolderReads = 0;
       let undoSharedReads = 0;
-      let undoListingConflict = false;
+      let undoListingConflict = '';
       let denyUndoParent = false;
       let hideClipboardSize = false;
       const isSizeHidden = path => transferFollowups &&
@@ -190,8 +190,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       channel.on('LSTAT', (id, path) => {
         if (transferFollowups && path === '/fixture-undo-shared-reads')
           return channel.attrs(id, file(undoSharedReads));
-        if (transferFollowups && path === '/fixture-toggle-undo-listing-conflict') {
-          undoListingConflict = !undoListingConflict;
+        if (transferFollowups && path.startsWith('/fixture-undo-listing-')) {
+          undoListingConflict = path.slice('/fixture-undo-listing-'.length);
           return channel.attrs(id, file(0));
         }
         if (transferFollowups && path === '/home/undo-conflict/a.bin')
@@ -298,11 +298,16 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         const basename = require('node:path').posix.basename;
         channel.name(id, [{ filename: '.', attrs: directory }, ...Array.from(directories)
           .filter(name => name !== path && parent(name) === path).map(name => ({ filename: basename(name), attrs: directory })),
-          ...Array.from(data).filter(([name]) => parent(name) === path).map(([name, content]) =>
-            ({ filename: basename(name), attrs: undoListingConflict && name === '/home/undo-conflict/b.bin' ? file(100, name)
-              : isSizeHidden(name) || hideClipboardSize && name === '/home/listed-folder/listed-only.bin'
-              ? file(undefined, name)
-              : cases.get(name)?.name.startsWith('listed-') ? file(100, name) : pathAttrs(name) }))]);
+          ...Array.from(data).filter(([name]) => parent(name) === path &&
+            !(name === '/home/undo-conflict/b.bin' && undoListingConflict === 'missing')).map(([name]) => {
+            let attrs = isSizeHidden(name) || hideClipboardSize && name === '/home/listed-folder/listed-only.bin'
+              ? file(undefined, name) : cases.get(name)?.name.startsWith('listed-') ? file(100, name) : pathAttrs(name);
+            if (name === '/home/undo-conflict/b.bin') {
+              if (undoListingConflict === 'size') attrs = file(100, name);
+              if (undoListingConflict === 'link') attrs = { ...attrs, mode: 0o120777 };
+            }
+            return { filename: basename(name), attrs };
+          })]);
       });
       channel.on('OPEN', (id, path, flags, attrs) => {
         if (flags & 8) {

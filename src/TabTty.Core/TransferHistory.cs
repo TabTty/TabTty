@@ -97,10 +97,13 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
 
     internal static TransferAttributes RequireListedFile(TransferAttributes? attributes)
     {
-        if (attributes is null || attributes.Kind is not (TransferKind.File or TransferKind.Unknown))
+        if (attributes is null || !IsListedFile(attributes))
             throw new SftpException(SftpFailure.SourceChanged);
         return attributes;
     }
+
+    internal static bool IsListedFile(TransferAttributes? attributes) =>
+        attributes?.Kind is TransferKind.File or TransferKind.Unknown;
 
     internal static async Task<TransferItem[]?> TryListRemoteEvidenceAsync(IFileOperationIo files, TransferPath directory,
         CancellationToken token)
@@ -126,7 +129,7 @@ internal sealed class TransferFileListings
         public TransferPath Path { get; } = path;
         public long? StatSize;
         public TransferAttributes? Listed;
-        public long? ListedSize => Listed?.Kind is TransferKind.File or TransferKind.Unknown ? Listed.Size : null;
+        public long? ListedSize => TransferSnapshot.IsListedFile(Listed) ? Listed?.Size : null;
         public bool HasSizeConflict => StatSize is { } stat && ListedSize is { } size && stat != size;
     }
 
@@ -145,7 +148,18 @@ internal sealed class TransferFileListings
 
     public long? ListedSize(TransferPath path) => entries.GetValueOrDefault(path.Remote!)?.ListedSize;
     public bool HasSizeConflict(TransferPath path) => entries.GetValueOrDefault(path.Remote!)?.HasSizeConflict == true;
-    public TransferPath? FindSizeConflict() => entries.Values.FirstOrDefault(entry => entry.HasSizeConflict)?.Path;
+    public TransferPath? FindVerificationConflict()
+    {
+        foreach (Entry entry in entries.Values)
+        {
+            if (entry.HasSizeConflict ||
+                entry.Listed is { } listed && !TransferSnapshot.IsListedFile(listed) ||
+                entry.Listed is null && parents.Count != 0 && files.Parent(entry.Path)?.Remote is { } parent &&
+                    parents.GetValueOrDefault(parent))
+                return entry.Path;
+        }
+        return null;
+    }
 
     public async Task<TransferAttributes?> ReadAsync(TransferPath path, CancellationToken token)
     {

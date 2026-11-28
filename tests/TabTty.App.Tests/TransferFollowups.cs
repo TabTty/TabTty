@@ -231,20 +231,21 @@ internal static partial class Program
 
             TransferPath undoConflictSource = await files.ResolveAsync(true, "undo-conflict", home, token);
             TransferItem[] undoConflictItems = (await files.ListAsync(undoConflictSource, token)).OrderBy(item => item.Name).ToArray();
+            foreach (string mismatch in new[] { "size", "missing", "link" })
             foreach (bool reverse in new[] { false, true })
             {
-                string directory = Directory.CreateDirectory(Path.Combine(root, $"undo-conflict-{reverse}")).FullName;
+                string directory = Directory.CreateDirectory(Path.Combine(root, $"undo-conflict-{mismatch}-{reverse}")).FullName;
                 TransferPath undoConflictTarget = await files.ResolveAsync(false, directory, null, token);
                 await operations.Copy(reverse ? undoConflictItems.Reverse().ToArray() : undoConflictItems, undoConflictTarget, Approve)!;
                 if (!operations.CanUndo || operations.Results.Count(entry => entry.Reason == "TransferDone") != 2)
                     throw new InvalidOperationException("The Undo conflict test did not create both copies and their history.");
-                await client.StatAsync("/fixture-toggle-undo-listing-conflict"u8.ToArray(), token);
+                await client.StatAsync(System.Text.Encoding.ASCII.GetBytes($"/fixture-undo-listing-{mismatch}"), token);
                 string undoState = await operations.Undo(Approve)!;
-                await client.StatAsync("/fixture-toggle-undo-listing-conflict"u8.ToArray(), token);
+                await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
                 if (undoState != "SftpSourceChanged" ||
                     operations.Results is not [{ Reason: "SftpSourceChanged", Path: "/home/undo-conflict/b.bin" }] ||
                     !File.Exists(Path.Combine(directory, "a.bin")) || !File.Exists(Path.Combine(directory, "b.bin")))
-                    throw new InvalidOperationException("Undo ignored the shared listing's conflict with a sibling's path attributes.");
+                    throw new InvalidOperationException($"Undo ignored a {mismatch} conflict in the shared listing (reverse: {reverse}).");
             }
 
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
@@ -402,6 +403,21 @@ internal static partial class Program
                 await CheckPeerOpensAsync("count-opens", 1);
                 if (!owner.IsBusy || owner.TryEnter())
                     throw new InvalidOperationException("Browsing did not preserve the pending file-operation restriction.");
+
+                await HoldChannelCloseAsync();
+                path.Text = "/home";
+                var previousRows = list.ItemsSource;
+                refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Task pendingNavigation = CurrentReopen();
+                Enter(path, "/home");
+                if (pendingNavigation.IsCompleted || !ReferenceEquals(CurrentReopen(), pendingNavigation))
+                    throw new InvalidOperationException("Enter replaced the pending channel deadline.");
+                await CheckPeerOpensAsync("release-close", 0);
+                await pendingNavigation.WaitAsync(token);
+                while (ReferenceEquals(list.ItemsSource, previousRows)) await Task.Delay(10, token);
+                if (!list.IsEnabled || list.Items.Count <= 2 || path.Text != "/home")
+                    throw new InvalidOperationException("Enter did not navigate to the requested path.");
+                await CheckPeerOpensAsync("count-opens", 1);
 
                 await HoldChannelCloseAsync();
                 refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));

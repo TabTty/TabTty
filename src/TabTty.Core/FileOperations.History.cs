@@ -54,7 +54,7 @@ internal sealed partial class FileOperations
             await CheckAsync(change.Source, change.Before, token, listings);
             await CheckAsync(change.Target, checkCopies ? change.After : null, token, listings);
         }
-        if (listings.FindSizeConflict() is { } conflict)
+        if (listings.FindVerificationConflict() is { } conflict)
         {
             AddResult(files.Display(conflict), "SftpSourceChanged");
             throw new SftpException(SftpFailure.SourceChanged);

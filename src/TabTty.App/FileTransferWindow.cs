@@ -208,7 +208,7 @@ internal sealed class FileTransferWindow : Window
             }
             if (args.Key != Key.Enter) return;
             args.Handled = true;
-            _ = pane.IsListed ? RefreshAsync(pane) : NavigateAsync(pane, pane.Path.Text);
+            _ = pane.Path.Text == pane.ListedPath ? RefreshAsync(pane) : NavigateAsync(pane, pane.Path.Text, replacePending: true);
         };
         header.Children.Add(pane.Path);
         var actions = new WrapPanel();
@@ -410,8 +410,10 @@ internal sealed class FileTransferWindow : Window
         AutomationProperties.SetName(button, label);
     }
 
-    private Task<bool> NavigateAsync(Pane pane, string path, bool preserveDraft = false, bool allowReopen = true) =>
-        BrowseAsync(pane, token => files!.ResolveAsync(pane.Remote, path, pane.Directory, token), preserveDraft, allowReopen: allowReopen);
+    private Task<bool> NavigateAsync(Pane pane, string path, bool preserveDraft = false, bool allowReopen = true,
+        bool replacePending = false) =>
+        BrowseAsync(pane, token => files!.ResolveAsync(pane.Remote, path, pane.Directory, token), preserveDraft,
+            allowReopen: allowReopen, replacePending: replacePending);
 
     private Task<bool> RefreshAsync(Pane pane, bool allowReopen = true) => pane.Directory is { } path
         ? BrowseAsync(pane, _ => Task.FromResult(path), preserveDraft: pane.Path.Text != pane.ListedPath, allowReopen: allowReopen)
@@ -438,19 +440,23 @@ internal sealed class FileTransferWindow : Window
     }
 
     private async Task<bool> BrowseAsync(Pane pane, Func<CancellationToken, Task<TransferPath>>? resolveDirectory,
-        bool preserveDraft = false, bool remoteParent = false, bool allowReopen = true)
+        bool preserveDraft = false, bool remoteParent = false, bool allowReopen = true, bool replacePending = false)
     {
         if (files is not { } provider || !CanBrowse || pane.Remote && client?.IsOpen != true && !allowReopen) return false;
+        var request = new BrowseRequest(resolveDirectory, preserveDraft, remoteParent, pane.Path.Text);
         // Repeated requests while this pane waits for the same channel share its original deadline.
-        if (pane.Remote && reopenChannel is { IsCompleted: false } && pane.Load is { IsCancellationRequested: false })
+        if (pane.Remote && pane.ReopenBrowse is not null && pane.Load is { IsCancellationRequested: false })
+        {
+            if (replacePending) pane.ReopenBrowse = request;
             return false;
+        }
         pane.Load?.Cancel();
         using var load = CancellationTokenSource.CreateLinkedTokenSource(connection.Token);
         pane.Load = load;
+        pane.ReopenBrowse = null;
         pane.RecoveryReadFailed = false;
         var read = ownership.BeginListing(listingWindow, pane.Remote);
         if (read is not null) pane.RecoveryRevision = read.Revision;
-        string draftAtStart = pane.Path.Text;
         activeDrag = null;
         dragRow = null;
         UpdateActions();
@@ -458,13 +464,16 @@ internal sealed class FileTransferWindow : Window
         {
             if (pane.Remote && client?.IsOpen != true)
             {
+                pane.ReopenBrowse = request;
                 reopenChannel = ReopenChannelAsync(reopenChannel, load.Token);
                 await reopenChannel;
                 load.Token.ThrowIfCancellationRequested();
+                request = pane.ReopenBrowse!;
+                pane.ReopenBrowse = null;
             }
-            TransferPath? path = resolveDirectory is null ? null : await resolveDirectory(load.Token);
+            TransferPath? path = request.ResolveDirectory is { } resolve ? await resolve(load.Token) : null;
             if (pane.Load != load || load.IsCancellationRequested) return false;
-            if (remoteParent && path?.Remote is { } resolved && resolved.AsSpan().SequenceEqual(pane.Directory?.Remote))
+            if (request.RemoteParent && path?.Remote is { } resolved && resolved.AsSpan().SequenceEqual(pane.Directory?.Remote))
             {
                 pane.NoRemoteParent = true;
                 return false;
@@ -481,7 +490,7 @@ internal sealed class FileTransferWindow : Window
             pane.Directory = path;
             pane.ListedPath = path is null ? "" : provider.Display(path);
             pane.Load = null;
-            if (!preserveDraft && pane.Path.Text == draftAtStart) pane.Path.Text = pane.ListedPath;
+            if (!request.PreserveDraft && pane.Path.Text == request.Draft) pane.Path.Text = pane.ListedPath;
             ownership.DisplayListing(listingWindow, read);
             return true;
         }
@@ -497,7 +506,11 @@ internal sealed class FileTransferWindow : Window
         }
         finally
         {
-            if (pane.Load == load) pane.Load = null;
+            if (pane.Load == load)
+            {
+                pane.Load = null;
+                pane.ReopenBrowse = null;
+            }
             UpdateActions();
             if (ownership.NeedsRefresh) _ = RefreshAfterOperationAsync();
         }
@@ -1127,6 +1140,9 @@ internal sealed class FileTransferWindow : Window
     private static string Size(TransferAttributes attributes) => attributes.Size?.ToString("N0") ?? Text("TransferUnavailable");
     private static string Modified(TransferAttributes attributes) => attributes.Modified?.LocalDateTime.ToString("G") ?? Text("TransferUnavailable");
 
+    private sealed record BrowseRequest(Func<CancellationToken, Task<TransferPath>>? ResolveDirectory, bool PreserveDraft,
+        bool RemoteParent, string Draft);
+
     private sealed class Pane(bool remote)
     {
         public bool Remote { get; } = remote;
@@ -1140,6 +1156,7 @@ internal sealed class FileTransferWindow : Window
         public bool HasDirectory => IsListed && Directory is not null;
         public bool NoRemoteParent;
         public CancellationTokenSource? Load;
+        public BrowseRequest? ReopenBrowse;
         public int Revision;
         public long? RecoveryRevision;
         public bool RecoveryReadFailed;

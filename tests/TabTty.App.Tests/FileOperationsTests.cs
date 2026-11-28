@@ -499,6 +499,37 @@ internal static partial class Program
                 throw new InvalidOperationException("Retry ignored conflicting listing and path sizes.");
         }
 
+        TransferItem[] unknownSelection = conflictingSelection.Select(item => item with
+            { Attributes = item.Attributes with { Size = null } }).ToArray();
+        foreach (TransferItem[] selection in new[] { unknownSelection, unknownSelection.Reverse().ToArray() })
+        {
+            TransferPath denied = unknownSelection[1].Path;
+            var deniedIo = new ControlledFiles
+            {
+                Inspect = path => path.Remote is null ? ControlledFiles.File : unknownSelection[0].Attributes,
+                ListOverride = (_, _) => Task.FromResult(conflictingSelection),
+                BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
+                EnforceStagedLength = true,
+                StageBytes = 100,
+            };
+            var deniedOps = new FileOperations(deniedIo, new FileOperationOwnership(), CancellationToken.None);
+            await deniedOps.Copy(selection, source, Approve)!;
+            deniedIo.BeforeFinishingStage = null;
+            deniedIo.InspectAsync = (path, _) => path.SamePath(denied)
+                ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Permission))
+                : Task.FromResult(deniedIo.Inspect(path));
+            await deniedOps.Retry(Approve)!;
+            if (deniedIo.CommitCount != 1 || !deniedOps.CanRetry)
+                throw new InvalidOperationException("The shared listing test did not leave only the denied file for retry.");
+            deniedIo.InspectAsync = null;
+            deniedIo.ListOverride = (_, _) => Task.FromResult(unknownSelection);
+            deniedIo.StageBytes = 60;
+            await deniedOps.Retry(Approve)!;
+            if (deniedIo.CommitCount != 1 || deniedIo.SizeBeforeStage != (null, 100L) ||
+                !deniedOps.Results.Any(entry => entry.Path == "out/file-1" && entry.Reason == "SftpSourceChanged"))
+                throw new InvalidOperationException("Retry discarded a denied sibling's size from the shared listing.");
+        }
+
         var timeoutIo = new ControlledFiles
         {
             BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
@@ -672,6 +703,7 @@ internal static partial class Program
         await CheckInterruptedRetryEvidenceAsync();
         await CheckPartialDirectoryRebuildAsync();
         await CheckDeferredDirectorySizesAsync();
+        await CheckRestoredRetryChildrenAsync();
         Console.WriteLine("PASS CheckFileOperations");
     }
 
@@ -877,6 +909,76 @@ internal static partial class Program
         if (io.CommitCount != 0 || io.SizeBeforeStage != (null, 100L) ||
             !operations.Results.Any(entry => entry.Path == "out/root/sub/member" && entry.Reason == "SftpSourceChanged"))
             throw new InvalidOperationException("A deferred subfolder lost its member's size or published a short file.");
+    }
+
+    private static async Task CheckRestoredRetryChildrenAsync()
+    {
+        static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var root = new TransferItem(new TransferPath("root"), "root", "root", ControlledFiles.Directory);
+        var sub = new TransferItem(new TransferPath("root/sub"), "sub", "sub", ControlledFiles.Directory);
+        var memberPath = new TransferPath("/root/sub/member"u8.ToArray())
+            { ParentPath = new TransferPath("/root/sub"u8.ToArray()) };
+        var member = new TransferItem(memberPath, "member", "member",
+            ControlledFiles.File with { Size = 100 });
+        var other = new TransferItem(new TransferPath("other"), "other", "other", ControlledFiles.Directory);
+        var target = new TransferPath("out");
+        static Task Deny(TransferPath _, CancellationToken __) => Task.FromException(new SftpException(SftpFailure.Permission));
+        TransferAttributes? Stat(TransferPath path) => path.Local switch
+        {
+            "root" or "root/sub" or "other" => ControlledFiles.Directory,
+            "out/root" or "out/root/sub" or "out/other" => null,
+            _ => ControlledFiles.File with { Size = null },
+        };
+
+        foreach (long bytes in new[] { 100L, 60L })
+        {
+            var io = new ControlledFiles { Inspect = Stat, CreateFolder = Deny, StageBytes = bytes, EnforceStagedLength = true };
+            var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+            await operations.Copy([root], target, Approve)!;
+            io.ListOverride = (path, _) => Task.FromResult(path.SamePath(root.Path) ? new[] { sub } : new[] { member });
+            io.InspectAsync = (path, _) => path.SamePath(member.Path)
+                ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Permission))
+                : Task.FromResult(Stat(path));
+            await operations.Retry(Approve)!;
+
+            io.InspectAsync = null;
+            io.ListOverride = (path, _) => Task.FromResult(path.SamePath(root.Path) ? new[] { sub } : []);
+            io.CreateFolder = (path, token) => path.Local == "out/root/sub" ? Deny(path, token) : Task.CompletedTask;
+            await operations.Retry(Approve)!;
+            if (!operations.Results.Any(entry => entry.Path == "out/root/sub/member" && entry.Reason == "SftpMissing") ||
+                !operations.Results.Any(entry => entry.Path == "out/root/sub" && entry.Reason == "SftpPermission"))
+                throw new InvalidOperationException("The restored-child test did not leave the folder and missing child eligible for retry.");
+
+            io.CreateFolder = null;
+            io.ListOverride = (_, _) => Task.FromResult(new[] { member with { Attributes = member.Attributes with { Size = null } } });
+            await operations.Retry(Approve)!;
+            if (!io.Staged.SequenceEqual(["/root/sub/member"]) || io.CommitCount != (bytes == 100 ? 1 : 0) ||
+                operations.Results.Count(entry => entry.Path == "out/root/sub/member" &&
+                    entry.Reason == (bytes == 100 ? "TransferDone" : "SftpSourceChanged")) != 1)
+                throw new InvalidOperationException("A restored child was retried separately from its rebuilt parent.");
+        }
+
+        static TransferItem[] Members(string folder) => Enumerable.Range(0, 26_000).Select(index =>
+            new TransferItem(new TransferPath($"{folder}/{index}"), index.ToString(), index.ToString(), ControlledFiles.File)).ToArray();
+        TransferItem[] retained = Members("root/sub");
+        TransferItem[] fresh = Members("other");
+        var planningIo = new ControlledFiles
+        {
+            Inspect = Stat,
+            CreateFolder = Deny,
+            ListOverride = (path, _) => Task.FromResult(path.Local switch { "root" => new[] { sub }, "root/sub" => retained, _ => [] }),
+        };
+        var planning = new FileOperations(planningIo, new FileOperationOwnership(), CancellationToken.None);
+        await planning.Copy([root, other], target, Approve)!;
+        planningIo.ListOverride = (path, _) => path.Local == "root/sub"
+            ? Task.FromException<TransferItem[]>(new SftpException(SftpFailure.Permission))
+            : Task.FromResult(path.Local == "root" ? new[] { sub } : []);
+        await planning.Retry(Approve)!;
+        planningIo.ListOverride = (path, _) => Task.FromResult(path.Local == "other" ? fresh : []);
+        if (await planning.Retry(Approve)! != "SftpCapacity" ||
+            planning.Results.Count(entry => entry.Path == "out/root/sub" && entry.Reason == "SftpMissing") != 1 ||
+            !planning.Results.Any(entry => entry.Path == "out/other" && entry.Reason == "SftpCapacity"))
+            throw new InvalidOperationException("The planning limit did not include the missing folder's retained children.");
     }
 
     private static async Task CheckInterruptedRetryEvidenceAsync()
