@@ -42,13 +42,14 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
     }
 
     public async Task VerifyAsync(IFileOperationIo files, TransferPath path, CancellationToken token,
-        TransferAttributes? listed = null, TransferVerificationListings? listings = null)
+        TransferAttributes? listed = null, TransferFileListings? listings = null)
     {
         TransferAttributes? current = await files.StatAsync(path, token);
         if (current is null || !MatchesAttributes(path, Attributes, current))
             throw new SftpException(SftpFailure.SourceChanged);
         if (Fingerprint is not null)
         {
+            listings?.RecordSize(path, current.Size);
             if (listed is null && path.Remote is not null && current.Kind == TransferKind.File && current.Size is null)
                 listed = listings is null ? await TryReadRemoteFileListingAsync(files, path, token) : await listings.ReadAsync(path, token);
             current = WithRemoteFileSize(path, current, Attributes.Size);
@@ -113,24 +114,48 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
     }
 }
 
-// A read-only verification phase can share parent listings. Retain attributes only for requested files.
-internal sealed class TransferVerificationListings
+// Share parent listings within one read-only phase. Retain attributes only for requested files.
+internal sealed class TransferFileListings
 {
     private readonly IFileOperationIo files;
-    private readonly Dictionary<byte[], TransferAttributes?> entries = new(TransferBatch.RemotePathComparer.Instance);
+    private readonly Dictionary<byte[], Entry> entries = new(TransferBatch.RemotePathComparer.Instance);
     private readonly Dictionary<byte[], bool> parents = new(TransferBatch.RemotePathComparer.Instance);
 
-    public TransferVerificationListings(IFileOperationIo files, IEnumerable<TransferPath> requested)
+    private sealed class Entry(TransferPath path)
+    {
+        public TransferPath Path { get; } = path;
+        public long? StatSize;
+        public TransferAttributes? Listed;
+        public long? ListedSize => Listed?.Kind is TransferKind.File or TransferKind.Unknown ? Listed.Size : null;
+        public bool HasSizeConflict => StatSize is { } stat && ListedSize is { } size && stat != size;
+    }
+
+    public TransferFileListings(IFileOperationIo files, IEnumerable<TransferPath> requested)
     {
         this.files = files;
         foreach (TransferPath path in requested)
-            if (path.Remote is { } wire) entries.TryAdd(wire, null);
+            if (path.Remote is { } wire) entries.TryAdd(wire, new(path));
     }
+
+    public void RecordSize(TransferPath path, long? size)
+    {
+        if (path.Remote is { } wire && size is not null && entries.TryGetValue(wire, out Entry? entry))
+            entry.StatSize = size;
+    }
+
+    public long? ListedSize(TransferPath path) => entries.GetValueOrDefault(path.Remote!)?.ListedSize;
+    public bool HasSizeConflict(TransferPath path) => entries.GetValueOrDefault(path.Remote!)?.HasSizeConflict == true;
+    public TransferPath? FindSizeConflict() => entries.Values.FirstOrDefault(entry => entry.HasSizeConflict)?.Path;
 
     public async Task<TransferAttributes?> ReadAsync(TransferPath path, CancellationToken token)
     {
-        byte[] wire = path.Remote!;
-        if (!entries.ContainsKey(wire)) return await TransferSnapshot.TryReadRemoteFileListingAsync(files, path, token);
+        if (!entries.TryGetValue(path.Remote!, out Entry? entry))
+            return await TransferSnapshot.TryReadRemoteFileListingAsync(files, path, token);
+        return await LoadParentAsync(path, token) ? TransferSnapshot.RequireListedFile(entry.Listed) : null;
+    }
+
+    public async Task<bool> LoadParentAsync(TransferPath path, CancellationToken token)
+    {
         TransferPath parent = files.Parent(path);
         if (!parents.TryGetValue(parent.Remote!, out bool available))
         {
@@ -138,9 +163,10 @@ internal sealed class TransferVerificationListings
             parents.Add(parent.Remote!, available = listing is not null);
             if (listing is not null)
                 foreach (TransferItem entry in listing)
-                    if (entry.Path.Remote is { } listed && entries.ContainsKey(listed)) entries[listed] = entry.Attributes;
+                    if (entry.Path.Remote is { } listed && entries.TryGetValue(listed, out Entry? requested))
+                        requested.Listed = entry.Attributes;
         }
-        return available ? TransferSnapshot.RequireListedFile(entries[wire]) : null;
+        return available;
     }
 }
 

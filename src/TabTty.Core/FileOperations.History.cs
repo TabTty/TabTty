@@ -48,11 +48,16 @@ internal sealed partial class FileOperations
 
     private async Task CheckHistoryBatchAsync(TransferChange[] changes, bool checkCopies, CancellationToken token)
     {
-        var listings = new TransferVerificationListings(files, FilePaths());
+        var listings = new TransferFileListings(files, FilePaths());
         foreach (TransferChange change in changes)
         {
             await CheckAsync(change.Source, change.Before, token, listings);
             await CheckAsync(change.Target, checkCopies ? change.After : null, token, listings);
+        }
+        if (listings.FindSizeConflict() is { } conflict)
+        {
+            AddResult(files.Display(conflict), "SftpSourceChanged");
+            throw new SftpException(SftpFailure.SourceChanged);
         }
 
         IEnumerable<TransferPath> FilePaths()
@@ -66,7 +71,7 @@ internal sealed partial class FileOperations
     }
 
     private async Task CheckAsync(TransferPath path, TransferSnapshot? expected, CancellationToken token,
-        TransferVerificationListings? listings = null)
+        TransferFileListings? listings = null)
     {
         try
         {

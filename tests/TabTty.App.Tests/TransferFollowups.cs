@@ -228,6 +228,25 @@ internal static partial class Program
             })! != "TransferFinished" || beforeUndo is null || atConfirmation != beforeUndo + 1 ||
                 (await files.ListAsync(undoTarget, token)).Length != 0)
                 throw new InvalidOperationException("Multi-file undo did not share one parent listing during preflight.");
+
+            TransferPath undoConflictSource = await files.ResolveAsync(true, "undo-conflict", home, token);
+            TransferItem[] undoConflictItems = (await files.ListAsync(undoConflictSource, token)).OrderBy(item => item.Name).ToArray();
+            foreach (bool reverse in new[] { false, true })
+            {
+                string directory = Directory.CreateDirectory(Path.Combine(root, $"undo-conflict-{reverse}")).FullName;
+                TransferPath undoConflictTarget = await files.ResolveAsync(false, directory, null, token);
+                await operations.Copy(reverse ? undoConflictItems.Reverse().ToArray() : undoConflictItems, undoConflictTarget, Approve)!;
+                if (!operations.CanUndo || operations.Results.Count(entry => entry.Reason == "TransferDone") != 2)
+                    throw new InvalidOperationException("The Undo conflict test did not create both copies and their history.");
+                await client.StatAsync("/fixture-toggle-undo-listing-conflict"u8.ToArray(), token);
+                string undoState = await operations.Undo(Approve)!;
+                await client.StatAsync("/fixture-toggle-undo-listing-conflict"u8.ToArray(), token);
+                if (undoState != "SftpSourceChanged" ||
+                    operations.Results is not [{ Reason: "SftpSourceChanged", Path: "/home/undo-conflict/b.bin" }] ||
+                    !File.Exists(Path.Combine(directory, "a.bin")) || !File.Exists(Path.Combine(directory, "b.bin")))
+                    throw new InvalidOperationException("Undo ignored the shared listing's conflict with a sibling's path attributes.");
+            }
+
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");
             byte[] originalHandle = await client.OpenAsync(remoteShort.Remote!, write: true, token);

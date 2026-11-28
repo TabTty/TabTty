@@ -145,6 +145,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const cases = new Map();
       let listedFolderReads = 0;
       let undoSharedReads = 0;
+      let undoListingConflict = false;
       let denyUndoParent = false;
       let hideClipboardSize = false;
       const isSizeHidden = path => transferFollowups &&
@@ -155,6 +156,9 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         directories.add('/home/listed-destination');
         directories.add('/home/size-hidden-destination');
         directories.add('/home/undo-shared');
+        directories.add('/home/undo-conflict');
+        data.set('/home/undo-conflict/a.bin', Buffer.alloc(100, 0x61));
+        data.set('/home/undo-conflict/b.bin', Buffer.alloc(60, 0x62));
         for (const name of ['complete', 'short', 'omitted-short', 'first-handle-short', 'changed-handle-short', 'late', 'late-short', 'unknown', 'extra', 'conflict', 'history-conflict', 'history-short-once']) {
           const path = '/home/' + name + '.bin';
           cases.set(path, { name, eof: false, eofCount: 0, stats: 0, opens: 0 });
@@ -186,6 +190,12 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       channel.on('LSTAT', (id, path) => {
         if (transferFollowups && path === '/fixture-undo-shared-reads')
           return channel.attrs(id, file(undoSharedReads));
+        if (transferFollowups && path === '/fixture-toggle-undo-listing-conflict') {
+          undoListingConflict = !undoListingConflict;
+          return channel.attrs(id, file(0));
+        }
+        if (transferFollowups && path === '/home/undo-conflict/a.bin')
+          return channel.attrs(id, file(undefined, path));
         if (transferFollowups && path === '/fixture-history-short-opens')
           return channel.attrs(id, file(cases.get('/home/history-short-once.bin').opens));
         if (transferFollowups && path === '/fixture-hide-clipboard-size') {
@@ -289,7 +299,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: '.', attrs: directory }, ...Array.from(directories)
           .filter(name => name !== path && parent(name) === path).map(name => ({ filename: basename(name), attrs: directory })),
           ...Array.from(data).filter(([name]) => parent(name) === path).map(([name, content]) =>
-            ({ filename: basename(name), attrs: isSizeHidden(name) || hideClipboardSize && name === '/home/listed-folder/listed-only.bin'
+            ({ filename: basename(name), attrs: undoListingConflict && name === '/home/undo-conflict/b.bin' ? file(100, name)
+              : isSizeHidden(name) || hideClipboardSize && name === '/home/listed-folder/listed-only.bin'
               ? file(undefined, name)
               : cases.get(name)?.name.startsWith('listed-') ? file(100, name) : pathAttrs(name) }))]);
       });
