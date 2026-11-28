@@ -742,6 +742,7 @@ internal static partial class Program
         await CheckCopyPlanningFailuresAsync();
         await CheckInitialFolderEvidenceAsync();
         await CheckMoveUsesReadEvidenceAsync();
+        await CheckMoveFinalDestinationAsync();
         await CheckRetryListingTimesAndCapacityAsync();
         await CheckRetryMetadataEvidenceAsync();
         await CheckRetryDuplicateListingsAndRetainedNamesAsync();
@@ -1328,6 +1329,59 @@ internal static partial class Program
         }
     }
 
+    private static async Task CheckMoveFinalDestinationAsync()
+    {
+        var sourcePath = new TransferPath("source");
+        var parent = new TransferPath("/out"u8.ToArray());
+        var targetPath = new TransferPath("/out/file"u8.ToArray()) { ParentPath = parent };
+        var time = DateTimeOffset.FromUnixTimeSeconds(901);
+        var expected = ControlledFiles.File with { Size = 60, Modified = time };
+        var source = new TransferItem(sourcePath, "file", "file", expected);
+        foreach (string variant in new[] { "shortened", "unknown-time", "listed-size" })
+        {
+            int targetStats = 0;
+            int lists = 0;
+            bool published = false;
+            var io = new ControlledFiles
+            {
+                StageBytes = 60,
+                ChildOverride = (directory, name) =>
+                    new TransferPath(System.Text.Encoding.UTF8.GetBytes($"/out/{name}")) { ParentPath = directory },
+                RenameOverride = (_, _, _) => { published = true; return Task.CompletedTask; },
+                StagedHandleAttributes = expected with { Modified = null },
+                ListOverride = (_, _) =>
+                {
+                    lists++;
+                    return Task.FromResult(new[] { new TransferItem(targetPath, "file", "file",
+                        variant == "unknown-time" ? expected with { Modified = null } : expected) });
+                },
+            };
+            io.Inspect = path =>
+            {
+                if (path.SamePath(targetPath))
+                {
+                    if (!published) return null;
+                    targetStats++;
+                    return variant switch
+                    {
+                        "shortened" => expected with { Size = targetStats == 1 ? 60 : 12 },
+                        "unknown-time" => expected with { Modified = null },
+                        _ => expected with { Size = null },
+                    };
+                }
+                return variant == "unknown-time" && path.Remote is not null ? expected with { Modified = null } : expected;
+            };
+            var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+            await operations.Move([source], parent, _ => ValueTask.FromResult(TransferChoice.Overwrite))!;
+            bool shouldMove = variant == "listed-size";
+            if (!published || io.Removed.Contains("source") != shouldMove ||
+                operations.Results.Any(entry => entry.Reason == "TransferMoved") != shouldMove ||
+                !shouldMove && !operations.Results.Any(entry => entry.Reason == "TransferMoveSourceRetained") ||
+                variant != "shortened" && lists != 1)
+                throw new InvalidOperationException($"Move made the wrong decision with final destination attributes ({variant}).");
+        }
+    }
+
     private static async Task CheckRetryListingTimesAndCapacityAsync()
     {
         static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
@@ -1768,6 +1822,7 @@ internal static partial class Program
         public List<string> Staged { get; } = [];
         public TransferAttributes? LastStagedAttributes;
         public long? StageReportedSize;
+        public TransferAttributes? StagedHandleAttributes;
         public TransferAttributes? ExpectedMoveSource;
         public DateTimeOffset? StageReportedModified;
         public long? StageBytes;
@@ -1798,6 +1853,8 @@ internal static partial class Program
         public Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
             TransferReadEvidence? size = null) => FingerprintOverride?.Invoke(path, expected, token) ??
             Task.FromException<byte[]>(new SftpException(SftpFailure.Unsupported));
+        public Task<TransferAttributes?> ReadStagedHandleAttributesAsync(TransferPath temporary, CancellationToken token) =>
+            Task.FromResult(StagedHandleAttributes);
         public TransferPath Parent(TransferPath path) => path.ParentPath!;
         public Task<TransferItem[]> ListAsync(TransferPath path, CancellationToken token) =>
             ListOverride?.Invoke(path, token) ?? Task.FromResult(Children);

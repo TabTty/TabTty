@@ -548,7 +548,12 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
     private static void ChargeMemberNames(string[]? members, Traversal traversal)
     {
         if (members is null) return;
-        foreach (string member in members) traversal.Bytes += IntPtr.Size + NameBytes(member);
+        foreach (string member in members) ChargeMemberName(member, traversal);
+    }
+
+    private static void ChargeMemberName(string member, Traversal traversal)
+    {
+        traversal.Bytes += IntPtr.Size + NameBytes(member);
         CheckPlanningBudget(traversal);
     }
 
@@ -600,11 +605,11 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             for (int index = 0; index < children.Length; index++)
             {
                 members[index] = TransferSnapshot.NameOf(children[index].Path);
-                traversal.Bytes += IntPtr.Size + NameBytes(members[index]);
-                if (traversal.Bytes > 16 * 1024 * 1024)
+                try { ChargeMemberName(members[index], traversal); }
+                catch (SftpException error) when (error.Failure == SftpFailure.Capacity)
                 {
                     result(new("", FileOperations.Omission));
-                    throw new SftpException(SftpFailure.Capacity);
+                    throw;
                 }
             }
         }
@@ -773,13 +778,19 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 initialReadback != StagedTime(initialTime))
                 metadataWarning = true;
             TransferSnapshot? target;
-            try { target = staged is not null && source is not null ? await SnapshotAsync(temporary, staged, traversal, token) : null; }
-            catch (SftpException error) when (error.Failure == SftpFailure.SourceChanged) { preserveStage = true; throw; }
+            try
+            {
+                target = staged is not null && source is not null
+                    ? await SnapshotAsync(temporary, staged, traversal, token, failIfMissing: true) : null;
+            }
+            catch (Exception error) when (StageDisappearedOrChanged(error))
+            { preserveStage = true; throw; }
             if (item.Expected is { Fingerprint: not null } && target is null)
             {
                 if (staged is null) throw new SftpException(SftpFailure.SourceChanged);
                 try { target = await TransferSnapshot.CaptureAsync(files, temporary, staged, token); }
-                catch (SftpException error) when (error.Failure == SftpFailure.SourceChanged) { preserveStage = true; throw; }
+                catch (Exception error) when (StageDisappearedOrChanged(error))
+                { preserveStage = true; throw; }
             }
             if (target?.Fingerprint is { } fingerprint && !fingerprint.AsSpan().SequenceEqual(source!.Fingerprint))
             {
@@ -796,8 +807,12 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 if (previousSize != readSize.Observed) progress(label, copy.Bytes, readSize.Observed);
                 if (!metadataWarning && readSize.Modified is { } lateTime && lateTime != appliedModified)
                 {
-                    try { metadataWarning = !await files.TrySetStagedTimeAsync(temporary, staged, lateTime, token); }
-                    catch (SftpException error) when (error.Failure is SftpFailure.SourceChanged or SftpFailure.Missing)
+                    try
+                    {
+                        var stageBeforeTime = staged ?? new TransferAttributes(TransferKind.File, copy.Bytes, null);
+                        metadataWarning = !await files.TrySetStagedTimeAsync(temporary, stageBeforeTime, lateTime, token);
+                    }
+                    catch (Exception error) when (StageDisappearedOrChanged(error))
                     { preserveStage = true; throw; }
                     appliedModified = lateTime;
                     if (!metadataWarning)
@@ -873,13 +888,12 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 {
                     if (await files.StatAsync(temporary, CancellationToken.None) is { } remaining)
                     {
-                        long? writeLimit = stagedBytes ?? temporary.StagedWriteLimit ?? readSize.ReadLimit;
+                        long? minimum = stagedBytes ?? temporary.StagedWrittenBytes;
+                        long? maximum = stagedBytes ?? temporary.StagedWriteLimit ?? readSize.ReadLimit;
+                        var constraints = new StagedCleanup(cleanupEvidence ?? remaining, minimum, maximum);
                         if (!preserveStage && remaining.Kind == TransferKind.File &&
-                            (temporary.Remote is null ||
-                             (stagedBytes is null || remaining.Size is null || remaining.Size == stagedBytes) &&
-                             (writeLimit is null || remaining.Size is null || remaining.Size <= writeLimit) &&
-                             (cleanupEvidence is null || !TransferSnapshot.ConflictsWithListing(cleanupEvidence, remaining))))
-                            await files.DeleteAsync(temporary, TransferKind.File, CancellationToken.None);
+                            (temporary.Local is not null || constraints.Matches(remaining)))
+                            await files.DeleteStagedAsync(temporary, constraints with { Observed = remaining }, CancellationToken.None);
                         else ReportTemporary();
                     }
                 }
@@ -953,6 +967,10 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         }
     }
 
+    private static bool StageDisappearedOrChanged(Exception error) =>
+        error is SftpException { Failure: SftpFailure.SourceChanged or SftpFailure.Missing }
+            or FileNotFoundException or DirectoryNotFoundException;
+
     private async Task<bool> FinishMoveAsync(Plan item, CopyCommit? commit, Action<FileOperationUpdate.Entry> result, CancellationToken token)
     {
         var source = item.Source;
@@ -970,15 +988,18 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             {
                 if (commit.Before is not null) sourceAttributes = await commit.Before.VerifyAsync(files, source.Path, token);
                 TransferAttributes? destination = commit.After is not null
-                    ? await commit.After.VerifyAsync(files, item.Target, token) : await files.StatAsync(item.Target, token);
+                    ? await commit.After.VerifyAsync(files, item.Target, token, retainSavedAttributes: false)
+                    : await files.StatAsync(item.Target, token);
                 if (destination is not { Kind: TransferKind.File }) throw new SftpException(SftpFailure.SourceChanged);
-                if (destination.Modified is null && item.Target.Remote is not null)
+                if (commit.After is null && item.Target.Remote is not null && (destination.Size is null || destination.Modified is null))
                     destination = TransferSnapshot.WithListedAttributes(item.Target, destination,
                         await TransferSnapshot.TryReadRemoteFileListingAsync(files, item.Target, token));
                 DateTimeOffset? expectedTime = sourceAttributes.Modified;
                 if (expectedTime is { } time && item.Target.Remote is not null)
                     expectedTime = DateTimeOffset.FromUnixTimeSeconds(time.ToUnixTimeSeconds());
-                if (destination.Modified is { } actualTime && expectedTime is { } knownTime && actualTime != knownTime)
+                if (sourceAttributes.Size is null || destination.Size != sourceAttributes.Size ||
+                    expectedTime is null || destination.Modified != expectedTime ||
+                    item.Target.Local is not null && destination.LocalIdentity != staged.LocalIdentity)
                     throw new SftpException(SftpFailure.SourceChanged);
             }
             token.ThrowIfCancellationRequested();
@@ -1009,7 +1030,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             TransferAttributes? actual = await files.StatAsync(item.Target, token);
             return actual is not null && (source.Attributes.Kind == TransferKind.Directory
                 ? actual.Kind == TransferKind.Directory && actual.LocalIdentity == expected.LocalIdentity
-                : TransferAttributes.SameOverwriteTarget(expected, actual));
+                : actual.Kind == TransferKind.File && TransferSnapshot.MatchesAttributes(item.Target, expected, actual));
         }
     }
 
@@ -1023,7 +1044,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
     }
 
     private async Task<TransferSnapshot?> SnapshotAsync(TransferPath path, TransferAttributes attributes, Traversal traversal,
-        CancellationToken token, TransferReadEvidence? size = null)
+        CancellationToken token, TransferReadEvidence? size = null, bool failIfMissing = false)
     {
         if (!traversal.Run.DescribesChanges) return null;
         try
@@ -1032,7 +1053,8 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             return await TransferSnapshot.CaptureAsync(files, path, attributes, token, size);
         }
         catch (Exception error) when (!traversal.Run.StopOnFailure && IsFileError(error) &&
-            error is not SftpException { Failure: SftpFailure.SourceChanged })
+            error is not SftpException { Failure: SftpFailure.SourceChanged } &&
+            (!failIfMissing || !StageDisappearedOrChanged(error)))
         {
             DisableHistory(traversal);
             return null;

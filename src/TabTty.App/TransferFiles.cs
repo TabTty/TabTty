@@ -241,6 +241,20 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         return true;
     }, token, mutation: true);
 
+    public async Task DeleteStagedAsync(TransferPath path, StagedCleanup expected, CancellationToken token)
+    {
+        if (path.Local is not null)
+        {
+            await DeleteAsync(path, TransferKind.File, token);
+            return;
+        }
+        await RequireRemoteDirectoryAsync(Parent(path), token);
+        TransferAttributes? actual = await client.StatAsync(path.Remote!, token);
+        if (actual is null) return;
+        if (!expected.Matches(actual)) throw new SftpException(SftpFailure.SourceChanged);
+        await client.RemoveAsync(path.Remote!, directory: false, token);
+    }
+
     public async Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
         bool contentVerified = false)
     {
@@ -461,7 +475,9 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         {
             try
             {
-                CheckRemoteSource(current, await client.GetAttributesAsync(handle, token));
+                TransferAttributes opened = await client.GetAttributesAsync(handle, token);
+                CheckRemoteSource(current, opened);
+                if (staged is not null) CheckRemoteSource(staged, opened);
                 await client.SetTimeAsync(handle, modified, accessed: null, token);
                 applied = true;
             }
@@ -498,11 +514,12 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         return attributes;
     }
 
-    private Task WriteRemoteStageAsync(TransferPath temporary, byte[] handle, long offset, ReadOnlyMemory<byte> block,
+    private async Task WriteRemoteStageAsync(TransferPath temporary, byte[] handle, long offset, ReadOnlyMemory<byte> block,
         CancellationToken token)
     {
         temporary.StagedWriteLimit = offset + block.Length;
-        return client.WriteAsync(handle, offset, block, token);
+        await client.WriteAsync(handle, offset, block, token);
+        temporary.StagedWrittenBytes = offset + block.Length;
     }
 
     public async Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,

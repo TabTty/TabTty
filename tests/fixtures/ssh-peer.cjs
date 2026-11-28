@@ -153,6 +153,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const stageReopens = new Map();
       const stageCloseErrors = new Set();
       const failedWriteReplacements = new Set();
+      const cleanupStats = new Map();
+      let unsafeTimeRequests = 0;
       let absentStage;
       let absentStageReported = false;
       let unownedStageRemovals = 0;
@@ -181,7 +183,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         directories.add('/home/late-metadata');
         for (const name of ['late-download-time.bin', 'late-remote-copy-time.bin', 'publish-time.bin', 'publish-remote-time.bin',
           'publish-refusal.bin', 'publish-close.bin', 'publish-mismatch.bin', 'publish-fstat.bin', 'replace-stage.bin',
-          'publish-disappeared.bin', 'move-time.bin']) {
+          'publish-disappeared.bin', 'publish-oversize.bin', 'move-time.bin']) {
           const path = '/home/' + name;
           lateCopyTimes.set(path, { opens: 0, closes: 0, eof: false, afterClose: name.startsWith('publish-') });
           data.set(path, Buffer.alloc(60, 0x65));
@@ -220,6 +222,15 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       channel.on('LSTAT', (id, path) => {
         if (transferFollowups && path === '/fixture-unowned-stage-removals')
           return channel.attrs(id, file(unownedStageRemovals));
+        if (transferFollowups && path === '/fixture-unsafe-time-requests')
+          return channel.attrs(id, file(unsafeTimeRequests));
+        if (cleanupStats.has(path)) {
+          const count = cleanupStats.get(path) + 1;
+          cleanupStats.set(path, count);
+          if (count === 2) data.set(path, Buffer.alloc(12, 0x7a));
+        }
+        if (undoListingConflict === 'setter-oversize' && path.startsWith('/home/late-metadata/.tabtty-') && data.has(path))
+          return channel.attrs(id, file(undefined, path));
         if (path === absentStage && !absentStageReported) {
           absentStageReported = true;
           data.set(path, Buffer.alloc(60, 0x7a));
@@ -412,8 +423,13 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           })]);
       });
       channel.on('OPEN', (id, path, flags, attrs) => {
+        if (!(flags & 8) && path.startsWith('/home/late-metadata/.tabtty-') && undoListingConflict === 'hash-missing') {
+          failedWriteReplacements.add(path);
+          data.set(path, Buffer.alloc(17, 0x7a));
+          return status(id, 2);
+        }
         if (!(flags & 8) && path.startsWith('/home/late-metadata/.tabtty-') &&
-            ['metadata-refused', 'metadata-fstat', 'readback-close'].includes(undoListingConflict)) {
+            ['metadata-refused', 'metadata-fstat', 'readback-close', 'setter-oversize'].includes(undoListingConflict)) {
           const count = (stageReopens.get(path) ?? 0) + 1;
           stageReopens.set(path, count);
           if (count > 1 && undoListingConflict === 'metadata-refused') return status(id, 3);
@@ -444,6 +460,16 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         if (undoListingConflict === 'write-replaced' && path.startsWith('/home/late-metadata/.tabtty-')) {
           failedWriteReplacements.add(path);
           data.set(path, Buffer.alloc(67, 0x7a));
+          return status(id, 3);
+        }
+        if (undoListingConflict === 'write-shrunk' && path.startsWith('/home/late-metadata/.tabtty-') && offset > 0) {
+          failedWriteReplacements.add(path);
+          data.set(path, Buffer.alloc(0));
+          return status(id, 3);
+        }
+        if (undoListingConflict === 'cleanup-last-size' && path.startsWith('/home/late-metadata/.tabtty-')) {
+          failedWriteReplacements.add(path);
+          cleanupStats.set(path, 0);
           return status(id, 3);
         }
         if (transferFollowups && path.startsWith('/home/lost-cleanup/')) return status(id, 3);
@@ -491,6 +517,11 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       });
       channel.on('FSTAT', (id, handle) => {
         const path = handle.toString();
+        if (undoListingConflict === 'setter-oversize' && stageReopens.get(path) > 1) {
+          failedWriteReplacements.add(path);
+          data.set(path, Buffer.alloc(67, 0x7a));
+          return channel.attrs(id, file(67, path));
+        }
         if (undoListingConflict === 'metadata-fstat' && stageReopens.get(path) > 1) return status(id, 3);
         const content = data.get(path);
         if (content && ['listed-time-mismatch', 'readback-close'].includes(undoListingConflict) &&
@@ -529,6 +560,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         const path = handle.toString();
         if (!data.has(path)) return status(id, 2);
         const lateMetadata = path.startsWith('/home/late-metadata/.tabtty-');
+        if (lateMetadata && undoListingConflict === 'setter-oversize') unsafeTimeRequests++;
         if (lateMetadata && undoListingConflict === 'metadata-close') stageCloseErrors.add(path);
         fileTimes.set(path, { atime: attrs.atime,
           mtime: lateMetadata && ['metadata-mismatch', 'handle-time-mismatch', 'listed-time-mismatch'].includes(undoListingConflict)

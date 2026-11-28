@@ -477,6 +477,40 @@ internal static partial class Program
                 throw new InvalidOperationException("Cleanup removed an object that appeared after staging was reported missing.");
             await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
+            foreach (var (mode, item, reason) in new[]
+            {
+                ("hash-missing", replaceStage, "SftpMissing"),
+                ("setter-oversize", items.Single(entry => entry.Name == "publish-oversize.bin"), "SftpSourceChanged"),
+            })
+            {
+                await client.StatAsync(System.Text.Encoding.ASCII.GetBytes($"/fixture-undo-listing-{mode}"), token);
+                await operations.Copy([item], metadataFolder, Approve)!;
+                if (await files.StatAsync(files.Child(metadataFolder, item.Name!), token) is not null ||
+                    !operations.Results.Any(entry => entry.Reason == reason) ||
+                    !operations.Results.Any(entry => entry.Reason == "TransferTemporaryRemains"))
+                    throw new InvalidOperationException($"A copy published or removed an unverified temporary file in {mode}.");
+                await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            }
+            if ((await client.StatAsync("/fixture-unsafe-time-requests"u8.ToArray(), token))?.Size != 0)
+                throw new InvalidOperationException("The timestamp setter modified a handle whose size disagreed with staged bytes.");
+
+            foreach (string mode in new[] { "write-shrunk", "cleanup-last-size" })
+            {
+                string name = mode + ".bin";
+                string path = Path.Combine(localDestination, name);
+                await File.WriteAllBytesAsync(path, new byte[mode == "write-shrunk" ? SftpClient.BlockSize + 1 : 60], token);
+                TransferItem item = (await files.ListAsync(local, token)).Single(entry => entry.Name == name);
+                await client.StatAsync(System.Text.Encoding.ASCII.GetBytes($"/fixture-undo-listing-{mode}"), token);
+                await operations.Copy([item], metadataFolder, Approve)!;
+                if (await files.StatAsync(files.Child(metadataFolder, name), token) is not null ||
+                    !operations.Results.Any(entry => entry.Reason == "SftpPermission") ||
+                    !operations.Results.Any(entry => entry.Reason == "TransferTemporaryRemains"))
+                    throw new InvalidOperationException($"Cleanup did not report an unverified remote temporary in {mode}.");
+                await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            }
+            if ((await client.StatAsync("/fixture-unowned-stage-removals"u8.ToArray(), token))?.Size != 0)
+                throw new InvalidOperationException("Cleanup sent REMOVE after contradictory stage evidence.");
+
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");
             byte[] originalHandle = await client.OpenAsync(remoteShort.Remote!, write: true, token);

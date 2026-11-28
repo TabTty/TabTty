@@ -11,6 +11,7 @@ internal sealed class TransferPath
     public TransferFileIdentity? DirectoryIdentity { get; set; }
     internal FileObjectIdentity? StagedIdentity { get; set; }
     internal long? StagedWriteLimit { get; set; }
+    internal long? StagedWrittenBytes { get; set; }
     internal bool DownloadStage { get; set; }
     public TransferPath? ParentPath { get; init; }
     public TransferPath(string local) => Local = local;
@@ -37,6 +38,15 @@ internal interface IFileOperationIo
     Task RenameAsync(TransferPath source, TransferPath target, bool replace, CancellationToken token);
     Task<bool> TryCommitLocalAsync(TransferPath source, TransferPath target, TransferAttributes? approved, CancellationToken token);
     Task DeleteAsync(TransferPath path, TransferKind kind, CancellationToken token);
+    async Task DeleteStagedAsync(TransferPath path, StagedCleanup expected, CancellationToken token)
+    {
+        if (path.Remote is not null)
+        {
+            if (await StatAsync(path, token) is not { } actual) return;
+            if (!expected.Matches(actual)) throw new SftpException(SftpFailure.SourceChanged);
+        }
+        await DeleteAsync(path, TransferKind.File, token);
+    }
     Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token, bool contentVerified = false);
     Task RecycleAsync(TransferPath path, CancellationToken token);
     Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
@@ -58,6 +68,15 @@ internal enum TransferQuestionKind { Overwrite, Delete, PermanentDelete, Irrever
 internal enum FileMutation { CreateFolder, Rename, Delete }
 internal enum StageCreation { Confirmed, Unconfirmed }
 internal readonly record struct StagedCopy(bool MetadataWarning, long Bytes, DateTimeOffset? AppliedModified = null);
+internal readonly record struct StagedCleanup(TransferAttributes Observed, long? MinimumBytes, long? MaximumBytes)
+{
+    public bool Matches(TransferAttributes actual) =>
+        actual.Kind == TransferKind.File && !TransferSnapshot.ConflictsWithListing(Observed, actual) &&
+        (actual.Size is { } size ? (MinimumBytes is null || size >= MinimumBytes) &&
+            (MaximumBytes is null || size <= MaximumBytes) :
+            Observed.Size is null && MinimumBytes is null && MaximumBytes is null);
+}
+
 internal sealed class TransferReadEvidence(long? observed, long? fallback = null, long? required = null)
 {
     public long? Observed { get; private set; } = observed;

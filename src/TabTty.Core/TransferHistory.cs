@@ -42,7 +42,8 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
     }
 
     public async Task<TransferAttributes> VerifyAsync(IFileOperationIo files, TransferPath path, CancellationToken token,
-        TransferAttributes? listed = null, TransferFileListings? listings = null, Action<TransferPath>? checkingPath = null)
+        TransferAttributes? listed = null, TransferFileListings? listings = null, Action<TransferPath>? checkingPath = null,
+        bool retainSavedAttributes = true)
     {
         checkingPath?.Invoke(path);
         TransferAttributes? current = await files.StatAsync(path, token);
@@ -60,12 +61,15 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         if (!MatchesAttributes(path, Attributes, current)) throw new SftpException(SftpFailure.SourceChanged);
         if (Fingerprint is not null)
         {
-            current = WithRemoteFileSize(path, current, Attributes.Size);
-            var read = new TransferReadEvidence(current.Size);
-            var expected = current with { Modified = current.Modified ?? Attributes.Modified };
+            var read = new TransferReadEvidence(current.Size, required: Attributes.Size);
+            var expected = WithRemoteFileSize(path, current, Attributes.Size) with { Modified = current.Modified ?? Attributes.Modified };
             byte[] actualFingerprint = await files.FingerprintAsync(path, expected, token, read);
             if (!Fingerprint.AsSpan().SequenceEqual(actualFingerprint)) throw new SftpException(SftpFailure.SourceChanged);
-            current = current with { Size = current.Size ?? read.Value, Modified = current.Modified ?? read.Modified ?? Attributes.Modified };
+            current = current with
+            {
+                Size = current.Size ?? (retainSavedAttributes ? read.Value : read.Observed),
+                Modified = current.Modified ?? read.Modified ?? (retainSavedAttributes ? Attributes.Modified : null),
+            };
         }
         listings?.RecordAttributes(path, current);
         // A batch checks shared parent evidence before walking any recorded directory.
@@ -143,9 +147,11 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
     internal static bool TryMergeListing(ref TransferAttributes? evidence, TransferAttributes incoming)
     {
         if (evidence is null) { evidence = incoming; return true; }
-        if (ConflictsWithListing(evidence, incoming) || ConflictsWithListing(incoming, evidence) ||
-            evidence.Kind == TransferKind.Unknown && incoming.Kind == TransferKind.Unknown &&
-            ConflictsWithListing(evidence with { Kind = TransferKind.File }, incoming)) return false;
+        if (evidence.Kind != TransferKind.Unknown && incoming.Kind != TransferKind.Unknown && evidence.Kind != incoming.Kind ||
+            evidence.Kind != TransferKind.Directory && incoming.Kind != TransferKind.Directory &&
+                evidence.Size is { } size && incoming.Size is { } incomingSize && size != incomingSize ||
+            evidence.Modified is { } time && incoming.Modified is { } incomingTime && time != incomingTime)
+            return false;
         evidence = evidence with
         {
             Kind = evidence.Kind == TransferKind.Unknown ? incoming.Kind : evidence.Kind,
