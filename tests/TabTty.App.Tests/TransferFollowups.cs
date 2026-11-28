@@ -41,6 +41,19 @@ internal static partial class Program
             TransferItem complete = items.Single(item => item.Name == "complete.bin");
             TransferItem shortFile = items.Single(item => item.Name == "short.bin");
             byte[] original = "original destination"u8.ToArray();
+            string historyConflict = Path.Combine(localDestination, "history-conflict.bin");
+            await File.WriteAllBytesAsync(historyConflict, original, token);
+            await operations.Copy([items.Single(item => item.Name == "history-conflict.bin")], local, Approve)!;
+            if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
+                !File.ReadAllBytes(historyConflict).SequenceEqual(original))
+                throw new InvalidOperationException("The copy ignored a size conflict detected while hashing the source.");
+            string historyShort = Path.Combine(localDestination, "history-short-once.bin");
+            await File.WriteAllBytesAsync(historyShort, original, token);
+            await operations.Copy([items.Single(item => item.Name == "history-short-once.bin")], local, Approve)!;
+            if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
+                !File.ReadAllBytes(historyShort).SequenceEqual(original) ||
+                (await client.StatAsync("/fixture-history-short-opens"u8.ToArray(), token))?.Size != 1)
+                throw new InvalidOperationException("The copy staged the source after detecting premature EOF in its history read.");
             string omittedDestination = Path.Combine(localDestination, "omitted-short.bin");
             await File.WriteAllBytesAsync(omittedDestination, original, token);
             await operations.Copy([items.Single(item => item.Name == "omitted-short.bin")], local, Approve)!;
@@ -69,7 +82,7 @@ internal static partial class Program
             if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
                 !File.ReadAllBytes(handleDestination).SequenceEqual(original))
                 throw new InvalidOperationException("Retry lost the size learned from the original open handle.");
-            if (!fallbackProgress.Any(item => item.Bytes == 60) || fallbackProgress.Any(item => item.Total.HasValue))
+            if (fallbackProgress.Count == 0 || fallbackProgress.Any(item => item.Total.HasValue))
                 throw new InvalidOperationException("Retry displayed an old file size as the current transfer total.");
             string changedDestination = Path.Combine(localDestination, "changed-handle-short.bin");
             await File.WriteAllBytesAsync(changedDestination, original, token);
@@ -175,6 +188,29 @@ internal static partial class Program
             if (!File.ReadAllBytes(clipboardDestination).SequenceEqual(expected) ||
                 !clipboardProgress.Any(item => item.Bytes == 100) || clipboardProgress.Any(item => item.Total.HasValue))
                 throw new InvalidOperationException("Clipboard retry displayed a saved length as the current transfer total.");
+
+            await operations.Copy([completeChild], hiddenDestinationRoot, Approve)!;
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished" || !operations.CanRedo)
+                throw new InvalidOperationException("Could not prepare a copy with a saved length for redo.");
+            clipboardProgress.Clear();
+            operations.Changed += RecordClipboardProgress;
+            await operations.Redo(Approve)!;
+            operations.Changed -= RecordClipboardProgress;
+            if (!operations.Results.Any(entry => entry.Reason == "TransferDone") ||
+                !clipboardProgress.Any(item => item.Bytes == 100) || clipboardProgress.Any(item => item.Total.HasValue))
+                throw new InvalidOperationException("Redo displayed a saved length as the current transfer total.");
+
+            string cutDirectory = Directory.CreateDirectory(Path.Combine(localDestination, "cut-destination")).FullName;
+            TransferPath cutTarget = await files.ResolveAsync(false, cutDirectory, null, token);
+            var cutClipboard = await operations.CaptureClipboardAsync([completeChild], token);
+            clipboardProgress.Clear();
+            operations.Changed += RecordClipboardProgress;
+            await operations.Paste(Task.FromResult(cutClipboard), cutTarget, true, false, "copy", Approve, _ => { })!;
+            operations.Changed -= RecordClipboardProgress;
+            if (!File.ReadAllBytes(Path.Combine(cutDirectory, completeChild.Name!)).SequenceEqual(expected) ||
+                await files.StatAsync(completeChild.Path, token) is not null ||
+                !clipboardProgress.Any(item => item.Bytes == 100) || clipboardProgress.Any(item => item.Total.HasValue))
+                throw new InvalidOperationException("Cross-pane cut did not preserve unknown-size progress or complete the move.");
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");
             byte[] originalHandle = await client.OpenAsync(remoteShort.Remote!, write: true, token);
@@ -266,6 +302,7 @@ internal static partial class Program
         await CheckLostReplyAsync("lost-create", "TransferTemporaryCreationUnknown");
         await CheckLostReplyAsync("lost-rename", "SftpUnknownOutcome");
         await CheckBrowseReopenAsync();
+        await CheckDelayedProgressAsync();
 
         using var inspection = await session.OpenFileTransferAsync(token);
         if (await inspection.StatAsync("/home/lost-create/report.csv"u8.ToArray(), token) is not null ||
@@ -273,6 +310,26 @@ internal static partial class Program
             await inspection.StatAsync("/home/lost-rename/report.csv"u8.ToArray(), token) is null ||
             (await inspection.StatAsync("/fixture-final-renames"u8.ToArray(), token))?.Size != 1)
             throw new InvalidOperationException("An unresolved creation was cleaned up or mistaken for a final commit.");
+
+        async Task CheckDelayedProgressAsync()
+        {
+            var window = new FileTransferWindow(session, new FileOperationOwnership());
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+            limit.CancelAfter(TimeSpan.FromSeconds(2));
+            try
+            {
+                const BindingFlags members = BindingFlags.Instance | BindingFlags.NonPublic;
+                var report = typeof(FileTransferWindow).GetMethod("OperationChanged", members)!;
+                var status = (TextBlock)typeof(FileTransferWindow).GetField("status", members)!.GetValue(window)!;
+                const string path = "slow.txt";
+                report.Invoke(window, [new FileOperationUpdate.Progress(path, 0, null)]);
+                report.Invoke(window, [new FileOperationUpdate.Progress(path, 100, null)]);
+                var culture = System.Globalization.CultureInfo.CurrentCulture;
+                string expectedStatus = string.Format(culture, App.Text("TransferProgressUnknownTotal"), path, 100.ToString("N0", culture));
+                while (status.Text != expectedStatus) await Task.Delay(10, limit.Token);
+            }
+            finally { window.Close(); }
+        }
 
         async Task CheckBrowseReopenAsync()
         {

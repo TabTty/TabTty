@@ -152,9 +152,9 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         directories.add('/home/listed-folder');
         directories.add('/home/listed-destination');
         directories.add('/home/size-hidden-destination');
-        for (const name of ['complete', 'short', 'omitted-short', 'first-handle-short', 'changed-handle-short', 'late', 'late-short', 'unknown', 'extra', 'conflict']) {
+        for (const name of ['complete', 'short', 'omitted-short', 'first-handle-short', 'changed-handle-short', 'late', 'late-short', 'unknown', 'extra', 'conflict', 'history-conflict', 'history-short-once']) {
           const path = '/home/' + name + '.bin';
-          cases.set(path, { name, eof: false, eofCount: 0, stats: 0 });
+          cases.set(path, { name, eof: false, eofCount: 0, stats: 0, opens: 0 });
           data.set(path, Buffer.alloc(name === 'extra' ? 101 : 100, 0x61));
         }
         for (const name of ['listed-complete', 'listed-short']) {
@@ -168,7 +168,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       }
       const pathAttrs = path => {
         const test = cases.get(path);
-        const size = !test || test.name === 'conflict' || test.eof && test.name.startsWith('late') ? data.get(path).length : undefined;
+        const size = !test || test.name === 'conflict' || test.name === 'history-conflict' || test.name === 'history-short-once' ||
+          test.eof && test.name.startsWith('late') ? data.get(path).length : undefined;
         return file(size, path);
       };
       const status = (id, code) => channel.status(id, code);
@@ -180,6 +181,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: resolved, attrs: directory }]);
       });
       channel.on('LSTAT', (id, path) => {
+        if (transferFollowups && path === '/fixture-history-short-opens')
+          return channel.attrs(id, file(cases.get('/home/history-short-once.bin').opens));
         if (transferFollowups && path === '/fixture-hide-clipboard-size') {
           hideClipboardSize = true;
           return channel.attrs(id, file(0));
@@ -293,7 +296,11 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           if (transferFollowups && path.startsWith('/home/lost-create/')) return channel.end();
         }
         if (!data.has(path)) return status(id, 2);
-        if (cases.has(path)) cases.get(path).eof = false;
+        if (cases.has(path)) {
+          const test = cases.get(path);
+          test.eof = false;
+          test.opens = (test.opens ?? 0) + 1;
+        }
         channel.handle(id, Buffer.from(path));
       });
       channel.on('WRITE', (id, handle, offset, chunk) => {
@@ -308,9 +315,10 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         if (!content) return status(id, 2);
         const test = cases.get(handle.toString());
         if (test) {
+          const short = test.name.endsWith('short') || test.name === 'history-short-once' && test.opens === 1;
           if (offset === 0) return channel.data(id, content.subarray(0, 60));
-          if (offset === 60 && !test.name.endsWith('short')) return channel.data(id, content.subarray(60));
-          if (offset !== (test.name.endsWith('short') ? 60 : content.length)) return status(id, 4);
+          if (offset === 60 && !short) return channel.data(id, content.subarray(60));
+          if (offset !== (short ? 60 : content.length)) return status(id, 4);
           test.eof = true;
           test.eofCount++;
           return status(id, 1);
@@ -329,6 +337,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         if (content && (isSizeHidden(path) || transferFollowups && path.startsWith('/home/listed-destination/')))
           return channel.attrs(id, file(undefined, path));
         const test = cases.get(path);
+        if (test?.name === 'history-conflict')
+          return channel.attrs(id, file(test.stats++ === 0 ? 101 : 100, path));
         if (test?.name.startsWith('changed-handle'))
           return channel.attrs(id, file(content.length, path));
         if (test?.name === 'first-handle-short')

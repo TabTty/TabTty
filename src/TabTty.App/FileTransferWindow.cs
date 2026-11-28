@@ -52,6 +52,8 @@ internal sealed class FileTransferWindow : Window
     private Task<TransferWindowCloseResult>? closeRequest;
     private long lastProgress;
     private long? lastProgressTotal;
+    private readonly DispatcherTimer progressTimer = new() { Interval = TimeSpan.FromMilliseconds(60) };
+    private FileOperationUpdate.Progress? pendingProgress;
     private Point dragStart;
     private Row? dragRow;
     private MouseButton dragButton;
@@ -67,6 +69,11 @@ internal sealed class FileTransferWindow : Window
         this.session = session;
         this.ownership = ownership;
         ownership.Changed += OwnershipChanged;
+        progressTimer.Tick += (_, _) =>
+        {
+            if (pendingProgress is { } report) ApplyProgress(report.Path, report.Bytes, report.Total);
+            else progressTimer.Stop();
+        };
         Title = $"{Text("FileTransfer")} — {session.FileTransferEndpoint}";
         Icon = WindowIcons.App;
         Width = 1060;
@@ -738,6 +745,7 @@ internal sealed class FileTransferWindow : Window
     {
         string key = await result;
         if (closed || closing) return;
+        ClearPendingProgress();
         SetOperationStatus(Text(disconnected ? "SftpDisconnected" : key));
         progress.IsIndeterminate = false;
         UpdateActions();
@@ -746,10 +754,11 @@ internal sealed class FileTransferWindow : Window
 
     private void OperationChanged(FileOperationUpdate update)
     {
-        if (closed || closing) return;
+        if (disconnected || closed || closing) return;
         switch (update)
         {
             case FileOperationUpdate.Started:
+                ClearPendingProgress();
                 local.RecoveryReadFailed = remote.RecoveryReadFailed = false;
                 SetOperationStatus(Text("TransferWorking"));
                 progress.IsIndeterminate = true;
@@ -825,9 +834,25 @@ internal sealed class FileTransferWindow : Window
 
     private void ReportProgress(string label, long bytes, long? total)
     {
-        long now = Environment.TickCount64;
-        if (bytes != 0 && bytes != total && total == lastProgressTotal && now - lastProgress < 60) return;
-        lastProgress = now;
+        if (bytes != 0 && bytes != total && total == lastProgressTotal && Environment.TickCount64 - lastProgress < 60)
+        {
+            pendingProgress = new(label, bytes, total);
+            if (!progressTimer.IsEnabled) progressTimer.Start();
+            return;
+        }
+        ApplyProgress(label, bytes, total);
+    }
+
+    private void ClearPendingProgress()
+    {
+        progressTimer.Stop();
+        pendingProgress = null;
+    }
+
+    private void ApplyProgress(string label, long bytes, long? total)
+    {
+        ClearPendingProgress();
+        lastProgress = Environment.TickCount64;
         lastProgressTotal = total;
         SetOperationStatus(total is { } known
             ? Format("TransferProgress", label, bytes.ToString("N0"), known.ToString("N0"))
@@ -953,6 +978,7 @@ internal sealed class FileTransferWindow : Window
     {
         if (disconnected) return;
         disconnected = true;
+        ClearPendingProgress();
         ClearClipboard();
         operations?.ClearHistory();
         connection.Cancel();
@@ -1080,6 +1106,7 @@ internal sealed class FileTransferWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         closing = closed = true;
+        ClearPendingProgress();
         CloseDropMenu();
         ClearClipboard();
         ownership.Changed -= OwnershipChanged;

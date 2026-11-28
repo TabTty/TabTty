@@ -485,6 +485,85 @@ internal static partial class Program
                 throw new InvalidOperationException("Retry ignored conflicting listing and path sizes.");
         }
 
+        var timeoutIo = new ControlledFiles
+        {
+            BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
+        };
+        var timeoutOps = new FileOperations(timeoutIo, new FileOperationOwnership(), CancellationToken.None);
+        await timeoutOps.Copy(conflictingSelection.Select(item => item with { Attributes = ControlledFiles.File }).ToArray(),
+            source, Approve)!;
+        int laterStats = 0;
+        timeoutIo.InspectAsync = (path, _) =>
+        {
+            if (path.SamePath(conflictingSelection[0].Path))
+                return Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Timeout));
+            if (path.SamePath(conflictingSelection[1].Path)) laterStats++;
+            return Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Disconnected));
+        };
+        if (await timeoutOps.Retry(Approve)! != "SftpTimeout" || laterStats != 0 || timeoutOps.Results is not
+            [{ Path: "out/file-0", Reason: "SftpTimeout" }, { Path: "out/file-1", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("Retry continued querying sources after an attribute request timed out.");
+
+        var rebuiltIo = new ControlledFiles
+        {
+            Inspect = path => path.Local switch
+            {
+                "empty" => ControlledFiles.Directory,
+                "out/empty" => null,
+                _ => ControlledFiles.File,
+            },
+            CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+        };
+        var rebuiltOps = new FileOperations(rebuiltIo, new FileOperationOwnership(), CancellationToken.None);
+        await rebuiltOps.Copy([empty], source, Approve)!;
+        rebuiltIo.Children = [newChild];
+        rebuiltIo.SupportsHistory = true;
+        rebuiltIo.InspectAsync = (path, _) => path.Local == "out/empty"
+            ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Timeout))
+            : Task.FromResult(rebuiltIo.Inspect(path));
+        if (await rebuiltOps.Retry(Approve)! != "SftpTimeout" || rebuiltOps.Results is not
+            [{ Path: "out/empty", Reason: "SftpTimeout" }, { Path: "out/empty/new", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("A collision check timeout hid the rebuilt directory's newly discovered child.");
+
+        rebuiltIo.InspectAsync = null;
+        rebuiltIo.SupportsHistory = false;
+        rebuiltIo.Children = [];
+        await rebuiltOps.Copy([empty], source, Approve)!;
+        var sibling = new TransferItem(new TransferPath("empty/sibling"), "sibling", "sibling", ControlledFiles.File);
+        rebuiltIo.Children = [newChild, sibling];
+        rebuiltIo.CreateFolder = null;
+        rebuiltIo.InspectAsync = (path, _) => path.SamePath(newChild.Path)
+            ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Permission))
+            : Task.FromResult(rebuiltIo.Inspect(path));
+        await rebuiltOps.Retry(Approve)!;
+        if (!rebuiltOps.CanRetry || !rebuiltIo.Staged.SequenceEqual(["empty/sibling"]) ||
+            !rebuiltOps.Results.Any(entry => entry.Path == "out/empty/new" && entry.Reason == "SftpPermission"))
+            throw new InvalidOperationException("A denied source discovered by retry planning could not be retried.");
+        rebuiltIo.InspectAsync = null;
+        rebuiltIo.Staged.Clear();
+        await rebuiltOps.Retry(Approve)!;
+        if (rebuiltOps.CanRetry || !rebuiltIo.Staged.SequenceEqual(["empty/new"]))
+            throw new InvalidOperationException("The retry did not copy only the child whose attributes were previously denied.");
+
+        var lastCheckIo = new ControlledFiles
+        {
+            Inspect = _ => ControlledFiles.File with { Size = null },
+            StageBytes = 100,
+            RecheckReportedSize = 100,
+        };
+        var lastCheckOps = new FileOperations(lastCheckIo, new FileOperationOwnership(), CancellationToken.None);
+        var progressBeforeCommit = new List<FileOperationUpdate.Progress>();
+        lastCheckOps.Changed += update =>
+        {
+            if (update is FileOperationUpdate.Progress report) progressBeforeCommit.Add(report);
+        };
+        TransferItem finalSizeSource = remoteSelection[0] with { Attributes = ControlledFiles.File with { Size = null } };
+        await lastCheckOps.Copy([finalSizeSource], source, Approve)!;
+        if (!progressBeforeCommit.Any(report => report is { Bytes: 100, Total: null }) ||
+            progressBeforeCommit.LastOrDefault() is not { Bytes: 100, Total: 100 } ||
+            lastCheckOps.Results is not [{ Reason: "TransferDone" }])
+            throw new InvalidOperationException("The source size first learned just before commit was not reported.");
+
         var remoteFolderPath = new TransferPath("/replan"u8.ToArray());
         var remoteFolder = new TransferItem(remoteFolderPath, "replan", "replan", ControlledFiles.Directory);
         var remoteChild = new TransferItem(new TransferPath("/replan/child"u8.ToArray()) { ParentPath = remoteFolderPath },
@@ -714,6 +793,8 @@ internal static partial class Program
         public List<string> Staged { get; } = [];
         public TransferAttributes? LastStagedAttributes;
         public long? StageReportedSize;
+        public long? StageBytes;
+        public long? RecheckReportedSize;
         public (long? Observed, long? Effective) SizeBeforeStage;
         public Queue<TransferAttributes> CopyTargetVersions = new();
         public Func<TransferPath, TransferAttributes?>? Inspect;
@@ -787,10 +868,15 @@ internal static partial class Program
             if (BeforeFinishingStage is not null) await BeforeFinishingStage(token);
             if (FailManyCleanups && source.Local?.StartsWith("cleanup", StringComparison.Ordinal) == true)
                 throw new IOException("Synthetic interruption after creating a temporary path.");
-            return new(false, 1);
+            if (StageBytes is { } bytes) progress(bytes, size?.Observed);
+            return new(false, StageBytes ?? 1);
         }
         public Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token,
-            TransferReadSize? size = null) =>
-            FailRecheck ? throw new IOException("Synthetic recheck failure.") : Task.CompletedTask;
+            TransferReadSize? size = null)
+        {
+            if (FailRecheck) throw new IOException("Synthetic recheck failure.");
+            size?.Observe(RecheckReportedSize);
+            return Task.CompletedTask;
+        }
     }
 }
