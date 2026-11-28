@@ -50,7 +50,7 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         if (Fingerprint is not null)
         {
             if (listed is null && path.Remote is not null && current.Kind == TransferKind.File && current.Size is null)
-                listed = await ReadRemoteFileListingAsync(files, path, token);
+                listed = await TryReadRemoteFileListingAsync(files, path, token);
             current = WithRemoteFileSize(path, current, Attributes.Size);
             current = WithRemoteFileSize(path, current, listed?.Size);
             byte[] actualFingerprint = await files.FingerprintAsync(path, current, token);
@@ -85,13 +85,26 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         return current with { Size = known };
     }
 
-    internal static async Task<TransferAttributes> ReadRemoteFileListingAsync(IFileOperationIo files, TransferPath path,
+    internal static async Task<TransferAttributes?> TryReadRemoteFileListingAsync(IFileOperationIo files, TransferPath path,
         CancellationToken token)
     {
-        TransferItem? entry = (await files.ListAsync(files.Parent(path), token)).FirstOrDefault(item => item.Path.SamePath(path));
+        TransferItem[]? listing = await TryListRemoteEvidenceAsync(files, files.Parent(path), token);
+        if (listing is null) return null;
+        TransferItem? entry = listing.FirstOrDefault(item => item.Path.SamePath(path));
         if (entry is null || entry.Attributes.Kind is not (TransferKind.File or TransferKind.Unknown))
             throw new SftpException(SftpFailure.SourceChanged);
         return entry.Attributes;
+    }
+
+    internal static async Task<TransferItem[]?> TryListRemoteEvidenceAsync(IFileOperationIo files, TransferPath directory,
+        CancellationToken token)
+    {
+        try { return await files.ListAsync(directory, token); }
+        catch (SftpException error) when (error.Failure is SftpFailure.Permission or SftpFailure.Unsupported or
+            SftpFailure.ServerError or SftpFailure.Capacity)
+        {
+            return null;
+        }
     }
 }
 

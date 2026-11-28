@@ -259,7 +259,8 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         bool directoryEntry = expected.Kind == TransferKind.Directory;
         if (!directoryEntry && actual is { Kind: TransferKind.File, Size: null } && expected.Size.HasValue)
         {
-            long? size = contentVerified ? expected.Size : (await TransferSnapshot.ReadRemoteFileListingAsync(this, path, token)).Size;
+            long? size = (await TransferSnapshot.TryReadRemoteFileListingAsync(this, path, token))?.Size;
+            if (size is null && contentVerified) size = expected.Size;
             actual = TransferSnapshot.WithRemoteFileSize(path, actual, size);
         }
         if (directoryEntry ? actual?.Kind != TransferKind.Directory : !TransferAttributes.SameOverwriteTarget(expected, actual))
@@ -488,10 +489,10 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         TransferReadSize size, Action<long, long?>? progress, CancellationToken token)
     {
         TransferAttributes opened = await client.GetAttributesAsync(handle, token);
-        long? previousSize = size.Value;
+        long? previousSize = size.Observed;
         size.Observe(opened.Size);
         CheckRemoteSource(expected, opened);
-        if (previousSize != size.Value) progress?.Invoke(0, size.Value);
+        if (previousSize != size.Observed) progress?.Invoke(0, size.Observed);
         return opened;
     }
 
@@ -504,7 +505,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             long next = NextOffset(offset, block.Length, size.Observed);
             await consume(offset, block);
             offset = next;
-            progress?.Invoke(offset, size.Value);
+            progress?.Invoke(offset, size.Observed);
         }
         TransferAttributes completed = await client.GetAttributesAsync(handle, token);
         Reconcile(completed);
@@ -518,10 +519,10 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         {
             CheckRemoteSource(expected, observed);
             CheckRemoteSource(opened, observed);
-            long? previousSize = size.Value;
+            long? previousSize = size.Observed;
             size.Observe(observed.Size);
             if (size.Observed is { } total && total != offset) throw new SftpException(SftpFailure.SourceChanged);
-            if (previousSize != size.Value) progress?.Invoke(offset, size.Value);
+            if (previousSize != size.Observed) progress?.Invoke(offset, size.Observed);
         }
     }
 

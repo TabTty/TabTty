@@ -58,10 +58,19 @@ internal static partial class Program
             if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
                 !File.ReadAllBytes(handleDestination).SequenceEqual(original))
                 throw new InvalidOperationException("The copy lost the size learned by the history hash before staging.");
+            var fallbackProgress = new List<FileOperationUpdate.Progress>();
+            void RecordFallbackProgress(FileOperationUpdate update)
+            {
+                if (update is FileOperationUpdate.Progress item) fallbackProgress.Add(item);
+            }
+            operations.Changed += RecordFallbackProgress;
             await operations.Retry(Approve)!;
+            operations.Changed -= RecordFallbackProgress;
             if (operations.Results is not [{ Reason: "SftpSourceChanged" }] ||
                 !File.ReadAllBytes(handleDestination).SequenceEqual(original))
                 throw new InvalidOperationException("Retry lost the size learned from the original open handle.");
+            if (!fallbackProgress.Any(item => item.Bytes == 60) || fallbackProgress.Any(item => item.Total.HasValue))
+                throw new InvalidOperationException("Retry displayed an old file size as the current transfer total.");
             string changedDestination = Path.Combine(localDestination, "changed-handle-short.bin");
             await File.WriteAllBytesAsync(changedDestination, original, token);
             await operations.Copy([items.Single(item => item.Name == "changed-handle-short.bin")], local, Approve)!;
@@ -121,6 +130,30 @@ internal static partial class Program
                     await files.StatAsync(remoteFolderCopy, token) is not null || !operations.CanRedo)
                     throw new InvalidOperationException($"Undo failed to remove a digest-verified copy in {destinationName}.");
             }
+
+            TransferItem completeChild = (await files.ListAsync(completeFolder.Path, token)).Single();
+            TransferPath listedDestinationRoot = await files.ResolveAsync(true, "listed-destination", home, token);
+            await operations.Copy([completeChild], listedDestinationRoot, Approve)!;
+            TransferPath changedCopy = files.Child(listedDestinationRoot, completeChild.Name!);
+            TransferAttributes copiedAttributes = (await files.ListAsync(listedDestinationRoot, token)).Single().Attributes;
+            TransferSnapshot copiedSnapshot = await TransferSnapshot.CaptureAsync(files, changedCopy, copiedAttributes, token);
+            await copiedSnapshot.VerifyAsync(files, changedCopy, token);
+            await client.StatAsync("/fixture-change-undo-target"u8.ToArray(), token);
+            try
+            {
+                await files.DeleteMovedSourceAsync(changedCopy, copiedSnapshot.Attributes, token, contentVerified: true);
+                throw new InvalidOperationException("A verified undo target was deleted after its listed size changed.");
+            }
+            catch (SftpException error) when (error.Failure == SftpFailure.SourceChanged) { }
+            if ((await files.ListAsync(listedDestinationRoot, token)).Single().Attributes.Size != 80)
+                throw new InvalidOperationException("The updated remote undo target did not survive.");
+
+            TransferPath hiddenDestinationRoot = await files.ResolveAsync(true, "size-hidden-destination", home, token);
+            await operations.Copy([completeChild], hiddenDestinationRoot, Approve)!;
+            await client.StatAsync("/fixture-deny-undo-parent"u8.ToArray(), token);
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished" ||
+                await files.StatAsync(files.Child(hiddenDestinationRoot, completeChild.Name!), token) is not null)
+                throw new InvalidOperationException("Undo could not verify and remove a file whose parent listing was denied.");
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");
             byte[] originalHandle = await client.OpenAsync(remoteShort.Remote!, write: true, token);

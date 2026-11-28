@@ -144,6 +144,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const file = (size, path) => ({ ...directory, ...fileTimes.get(path), mode: 0o100644, size });
       const cases = new Map();
       let listedFolderReads = 0;
+      let denyUndoParent = false;
       const isSizeHidden = path => transferFollowups && path.startsWith('/home/size-hidden-destination/');
       if (transferFollowups) {
         directories.add('/home/listed');
@@ -178,6 +179,15 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: resolved, attrs: directory }]);
       });
       channel.on('LSTAT', (id, path) => {
+        if (transferFollowups && path === '/fixture-deny-undo-parent') {
+          denyUndoParent = true;
+          return channel.attrs(id, file(0));
+        }
+        if (transferFollowups && path === '/fixture-change-undo-target') {
+          const target = '/home/listed-destination/listed-only.bin';
+          data.set(target, Buffer.alloc(80, 0x62));
+          return channel.attrs(id, file(0));
+        }
         if (transferFollowups && path === '/fixture-change-handle-size') {
           const source = '/home/changed-handle-short.bin';
           cases.get(source).name = 'changed-handle';
@@ -245,6 +255,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const lists = new Map();
       let nextList = 0;
       channel.on('OPENDIR', (id, path) => {
+        if (denyUndoParent && path === '/home/size-hidden-destination') return status(id, 3);
         if (transferFollowups && path === '/home/listed') listedFolderReads++;
         if (failNextRemoteListing && path === '/home/lost-rename') {
           failNextRemoteListing = false;

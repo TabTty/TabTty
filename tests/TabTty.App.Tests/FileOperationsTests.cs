@@ -420,6 +420,7 @@ internal static partial class Program
         int parentReads = 0;
         var sharedIo = new ControlledFiles
         {
+            Inspect = path => path.Remote is not null ? ControlledFiles.File with { Size = null } : ControlledFiles.File,
             BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
             ListOverride = (path, _) =>
             {
@@ -447,6 +448,46 @@ internal static partial class Program
         if (await sharedOps.Retry(Approve)! != "TransferFinished" || parentReads != 1 ||
             sharedOps.Results.Count != remoteSelection.Length || sharedOps.Results.Any(entry => entry.Reason != "TransferDone"))
             throw new InvalidOperationException("Retry listed the same readable source parent more than once.");
+
+        sharedIo.BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission));
+        await sharedOps.Copy(remoteSelection, source, Approve)!;
+        sharedIo.BeforeFinishingStage = null;
+        sharedIo.Inspect = _ => ControlledFiles.File;
+        parentReads = 0;
+        sharedIo.ListOverride = (_, _) =>
+        {
+            parentReads++;
+            return Task.FromException<TransferItem[]>(new SftpException(SftpFailure.Capacity));
+        };
+        if (await sharedOps.Retry(Approve)! != "TransferFinished" || parentReads != 0 ||
+            sharedOps.Results.Count != remoteSelection.Length || sharedOps.Results.Any(entry => entry.Reason != "TransferDone"))
+            throw new InvalidOperationException("Retry requested an oversized parent despite sufficient file attributes.");
+
+        var remoteFolderPath = new TransferPath("/replan"u8.ToArray());
+        var remoteFolder = new TransferItem(remoteFolderPath, "replan", "replan", ControlledFiles.Directory);
+        var remoteChild = new TransferItem(new TransferPath("/replan/child"u8.ToArray()) { ParentPath = remoteFolderPath },
+            "child", "child", ControlledFiles.File with { Size = 100 });
+        var replanIo = new ControlledFiles
+        {
+            Children = [remoteChild],
+            CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+        };
+        replanIo.Inspect = path => replanIo.Display(path) switch
+        {
+            "/replan" => ControlledFiles.Directory,
+            "/replan/child" => ControlledFiles.File with { Size = null },
+            "out/replan" => null,
+            _ => ControlledFiles.File,
+        };
+        var replanOps = new FileOperations(replanIo, new FileOperationOwnership(), CancellationToken.None);
+        await replanOps.Copy([remoteFolder], source, Approve)!;
+        replanIo.Children = [remoteChild with { Attributes = remoteChild.Attributes with { Size = null } }];
+        replanIo.CreateFolder = null;
+        replanIo.StageReportedSize = 80;
+        if (await replanOps.Retry(Approve)! != "TransferFinished" ||
+            replanIo.SizeBeforeStage != (null, 100L) ||
+            !replanOps.Results.Any(entry => entry.Path == "out/replan/child" && entry.Reason == "TransferDone"))
+            throw new InvalidOperationException("A rebuilt folder treated a child's old size as a current observation.");
 
         var stagedBeforeCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         io.BeforeFinishingStage = async token =>
@@ -650,6 +691,8 @@ internal static partial class Program
         public Task? WaitForStage;
         public List<string> Staged { get; } = [];
         public TransferAttributes? LastStagedAttributes;
+        public long? StageReportedSize;
+        public (long? Observed, long? Effective) SizeBeforeStage;
         public Queue<TransferAttributes> CopyTargetVersions = new();
         public Func<TransferPath, TransferAttributes?>? Inspect;
         public Func<TransferPath, CancellationToken, Task<TransferAttributes?>>? InspectAsync;
@@ -712,6 +755,8 @@ internal static partial class Program
         {
             Staged.Add(Display(source));
             LastStagedAttributes = snapshot;
+            SizeBeforeStage = (size?.Observed, size?.Value);
+            size?.Observe(StageReportedSize);
             if (source.Local is { } name && (name == FailStageFor || name == SecondStageFailure))
                 throw new IOException("Synthetic staging failure.");
             if (FailManyCleanups && source.Local == "unknown") return new(false, 1);
