@@ -42,7 +42,7 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
     }
 
     public async Task VerifyAsync(IFileOperationIo files, TransferPath path, CancellationToken token,
-        TransferAttributes? listed = null)
+        TransferAttributes? listed = null, TransferVerificationListings? listings = null)
     {
         TransferAttributes? current = await files.StatAsync(path, token);
         if (current is null || !MatchesAttributes(path, Attributes, current))
@@ -50,7 +50,7 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         if (Fingerprint is not null)
         {
             if (listed is null && path.Remote is not null && current.Kind == TransferKind.File && current.Size is null)
-                listed = await TryReadRemoteFileListingAsync(files, path, token);
+                listed = listings is null ? await TryReadRemoteFileListingAsync(files, path, token) : await listings.ReadAsync(path, token);
             current = WithRemoteFileSize(path, current, Attributes.Size);
             current = WithRemoteFileSize(path, current, listed?.Size);
             byte[] actualFingerprint = await files.FingerprintAsync(path, current, token);
@@ -91,9 +91,14 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         TransferItem[]? listing = await TryListRemoteEvidenceAsync(files, files.Parent(path), token);
         if (listing is null) return null;
         TransferItem? entry = listing.FirstOrDefault(item => item.Path.SamePath(path));
-        if (entry is null || entry.Attributes.Kind is not (TransferKind.File or TransferKind.Unknown))
+        return RequireListedFile(entry?.Attributes);
+    }
+
+    internal static TransferAttributes RequireListedFile(TransferAttributes? attributes)
+    {
+        if (attributes is null || attributes.Kind is not (TransferKind.File or TransferKind.Unknown))
             throw new SftpException(SftpFailure.SourceChanged);
-        return entry.Attributes;
+        return attributes;
     }
 
     internal static async Task<TransferItem[]?> TryListRemoteEvidenceAsync(IFileOperationIo files, TransferPath directory,
@@ -105,6 +110,37 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         {
             return null;
         }
+    }
+}
+
+// A read-only verification phase can share parent listings. Retain attributes only for requested files.
+internal sealed class TransferVerificationListings
+{
+    private readonly IFileOperationIo files;
+    private readonly Dictionary<byte[], TransferAttributes?> entries = new(TransferBatch.RemotePathComparer.Instance);
+    private readonly Dictionary<byte[], bool> parents = new(TransferBatch.RemotePathComparer.Instance);
+
+    public TransferVerificationListings(IFileOperationIo files, IEnumerable<TransferPath> requested)
+    {
+        this.files = files;
+        foreach (TransferPath path in requested)
+            if (path.Remote is { } wire) entries.TryAdd(wire, null);
+    }
+
+    public async Task<TransferAttributes?> ReadAsync(TransferPath path, CancellationToken token)
+    {
+        byte[] wire = path.Remote!;
+        if (!entries.ContainsKey(wire)) return await TransferSnapshot.TryReadRemoteFileListingAsync(files, path, token);
+        TransferPath parent = files.Parent(path);
+        if (!parents.TryGetValue(parent.Remote!, out bool available))
+        {
+            TransferItem[]? listing = await TransferSnapshot.TryListRemoteEvidenceAsync(files, parent, token);
+            parents.Add(parent.Remote!, available = listing is not null);
+            if (listing is not null)
+                foreach (TransferItem entry in listing)
+                    if (entry.Path.Remote is { } listed && entries.ContainsKey(listed)) entries[listed] = entry.Attributes;
+        }
+        return available ? TransferSnapshot.RequireListedFile(entries[wire]) : null;
     }
 }
 

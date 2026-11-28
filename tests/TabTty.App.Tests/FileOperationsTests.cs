@@ -655,6 +655,8 @@ internal static partial class Program
         await CheckMoveSafetyAsync(root);
         await CheckListingRecoveryAsync();
         await CheckDeferredRetryChildrenAsync();
+        await CheckInterruptedRetryEvidenceAsync();
+        await CheckPartialDirectoryRebuildAsync();
         Console.WriteLine("PASS CheckFileOperations");
     }
 
@@ -702,16 +704,16 @@ internal static partial class Program
                 throw new InvalidOperationException("Retry lost the child's size or staged a child already covered by its parent.");
         }
 
-        foreach (TransferKind recovered in new[] { TransferKind.File, TransferKind.Directory })
+        foreach (TransferKind recovered in new[] { TransferKind.File, TransferKind.Directory, TransferKind.Link, TransferKind.Unknown })
         {
             TransferItem[] entries = [];
             var io = new ControlledFiles
             {
                 CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
                 ListOverride = (path, _) => Task.FromResult(path.SamePath(parent) ? entries : new[] { leafItem }),
-                Inspect = path => path.SamePath(parent) || path.SamePath(child) && recovered == TransferKind.Directory
-                    ? ControlledFiles.Directory
-                    : path.Local is "out/retained" or "out/retained/child" ? null : ControlledFiles.File,
+                Inspect = path => path.SamePath(parent) ? ControlledFiles.Directory :
+                    path.SamePath(child) ? ControlledFiles.File with { Kind = recovered } :
+                    path.Local is "out/retained" or "out/retained/child" ? null : ControlledFiles.File,
             };
             var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
             await operations.Copy([folder], target, Approve)!;
@@ -724,11 +726,175 @@ internal static partial class Program
             if (!operations.CanRetry) throw new InvalidOperationException("Retry did not retain the child with an unknown kind.");
             io.InspectAsync = null;
             await operations.Retry(Approve)!;
+            if (recovered is TransferKind.Link or TransferKind.Unknown)
+            {
+                if (io.Staged.Count != 0 || operations.CanRetry || operations.Results is not
+                    [{ Path: "out/retained", Reason: "TransferDone" }, { Path: "out/retained/child", Reason: "TransferSkippedType" }])
+                    throw new InvalidOperationException("A child of an unsupported kind remained eligible for retry.");
+                continue;
+            }
             string expectedSource = recovered == TransferKind.Directory ? "/retained/child/leaf" : "/retained/child";
             if (!io.Staged.SequenceEqual([expectedSource]) || operations.CanRetry ||
                 !operations.Results.Any(entry => entry.Path == "out/retained/child" && entry.Reason == "TransferDone"))
                 throw new InvalidOperationException($"Retry could not copy a child resolved to {recovered}.");
         }
+    }
+
+    private static async Task CheckPartialDirectoryRebuildAsync()
+    {
+        static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var parent = new TransferPath("/rebuild"u8.ToArray());
+        var file = new TransferPath("/rebuild/file"u8.ToArray()) { ParentPath = parent };
+        var sibling = new TransferPath("/rebuild/sibling"u8.ToArray()) { ParentPath = parent };
+        var folder = new TransferItem(parent, "rebuild", "rebuild", ControlledFiles.Directory);
+        var fileItem = new TransferItem(file, "file", "file", ControlledFiles.File with { Size = null });
+        var siblingItem = new TransferItem(sibling, "sibling", "sibling", fileItem.Attributes);
+        var target = new TransferPath("out");
+        var io = new ControlledFiles
+        {
+            CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+            EnforceStagedLength = true,
+            StageBytes = 60,
+            Inspect = path => path.SamePath(parent) ? ControlledFiles.Directory :
+                path.Local == "out/rebuild" ? null : fileItem.Attributes,
+        };
+        var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        await operations.Copy([folder], target, Approve)!;
+        io.Children = [fileItem, siblingItem];
+        io.InspectAsync = (path, _) => path.SamePath(sibling)
+            ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Timeout))
+            : Task.FromResult(path.SamePath(file) ? fileItem.Attributes with { Size = 100 } : io.Inspect(path));
+        if (await operations.Retry(Approve)! != "SftpTimeout")
+            throw new InvalidOperationException("The rebuild did not stop on a later child's timeout.");
+        io.InspectAsync = null;
+        io.Children = [fileItem];
+        io.CreateFolder = null;
+        await operations.Retry(Approve)!;
+        if (io.SizeBeforeStage != (null, 100L) || io.CommitCount != 0 ||
+            !operations.Results.Any(entry => entry.Path == "out/rebuild/file" && entry.Reason == "SftpSourceChanged") ||
+            !operations.Results.Any(entry => entry.Path == "out/rebuild/sibling" && entry.Reason == "SftpMissing"))
+            throw new InvalidOperationException("Retry lost a size or the result of a previously failed child that disappeared.");
+
+        var sub = new TransferPath("/rebuild/sub"u8.ToArray()) { ParentPath = parent };
+        var grandchild = new TransferPath("/rebuild/sub/member"u8.ToArray()) { ParentPath = sub };
+        var subItem = new TransferItem(sub, "sub", "sub", ControlledFiles.Directory);
+        var grandchildItem = new TransferItem(grandchild, "member", "member", ControlledFiles.File);
+        io = new ControlledFiles
+        {
+            CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+            Inspect = path => path.SamePath(parent) || path.SamePath(sub) ? ControlledFiles.Directory :
+                path.Local == "out/rebuild" ? null : ControlledFiles.File,
+        };
+        operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        await operations.Copy([folder], target, Approve)!;
+        io.ListOverride = (path, _) => Task.FromResult(path.SamePath(parent) ? new[] { subItem } : new[] { grandchildItem });
+        io.InspectAsync = (path, _) => path.SamePath(grandchild)
+            ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Timeout))
+            : Task.FromResult(io.Inspect(path));
+        if (await operations.Retry(Approve)! != "SftpTimeout")
+            throw new InvalidOperationException("The nested retry did not preserve the grandchild timeout.");
+        var checkingSubfolder = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        io.InspectAsync = async (path, token) =>
+        {
+            if (path.SamePath(sub))
+            {
+                checkingSubfolder.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+            }
+            return io.Inspect(path);
+        };
+        Task<string> cancelled = operations.Retry(Approve)!;
+        await checkingSubfolder.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        operations.Cancel();
+        if (await cancelled != "TransferCancelled" || operations.Results is not
+            [{ Path: "out/rebuild", Reason: "TransferUnfinished" },
+             { Path: "out/rebuild/sub", Reason: "TransferUnfinished" },
+             { Path: "out/rebuild/sub/member", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("A partial listing hid an earlier failed grandchild on cancellation.");
+    }
+
+    private static async Task CheckInterruptedRetryEvidenceAsync()
+    {
+        ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var target = new TransferPath("out");
+        var parent = new TransferPath("/interrupted"u8.ToArray());
+        var child = new TransferPath("/interrupted/child"u8.ToArray()) { ParentPath = parent };
+        var folder = new TransferItem(parent, "interrupted", "interrupted", ControlledFiles.Directory);
+        var childItem = new TransferItem(child, "child", "child", ControlledFiles.File with { Size = 100 });
+
+        foreach (long? bytes in new long?[] { 100, 60, null })
+        {
+            TransferItem[] entries = [];
+            var io = new ControlledFiles
+            {
+                StageBytes = bytes,
+                EnforceStagedLength = true,
+                CreateFolder = (_, _) => Task.FromException(new SftpException(SftpFailure.Permission)),
+                ListOverride = (_, _) => Task.FromResult(entries),
+                Inspect = path => path.SamePath(parent) ? ControlledFiles.Directory :
+                    path.Local == "out/interrupted" ? null : ControlledFiles.File with { Size = null },
+            };
+            var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+            await operations.Copy([folder], target, Approve)!;
+            entries = [childItem];
+            io.InspectAsync = (path, _) => path.SamePath(child)
+                ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Timeout))
+                : Task.FromResult(io.Inspect(path));
+            if (await operations.Retry(Approve)! != "SftpTimeout" || !operations.CanRetry)
+                throw new InvalidOperationException("The interrupted folder did not leave retry candidates.");
+
+            if (bytes is null)
+            {
+                var checkingParent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                io.InspectAsync = async (path, token) =>
+                {
+                    if (path.SamePath(parent))
+                    {
+                        checkingParent.TrySetResult();
+                        await Task.Delay(Timeout.Infinite, token);
+                    }
+                    return io.Inspect(path);
+                };
+                Task<string> cancelled = operations.Retry(Approve)!;
+                await checkingParent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                operations.Cancel();
+                if (await cancelled != "TransferCancelled" || operations.Results is not
+                    [{ Path: "out/interrupted", Reason: "TransferUnfinished" },
+                     { Path: "out/interrupted/child", Reason: "TransferUnfinished" }])
+                    throw new InvalidOperationException("Cancellation before listing hid the covered retry child.");
+                continue;
+            }
+            entries = [childItem with { Attributes = childItem.Attributes with { Size = null } }];
+            io.InspectAsync = null;
+            io.CreateFolder = null;
+            await operations.Retry(Approve)!;
+            if (!io.Staged.SequenceEqual(["/interrupted/child"]) || io.SizeBeforeStage != (null, 100L) ||
+                io.CommitCount != (bytes == 100 ? 1 : 0))
+                throw new InvalidOperationException("A child timed out during rebuild and then ran twice or lost its known size.");
+        }
+
+        var beforeDestinationTimeout = new ControlledFiles
+        {
+            SupportsHistory = true,
+            StageBytes = 60,
+            EnforceStagedLength = true,
+            BeforeFinishingStage = _ => Task.FromException(new SftpException(SftpFailure.Permission)),
+            Inspect = path => ControlledFiles.File with { Size = path.SamePath(child) ? null : 20 },
+        };
+        var single = new FileOperations(beforeDestinationTimeout, new FileOperationOwnership(), CancellationToken.None);
+        TransferItem withoutSize = childItem with { Attributes = childItem.Attributes with { Size = null } };
+        await single.Copy([withoutSize], target, Approve)!;
+        beforeDestinationTimeout.InspectAsync = (path, _) => path.SamePath(child)
+            ? Task.FromResult<TransferAttributes?>(ControlledFiles.File with { Size = 100 })
+            : Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Timeout));
+        if (await single.Retry(Approve)! != "SftpTimeout" || !single.CanRetry)
+            throw new InvalidOperationException("The destination timeout did not leave the copy eligible for retry.");
+        beforeDestinationTimeout.InspectAsync = null;
+        beforeDestinationTimeout.BeforeFinishingStage = null;
+        await single.Retry(Approve)!;
+        if (beforeDestinationTimeout.SizeBeforeStage != (null, 100L) || beforeDestinationTimeout.CommitCount != 0 ||
+            single.Results is not [{ Path: "out/child", Reason: "SftpSourceChanged" }])
+            throw new InvalidOperationException("The destination timeout discarded the source size found in preflight.");
     }
 
     private static void DisplayFreshListings(FileOperationOwnership owner)

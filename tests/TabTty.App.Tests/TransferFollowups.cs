@@ -211,6 +211,23 @@ internal static partial class Program
                 await files.StatAsync(completeChild.Path, token) is not null ||
                 !clipboardProgress.Any(item => item.Bytes == 100) || clipboardProgress.Any(item => item.Total.HasValue))
                 throw new InvalidOperationException("Cross-pane cut did not preserve unknown-size progress or complete the move.");
+
+            string undoSourceDirectory = Directory.CreateDirectory(Path.Combine(root, "undo-source")).FullName;
+            for (int index = 0; index < 8; index++)
+                await File.WriteAllBytesAsync(Path.Combine(undoSourceDirectory, $"undo-{index}.bin"), expected, token);
+            TransferPath undoSource = await files.ResolveAsync(false, undoSourceDirectory, null, token);
+            TransferPath undoTarget = await files.ResolveAsync(true, "undo-shared", home, token);
+            await operations.Copy(await files.ListAsync(undoSource, token), undoTarget, Approve)!;
+            long? beforeUndo = (await client.StatAsync("/fixture-undo-shared-reads"u8.ToArray(), token))?.Size;
+            long? atConfirmation = null;
+            if (!operations.CanUndo || await operations.Undo(async question =>
+            {
+                if (question.Kind == TransferQuestionKind.Delete)
+                    atConfirmation = (await client.StatAsync("/fixture-undo-shared-reads"u8.ToArray(), token))?.Size;
+                return TransferChoice.Overwrite;
+            })! != "TransferFinished" || beforeUndo is null || atConfirmation != beforeUndo + 1 ||
+                (await files.ListAsync(undoTarget, token)).Length != 0)
+                throw new InvalidOperationException("Multi-file undo did not share one parent listing during preflight.");
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");
             byte[] originalHandle = await client.OpenAsync(remoteShort.Remote!, write: true, token);

@@ -144,14 +144,17 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const file = (size, path) => ({ ...directory, ...fileTimes.get(path), mode: 0o100644, size });
       const cases = new Map();
       let listedFolderReads = 0;
+      let undoSharedReads = 0;
       let denyUndoParent = false;
       let hideClipboardSize = false;
-      const isSizeHidden = path => transferFollowups && path.startsWith('/home/size-hidden-destination/');
+      const isSizeHidden = path => transferFollowups &&
+        (path.startsWith('/home/size-hidden-destination/') || path.startsWith('/home/undo-shared/'));
       if (transferFollowups) {
         directories.add('/home/listed');
         directories.add('/home/listed-folder');
         directories.add('/home/listed-destination');
         directories.add('/home/size-hidden-destination');
+        directories.add('/home/undo-shared');
         for (const name of ['complete', 'short', 'omitted-short', 'first-handle-short', 'changed-handle-short', 'late', 'late-short', 'unknown', 'extra', 'conflict', 'history-conflict', 'history-short-once']) {
           const path = '/home/' + name + '.bin';
           cases.set(path, { name, eof: false, eofCount: 0, stats: 0, opens: 0 });
@@ -181,6 +184,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         channel.name(id, [{ filename: resolved, attrs: directory }]);
       });
       channel.on('LSTAT', (id, path) => {
+        if (transferFollowups && path === '/fixture-undo-shared-reads')
+          return channel.attrs(id, file(undoSharedReads));
         if (transferFollowups && path === '/fixture-history-short-opens')
           return channel.attrs(id, file(cases.get('/home/history-short-once.bin').opens));
         if (transferFollowups && path === '/fixture-hide-clipboard-size') {
@@ -263,6 +268,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       const lists = new Map();
       let nextList = 0;
       channel.on('OPENDIR', (id, path) => {
+        if (transferFollowups && path === '/home/undo-shared') undoSharedReads++;
         if (denyUndoParent && path === '/home/size-hidden-destination') return status(id, 3);
         if (transferFollowups && path === '/home/listed') listedFolderReads++;
         if (failNextRemoteListing && path === '/home/lost-rename') {

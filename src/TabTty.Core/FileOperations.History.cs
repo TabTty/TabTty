@@ -25,11 +25,7 @@ internal sealed partial class FileOperations
         TransferChange[] actions = !redo && entry.Move ? entry.Changes.Select(change => change.Reverse()).ToArray() : entry.Changes;
         return Start(async token =>
         {
-            foreach (TransferChange action in actions)
-            {
-                await CheckAsync(action.Source, action.Before, token);
-                await CheckAsync(action.Target, removeCopies ? action.After : null, token);
-            }
+            await CheckHistoryBatchAsync(actions, removeCopies, token);
             if (removeCopies)
             {
                 await UndoCopyAsync(actions, confirm, run, token);
@@ -50,11 +46,31 @@ internal sealed partial class FileOperations
                 effects.Changes.Select(change => change.Reverse()).ToArray(), entry.Move, Redo: !redo));
     }
 
-    private async Task CheckAsync(TransferPath path, TransferSnapshot? expected, CancellationToken token)
+    private async Task CheckHistoryBatchAsync(TransferChange[] changes, bool checkCopies, CancellationToken token)
+    {
+        var listings = new TransferVerificationListings(files, FilePaths());
+        foreach (TransferChange change in changes)
+        {
+            await CheckAsync(change.Source, change.Before, token, listings);
+            await CheckAsync(change.Target, checkCopies ? change.After : null, token, listings);
+        }
+
+        IEnumerable<TransferPath> FilePaths()
+        {
+            foreach (TransferChange change in changes)
+            {
+                if (change.Before.Fingerprint is not null) yield return change.Source;
+                if (checkCopies && change.After.Fingerprint is not null) yield return change.Target;
+            }
+        }
+    }
+
+    private async Task CheckAsync(TransferPath path, TransferSnapshot? expected, CancellationToken token,
+        TransferVerificationListings? listings = null)
     {
         try
         {
-            if (expected is not null) await expected.VerifyAsync(files, path, token);
+            if (expected is not null) await expected.VerifyAsync(files, path, token, listings: listings);
             else if (await files.StatAsync(path, token) is not null) throw new SftpException(SftpFailure.CannotReplace);
         }
         catch (Exception error) when (TransferBatch.IsFileError(error))
@@ -73,11 +89,7 @@ internal sealed partial class FileOperations
             TransferItem[] copies = changes.Select(CopyItem).ToArray();
             if (await AskAsync(new(TransferQuestionKind.Delete, files.Parent(copies[0].Path), Selection: copies, Permanent: true),
                 confirm, token) != TransferChoice.Overwrite) throw new OperationCanceledException();
-            foreach (TransferChange change in changes)
-            {
-                await CheckAsync(change.Source, change.Before, token);
-                await CheckAsync(change.Target, change.After, token);
-            }
+            await CheckHistoryBatchAsync(changes, checkCopies: true, token);
         }
         foreach (TransferChange change in changes)
         {
