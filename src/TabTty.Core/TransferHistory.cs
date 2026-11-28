@@ -48,6 +48,8 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
         TransferAttributes? current = await files.StatAsync(path, token);
         if (current is null || current.Kind != Attributes.Kind)
             throw new SftpException(SftpFailure.SourceChanged);
+        listings?.RecordAttributes(path, current);
+        if (listings?.HasConflict(path) == true) throw new SftpException(SftpFailure.SourceChanged);
         if (Fingerprint is not null && listed is null && path.Remote is not null &&
             (current.Size is null || current.Modified is null))
             listed = listings is null ? await TryReadRemoteFileListingAsync(files, path, token) : await listings.ReadAsync(path, token);
@@ -86,10 +88,10 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
 
     internal static bool MatchesAttributes(TransferPath path, TransferAttributes expected, TransferAttributes current)
     {
-        if (path.Remote is not null && expected.Kind == TransferKind.File && current.Kind == TransferKind.File)
+        if (path.Remote is not null && expected.Kind == current.Kind && current.Kind is (TransferKind.File or TransferKind.Directory))
         {
             if (ConflictsWithListing(expected, current)) return false;
-            current = current with { Size = expected.Size, Modified = expected.Modified };
+            current = current with { Size = current.Kind == TransferKind.File ? expected.Size : current.Size, Modified = expected.Modified };
         }
         return TransferAttributes.SameOverwriteTarget(expected, current);
     }
@@ -105,8 +107,12 @@ internal sealed record TransferSnapshot(TransferAttributes Attributes, byte[]? F
     {
         if (path.Remote is null || listed is null) return current;
         if (ConflictsWithListing(current, listed)) throw new SftpException(SftpFailure.SourceChanged);
-        return current.Kind == TransferKind.File
-            ? current with { Size = current.Size ?? listed.Size, Modified = current.Modified ?? listed.Modified } : current;
+        return current.Kind switch
+        {
+            TransferKind.File => current with { Size = current.Size ?? listed.Size, Modified = current.Modified ?? listed.Modified },
+            TransferKind.Directory => current with { Modified = current.Modified ?? listed.Modified },
+            _ => current,
+        };
     }
 
     internal static bool ConflictsWithListing(TransferAttributes current, TransferAttributes listed) =>
@@ -183,7 +189,8 @@ internal sealed class TransferFileListings
 
     public long? ListedSize(TransferPath path) => entries.GetValueOrDefault(path.Remote!)?.ListedSize;
     public DateTimeOffset? ListedModified(TransferPath path) => entries.GetValueOrDefault(path.Remote!)?.Listed?.Modified;
-    public bool HasConflict(TransferPath path) => entries.TryGetValue(path.Remote!, out Entry? entry) && Conflict(entry) is not null;
+    public bool HasConflict(TransferPath path) =>
+        path.Remote is { } wire && entries.TryGetValue(wire, out Entry? entry) && Conflict(entry) is not null;
 
     public (TransferPath Path, SftpFailure Failure)? FindVerificationConflict()
     {

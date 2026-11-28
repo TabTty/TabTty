@@ -281,6 +281,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         // and stream disposal actually return, including after channel close.
         using var storage = SftpClient.ReserveProviderStorage(2 * SftpClient.BlockSize);
         bool metadataWarning = false;
+        DateTimeOffset? appliedModified = null;
         long bytes;
         byte[]? handle = null;
         FileStream? stream = null;
@@ -313,6 +314,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
                 await RecheckAsync(source, snapshot, offset, token);
                 if (snapshot.Modified is { } modified)
                 {
+                    appliedModified = modified;
                     // SFTP v3 has a single flag for both timestamps. Disclose only the source modification time.
                     try { await client.SetTimeAsync(handle, modified, accessed: null, token); }
                     catch (Exception error) when (error is IOException or OverflowException) { metadataWarning = true; }
@@ -345,6 +347,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
                 await LocalStreamAsync(async inner => { await stream.FlushAsync(inner); return true; }, token);
                 if ((size.Modified ?? snapshot.Modified) is { } modified)
                 {
+                    appliedModified = modified;
                     try { await LocalStreamAsync(inner => Task.Run(() =>
                     {
                         File.SetLastWriteTimeUtc(stream.SafeFileHandle, modified.UtcDateTime);
@@ -354,7 +357,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
                     { metadataWarning = true; }
                 }
             }
-            return new(metadataWarning, bytes);
+            return new(metadataWarning, bytes, appliedModified);
         }
         finally
         {
@@ -399,7 +402,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
                 { return true; }
             }, inner), token);
-            return new(warning, offset);
+            return new(warning, offset, snapshot.Modified);
         }
 
         await RequireRemoteDirectoryAsync(Parent(source), token);
@@ -413,7 +416,8 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             long bytes = await ReadRemoteAsync(source, reader, snapshot, opened,
                 (offset, block) => client.WriteAsync(writer, offset, block, token), size, progress, token);
             bool warning = false;
-            if ((size.Modified ?? snapshot.Modified) is { } modified)
+            DateTimeOffset? appliedModified = size.Modified ?? snapshot.Modified;
+            if (appliedModified is { } modified)
             {
                 try { await client.SetTimeAsync(writer, modified, accessed: null, token); }
                 catch (Exception error) when (error is IOException or OverflowException) { warning = true; }
@@ -421,13 +425,44 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             byte[] completed = writer;
             writer = null;
             await client.CloseAsync(completed, CancellationToken.None);
-            return new(warning, bytes);
+            return new(warning, bytes, appliedModified);
         }
         finally
         {
             if (writer is not null) await client.TryCloseAsync(writer);
             await client.TryCloseAsync(reader);
         }
+    }
+
+    public async Task<bool> TrySetStagedTimeAsync(TransferPath temporary, TransferAttributes? staged, DateTimeOffset modified,
+        CancellationToken token)
+    {
+        if (temporary.Local is { } local)
+        {
+            return await LocalAsync(() =>
+            {
+                using var directory = OpenDirectory(Parent(temporary));
+                if (temporary.StagedIdentity is not { } identity) throw new SftpException(SftpFailure.SourceChanged);
+                try { TransferWindowsPath.SetStagedTime(local, identity, modified); return true; }
+                catch (Exception error) when (error is not SftpException &&
+                    error is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException) { return false; }
+            }, token);
+        }
+
+        await RequireRemoteDirectoryAsync(Parent(temporary), token);
+        if (await StatAsync(temporary, token) is not { Kind: TransferKind.File } current ||
+            staged is not null && Changed(staged, current))
+            throw new SftpException(SftpFailure.SourceChanged);
+        byte[] handle = await client.OpenAsync(temporary.Remote!, write: false, token);
+        try
+        {
+            CheckRemoteSource(current, await client.GetAttributesAsync(handle, token));
+            try { await client.SetTimeAsync(handle, modified, accessed: null, token); return true; }
+            catch (SftpException error) when (error.Failure is SftpFailure.Permission or SftpFailure.Unsupported or SftpFailure.ServerError)
+            { return false; }
+            catch (OverflowException) { return false; }
+        }
+        finally { await client.TryCloseAsync(handle); }
     }
 
     public async Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,

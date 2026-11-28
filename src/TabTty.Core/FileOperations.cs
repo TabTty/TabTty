@@ -40,6 +40,8 @@ internal interface IFileOperationIo
     Task RecycleAsync(TransferPath path, CancellationToken token);
     Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
         Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size = null);
+    Task<bool> TrySetStagedTimeAsync(TransferPath temporary, TransferAttributes? staged, DateTimeOffset modified,
+        CancellationToken token) => Task.FromResult(false);
     Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token,
         TransferReadEvidence? size = null);
     bool SupportsHistory => false;
@@ -52,7 +54,7 @@ internal interface IFileOperationIo
 internal enum TransferQuestionKind { Overwrite, Delete, PermanentDelete, Irreversible }
 internal enum FileMutation { CreateFolder, Rename, Delete }
 internal enum StageCreation { Confirmed, Unconfirmed }
-internal readonly record struct StagedCopy(bool MetadataWarning, long Bytes);
+internal readonly record struct StagedCopy(bool MetadataWarning, long Bytes, DateTimeOffset? AppliedModified = null);
 internal sealed class TransferReadEvidence(long? observed, long? fallback = null, long? required = null)
 {
     public long? Observed { get; private set; } = observed;

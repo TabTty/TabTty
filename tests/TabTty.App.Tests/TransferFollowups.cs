@@ -289,6 +289,27 @@ internal static partial class Program
             await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
             TransferItem tree = undoConflictEntries.Single(item => item.Name == "tree");
+            string nestedTimeDirectory = Directory.CreateDirectory(Path.Combine(root, "nested-time")).FullName;
+            TransferPath nestedTimeTarget = await files.ResolveAsync(false, nestedTimeDirectory, null, token);
+            await client.StatAsync("/fixture-undo-listing-nested-time-initial"u8.ToArray(), token);
+            await operations.Copy([tree], nestedTimeTarget, Approve)!;
+            await client.StatAsync("/fixture-undo-listing-nested-time-changed"u8.ToArray(), token);
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "SftpSourceChanged" ||
+                !Directory.Exists(Path.Combine(nestedTimeDirectory, "tree", "nested")) ||
+                operations.Results is not [{ Path: "/home/undo-conflict/tree/nested", Reason: "SftpSourceChanged" }])
+                throw new InvalidOperationException("Undo ignored a child folder's changed timestamp from its parent listing.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+
+            string knownConflictDirectory = Directory.CreateDirectory(Path.Combine(root, "known-conflict")).FullName;
+            TransferPath knownConflictTarget = await files.ResolveAsync(false, knownConflictDirectory, null, token);
+            await operations.Copy(undoConflictItems[..2], knownConflictTarget, Approve)!;
+            await client.StatAsync("/fixture-undo-listing-size-before-hash"u8.ToArray(), token);
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "SftpSourceChanged" ||
+                (await client.StatAsync("/fixture-conflicting-hash-opens"u8.ToArray(), token))?.Size != 0 ||
+                !File.Exists(Path.Combine(knownConflictDirectory, "a.bin")) || !File.Exists(Path.Combine(knownConflictDirectory, "b.bin")))
+                throw new InvalidOperationException("Undo opened a hash handle after the shared listing had already contradicted the file size.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+
             foreach (string mismatch in new[] { "shared-folder-missing", "shared-folder-link", "shared-folder-mtime" })
             foreach (bool reverse in new[] { false, true })
             {
@@ -345,6 +366,19 @@ internal static partial class Program
             if (operations.Results is not [{ Reason: "TransferDone" }] ||
                 (await files.ListAsync(undoRaceFolder, token)).Single(item => item.Name == lateRemoteCopy.Name).Attributes.Modified != learnedTime)
                 throw new InvalidOperationException("A remote copy did not apply the time learned at the end of staging.");
+
+            TransferItem publishLocal = items.Single(item => item.Name == "publish-time.bin");
+            await operations.Copy([publishLocal], historyTimeTarget, Approve)!;
+            if (operations.Results is not [{ Reason: "TransferDone" }] ||
+                File.GetLastWriteTimeUtc(Path.Combine(historyTimeDirectory, publishLocal.Name!)) != learnedTime.UtcDateTime ||
+                !operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished")
+                throw new InvalidOperationException("The downloaded file or its history lost the timestamp first observed before publication.");
+
+            TransferItem publishRemote = items.Single(item => item.Name == "publish-remote-time.bin");
+            await operations.Copy([publishRemote], undoRaceFolder, Approve)!;
+            if (operations.Results is not [{ Reason: "TransferDone" }] ||
+                (await files.ListAsync(undoRaceFolder, token)).Single(item => item.Name == publishRemote.Name).Attributes.Modified != learnedTime)
+                throw new InvalidOperationException("A remote copy did not apply the timestamp first observed before publication.");
 
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");

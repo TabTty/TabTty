@@ -104,6 +104,16 @@ internal sealed class TransferWindowsPath : IDisposable
         catch { handle.Dispose(); throw; }
     }
 
+    internal static void SetStagedTime(string path, FileObjectIdentity expected, DateTimeOffset modified)
+    {
+        const uint writeAttributes = 0x100;
+        using var handle = Open(path, ReadAttributes | writeAttributes, OpenReparsePoint);
+        if ((GetInfo(handle).Attributes & (DirectoryAttribute | ReparseAttribute)) != 0 ||
+            FileObjectIdentity.Read(handle) != expected)
+            throw new SftpException(SftpFailure.SourceChanged);
+        File.SetLastWriteTimeUtc(handle, modified.UtcDateTime);
+    }
+
     private static ReadOnlySpan<byte> InternetZone => "[ZoneTransfer]\r\nZoneId=3\r\n"u8;
 
     public static FileStream CreateDownload(string path) => PrivateWindowsFile.Create(path,

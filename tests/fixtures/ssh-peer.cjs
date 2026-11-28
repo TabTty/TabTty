@@ -148,6 +148,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       let undoSharedReads = 0;
       let undoListingConflict = '';
       let historyTreeReads = 0;
+      let conflictingHashOpens = 0;
       const lateCopyTimes = new Map();
       const undoRacePath = '/home/undo-race/listed-only.bin';
       let undoRaceCloses;
@@ -164,11 +165,12 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         directories.add('/home/undo-shared');
         directories.add('/home/undo-conflict');
         directories.add('/home/undo-conflict/tree');
+        directories.add('/home/undo-conflict/tree/nested');
         data.set('/home/undo-conflict/tree/file.bin', Buffer.alloc(60, 0x64));
         directories.add('/home/undo-race');
-        for (const name of ['late-download-time.bin', 'late-remote-copy-time.bin']) {
+        for (const name of ['late-download-time.bin', 'late-remote-copy-time.bin', 'publish-time.bin', 'publish-remote-time.bin']) {
           const path = '/home/' + name;
-          lateCopyTimes.set(path, { opens: 0, eof: false });
+          lateCopyTimes.set(path, { opens: 0, closes: 0, eof: false, afterClose: name.startsWith('publish-') });
           data.set(path, Buffer.alloc(60, 0x65));
         }
         data.set('/home/undo-conflict/a.bin', Buffer.alloc(100, 0x61));
@@ -222,8 +224,15 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           return channel.attrs(id, file(undoSharedReads));
         if (transferFollowups && path === '/fixture-history-tree-reads')
           return channel.attrs(id, file(historyTreeReads));
-        if (lateCopyTimes.has(path))
-          return channel.attrs(id, withoutTime(file(data.get(path).length, path)));
+        if (transferFollowups && path === '/fixture-conflicting-hash-opens')
+          return channel.attrs(id, file(conflictingHashOpens));
+        if (lateCopyTimes.has(path)) {
+          const timing = lateCopyTimes.get(path);
+          const attrs = file(data.get(path).length, path);
+          return channel.attrs(id, timing.afterClose && timing.closes >= 2 ? attrs : withoutTime(attrs));
+        }
+        if (path === '/home/undo-conflict/tree/nested' && undoListingConflict.startsWith('nested-time'))
+          return channel.attrs(id, withoutTime(directory));
         if (transferFollowups && path.startsWith('/fixture-undo-listing-')) {
           undoListingConflict = path.slice('/fixture-undo-listing-'.length);
           return channel.attrs(id, file(0));
@@ -344,7 +353,9 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
             name === '/home/undo-conflict/tree' && undoListingConflict === 'shared-folder-link'
               ? { ...directory, mode: 0o120777 } :
             name === '/home/undo-conflict/tree' && undoListingConflict === 'shared-folder-mtime'
-              ? { ...directory, mtime: directory.mtime + 1 } : directory })),
+              ? { ...directory, mtime: directory.mtime + 1 } :
+            name === '/home/undo-conflict/tree/nested' && undoListingConflict === 'nested-time-changed'
+              ? { ...directory, mtime: directory.mtime + 60 } : directory })),
           ...(path === '/home/undo-conflict' && undoListingConflict === 'redo-collision'
             ? [{ filename: 'b-copy.bin', attrs: file(60) }] : []),
           ...Array.from(data).filter(([name]) => parent(name) === path &&
@@ -353,6 +364,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
               ? file(undefined, name) : cases.get(name)?.name.startsWith('listed-') ? file(100, name) : pathAttrs(name);
             if (name === '/home/undo-conflict/b.bin') {
               if (undoListingConflict === 'size') attrs = file(100, name);
+              if (undoListingConflict === 'size-before-hash') attrs = file(61, name);
               if (undoListingConflict === 'link') attrs = { ...attrs, mode: 0o120777 };
               if (undoListingConflict === 'mtime') attrs = { ...attrs, mtime: attrs.mtime + 1 };
             }
@@ -375,6 +387,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           if (transferFollowups && path.startsWith('/home/lost-create/')) return channel.end();
         }
         if (!data.has(path)) return status(id, 2);
+        if (path === '/home/undo-conflict/b.bin' && undoListingConflict === 'size-before-hash') conflictingHashOpens++;
         const lateCopy = lateCopyTimes.get(path);
         if (lateCopy) {
           lateCopy.opens++;
@@ -420,6 +433,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       });
       channel.on('CLOSE', (id, handle) => {
         if (undoRaceCloses !== undefined && handle.toString() === undoRacePath) undoRaceCloses++;
+        const lateCopy = lateCopyTimes.get(handle.toString());
+        if (lateCopy) lateCopy.closes++;
         status(id, 0);
       });
       channel.on('FSTAT', (id, handle) => {
@@ -430,7 +445,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           const attrs = file(content.length, path);
           if (undoListingConflict === 'late-download-time-changed' && path === '/home/late-download-time.bin')
             return channel.attrs(id, { ...attrs, mtime: attrs.mtime + 1 });
-          return channel.attrs(id, lateCopy.opens === 2 && lateCopy.eof ? attrs : withoutTime(attrs));
+          return channel.attrs(id, !lateCopy.afterClose && lateCopy.opens === 2 && lateCopy.eof ? attrs : withoutTime(attrs));
         }
         if (content && path === '/home/undo-conflict/c.bin' && undoListingConflict === 'handle-time-changed') {
           const attrs = file(content.length, path);

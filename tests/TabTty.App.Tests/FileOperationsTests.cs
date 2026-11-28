@@ -739,6 +739,8 @@ internal static partial class Program
         await CheckRetryDirectoryListingAsync();
         await CheckCopyPreparationTimesAsync();
         await CheckCopyPlanningFailuresAsync();
+        await CheckInitialFolderEvidenceAsync();
+        await CheckMoveUsesReadEvidenceAsync();
         Console.WriteLine("PASS CheckFileOperations");
     }
 
@@ -1233,6 +1235,95 @@ internal static partial class Program
             throw new InvalidOperationException("Cancelling initial planning did not retain both unfinished file results.");
     }
 
+    private static async Task CheckInitialFolderEvidenceAsync()
+    {
+        static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
+        var root = new TransferPath("/folder"u8.ToArray());
+        var destination = new TransferPath("out");
+        var folder = new TransferItem(root, "folder", "folder", ControlledFiles.Directory);
+        var known = new TransferItem(new TransferPath("/folder/a"u8.ToArray()) { ParentPath = root }, "a", "a",
+            ControlledFiles.File with { Size = 100 });
+        var timeout = new TransferItem(new TransferPath("/folder/b"u8.ToArray()) { ParentPath = root }, "b", "b", ControlledFiles.File);
+        var unknown = known with { Attributes = known.Attributes with { Size = null } };
+        var io = new ControlledFiles
+        {
+            Inspect = path => path.SamePath(root) || path.Local == "out/folder" ? ControlledFiles.Directory : unknown.Attributes,
+            Children = [timeout, known],
+            EnforceStagedLength = true,
+            StageBytes = 60,
+        };
+        var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        io.InspectAsync = (path, _) => path.SamePath(timeout.Path)
+            ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Timeout)) : Task.FromResult(io.Inspect(path));
+        if (await operations.Copy([folder], destination, Approve)! != "SftpTimeout" || !operations.CanRetry)
+            throw new InvalidOperationException("The initial folder timeout did not leave a retryable plan.");
+        io.InspectAsync = null;
+        io.Children = [unknown];
+        await operations.Retry(Approve)!;
+        if (io.CommitCount != 0 || io.SizeBeforeStage != (null, 100L) ||
+            !operations.Results.Any(entry => entry is { Path: "out/folder/a", Reason: "SftpSourceChanged" }))
+            throw new InvalidOperationException("Retry published a short child after interrupted initial planning discarded its size.");
+
+        var initialTime = ControlledFiles.Directory with { Modified = DateTimeOffset.UnixEpoch };
+        int sourceStats = 0;
+        int creates = 0;
+        io = new ControlledFiles
+        {
+            Inspect = path => path.SamePath(root) ? initialTime with
+                { Modified = initialTime.Modified!.Value.AddSeconds(sourceStats++) } : null,
+            CreateFolder = (_, _) => { creates++; return Task.CompletedTask; },
+        };
+        operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+        await operations.Copy([folder with { Attributes = initialTime }], destination, Approve)!;
+        if (creates != 0 || operations.Results is not [{ Path: "out/folder", Reason: "SftpSourceChanged" }])
+            throw new InvalidOperationException("Copy used an obsolete plan for a changed folder.");
+
+        var first = new TransferItem(new TransferPath("first"), "first", "first", ControlledFiles.File);
+        var last = new TransferItem(new TransferPath("last"), "last", "last", ControlledFiles.File);
+        io.Inspect = path => path.SamePath(root) ? ControlledFiles.Directory : ControlledFiles.File;
+        io.ListOverride = (_, _) => Task.FromException<TransferItem[]>(new SftpException(SftpFailure.Capacity));
+        if (await operations.Copy([first, folder, last], destination, Approve)! != "SftpCapacity" ||
+            io.CommitCount != 0 || creates != 0 ||
+            operations.Results is not [{ Path: "out/folder", Reason: "SftpCapacity" },
+                { Path: "out/first", Reason: "TransferUnfinished" }, { Path: "out/last", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("Initial planning capacity did not identify the folder and unfinished selections.");
+
+        io.SupportsHistory = true;
+        int targetStats = 0;
+        io.InspectAsync = (path, _) => path.Local == "out/first" && ++targetStats == 1
+            ? Task.FromException<TransferAttributes?>(new SftpException(SftpFailure.Timeout))
+            : Task.FromResult(io.Inspect(path));
+        if (await operations.Copy([first, last], destination, Approve)! != "SftpTimeout" ||
+            io.CommitCount != 0 || targetStats != 1 ||
+            operations.Results is not [{ Path: "out/first", Reason: "SftpTimeout" },
+                { Path: "out/last", Reason: "TransferUnfinished" }])
+            throw new InvalidOperationException("Initial copy continued after a timeout during destination preflight.");
+    }
+
+    private static async Task CheckMoveUsesReadEvidenceAsync()
+    {
+        var time = DateTimeOffset.UnixEpoch;
+        var parent = new TransferPath("/folder"u8.ToArray());
+        var path = new TransferPath("/folder/file"u8.ToArray()) { ParentPath = parent };
+        var verified = ControlledFiles.File with { Size = 60, Modified = time };
+        foreach (bool merge in new[] { false, true })
+        {
+            var incomplete = verified with { Size = null, Modified = merge ? null : time };
+            var selected = new TransferItem(path, "file", "file", incomplete);
+            var io = new ControlledFiles { StageBytes = 60, StageReportedSize = 60, StageReportedModified = time };
+            var directory = ControlledFiles.Directory with { LocalIdentity = (1, Guid.NewGuid()) };
+            io.Inspect = candidate => candidate.SamePath(path) ? (io.Staged.Count == 0 ? incomplete : verified) :
+                candidate.SamePath(parent) || candidate.Local == "out/folder" ? directory : verified with { LocalIdentity = (2, Guid.Empty) };
+            io.ListOverride = (_, _) => Task.FromResult(io.Removed.Contains("/folder/file") ? [] : new[] { selected });
+            var operations = new FileOperations(io, new FileOperationOwnership(), CancellationToken.None);
+            TransferItem root = merge ? new(parent, "folder", "folder", directory) : selected;
+            await operations.Move([root], new TransferPath("out"), _ => ValueTask.FromResult(TransferChoice.Overwrite))!;
+            if (!io.Removed.Contains("/folder/file") || io.ExpectedMoveSource != verified ||
+                !operations.Results.Any(entry => entry is { Path: "/folder/file", Reason: "TransferMoved" }))
+                throw new InvalidOperationException("Move did not use attributes learned while copying the verified source.");
+        }
+    }
+
     private static async Task CheckInterruptedRetryBudgetAsync()
     {
         static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
@@ -1482,6 +1573,7 @@ internal static partial class Program
         public List<string> Staged { get; } = [];
         public TransferAttributes? LastStagedAttributes;
         public long? StageReportedSize;
+        public TransferAttributes? ExpectedMoveSource;
         public DateTimeOffset? StageReportedModified;
         public long? StageBytes;
         public long? RecheckReportedSize;
@@ -1536,8 +1628,11 @@ internal static partial class Program
             Removed.Add(Display(path));
             return Task.CompletedTask;
         }
-        public Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token, bool contentVerified = false) =>
-            DeleteAsync(path, expected.Kind, token);
+        public Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token, bool contentVerified = false)
+        {
+            if (expected.Kind == TransferKind.File) ExpectedMoveSource = expected;
+            return DeleteAsync(path, expected.Kind, token);
+        }
         private Task UnknownMutation()
         {
             MutationCalls++;
@@ -1565,7 +1660,7 @@ internal static partial class Program
             if (FailManyCleanups && source.Local?.StartsWith("cleanup", StringComparison.Ordinal) == true)
                 throw new IOException("Synthetic interruption after creating a temporary path.");
             if (StageBytes is { } bytes) progress(bytes, size?.Observed);
-            return new(false, StageBytes ?? 1);
+            return new(false, StageBytes ?? 1, size?.Modified ?? snapshot.Modified);
         }
         public Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token,
             TransferReadEvidence? size = null)
