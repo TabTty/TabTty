@@ -3,6 +3,8 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -197,7 +199,9 @@ internal static partial class Program
         async Task CheckListedPathsAsync(FileTransferWindow transfer)
         {
             transfer.UpdateLayout();
-            var editors = FindControls<TextBox>(transfer).ToArray();
+            var editors = TransferPathEditors(transfer).ToArray();
+            var filters = FindControls<TextBox>(transfer).Where(field => AutomationProperties.GetLabeledBy(field) is Label label &&
+                Equals(label.Content, App.Text("TransferNameFilter"))).ToArray();
             var lists = FindControls<ListView>(transfer).ToArray();
             var localList = lists[0];
             var remoteList = lists[1];
@@ -405,6 +409,26 @@ internal static partial class Program
             localList.SelectedValuePath = "Name";
             localList.SelectedValue = "note.txt";
             localList.SelectedItems.Add(localList.Items.Cast<object>().Single(row => RowName(row) == "other.txt"));
+            filters[0].Text = "NOTE.TXT";
+            if (localList.Items.Count != 1 || !Equals(localList.SelectedValue, "note.txt") || localList.SelectedItems.Count != 1 ||
+                remoteList.Items.Count != 2 || filters[1].Text.Length != 0)
+                throw new InvalidOperationException("Local filtering did not preserve the visible selection and isolate the panes.");
+            filters[1].Text = "OTHER.TXT";
+            if (remoteList.Items.Count != 0 || localList.Items.Count != 1 ||
+                !FindControls<Label>(transfer).Any(label => label.IsVisible && Equals(label.Content, App.Text("TransferNoNameMatches"))))
+                throw new InvalidOperationException("Remote filtering did not distinguish filename case or display the empty result.");
+            Press(editors[0], Key.Enter);
+            await WaitForListsAsync(() => localList.Items.Count == 1);
+            if (filters[0].Text != "NOTE.TXT" || filters[1].Text != "OTHER.TXT")
+                throw new InvalidOperationException("Refreshing the local listing lost one of the filters.");
+            var clearFilters = buttons.Where(button => Equals(button.Content, App.Text("TransferClearNameFilter"))).ToArray();
+            clearFilters[0].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            clearFilters[1].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (localList.Items.Count != 5 || remoteList.Items.Count != 2 || localList.SelectedItems.Count > 1)
+                throw new InvalidOperationException("Clearing a filter did not restore the listing or restored a hidden selection.");
+            Console.WriteLine("PASS SftpIndependentNameFilters");
+            localList.SelectedValue = "note.txt";
+            localList.SelectedItems.Add(localList.Items.Cast<object>().Single(row => RowName(row) == "other.txt"));
             transfer.UpdateLayout();
             var selectedRow = (ListViewItem)localList.ItemContainerGenerator.ContainerFromItem(localList.SelectedItem);
             if (!await OpenFileMenuAsync(localList, selectedRow) || localList.SelectedItems.Count != 2 ||
@@ -448,9 +472,15 @@ internal static partial class Program
             await WaitForListsAsync(() => remoteList.Items.Count == 4);
             if (Directory.Exists(moveSource) || !HasRow(remoteList, "clipboard-folder/"))
                 throw new InvalidOperationException("Cross-pane cut did not remove the transferred source folder.");
-            ApplicationCommands.Undo.Execute(null, remoteList);
+            if (!await OpenFileMenuAsync(remoteList, remoteList) || !MenuCommand(remoteList, "TransferUndo").IsEnabled ||
+                MenuCommand(remoteList, "TransferRedo").IsEnabled)
+                throw new InvalidOperationException("The remote list background did not expose the undoable move.");
+            InvokeHistoryMenu(remoteList, "TransferUndo");
             await WaitForListsAsync(() => Directory.Exists(moveSource) && !HasRow(remoteList, "clipboard-folder/"));
-            ApplicationCommands.Redo.Execute(null, localList);
+            if (!await OpenFileMenuAsync(localList, localList) || MenuCommand(localList, "TransferUndo").IsEnabled ||
+                !MenuCommand(localList, "TransferRedo").IsEnabled)
+                throw new InvalidOperationException("The local list background did not expose the redoable move.");
+            InvokeHistoryMenu(localList, "TransferRedo");
             await WaitForListsAsync(() => !Directory.Exists(moveSource) && HasRow(remoteList, "clipboard-folder/"));
 
             remoteList.SelectedValue = "clipboard.txt";
@@ -459,9 +489,12 @@ internal static partial class Program
                 throw new InvalidOperationException("The copy shortcut did not capture a remote item.");
             ApplicationCommands.Cut.Execute(null, remoteList);
             string downloadTarget = Directory.CreateDirectory(Path.Combine(directory, "clipboard-download")).FullName;
+            filters[0].Text = "*.txt";
             editors[0].Text = downloadTarget;
             Press(editors[0], Key.Enter);
             await WaitForListsAsync(() => editors[0].Text == downloadTarget && localList.Items.Count == 0);
+            if (filters[0].Text.Length != 0)
+                throw new InvalidOperationException("Moving to another folder did not clear the local filter.");
             ApplicationCommands.Paste.Execute(null, localList);
             await WaitForListsAsync(() => localList.Items.Count == 1);
             if (HasRow(remoteList, "clipboard.txt") ||
@@ -607,7 +640,7 @@ internal static partial class Program
             var driveRow = (ListViewItem)localList.ItemContainerGenerator.ContainerFromItem(localList.SelectedItem);
             if (RowIcon(localList, localList.SelectedIndex).Data is null || parents[0].IsEnabled || create[0].IsEnabled || upload.IsEnabled || download.IsEnabled ||
                 ApplicationCommands.Cut.CanExecute(null, localList) || ApplicationCommands.Copy.CanExecute(null, localList) ||
-                ApplicationCommands.Paste.CanExecute(null, localList) ||
+                ApplicationCommands.Paste.CanExecute(null, localList) || filters[0].IsEnabled ||
                 transfer.CreateDragData(localList, localList.SelectedItem) is not null || await OpenFileMenuAsync(localList, driveRow))
                 throw new InvalidOperationException("The local drive list accepted a file action or still offered a parent.");
             Press(localList, Key.Delete);
@@ -703,6 +736,12 @@ internal static partial class Program
             {
                 try { MenuCommand(list, key).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)); }
                 finally { list.ContextMenu.IsOpen = false; }
+            }
+
+            static void InvokeHistoryMenu(ListView list, string key)
+            {
+                var peer = new MenuItemAutomationPeer(MenuCommand(list, key));
+                ((IInvokeProvider)peer.GetPattern(PatternInterface.Invoke)!).Invoke();
             }
 
             async Task<bool> CanDeleteSelectedAsync(ListView list)

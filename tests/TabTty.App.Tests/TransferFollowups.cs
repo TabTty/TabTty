@@ -642,7 +642,7 @@ internal static partial class Program
             window.UpdateLayout();
             try
             {
-                TextBox path = FindControls<TextBox>(window).Last();
+                TextBox path = TransferPathEditors(window).Last();
                 Button refresh = FindControls<Button>(window).Last(button => Equals(button.Content, App.Text("TransferRefresh")));
                 Button parent = FindControls<Button>(window).Last(button => Equals(button.Content, App.Text("TransferParent")));
                 var list = FindControls<ListView>(window).Last();
@@ -757,7 +757,7 @@ internal static partial class Program
             var window = new FileTransferWindow(session, owner) { ShowActivated = false, ShowInTaskbar = false };
             window.Show();
             window.UpdateLayout();
-            var editors = FindControls<TextBox>(window).ToArray();
+            var editors = TransferPathEditors(window).ToArray();
             var lists = FindControls<ListView>(window).ToArray();
             var upload = FindControls<Button>(window).Single(button => AutomationProperties.GetName(button) == App.Text("TransferUpload"));
             var refresh = FindControls<Button>(window).Where(button => Equals(button.Content, App.Text("TransferRefresh"))).ToArray();

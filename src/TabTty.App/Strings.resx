@@ -492,6 +492,8 @@
   <data name="TransferNewFolder" xml:space="preserve"><value>New folder</value></data>
   <data name="TransferRename" xml:space="preserve"><value>Rename</value></data>
   <data name="TransferCut" xml:space="preserve"><value>Cut</value></data>
+  <data name="TransferUndo" xml:space="preserve"><value>Undo</value></data>
+  <data name="TransferRedo" xml:space="preserve"><value>Redo</value></data>
   <data name="TransferDelete" xml:space="preserve"><value>Delete</value></data>
   <data name="TransferCopySuffix" xml:space="preserve"><value> - Copy</value></data>
   <data name="TransferIrreversible" xml:space="preserve"><value>This operation cannot be undone. Do you want to continue?</value></data>
@@ -502,6 +504,9 @@
   <data name="TransferDeletePermanentFolder" xml:space="preserve"><value>Permanently delete this folder and its contents?</value></data>
   <data name="TransferDeletePermanentSelection" xml:space="preserve"><value>Permanently delete the selected items? Folders include all contents.</value></data>
   <data name="TransferName" xml:space="preserve"><value>Name</value></data>
+  <data name="TransferNameFilter" xml:space="preserve"><value>Filter by name</value></data>
+  <data name="TransferClearNameFilter" xml:space="preserve"><value>Clear</value></data>
+  <data name="TransferNoNameMatches" xml:space="preserve"><value>No matching items</value></data>
   <data name="TransferSize" xml:space="preserve"><value>Size (bytes)</value></data>
   <data name="TransferModified" xml:space="preserve"><value>Last modified</value></data>
   <data name="TransferUpload" xml:space="preserve"><value>Upload</value></data>

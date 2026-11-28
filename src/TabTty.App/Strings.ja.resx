@@ -492,6 +492,8 @@
   <data name="TransferNewFolder" xml:space="preserve"><value>フォルダー作成</value></data>
   <data name="TransferRename" xml:space="preserve"><value>名前変更</value></data>
   <data name="TransferCut" xml:space="preserve"><value>切り取り</value></data>
+  <data name="TransferUndo" xml:space="preserve"><value>元に戻す</value></data>
+  <data name="TransferRedo" xml:space="preserve"><value>やり直す</value></data>
   <data name="TransferDelete" xml:space="preserve"><value>削除</value></data>
   <data name="TransferCopySuffix" xml:space="preserve"><value> - コピー</value></data>
   <data name="TransferIrreversible" xml:space="preserve"><value>この操作は元に戻せません。実行しますか？</value></data>
@@ -502,6 +504,9 @@
   <data name="TransferDeletePermanentFolder" xml:space="preserve"><value>このフォルダーとその中身を完全削除しますか？</value></data>
   <data name="TransferDeletePermanentSelection" xml:space="preserve"><value>選択した項目を完全削除しますか？フォルダーは中身も削除されます。</value></data>
   <data name="TransferName" xml:space="preserve"><value>名前</value></data>
+  <data name="TransferNameFilter" xml:space="preserve"><value>名前で絞り込む</value></data>
+  <data name="TransferClearNameFilter" xml:space="preserve"><value>クリア</value></data>
+  <data name="TransferNoNameMatches" xml:space="preserve"><value>一致する項目がありません</value></data>
   <data name="TransferSize" xml:space="preserve"><value>サイズ (バイト)</value></data>
   <data name="TransferModified" xml:space="preserve"><value>最終更新日時</value></data>
   <data name="TransferUpload" xml:space="preserve"><value>送信</value></data>

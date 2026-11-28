@@ -270,6 +270,8 @@ internal static partial class Program
                 return 0;
             }
             CheckFileOperations(settingsDirectory).GetAwaiter().GetResult();
+            CheckTransferNamePatterns();
+            Console.WriteLine("PASS TransferNamePatterns");
             TextProviderKeepsLogicalTextAndSurvivingRanges();
             Console.WriteLine("PASS TextProviderKeepsLogicalTextAndSurvivingRanges");
             SplitReservationsFollowLiveBranches();

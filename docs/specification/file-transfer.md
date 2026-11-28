@@ -44,6 +44,29 @@ displayed directory of either pane, including another directory on the same
 side. The context menu in empty list space can also Paste. Clear the clipboard
 on disconnection or window closure.
 
+Each pane has its own **Filter by name** field and **Clear** button above the
+file list. Filter the current directory's file and folder entries as the user
+types. Match the entire displayed name before the folder's trailing `/` is
+added. Names shown as escaped text are matched using that same text. Use
+case-insensitive matching locally and case-sensitive matching remotely, in
+either UI language.
+
+Support `*` for zero or more characters, `?` for one Unicode character, and
+sets and ranges such as `[abc]`, `[a-z]`, `[!abc]`, and `[^abc]`. Ranges use
+Unicode code point order. A backslash escapes the next character. Treat an
+unclosed `[` and a trailing backslash as literal characters. For example,
+`log` matches the name `log`, `*log*` matches `catalog.txt`, and `*.log`
+matches `.hidden.log`. Leading dots and typed spaces take part in matching
+like ordinary characters.
+
+An empty field restores the whole listing. With a nonempty filter and no
+matching rows, display **No matching items**. Refreshing the same folder
+keeps its filter. Successfully navigating to a different folder clears that
+pane's filter. Disable the field and its button in the local drive list.
+Filtering uses the displayed listing and does not start any filesystem or
+SFTP requests. Keep the selection of rows that remain visible and remove
+hidden rows from the selection and pending drag or row-menu actions.
+
 Recheck each captured entry before Paste. Skip and report a source that is
 missing, has changed, or cannot be verified. A new Cut or Copy captures the
 current selection. Copy keeps the source and can be pasted repeatedly. Cut
@@ -413,11 +436,14 @@ See [#181](https://github.com/TabTty/TabTty/issues/181).
 
 ## Undo and redo
 
-When a file list has focus, Ctrl+Z undoes the latest eligible copy or move and
-Ctrl+Y redoes the items that Undo actually reversed. Undo uses the recorded
-paths, so the current directory and selection can differ. Address fields keep
-their normal text editing shortcuts. A shortcut without the corresponding
-history state performs no file operation.
+Offer **Undo** and **Redo** in the context menu for file-list rows and empty
+space in either pane. Enable each item according to the corresponding
+keyboard shortcut. When a file list has focus, Ctrl+Z undoes the latest
+eligible copy or move and Ctrl+Y redoes the items that Undo actually reversed.
+Undo and Redo use the recorded paths independently of the current directory
+and selection. Address and filter fields keep their normal text editing
+shortcuts. A shortcut without the corresponding history state performs no
+file operation.
 
 Each transfer window holds one transfer history entry, which is available for
 either Undo or Redo. One copy or move request is one entry, including a

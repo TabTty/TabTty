@@ -219,6 +219,29 @@ internal sealed class FileTransferWindow : Window
         pane.NewFolder = Button("TransferNewFolder", () => StartCreate(pane));
         actions.Children.Add(pane.NewFolder);
 
+        var filterBar = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+        var filterLabel = new Label { Content = Text("TransferNameFilter"), Target = pane.Filter, VerticalAlignment = VerticalAlignment.Center };
+        labels.Add((filterLabel, "TransferNameFilter"));
+        AutomationProperties.SetLabeledBy(pane.Filter, filterLabel);
+        DockPanel.SetDock(filterLabel, Dock.Left);
+        filterBar.Children.Add(filterLabel);
+        pane.ClearFilter = Button("TransferClearNameFilter", () => { pane.Filter.Focus(); pane.Filter.Clear(); });
+        pane.ClearFilter.Margin = new Thickness(6, 0, 0, 0);
+        DockPanel.SetDock(pane.ClearFilter, Dock.Right);
+        filterBar.Children.Add(pane.ClearFilter);
+        filterBar.Children.Add(pane.Filter);
+        header.Children.Add(filterBar);
+        pane.Filter.TextChanged += (_, _) =>
+        {
+            if (pane.Listing is null) return;
+            pane.Revision++;
+            if (activeDrag?.Source == pane || activeDrag?.PreviewPane == pane) activeDrag = null;
+            dragRow = null;
+            CloseDropMenu();
+            ApplyNameFilter(pane);
+            UpdateActions();
+        };
+
         pane.List.SelectionMode = SelectionMode.Extended;
         pane.List.AllowDrop = true;
         var view = new CompactGridView();
@@ -282,7 +305,9 @@ internal sealed class FileTransferWindow : Window
             args.UseDefaultCursors = false;
             args.Handled = true;
         };
-        layout.Children.Add(pane.List);
+        pane.NoMatches.Content = Text("TransferNoNameMatches");
+        labels.Add((pane.NoMatches, "TransferNoNameMatches"));
+        layout.Children.Add(new Grid { Children = { pane.List, pane.NoMatches } });
         return layout;
 
         void AddColumn(string key, double width, string property, DataTemplate? cell = null)
@@ -326,10 +351,12 @@ internal sealed class FileTransferWindow : Window
         var cut = new MenuItem { InputGestureText = "Ctrl+X" };
         var copy = new MenuItem { InputGestureText = "Ctrl+C" };
         var paste = new MenuItem { InputGestureText = "Ctrl+V" };
+        var undo = new MenuItem { Command = ApplicationCommands.Undo, CommandTarget = pane.List, InputGestureText = "Ctrl+Z" };
+        var redo = new MenuItem { Command = ApplicationCommands.Redo, CommandTarget = pane.List, InputGestureText = "Ctrl+Y" };
         var separator = new Separator();
         var rename = new MenuItem();
         var delete = new MenuItem();
-        var menu = new ContextMenu { Items = { cut, copy, paste, separator, rename, delete } };
+        var menu = new ContextMenu { Items = { cut, copy, paste, new Separator(), undo, redo, separator, rename, delete } };
         pane.List.ContextMenu = menu;
         TransferItem[] targets = [];
         int revision = -1;
@@ -347,7 +374,7 @@ internal sealed class FileTransferWindow : Window
             var clicked = row?.Content as Row;
             if (keyboard) clicked ??= pane.List.SelectedItem as Row;
             onRow = clicked is not null;
-            if (!pane.HasDirectory || !onRow && !CanPaste(pane))
+            if (!pane.HasDirectory)
             {
                 args.Handled = true;
                 return;
@@ -366,6 +393,8 @@ internal sealed class FileTransferWindow : Window
             cut.Header = Text("TransferCut");
             copy.Header = Text("Copy");
             paste.Header = Text("Paste");
+            undo.Header = Text("TransferUndo");
+            redo.Header = Text("TransferRedo");
             rename.Header = Text("TransferRename");
             delete.Header = Text("TransferDelete");
             cut.Visibility = copy.Visibility = separator.Visibility = rename.Visibility = delete.Visibility =
@@ -481,7 +510,16 @@ internal sealed class FileTransferWindow : Window
                 : (await provider.ListAsync(path, load.Token)).OrderByDescending(item => item.Attributes.Kind == TransferKind.Directory)
                     .ThenBy(item => item.Label, StringComparer.CurrentCultureIgnoreCase).Select(item => new Row(item)).ToArray();
             if (pane.Load != load || load.IsCancellationRequested) return false;
-            pane.List.ItemsSource = rows;
+            bool sameDirectory = path is not null && pane.Directory is { } previous &&
+                (path.SamePath(previous) || path.DirectoryIdentity is { } identity && identity == previous.DirectoryIdentity);
+            if (!sameDirectory)
+            {
+                pane.Listing = null;
+                pane.Filter.Clear();
+            }
+            pane.Listing = new ListCollectionView(rows);
+            ApplyNameFilter(pane);
+            pane.List.ItemsSource = pane.Listing;
             pane.Revision++;
             if (!ReferenceEquals(pane.Directory, path))
                 pane.NoRemoteParent = path?.Remote is { } wire && wire.AsSpan().SequenceEqual("/"u8);
@@ -512,6 +550,15 @@ internal sealed class FileTransferWindow : Window
             UpdateActions();
             if (ownership.NeedsRefresh) _ = RefreshAfterOperationAsync();
         }
+    }
+
+    private static void ApplyNameFilter(Pane pane)
+    {
+        var listing = pane.Listing!;
+        string input = pane.Filter.Text;
+        var matcher = input.Length == 0 ? null : new TransferNamePattern(input, ignoreCase: !pane.Remote);
+        listing.Filter = matcher is null ? null : row => ((Row)row).Item is { } item && matcher.Matches(item.Label);
+        pane.NoMatches.Visibility = matcher is not null && listing.IsEmpty ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async Task ReopenChannelAsync(Task? previous, CancellationToken token)
@@ -830,6 +877,10 @@ internal sealed class FileTransferWindow : Window
         local.Path.IsEnabled = remote.Path.IsEnabled = CanBrowse;
         local.List.IsEnabled = local.IsListed;
         remote.List.IsEnabled = remote.IsListed;
+        local.Filter.IsEnabled = local.HasDirectory;
+        remote.Filter.IsEnabled = remote.HasDirectory;
+        local.ClearFilter.IsEnabled = local.HasDirectory && local.Filter.Text.Length != 0;
+        remote.ClearFilter.IsEnabled = remote.HasDirectory && remote.Filter.Text.Length != 0;
         CommandManager.InvalidateRequerySuggested();
     }
 
@@ -1147,7 +1198,15 @@ internal sealed class FileTransferWindow : Window
     {
         public bool Remote { get; } = remote;
         public TextBox Path { get; } = new() { Margin = new Thickness(0, 5, 0, 0), AllowDrop = false };
+        public TextBox Filter { get; } = new() { AllowDrop = false };
+        public Button ClearFilter { get; set; } = null!;
+        public Label NoMatches { get; } = new()
+        {
+            Visibility = Visibility.Collapsed, IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+        };
         public ListView List { get; } = new();
+        public ListCollectionView? Listing;
         public Button Parent { get; set; } = null!;
         public Button NewFolder { get; set; } = null!;
         public TransferPath? Directory;
