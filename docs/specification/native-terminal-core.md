@@ -37,6 +37,27 @@ designated identities. Windows ICU supplies the Japanese JIS shift sequences
 and repertoires. Rust owns integration, source separation, VT framing,
 resource admission, exact-send validation, and result delivery.
 
+For EUC-JP and ISO-8859-10/11/14 receive conversion, the Rust receive module
+opens an ICU converter on first use within each walk of a source's input
+batch. Estimate and Execute each reuse their converter for the rest of that
+walk and release it when the walk ends. If a character spans batches, the
+receiver retains the pending bytes and the recording interval of the first
+byte. For JIS, each source keeps its stateful converter across batches to
+preserve character-set designations. Estimate uses an independent copy of
+the source state, and Execute starts from that source's live state.
+
+Malformed input follows the receive encoding's recovery rules. For example,
+EUC-JP `8F A1 0A` produces one U+FFFD followed by one line feed, and reception
+continues. If ICU initialization fails during terminal reception, report a
+converter failure and end only the affected session. Retain the available
+output and mark the capture incomplete. For example, receiving valid EUC-JP
+`A4 A2` (`あ`) while ICU cannot be initialized must not produce U+FFFD.
+
+If initialization fails during Estimate, the rejected batch leaves live Rust
+terminal state unchanged and publishes no terminal effects. If it fails during
+Execute after admission, stop at the point of failure. Earlier changes from
+that execution have no rollback guarantee, and the batch is never replayed.
+
 Complete the existing [terminal and encoding](terminal-and-encodings.md),
 [session and recording](session-and-recording.md), and
 [history observation](ai-history-observation.md) contracts in Rust. Their
@@ -77,6 +98,51 @@ once. Enabling Text must preserve the same display and cursor as disabling it.
 EOF finalizes reception, not retained display/history ownership. Disconnect
 and tab movement preserve the applicable Rust state until its actual owner
 releases it; reconnect creates a new session generation.
+
+### Moving rows into and out of scrollback
+
+The normal screen selects which terminal rows move into scrollback and which
+return to the screen. Scrollback updates its byte count, pending Text log units,
+cell capacity and history index as its rows change. For example, shrinking a
+four-row screen to two rows moves the top two rows into scrollback. Growing it
+back immediately restores those same rows with their original identities.
+
+When the retained-row limit removes a row, a shared step in the Rust terminal
+model handles Text recording for both normal scrolling and reflow. Before
+releasing or reusing the row, it passes any eligible, unrecorded spans from
+the receive-only projection to Text recording once, in order, without adding
+a line feed. Moving a row into scrollback keeps it in the retained buffer.
+During resize preparation, the model stages these Text bytes and the resulting
+recording position. Both take effect when the resize is applied. A rejected
+or discarded resize leaves Text output and the live recording position intact.
+
+When only the height of the normal screen changes, preserve the prepared index
+coverage of rows that stay in scrollback. Limit index maintenance to the rows
+that move and the index entries affected by that move. For example, with
+100,000 retained rows already indexed, reducing the height from 40 to 39 rows
+at the same width moves one row into scrollback. The next history read or
+search can use the existing index for the unchanged rows.
+
+### Reading a terminal row
+
+The Rust row module owns the order of stored text, blank cells and zero-width
+format characters, together with their display columns, widths and surviving
+tab spans. Display text, position mapping and history range verification read
+the row in that order. Each consumer takes the facts it needs. History
+verification can stop at the end of the requested range. Simple rows with
+one display column per UTF-16 unit can keep their positions implicit.
+
+Text recording decides when a surviving tab span qualifies for a literal tab.
+For example, with default tab stops, a row starting with `A`, a tab and `界`
+has seven spaces between the two characters in display text. Text recording
+can preserve the tab. Both uses read `界` once as a character occupying two
+columns.
+
+When a snapshot needs a changed row, derive its display text and any required
+position mapping in one traversal of the stored cells. Decide whether explicit
+positions are needed during that traversal. For `ABC`, UTF-16 offsets already
+give the display columns. In `A界B`, the same traversal places `B` at UTF-16
+offset 2 and display column 3, both zero-based.
 
 ### Positions within a wrapped logical output line
 
@@ -282,6 +348,15 @@ The interpretation module does not own screen/history, recording files,
 session scheduling, or transport. Stateful screen effects remain execution's
 responsibility; estimating their possible resource growth remains admission's.
 Parsing alone does not establish that applying an operation fits the budget.
+
+For the commands currently grouped under `Csi::Edit`, the shared interpreter
+identifies the requested operation, its target and its parameters from the
+complete CSI sequence. For example, `CSI 2 J` erases the active screen and
+`CSI 3 J` requests scrollback erasure. Estimate uses the interpreted operation
+to bound resource needs. Execute applies it to the current screen state. For
+`CSI 3 L`, Execute inserts as many of the three requested lines as fit in the
+scrolling region. The canonical Terminal log operation keeps the requested
+count of three even when only one line fits.
 
 ### Shared admission and execution walks (accepted Q7)
 
