@@ -306,6 +306,20 @@ local echoed Enter is CRLF. Never add local wrapping, resizing, or replay setup.
 
 ## Writers and failures
 
+If the recording queue fills while a file write is outstanding, the part stops
+accepting data and remains incomplete. The session stays connected. The part
+still tracks the outcome of each issued write. If the first data write for any
+selected format then reports an I/O failure, the part reports that start failure
+to its own session, which initiates normal disconnection once. Success leaves
+recording stopped and the session connected. A later write failure in a format
+whose first write succeeded also leaves the session connected.
+
+For example, let Raw's first write succeed and hold Text's first write until
+after the queue fills. Verify that the session still accepts input when the
+queue fills. Complete the held write successfully in one case and fail it in
+another. Only the second case disconnects the session. Both leave the part
+incomplete.
+
 One owner serializes each part in order. Buffers may be split into bounded I/O
 chunks without becoming separate logical records. Account queued, staged,
 in-flight, and failed-but-owned buffers until ownership actually ends; admission
