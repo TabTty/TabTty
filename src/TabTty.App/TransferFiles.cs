@@ -434,16 +434,18 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
 
     public Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
         Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size = null)
-        => StageAsync(source, temporary, snapshot, progress, creation, token, size, observeListing: null);
+        => StageAsync(source, temporary, snapshot, progress, creation, token, size, observeSourceListing: null,
+            observeDestinationListing: null);
 
     public async Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
         Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size,
-        Action<TransferPath, TransferItem[]>? observeListing)
+        Action<TransferPath, TransferItem[]>? observeSourceListing, Action<TransferPath, TransferItem[]>? observeDestinationListing)
     {
         token.ThrowIfCancellationRequested();
         size ??= new(snapshot.Size);
         if ((source.Local is null) == (temporary.Local is null))
-            return await StageSameSideAsync(source, temporary, snapshot, progress, creation, token, size, observeListing);
+            return await StageSameSideAsync(source, temporary, snapshot, progress, creation, token, size, observeSourceListing,
+                observeDestinationListing);
         // The provider owns its block and stream workspace until local I/O
         // and stream disposal actually return, including after channel close.
         using var storage = SftpClient.ReserveProviderStorage(2 * SftpClient.BlockSize);
@@ -462,7 +464,8 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
                     throw SftpException.PathChanged();
                 long expectedSize = stream.Length;
                 size.Observe(expectedSize);
-                await RequireRemoteDirectoryAsync(Parent(temporary), token, observeListing: observeListing);
+                await RequireRemoteStageDirectoryAsync(Parent(temporary), token, observeDestinationListing ?? observeSourceListing,
+                    observeDestinationListing is null ? null : SftpFailure.DestinationChanged);
                 if (snapshot.Size is null) progress(0, expectedSize);
                 handle = await OpenRemoteStageAsync(temporary, creation, token);
                 byte[] buffer = new byte[SftpClient.BlockSize];
@@ -492,7 +495,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             }
             else
             {
-                await RequireRemoteDirectoryAsync(Parent(source), token, observeListing: observeListing);
+                await RequireRemoteDirectoryAsync(Parent(source), token, observeListing: observeSourceListing);
                 handle = await OpenTransferSourceAsync(() => client.OpenAsync(source.Remote!, write: false, token));
                 TransferAttributes opened = await InspectRemoteReadAsync(handle, snapshot, size, progress, token);
                 stream = await OpenLocalAsync(temporary, FileMode.CreateNew, token);
@@ -535,7 +538,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
 
     private async Task<StagedCopy> StageSameSideAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
         Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence size,
-        Action<TransferPath, TransferItem[]>? observeListing)
+        Action<TransferPath, TransferItem[]>? observeSourceListing, Action<TransferPath, TransferItem[]>? observeDestinationListing)
     {
         using var storage = SftpClient.ReserveProviderStorage(2 * SftpClient.BlockSize);
         if (source.Local is { } local)
@@ -573,8 +576,10 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             return new(warning, offset, snapshot.Modified);
         }
 
-        await RequireRemoteDirectoryAsync(Parent(source), token, observeListing: observeListing);
-        await RequireRemoteDirectoryAsync(Parent(temporary), token, observeListing: observeListing);
+        await RequireRemoteStageDirectoryAsync(Parent(source), token, observeSourceListing,
+            observeDestinationListing is null ? null : SftpFailure.SourceChanged);
+        await RequireRemoteStageDirectoryAsync(Parent(temporary), token, observeDestinationListing ?? observeSourceListing,
+            observeDestinationListing is null ? null : SftpFailure.DestinationChanged);
         byte[] reader = await OpenTransferSourceAsync(() => client.OpenAsync(source.Remote!, write: false, token));
         byte[]? writer = null;
         try
@@ -876,6 +881,19 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             throw new SftpException(SftpFailure.SourceChanged)
             { ObservedPathChange = expectedSize.HasValue ? PathChange.Changed : PathChange.None, ObservedPath = path };
         return offset + count;
+    }
+
+    private async Task RequireRemoteStageDirectoryAsync(TransferPath directory, CancellationToken token,
+        Action<TransferPath, TransferItem[]>? observeListing, SftpFailure? directoryFailure)
+    {
+        try { await RequireRemoteDirectoryAsync(directory, token, observeListing: observeListing); }
+        catch (SftpException error) when (directoryFailure is { } reason && error.Failure != reason &&
+            error is { Failure: SftpFailure.InvalidName or SftpFailure.Missing or SftpFailure.SourceChanged,
+                ObservedPath: { Remote: { } ancestor } changed, ObservedPathChange: PathChange.Missing or PathChange.Replaced } &&
+            TransferPath.IsRemotePathOrDescendant(directory.Remote!, ancestor))
+        {
+            throw SftpException.PathChangeAt(changed, error.ObservedPathChange, reason);
+        }
     }
 
     private async Task RequireRemoteDirectoryAsync(TransferPath directory, CancellationToken token, int fallbackDepth = 0,

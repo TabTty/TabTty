@@ -85,7 +85,7 @@ internal interface IFileOperationIo
         Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size = null);
     Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
         Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size,
-        Action<TransferPath, TransferItem[]> observeListing)
+        Action<TransferPath, TransferItem[]> observeSourceListing, Action<TransferPath, TransferItem[]>? observeDestinationListing)
         => StageAsync(source, temporary, snapshot, progress, creation, token, size);
     Task<bool> TrySetStagedTimeAsync(TransferPath temporary, TransferAttributes staged, DateTimeOffset modified,
         Action<TransferAttributes> observeRemote, CancellationToken token) => Task.FromResult(false);

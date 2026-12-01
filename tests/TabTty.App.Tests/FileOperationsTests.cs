@@ -814,8 +814,22 @@ internal static partial class Program
         await CheckDuplicateRetryReportsChangedSourceDirectoryAsync(TransferKind.File);
         await CheckDuplicateRetryReportsChangedSourceDirectoryAsync(TransferKind.File, atStage: true);
         await CheckDuplicateRetryReportsChangedSourceDirectoryAsync(TransferKind.Directory);
-        await CheckDuplicateChildRetryReportsChangedDirectoryAsync(changeDestination: false);
-        await CheckDuplicateChildRetryReportsChangedDirectoryAsync(changeDestination: true);
+        await CheckChildRetryReportsChangedDirectoryAsync(CopyDirectoryChange.Source);
+        await CheckChildRetryReportsChangedDirectoryAsync(CopyDirectoryChange.Destination);
+        foreach (CopyRetryFailurePoint failurePoint in new[] { CopyRetryFailurePoint.OverwriteCheck,
+            CopyRetryFailurePoint.StageCreation, CopyRetryFailurePoint.StagedRead, CopyRetryFailurePoint.Publication })
+            await CheckChildRetryReportsChangedDirectoryAsync(CopyDirectoryChange.Destination, duplicate: false, failurePoint: failurePoint);
+        foreach (CopyRetryFailurePoint failurePoint in new[] { CopyRetryFailurePoint.OverwriteCheck, CopyRetryFailurePoint.OverwriteUnknownKind })
+            await CheckChildRetryReportsChangedDirectoryAsync(CopyDirectoryChange.Destination, duplicate: false,
+                failurePoint: failurePoint, supportsHistory: true);
+        foreach (CopyRetryFailurePoint failurePoint in new[] { CopyRetryFailurePoint.StageListing, CopyRetryFailurePoint.StagedRead,
+            CopyRetryFailurePoint.Publication, CopyRetryFailurePoint.PublicationListing })
+            await CheckChildRetryReportsChangedDirectoryAsync(CopyDirectoryChange.SharedFromDestination, duplicate: false,
+                failurePoint: failurePoint);
+        await CheckChildRetryReportsChangedDirectoryAsync(CopyDirectoryChange.SharedFromSource, duplicate: false,
+            failurePoint: CopyRetryFailurePoint.StageListing);
+        await CheckChildRetryReportsChangedDirectoryAsync(CopyDirectoryChange.Source, duplicate: false,
+            failurePoint: CopyRetryFailurePoint.PublicationListing);
         await CheckRetryDuplicateListingsAndRetainedNamesAsync();
         Console.WriteLine("PASS CheckFileOperations");
     }
@@ -4249,65 +4263,154 @@ internal static partial class Program
         }
     }
 
-    private static async Task CheckDuplicateChildRetryReportsChangedDirectoryAsync(bool changeDestination)
+    private enum CopyDirectoryChange { Source, Destination, SharedFromSource, SharedFromDestination }
+    private enum CopyRetryFailurePoint { OverwriteCheck, OverwriteUnknownKind, StageCreation, StageListing, StagedRead, Publication, PublicationListing }
+
+    private static async Task CheckChildRetryReportsChangedDirectoryAsync(CopyDirectoryChange directoryChange, bool duplicate = true,
+        CopyRetryFailurePoint failurePoint = CopyRetryFailurePoint.StageCreation, bool supportsHistory = false)
     {
-        var parent = new TransferPath("/in"u8.ToArray());
+        var root = new TransferPath("/"u8.ToArray());
+        var parent = new TransferPath("/in"u8.ToArray()) { ParentPath = root };
         TransferPath source = RemoteChild(parent, "one");
-        TransferPath target = RemoteChild(parent, "one Copy");
-        TransferPath changed = changeDestination ? target : source;
-        string reason = changeDestination ? "SftpDestinationChanged" : "SftpSourceChanged";
+        TransferPath destination = duplicate ? parent : RemoteChild(parent, "out");
+        string targetName = duplicate ? "one Copy" : "one";
+        TransferPath target = RemoteChild(destination, targetName);
+        TransferPath changed = directoryChange switch
+        {
+            CopyDirectoryChange.Source => source,
+            CopyDirectoryChange.Destination => target,
+            _ => parent,
+        };
+        bool detectedAtDestination = directoryChange is CopyDirectoryChange.Destination or CopyDirectoryChange.SharedFromDestination;
+        string firstReason = detectedAtDestination ? "SftpDestinationChanged" : "SftpSourceChanged";
+        string secondReason = directoryChange == CopyDirectoryChange.SharedFromSource ? "SftpDestinationChanged" : firstReason;
         TransferAttributes file = ControlledFiles.File with { Modified = DateTimeOffset.UnixEpoch };
         TransferItem folder = new(source, "one", "one", ControlledFiles.Directory);
-        TransferItem duplicate = new(target, "one Copy", "one Copy", ControlledFiles.Directory);
+        TransferItem outputFolder = new(destination, "out", "out", ControlledFiles.Directory);
+        TransferItem targetFolder = new(target, targetName, targetName, ControlledFiles.Directory);
         TransferItem[] children = [new(RemoteChild(source, "a.bin"), "a.bin", "a.bin", file),
             new(RemoteChild(source, "b.bin"), "b.bin", "b.bin", file)];
-        string[] expected = ["/in/one Copy/a.bin", "/in/one Copy/b.bin"];
+        TransferPath existingPath = RemoteChild(target, "a.bin");
+        string[] expected = duplicate ? ["/in/one Copy/a.bin", "/in/one Copy/b.bin"] : ["/in/out/one/a.bin", "/in/out/one/b.bin"];
         static ValueTask<TransferChoice> Approve(TransferQuestion _) => ValueTask.FromResult(TransferChoice.Overwrite);
 
         foreach (PathChange change in new[] { PathChange.Missing, PathChange.Replaced })
         {
             int created = 0;
+            bool existingTarget = false;
+            bool faultPending = false;
             var published = new List<TransferPath>();
             var io = new ControlledFiles
             {
                 ChildOverride = RemoteChild,
+                SupportsHistory = supportsHistory,
                 FingerprintOverride = (_, _, _) => Task.FromResult<byte[]>([1]),
                 ListOverride = (path, _) =>
                 {
                     if (path.SamePath(source)) return Task.FromResult(children);
+                    if (existingTarget && path.SamePath(target)) FailOnce();
+                    if (!duplicate && path.SamePath(destination))
+                        return Task.FromResult<TransferItem[]>(created == 0 ? [] : [targetFolder]);
                     if (!path.SamePath(parent)) return Task.FromResult<TransferItem[]>([]);
-                    return Task.FromResult<TransferItem[]>(created == 0 ? [folder] : [folder, duplicate]);
+                    if (!duplicate) return Task.FromResult<TransferItem[]>([folder, outputFolder]);
+                    return Task.FromResult<TransferItem[]>(created == 0 ? [folder] : [folder, targetFolder]);
                 },
                 CreateFolder = (_, _) => { created++; return Task.CompletedTask; },
                 RenameOverride = (_, path, _) => { published.Add(path); return Task.CompletedTask; },
                 BeforeStartingStage = () => throw new SftpException(SftpFailure.Permission),
             };
-            io.Inspect = path => path.SamePath(parent) || path.SamePath(source) || created != 0 && path.SamePath(target)
+            io.Inspect = path => existingTarget && path.SamePath(existingPath)
+                ? failurePoint == CopyRetryFailurePoint.OverwriteUnknownKind ? file with { Kind = TransferKind.Unknown } : file with { Size = null }
+                : path.SamePath(root) || path.SamePath(parent) || path.SamePath(source) || path.SamePath(destination) ||
+                created != 0 && path.SamePath(target)
                 ? ControlledFiles.Directory : children.Any(item => path.SamePath(item.Path)) || published.Any(path.SamePath) ||
                     io.StagedPath?.SamePath(path) == true ? file : null;
             var operations = new FileOperations(io, new(), CancellationToken.None);
             var capture = operations.CaptureClipboardAsync([folder], CancellationToken.None);
-            await operations.Paste(capture, parent, cut: false, sameSide: true, " Copy", Approve, _ => { })!;
+            await operations.Paste(capture, destination, cut: false, sameSide: true, " Copy", Approve, _ => { })!;
             if (created != 1 || !operations.CanRetry || operations.Results.Count(row => row.Reason == "SftpPermission") != 2)
-                throw new InvalidOperationException("The duplicate folder did not retain both failed children for retry.");
+                throw new InvalidOperationException("The folder copy did not retain both failed children for retry. " +
+                    string.Join(", ", operations.Results.Select(row => $"{row.DisplayPath}={row.Reason}")));
 
-            io.BeforeStartingStage = () =>
+            faultPending = true;
+            existingTarget = failurePoint is CopyRetryFailurePoint.OverwriteCheck or CopyRetryFailurePoint.OverwriteUnknownKind;
+            io.BeforeStartingStage = failurePoint == CopyRetryFailurePoint.StageCreation ? FailOnce : null;
+            if (failurePoint == CopyRetryFailurePoint.StageListing)
             {
-                io.BeforeStartingStage = null;
-                // A kind mismatch found through a listing can reach the batch as SourceChanged.
-                SftpFailure failure = changeDestination && change == PathChange.Replaced
-                    ? SftpFailure.SourceChanged : SftpFailure.InvalidName;
-                throw SftpException.PathChangeAt(changed, change, failure);
-            };
-            await operations.Retry(Approve)!;
-            if (published.Count != 0 || !operations.CanRetry || io.Staged.Count != 3 ||
-                expected.Any(name => operations.Results.Count(row => row.Path == io.Display(changed) &&
-                    row.Reason == reason && row.Destination == name) != 1))
-                throw new InvalidOperationException("The child retries did not report the changed folder for both copies.");
+                io.ObserveStageListings = (observeSource, observeDestination) =>
+                {
+                    if (!faultPending) return;
+                    if (!detectedAtDestination)
+                    {
+                        NotifyChangedDirectory(observeSource);
+                        return;
+                    }
+                    observeSource(root, [new(parent, "in", "in", ControlledFiles.Directory)]);
+                    NotifyChangedDirectory(observeDestination ?? throw new InvalidOperationException("The destination listing observer is missing."));
+                };
+            }
+            if (failurePoint == CopyRetryFailurePoint.StagedRead)
+            {
+                io.FingerprintOverride = (path, _, _) =>
+                {
+                    if (io.StagedPath?.SamePath(path) == true) FailOnce();
+                    return Task.FromResult<byte[]>([1]);
+                };
+            }
+            if (failurePoint == CopyRetryFailurePoint.Publication)
+            {
+                io.RenameOverride = (_, path, _) =>
+                {
+                    FailOnce();
+                    published.Add(path);
+                    return Task.CompletedTask;
+                };
+            }
+            if (failurePoint == CopyRetryFailurePoint.PublicationListing)
+                io.ObservePublicationListings = (_, _, observe) => NotifyChangedDirectory(observe);
+            int approvals = 0;
+            await operations.Retry(question => { approvals++; return Approve(question); })!;
+            int expectedStages = existingTarget || failurePoint == CopyRetryFailurePoint.StageListing ? 2 : 3;
+            if (faultPending || published.Count != 0 || approvals != 0 || !operations.CanRetry || io.Staged.Count != expectedStages ||
+                operations.Results.Count(row => row.Path == io.Display(changed) && row.Reason == firstReason && row.Destination == expected[0]) != 1 ||
+                operations.Results.Count(row => row.Path == io.Display(changed) && row.Reason == secondReason && row.Destination == expected[1]) != 1)
+                throw new InvalidOperationException($"The child retries did not report the changed folder for {directoryChange}/{failurePoint}/{change}. " +
+                    string.Join(", ", operations.Results.Select(row => $"{row.DisplayPath}={row.Reason}")));
+            bool stageRetained = detectedAtDestination && failurePoint is
+                (CopyRetryFailurePoint.StagedRead or CopyRetryFailurePoint.Publication or CopyRetryFailurePoint.PublicationListing);
+            FileOperationUpdate.Entry[] remaining = operations.UnresolvedForClose();
+            if (remaining.Length != (stageRetained ? 1 : 0) || stageRetained &&
+                !remaining.Any(stage => stage.Reason == "TransferTemporaryRemains" &&
+                    stage.Destination == expected[0] && stage.Path == io.Display(io.StagedPath!)))
+                throw new InvalidOperationException("The retry did not report the retained stage separately from the changed folder.");
 
+            existingTarget = false;
             await operations.Retry(Approve)!;
             if (created != 1 || !published.Select(io.Display).Order().SequenceEqual(expected) || operations.CanRetry)
                 throw new InvalidOperationException("The restored folder did not allow both children to be retried.");
+
+            void FailOnce()
+            {
+                if (!faultPending) return;
+                faultPending = false;
+                // A kind mismatch found through a listing can reach the batch as SourceChanged.
+                SftpFailure failure = detectedAtDestination && change == PathChange.Replaced
+                    ? SftpFailure.SourceChanged : SftpFailure.InvalidName;
+                throw SftpException.PathChangeAt(changed, change, failure);
+            }
+
+            void NotifyChangedDirectory(Action<TransferPath, TransferItem[]> observe)
+            {
+                if (!faultPending) return;
+                faultPending = false;
+                TransferItem[] rows = directoryChange == CopyDirectoryChange.Source ? [outputFolder] : [];
+                if (change == PathChange.Replaced)
+                {
+                    string name = TransferSnapshot.NameOf(changed);
+                    rows = [.. rows, new(changed, name, name, file)];
+                }
+                observe(changed.ParentPath!, rows);
+            }
         }
     }
 
@@ -4668,6 +4771,7 @@ internal static partial class Program
         public Action<TransferPath, Action<TransferPath, TransferItem[]>>? ObserveFingerprintListings;
         public Action<TransferPath, Action<TransferPath, TransferItem[]>>? ObserveRemovalListings;
         public Action<TransferPath, TransferPath, Action<TransferPath, TransferItem[]>>? ObservePublicationListings;
+        public Action<Action<TransferPath, TransferItem[]>, Action<TransferPath, TransferItem[]>?>? ObserveStageListings;
         public Func<TransferPath, TransferAttributes?>? HandleAttributes;
         public Func<TransferPath, TransferAttributes, DateTimeOffset, Action<TransferAttributes>, bool>? SetStagedTime;
         public Func<TransferPath, CancellationToken, Task>? CreateFolder;
@@ -4776,6 +4880,13 @@ internal static partial class Program
         {
             RecycleCalls++;
             throw new SftpException(SftpFailure.UnknownOutcome);
+        }
+        public Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
+            Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size,
+            Action<TransferPath, TransferItem[]> observeSourceListing, Action<TransferPath, TransferItem[]>? observeDestinationListing)
+        {
+            ObserveStageListings?.Invoke(observeSourceListing, observeDestinationListing);
+            return StageAsync(source, temporary, snapshot, progress, creation, token, size);
         }
         public async Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
             Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size = null)

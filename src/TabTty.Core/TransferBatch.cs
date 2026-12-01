@@ -406,6 +406,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                     run.RetryItems[index] = failed with { Plan = failed.Plan.WithKnownSize(size) };
             }
         }
+        run.IncludeRemoteSourceChangePaths = true;
         await RunPlansAsync(prepared, traversal, conflict, result, progress, run.Changes, token);
 
         void AddCovered(TransferPath root, Plan child)
@@ -748,11 +749,15 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 }
                 catch (Exception error) when (IsFileError(error))
                 {
-                    if (error is SftpException { ObservedPath: not null })
+                    if (error is SftpException { ObservedPath: not null } observedFailure)
                     {
                         traversal.Run.RecordSourceFailure(item.Target, error);
                         if (GetPathChange(error) is PathChange.Missing or PathChange.Replaced)
-                            traversal.DestinationFailures.TryAdd(item, error);
+                        {
+                            SftpException? destinationFailure = traversal.IsRetry && observed is { Kind: TransferKind.File or TransferKind.Unknown }
+                                ? DestinationDirectoryFailure(traversal.Run, files.Parent(item.Target), observedFailure) : null;
+                            traversal.DestinationFailures.TryAdd(item, destinationFailure ?? error);
+                        }
                     }
                     if (StopsTraversal(error))
                     {
@@ -1696,12 +1701,11 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             if (item.IsDuplicate && traversal.Run.GetSourceChange(item.Source.Path, out var invalidated) is
                 PathChange.Missing or PathChange.Replaced)
                 changedSource = invalidated ?? changedSource;
-            else if (item.IsDuplicate && sourceFailure is
-                { ObservedPath: { } failedPath, ObservedPathChange: PathChange.Missing or PathChange.Replaced } &&
-                traversal.Run.ChangedDestinationDirectory(TargetParent(item.Target)) is { } changedDestination &&
-                changedDestination.SamePath(failedPath))
-                return AddRetryResult(files.Display(changedDestination), retry, traversal.Run, result, "SftpDestinationChanged",
-                    destination: files.Display(item.Target));
+            else if (item.IsDuplicate &&
+                DestinationDirectoryFailure(traversal.Run, TargetParent(item.Target), sourceFailure) is
+                    { ObservedPath: { } changedDestination } destinationFailure)
+                return AddFailure(files.Display(changedDestination), retry, traversal.Run, result, destinationFailure,
+                    files.Display(item.Target));
             if (changedSource is not null &&
                 (!changedSource.SamePath(item.Source.Path) || item.IsDuplicate && item.Source.Attributes.Kind == TransferKind.Directory))
                 return AddRetryResult(files.Display(changedSource), retry, traversal.Run, result, "SftpSourceChanged",
@@ -1813,13 +1817,13 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         Action<FileOperationUpdate.Entry> result, Action<string, long, long?> progress, CancellationToken token)
     {
         string label = files.Display(item.Target);
+        TransferPath targetDirectory = files.Parent(item.Target);
         TransferAttributes expected = current with { Size = readSize.Observed };
-        TransferAttributes? approval = await traversal.Run.CheckSourceAsync(item.Target, () =>
-            ReadPathAttributesAsync(item.Target, token, destinationRun: traversal.Run));
+        TransferAttributes? approval = await CheckCopyDestinationAsync(() => traversal.Run.CheckSourceAsync(item.Target, () =>
+            ReadPathAttributesAsync(item.Target, token, destinationRun: traversal.Run)));
         traversal.Run.ThrowIfLocalDestinationUsed(approval);
         if (approval is null) InvalidateOverwriteApproval();
         if (approval is not null && !await ApproveAsync(approval)) { result(new(label, "TransferSkipped")); return null; }
-        TransferPath targetDirectory = files.Parent(item.Target);
         TransferPath temporary = files.Child(targetDirectory, $".tabtty-{Guid.NewGuid():N}.part");
         bool publicationRequested = false;
         using var detail = reserveUnresolved?.Invoke(files.Display(temporary), label);
@@ -1843,7 +1847,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 CheckMutationPaths(item, targetDirectory, traversal.Run);
                 copy = await files.StageAsync(item.Source.Path, temporary, expected,
                     (count, total) => progress(label, count, total), state => creation = state, token, readSize,
-                    ObserveBeforeCopyMutation);
+                    ObserveSourceBeforeCopyMutation, traversal.IsRetry ? ObserveDestinationBeforeCopyMutation : null);
             }
             catch (SftpException error) when (error.ObservedPathChange != PathChange.None)
             {
@@ -1868,13 +1872,13 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             try
             {
                 target = staged is not null && source is not null
-                    ? await SnapshotAsync(temporary, staged, traversal, token, stageRead, failIfMissing: true,
-                        observeListing: ObserveCopyListing) : null;
+                    ? await CheckCopyDestinationAsync(() => SnapshotAsync(temporary, staged, traversal, token, stageRead, failIfMissing: true,
+                        observeListing: ObserveCopyListing)) : null;
                 if (item.Expected is { Fingerprint: not null } && target is null)
                 {
                     if (staged is null) throw new SftpException(SftpFailure.SourceChanged);
-                    target = await TransferSnapshot.CaptureAsync(files, temporary, staged, token, stageRead,
-                        ObserveCopyListing);
+                    target = await CheckCopyDestinationAsync(() => TransferSnapshot.CaptureAsync(files, temporary, staged, token,
+                        stageRead, ObserveCopyListing));
                 }
             }
             catch (Exception error) when (FileDisappearedOrChanged(error) && StageAffected(error))
@@ -1913,8 +1917,8 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                     {
                         var stageBeforeTime = cleanupEvidence ?? new TransferAttributes(TransferKind.File, copy.Bytes, null);
                         CheckMutationPaths(item, targetDirectory, traversal.Run);
-                        metadataWarning = !await files.TrySetStagedTimeAsync(temporary, stageBeforeTime, lateTime,
-                            observed => CheckStage(observed, allowUnknownKind: true), token, ObserveBeforeCopyMutation);
+                        metadataWarning = !await CheckCopyDestinationAsync(() => files.TrySetStagedTimeAsync(temporary, stageBeforeTime,
+                            lateTime, observed => CheckStage(observed, allowUnknownKind: true), token, ObserveDestinationBeforeCopyMutation));
                     }
                     catch (Exception error) when (FileDisappearedOrChanged(error) && StageAffected(error))
                     { preserveStage = true; throw; }
@@ -1943,10 +1947,10 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 try
                 {
                     TransferAttributes? direct = await StatPublicationPathAsync(item.Target);
-                    now = await CompleteTargetAttributesAsync(item.Target, direct, token,
+                    now = await CheckCopyDestinationAsync(() => CompleteTargetAttributesAsync(item.Target, direct, token,
                         list: (parent, listToken) => TransferSnapshot.ReadObservedListingAsync(
                             files, parent, listToken, (directory, rows) => ObservePublicationListing(directory, rows, direct),
-                            pathEvidenceOnly: true));
+                            pathEvidenceOnly: true)));
                 }
                 catch (OverwriteTargetChangedException)
                 {
@@ -1968,7 +1972,7 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 if (item.Target.Local is not null)
                 {
                     publicationRequested = true;
-                    if (!await files.TryCommitLocalAsync(temporary, item.Target, now, token))
+                    if (!await CheckCopyDestinationAsync(() => files.TryCommitLocalAsync(temporary, item.Target, now, token)))
                     {
                         publicationRequested = false;
                         InvalidateOverwriteApproval();
@@ -1997,7 +2001,12 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                     catch (SftpException error) when (now is null && error.Failure == SftpFailure.ServerError)
                     {
                         publicationRequested = false;
-                        if (await files.StatAsync(item.Target, token) is not null) continue;
+                        if (await CheckCopyDestinationAsync(() => files.StatAsync(item.Target, token)) is not null) continue;
+                        throw;
+                    }
+                    catch (SftpException error)
+                    {
+                        if (ObserveCopyDestinationFailure(error) is { } failure) throw failure;
                         throw;
                     }
                 }
@@ -2040,9 +2049,19 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             if (error is SftpException { Failure: SftpFailure.TemporaryMissing, ObservedPathChange: PathChange.Missing,
                 ObservedPath: { } missing } && missing.SamePath(temporary))
                 creation = null;
-            if (error is SftpException { ObservedPath: not null })
-                traversal.Run.RecordSourceFailure(item.Source.Path, error);
             copyFailure = error;
+            if (error is SftpException { ObservedPath: not null } observed)
+            {
+                TransferRun run = traversal.Run;
+                run.RecordSourceFailure(item.Source.Path, observed);
+                if (traversal.IsRetry && !item.IsDuplicate &&
+                    run.GetSourceChange(item.Source.Path) is not (PathChange.Missing or PathChange.Replaced) &&
+                    DestinationDirectoryFailure(run, targetDirectory, observed) is { } failure)
+                {
+                    copyFailure = failure;
+                    throw failure;
+                }
+            }
             throw;
         }
         finally
@@ -2138,16 +2157,22 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
                 ? listedTarget with { Kind = approved.Kind } : listedTarget;
         }
 
-        void ObserveBeforeCopyMutation(TransferPath parent, TransferItem[] rows)
+        void ObserveSourceBeforeCopyMutation(TransferPath parent, TransferItem[] rows)
         {
             ObserveCopyListing(parent, rows);
             CheckMutationPaths(item, targetDirectory, traversal.Run);
         }
 
+        void ObserveDestinationBeforeCopyMutation(TransferPath parent, TransferItem[] rows)
+        {
+            ObserveCopyListing(parent, rows);
+            CheckMutationPaths(item, targetDirectory, traversal.Run, destinationFirst: traversal.IsRetry);
+        }
+
         void ObservePublicationListing(TransferPath parent, TransferItem[] rows, TransferAttributes? directTarget = null)
         {
             ObserveCopyListingWithTarget(parent, rows, directTarget);
-            CheckMutationPaths(item, targetDirectory, traversal.Run);
+            CheckMutationPaths(item, targetDirectory, traversal.Run, destinationFirst: traversal.IsRetry);
             if (needsReapproval) throw new OverwriteTargetChangedException();
         }
 
@@ -2194,11 +2219,29 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
 
         async Task<TransferAttributes?> StatPublicationPathAsync(TransferPath path)
         {
-            try { return await files.StatAsync(path, token); }
+            try { return await CheckCopyDestinationAsync(() => files.StatAsync(path, token)); }
             catch (SftpException error) when (LocalPublicationDirectoryFailure(path, error) is { } failure)
             {
                 throw failure;
             }
+        }
+
+        async Task<T> CheckCopyDestinationAsync<T>(Func<Task<T>> check)
+        {
+            try { return await check(); }
+            catch (SftpException error)
+            {
+                if (ObserveCopyDestinationFailure(error) is { } failure) throw failure;
+                throw;
+            }
+        }
+
+        SftpException? ObserveCopyDestinationFailure(SftpException error)
+        {
+            if (!traversal.IsRetry || error is not { ObservedPath: not null,
+                ObservedPathChange: PathChange.Missing or PathChange.Replaced }) return null;
+            traversal.Run.RecordSourceFailure(item.Target, error);
+            return DestinationDirectoryFailure(traversal.Run, targetDirectory, error);
         }
 
         // Windows checks the parent chain before consulting the staged or final entry.
@@ -2243,8 +2286,8 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
             {
                 try
                 {
-                    await files.ReadRemoteHandleAttributesAsync(temporary, token, ObserveStageHandle,
-                        ObserveCopyListing);
+                    await CheckCopyDestinationAsync(() => files.ReadRemoteHandleAttributesAsync(temporary, token, ObserveStageHandle,
+                        ObserveCopyListing));
                     observed = cleanupEvidence?.Modified;
                     if (observed is null && await TransferSnapshot.TryReadRemoteFileListingAsync(files, temporary, token,
                         ListStagedParentAsync) is { } listed)
@@ -2266,7 +2309,8 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         }
 
         Task<TransferItem[]> ListStagedParentAsync(TransferPath parent, CancellationToken listToken)
-            => TransferSnapshot.ReadObservedListingAsync(files, parent, listToken, ObserveCopyListing, pathEvidenceOnly: true);
+            => CheckCopyDestinationAsync(() => TransferSnapshot.ReadObservedListingAsync(files, parent, listToken, ObserveCopyListing,
+                pathEvidenceOnly: true));
 
         void ReportTemporary()
         {
@@ -2275,12 +2319,19 @@ internal sealed class TransferBatch(IFileOperationIo files, Func<string, string,
         }
     }
 
-    private static void CheckMutationPaths(Plan item, TransferPath destinationDirectory, TransferRun run)
+    private static void CheckMutationPaths(Plan item, TransferPath destinationDirectory, TransferRun run, bool destinationFirst = false)
     {
         run.ThrowIfHistoryChanged();
+        if (destinationFirst) run.ThrowIfDestinationChanged(destinationDirectory);
         run.ThrowIfSourceChanged(item.Source.Path);
-        run.ThrowIfDestinationChanged(destinationDirectory);
+        if (!destinationFirst) run.ThrowIfDestinationChanged(destinationDirectory);
     }
+
+    private static SftpException? DestinationDirectoryFailure(TransferRun run, TransferPath directory, SftpException error) =>
+        error is { Failure: SftpFailure.SourceChanged or SftpFailure.InvalidName or SftpFailure.Missing,
+            ObservedPath: { } path, ObservedPathChange: PathChange.Missing or PathChange.Replaced } &&
+        run.ChangedDestinationDirectory(directory) is { } changed && changed.SamePath(path)
+            ? SftpException.PathChangeAt(changed, error.ObservedPathChange, SftpFailure.DestinationChanged) : null;
 
     private sealed class OverwriteTargetChangedException : Exception { }
 

@@ -755,6 +755,7 @@ internal sealed class TransferRun(bool describesChanges)
     private TransferBatch.DuplicatePublications? duplicatePublications;
     public TransferBatch.DuplicatePublications DuplicateNames => duplicatePublications ??= new();
     public bool StopOnFailure { get; init; }
+    public bool IncludeRemoteSourceChangePaths { get; set; }
     public bool Move { get; set; }
     public TransferSnapshotBudget Budget { get; } = new();
 
@@ -1023,7 +1024,8 @@ internal sealed class TransferRun(bool describesChanges)
         if (change is PathChange.Missing or PathChange.Replaced ||
             (StopOnFailure || cutSources.Count != 0) && change == PathChange.Changed)
             throw new SftpException(SftpFailure.SourceChanged)
-                { ObservedPath = includeObservedPath || StopOnFailure && path.Remote is not null ? observedPath : null };
+                { ObservedPath = includeObservedPath || (StopOnFailure || IncludeRemoteSourceChangePaths) && path.Remote is not null
+                    ? observedPath : null };
     }
 
     public void ThrowIfDirectoryChanged(TransferPath path)
