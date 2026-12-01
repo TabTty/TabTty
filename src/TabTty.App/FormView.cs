@@ -362,9 +362,9 @@ internal sealed class FormView : Grid
         layout.RowDefinitions.Add(new RowDefinition());
         if (pageTitle is not null)
         {
-            pageTitle.Margin = new Thickness(24, 20, 24, 12);
             if (fields.Children.Contains(pageTitle))
             {
+                pageTitle.Margin = new Thickness(24, 20, 24, 12);
                 fields.Children.Remove(pageTitle);
                 Grid.SetColumnSpan(pageTitle, 2);
                 layout.Children.Add(pageTitle);
