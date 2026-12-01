@@ -8,18 +8,39 @@ public enum SftpFailure
 {
     ChannelRefused, SubsystemRefused, Version, Disconnected, Capacity, Timeout,
     InvalidReply, Missing, Permission, Unsupported, ServerError, UnknownOutcome,
-    InvalidName, CannotReplace, SourceChanged, DownloadOrigin, DownloadPermissions,
+    InvalidName, CannotReplace, SourceChanged, DownloadOrigin, DownloadPermissions, DestinationChanged, TemporaryMissing, TemporaryChanged,
 }
+
+internal enum PathChange { None, Changed, Replaced, Missing }
 
 public sealed class SftpException(SftpFailure failure, Exception? inner = null) : IOException(failure.ToString(), inner)
 {
     public SftpFailure Failure { get; } = failure;
+    internal PathChange ObservedPathChange { get; init; }
+    internal TransferPath? ObservedPath { get; init; }
+
+    internal static SftpException PathChangeAt(TransferPath path, PathChange change, SftpFailure failure = SftpFailure.SourceChanged) =>
+        new(failure) { ObservedPathChange = change, ObservedPath = path };
+
+    internal static SftpException PathChanged(SftpFailure failure = SftpFailure.SourceChanged, Exception? inner = null) =>
+        new(failure, inner) { ObservedPathChange = PathChange.Changed };
+
+    internal static SftpException PathMissing(SftpFailure failure = SftpFailure.SourceChanged, Exception? inner = null) =>
+        new(failure, inner) { ObservedPathChange = PathChange.Missing };
 }
 
-public enum TransferKind { Unknown, File, Directory, Link }
+public enum TransferKind { Unknown, File, Directory, Link, Other }
 public sealed record TransferAttributes(TransferKind Kind, long? Size, DateTimeOffset? Modified, DateTimeOffset? Accessed = null)
 {
     internal (ulong Volume, Guid File)? LocalIdentity { get; init; }
+    internal TransferAttributes AfterRemovingChildren() => this with { Size = null, Modified = null };
+
+    internal static bool Changed(TransferAttributes before, TransferAttributes after) =>
+        (before.Kind != TransferKind.Unknown && after.Kind != TransferKind.Unknown && before.Kind != after.Kind) ||
+        (before.Size.HasValue && after.Size.HasValue && before.Size != after.Size) ||
+        (before.Modified.HasValue && after.Modified.HasValue && before.Modified != after.Modified) ||
+        (before.LocalIdentity.HasValue && before.LocalIdentity != after.LocalIdentity);
+
 
     internal static bool SameOverwriteTarget(TransferAttributes? approved, TransferAttributes? current) =>
         approved?.Kind == current?.Kind && approved?.Size == current?.Size &&
@@ -130,11 +151,14 @@ public sealed class SftpClient : IDisposable
         }
     }
 
-    public static byte[] Child(byte[] directory, byte[] name)
+    public static byte[] Child(byte[] directory, byte[] name) =>
+        ChildIfPathFits(directory, name) ?? throw new SftpException(SftpFailure.InvalidName);
+
+    internal static byte[]? ChildIfPathFits(byte[] directory, byte[] name)
     {
         if (!ValidComponent(name, navigation: false)) throw new SftpException(SftpFailure.InvalidName);
         int separator = directory.Length != 0 && directory[^1] != (byte)'/' ? 1 : 0;
-        if (directory.Length + name.Length + separator > MaxPath) throw new SftpException(SftpFailure.InvalidName);
+        if (directory.Length + name.Length + separator > MaxPath) return null;
         var path = new byte[directory.Length + name.Length + separator];
         directory.CopyTo(path, 0);
         if (separator != 0) path[directory.Length] = (byte)'/';
@@ -166,7 +190,12 @@ public sealed class SftpClient : IDisposable
 
     public async Task<SftpEntry[]> ListAsync(byte[] path, CancellationToken token)
     {
-        byte[] handle = await RequestAsync(11, writer => writer.String(path), 102, token).ConfigureAwait(false);
+        byte[] handle;
+        try { handle = await RequestAsync(11, writer => writer.String(path), 102, token).ConfigureAwait(false); }
+        catch (SftpException error) when (error.Failure == SftpFailure.Missing)
+        {
+            throw SftpException.PathChangeAt(new TransferPath(path), PathChange.Missing, error.Failure);
+        }
         var entries = new List<SftpEntry>();
         int receivedEntries = 0;
         long bytes = 0;
@@ -474,8 +503,9 @@ public sealed class SftpClient : IDisposable
         if ((flags & 2) != 0) { reader.Number(); reader.Number(); }
         TransferKind kind = (flags & 4) == 0 ? TransferKind.Unknown : (reader.Number() & 0xf000) switch
         {
+            0 => TransferKind.Unknown,
             0x4000 => TransferKind.Directory, 0x8000 => TransferKind.File, 0xa000 => TransferKind.Link,
-            _ => TransferKind.Unknown,
+            _ => TransferKind.Other,
         };
         DateTimeOffset? access = null, modified = null;
         if ((flags & 8) != 0)

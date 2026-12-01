@@ -44,12 +44,12 @@ displayed directory of either pane, including another directory on the same
 side. The context menu in empty list space can also Paste. Clear the clipboard
 on disconnection or window closure.
 
-Each pane has its own **Filter by name** field and **Clear** button above the
-file list. Filter the current directory's file and folder entries as the user
-types. Match the entire displayed name before the folder's trailing `/` is
-added. Names shown as escaped text are matched using that same text. Use
-case-insensitive matching locally and case-sensitive matching remotely, in
-either UI language.
+Each pane places its own **Filter by name:** field and **Clear** button above the
+file list, inside the same rectangular frame. Filter the current directory's
+file and folder entries as the user types. Match the entire displayed name
+before the folder's trailing `/` is added. Names shown as escaped text are
+matched using that same text. Use case-insensitive matching locally and
+case-sensitive matching remotely, in either UI language.
 
 Support `*` for zero or more characters, `?` for one Unicode character, and
 sets and ranges such as `[abc]`, `[a-z]`, `[!abc]`, and `[^abc]`. Ranges use
@@ -58,6 +58,13 @@ unclosed `[` and a trailing backslash as literal characters. For example,
 `log` matches the name `log`, `*log*` matches `catalog.txt`, and `*.log`
 matches `.hidden.log`. Leading dots and typed spaces take part in matching
 like ordinary characters.
+
+For local matching, compare each character using its single-character
+uppercase mapping under invariant casing. A range matches as if its members
+were listed individually in the set, with membership determined by the
+original code point interval. Apply `!` or `^` after testing membership.
+For remote matching, compare the original characters directly.
+[Invariant uppercase mapping](https://learn.microsoft.com/en-us/dotnet/api/system.text.rune.toupperinvariant)
 
 An empty field restores the whole listing. With a nonempty filter and no
 matching rows, display **No matching items**. Refreshing the same folder
@@ -304,6 +311,14 @@ never approve replacing a file created by another item of the same batch.
 Validation errors fail the affected item or subtree. A selection containing
 multiple references to the same entry is deduplicated.
 
+If the destination encoding cannot represent a name exactly, report a name
+error for that item and continue with independent siblings. If a decoded
+remote name can round-trip but the usual Unicode normalization fails, keep
+its original spelling. Allow the operation when the destination's comparison
+rules establish that the name is distinct from the other candidates. Reject
+any group that could denote the same destination before writing any member.
+Different wire bytes alone do not establish distinctness on an unknown server.
+
 Copy regular files and directories, including empty directories. Skip links,
 junctions, and unsupported entry types during copy, including unsafe destination
 child paths. Merge directories by name and leave unrelated items in place. For
@@ -315,6 +330,21 @@ identity for app-driven recursion. SFTP v3 operations are path-based and cannot
 lock remote path components across requests. Stop the affected subtree when a
 change is observed. A remote server controls its filesystem and can change paths
 between checks, so these checks do not provide a remote filesystem snapshot.
+
+When any check confirms that a previously verified source or destination
+directory is missing or has been replaced, remember which directory changed
+for the rest of that file operation. This includes a Windows attribute query
+that completes with a known-absent result, and a check made while looking for
+a free duplicate name. Even if the directory reappears at the same path, stop
+pending changes that depend on it, including directory creation or merge,
+final rename, and removal of a move source. Continue independent items under
+their usual checks. A new operation checks the paths afresh under its own
+admission and clipboard rules.
+
+Distinguish the directory from its children. Confirmed absence of a proposed
+duplicate name in a verified directory makes that name available for a
+non-replacing copy. A failed query such as access denied establishes neither
+vacancy nor directory loss. Use the path and reason the provider identified.
 
 Create new directories privately, both for folder copies and for New folder.
 On Windows, check for persistent ACLs before creating a directory. Supply a
@@ -352,8 +382,13 @@ Read source attributes at open where available. Stream to an exclusively
 created temporary sibling using bounded buffers. Finish all writes and close
 the staged file successfully before committing the final name. Check expected
 length and comparable source attributes again before commit. Detected source
-changes fail the file. Preserve source last-modified time where representable,
-preferably on the staged file. The local last-access time stays private.
+changes fail the file. If a verification read, including a read for transfer
+history, confirms that the source is missing, fail the item before publication.
+Later observations at the same path cannot resume that item or authorize source
+removal. A history read refused without evidence of absence or change can make
+history unavailable while the transfer continues under its usual checks.
+Preserve source last-modified time where representable, preferably on the staged
+file. The local last-access time stays private.
 SFTP v3 couples the access and modification fields, so set both to the source
 modification time on upload. A timestamp-setting failure is a metadata
 warning if the bytes were committed. Create each local download under the
@@ -388,8 +423,9 @@ in Windows local time. Use Unavailable for a missing value and distinguish an
 observed absence from a failed status query. Skip leaves the destination in place
 and continues the batch. Cancel stops the batch. Before an approved overwrite,
 recheck the destination type, comparable metadata, and identity where available.
-Ask again for an observed change. If the file disappeared, use no-replace
-creation. On SFTP v3, POSIX rename is an unconditional replace, so a separate
+Ask again for an observed change. If the file disappeared and its parent
+directory remains valid for this operation, use no-replace creation.
+On SFTP v3, POSIX rename is an unconditional replace, so a separate
 metadata check cannot close the interval between check and replacement.
 Serialize TabTty's own final local mutations for the same resolved destination,
 including writes from different tabs. External writers and remote aliases may
@@ -412,6 +448,27 @@ delete-then-rename, truncating the original, or writing across volumes. Use
 standard non-replacing rename for Q28. Report filesystem operation failures
 using their actual outcomes and check both paths when completion is ambiguous.
 
+Keep comparable attributes established for the staged file by path and handle
+checks, including a modification time first obtained while hashing it. Before
+setting a late timestamp, compare the saved attributes with the path and the
+reopened handle's attributes. Apply the timestamp on that checked handle. An
+absence or attribute conflict observed before setting the time stops
+publication and prevents cleanup from deleting any file subsequently found at
+the temporary path. After a successful time-setting reply, compare the
+read-back modification time with the requested time at the destination's
+precision. If only the time differs and the other staging and commit checks
+pass, publish the file with a metadata warning and retain the source of a move.
+Carry a verified post-update time into subsequent checks. Absence or evidence
+of replacement after setting the time still stops publication and protects the
+temporary path from cleanup.
+
+Before publishing a remote temporary file or changing its timestamp through a
+reopened handle, establish that the path names a regular file using LSTAT or a
+fresh, bounded parent listing matched by the exact remote name bytes. FSTAT
+can supplement the opened file's attributes once the path kind is verified.
+If LSTAT and FSTAT omit the modification time, check the matching parent
+listing. If the time still cannot be verified, report a metadata warning.
+
 Cancellation or failure before commit closes open handles and attempts to
 remove only that operation's temporary file. Record its path if cleanup cannot
 be confirmed. A sent commit whose reply is lost has an unknown outcome. Do not
@@ -419,6 +476,17 @@ replay it, count it as committed, or delete the final path as cleanup. Results
 identify committed, skipped, failed, unfinished, and unknown items. Retry failed
 items explicitly from the beginning on the original live generation. Recheck
 the current paths, source, and collisions at retry time.
+
+For remote cleanup, carry the staged file's known attributes and write bounds
+through the last check before REMOVE. Later replies that omit fields preserve
+earlier values for comparison with subsequent replies. If path attributes omit
+a required field, a fresh, bounded parent listing can supply it from entries
+matching the exact remote name bytes. Compare the listing with the path and
+saved staging attributes, and require duplicate matches to agree. Issue REMOVE
+only if the available evidence establishes a regular file consistent with the
+saved observations and the operation's write bounds. When a file is present but
+verification is insufficient or conflicting, preserve it and report the
+temporary path.
 
 If the server may have created the temporary file but its creation reply was
 lost, report the intended filename and the full temporary path together as one
@@ -433,6 +501,34 @@ rejected admission keeps the previous results and retry information. Verify
 that interrupted traversal reports every item once, and that starting a retry
 with three results and one retryable failure processes only that file.
 See [#181](https://github.com/TabTty/TabTty/issues/181).
+
+## Verifying a remote move destination
+
+Before deleting the source of a copy-based move with a remote file destination,
+verify the file published at the final path against the completed transfer.
+Require the expected length and modification time, and a matching content hash
+when a staged hash is available for verification. After publication and before
+source removal, obtain a fresh, bounded listing of the destination's parent
+even when LSTAT reports all required attributes. Match entries by the exact
+remote name bytes. Require at least one matching entry and agreement among
+duplicate matches on all comparable fields. Reconcile the listing with LSTAT,
+previously observed attributes, and open-handle attributes when needed. A
+listing failure, missing entry, or conflicting evidence retains the source and
+the published destination. A matching entry may omit individual attributes.
+If LSTAT omits the kind, the matching parent entry must establish the kind
+before the published file can verify a move or be removed by Undo.
+If hashing the staged file was refused and LSTAT and the matching listing leave
+required attributes unavailable, check the published file's open handle with
+FSTAT even without a history entry.
+
+When every attribute reply omits size, use the bytes counted through explicit
+EOF if the published file's hash matches the staged hash. Compare that count
+with the completed transfer length. If there is no verified hash, require an
+observed size. Retain the source and report the failed verification if any
+required check is unresolved or conflicting. When the destination checks pass,
+recheck the source under the usual removal rules. History eligibility remains
+subject to the Undo and Redo contract.
+[SFTP v3 attribute requests](https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02#section-6.8)
 
 ## Undo and redo
 
@@ -497,7 +593,8 @@ For a local file list, Delete and the **Delete** context-menu command use the
 Windows Recycle Bin where possible. Shift+Delete requests permanent deletion.
 For a remote file list, Delete, Shift+Delete, and the context-menu command all
 request permanent deletion. Confirm the selection once with side, parent path,
-selected names, and inclusion of folder contents. Ask separately before
+selected names, and inclusion of folder contents. Keep the kind already known
+for a selected item when the pre-confirmation LSTAT omits it. Ask separately before
 permanently deleting local items that cannot be recycled. An unknown recycling
 outcome does not authorize permanent deletion.
 
@@ -555,6 +652,9 @@ accepted interaction, error semantics, or terminal response targets.
   Verify button and cross-pane drag destinations, browsing during transfer,
   and preservation of captured paths. Test distinct terminal transmit/receive
   codecs, invalid filename bytes, ambiguous display names, and byte fidelity.
+- In the local name filter, verify that `[ρς].log` and `[ρ-ς].log` both match
+  `Σ.log` and that their `!` and `^` forms both exclude it. In the remote name
+  filter, both positive forms match `ς.log` and exclude `Σ.log`.
 - Exercise all three remote read paths with the size omitted from path
   attributes and reported only by the open handle. For a 100-byte file, a
   60-byte DATA reply followed by 40 bytes and EOF completes the read. EOF
@@ -568,6 +668,60 @@ accepted interaction, error semantics, or terminal response targets.
   link/type conflicts, unrepresentable names, and aliased destination names.
   Exercise unavailable rename extensions, late commit replies, stale results,
   and cleanup failure. Test source mutation, no-progress timeout, and retry.
+- Confirm source absence during the history read, then put a different file
+  with the same name, size and modification time at the source path. Both copy
+  and move fail before publication and leave that file intact.
+- Move a file and an empty folder to `/out`. While checking the file, observe
+  that `/out` is missing, then restore it. Verify that the operation neither
+  creates nor merges the destination folder and that the source folder remains.
+- On Windows, cut two files from `orig/source` and paste into `orig`. Make
+  the same-directory check report confirmed absence of `orig` as a null
+  attribute result, then restore it. Verify both files remain at their source.
+  Repeat with a case-equivalent spelling on a case-insensitive directory.
+- For a same-side move of two files, let the destination directory alone
+  disappear during the first check and return before the second rename.
+  Verify no rename request is issued for the second file and its result
+  records the blocked move once. With a stable directory, a confirmed rename
+  produces one successful move outcome.
+- Copy `a.txt` and `b.txt` into their own directory. While checking the first
+  duplicate name, report that its parent disappeared, then restore the parent.
+  Verify neither duplicate is created. Repeat with only the candidate names
+  absent and verify that both copies are created without replacement.
+- Paste a Windows name containing an unpaired surrogate together with
+  `normal.txt` to a UTF-8 destination. Verify one name error and a successful
+  copy of `normal.txt`. For a remote move, include U+FFFE in a name that
+  round-trips but the normalizer refuses. If it is distinguishable from
+  `normal.txt`, both move under their original names. Add a case variant of
+  the first name where the server's case rules are unknown. Verify neither
+  variant is renamed and `normal.txt` still moves.
+- On a failed publication, record the temporary file's modification time as
+  901 seconds. Omit it in the first cleanup check and report 961 seconds in
+  the last check. Verify that cleanup preserves the file and reports its path.
+  Repeat with 901 seconds in the first cleanup check and expect the same result.
+- Report a staged modification time of 600 seconds only while hashing. Report
+  700 seconds on the handle reopened to set the time. Verify that the operation
+  issues neither the timestamp update nor the final rename.
+- Return success for setting the staged time, then report a modification time
+  60 seconds later than requested, with all other checks passing. Verify
+  publication with a metadata warning and retention of the move source.
+- Publish a 60-byte remote move destination and report 12 bytes for the matching
+  entry in a parent listing obtained after publication. Verify that the
+  listing is read and the source is retained whether LSTAT reports 60 bytes or
+  omits size. Verify that a listing failure or absent matching entry also
+  retains the source, and that an agreeing listing allows source removal when
+  the remaining checks pass.
+- Omit size throughout the verification of a published 60-byte move
+  destination. Verify that a matching hash, modification time and byte count at
+  explicit EOF allow source removal. A conflicting length, hash or time keeps
+  the source.
+- Refuse the staged hash for a move and omit size from the published path and
+  parent listing. Supply the matching size only through FSTAT and verify the
+  move completes with a history warning. Repeat with the size available only
+  from the parent listing. When neither can supply it, keep the source.
+- Fail publication and omit size in LSTAT for the temporary file. Supply a
+  matching size and time through the parent listing and verify cleanup. A
+  conflicting entry, conflicting duplicate entries or an unavailable required
+  size leaves the file in place and reports the temporary path.
 - Test local recycle and confirmed permanent delete, remote nonempty-folder
   deletion with links, child failure, cancellation, permission denial, and
   loss of the mutation reply. Verify affected paths and result categories.

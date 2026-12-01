@@ -4,6 +4,7 @@ namespace TabTty.App;
 
 internal sealed class TransferNamePattern
 {
+    private static readonly Lazy<Dictionary<int, List<int>>> UppercaseVariants = new(BuildUppercaseVariants);
     private readonly Token[] tokens;
     private readonly bool ignoreCase;
 
@@ -74,11 +75,9 @@ internal sealed class TransferNamePattern
             return value == token.Character || ignoreCase && Upper(value) == Upper(token.Character);
 
         int upper = ignoreCase ? Upper(value) : value;
-        int lower = ignoreCase && Rune.TryCreate(value, out Rune rune) ? Rune.ToLowerInvariant(rune).Value : value;
         foreach (var range in token.Ranges!)
         {
-            if (range.Start == range.End && ignoreCase && upper == Upper(range.Start) ||
-                range.Contains(value) || range.Contains(upper) || range.Contains(lower)) return !token.Negated;
+            if (range.Contains(value) || ignoreCase && MatchesIgnoringCase(range, upper)) return !token.Negated;
         }
         return token.Negated;
     }
@@ -125,6 +124,30 @@ internal sealed class TransferNamePattern
     }
 
     private static int Upper(int value) => Rune.TryCreate(value, out Rune rune) ? Rune.ToUpperInvariant(rune).Value : value;
+
+    private static bool MatchesIgnoringCase(Range range, int upper)
+    {
+        if (range.Start == range.End) return upper == Upper(range.Start);
+        if (range.Contains(upper)) return true;
+        if (!UppercaseVariants.Value.TryGetValue(upper, out var variants)) return false;
+        foreach (int variant in variants)
+            if (range.Contains(variant)) return true;
+        return false;
+    }
+
+    private static Dictionary<int, List<int>> BuildUppercaseVariants()
+    {
+        // Index the non-identity mappings once so matching never expands a pattern's ranges.
+        var variants = new Dictionary<int, List<int>>();
+        for (int value = 0; value <= 0x10FFFF; value++)
+        {
+            int upper = Upper(value);
+            if (upper == value) continue;
+            if (!variants.TryGetValue(upper, out var group)) variants.Add(upper, group = []);
+            group.Add(value);
+        }
+        return variants;
+    }
 
     private enum TokenKind { Literal, Star, Any, Set }
 

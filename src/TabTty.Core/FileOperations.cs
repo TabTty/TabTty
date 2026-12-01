@@ -9,7 +9,9 @@ internal sealed class TransferPath
     public string? Local { get; }
     public byte[]? Remote { get; }
     public TransferFileIdentity? DirectoryIdentity { get; set; }
+    public string? LocalObservationKey { get; set; }
     internal FileObjectIdentity? StagedIdentity { get; set; }
+    internal (ulong Volume, Guid File)? StagedLocalIdentity { get; set; }
     internal long? StagedWriteLimit { get; set; }
     internal long? StagedWrittenBytes { get; set; }
     internal bool DownloadStage { get; set; }
@@ -21,6 +23,10 @@ internal sealed class TransferPath
         ? other.Local is { } target && string.Equals(Path.TrimEndingDirectorySeparator(local),
             Path.TrimEndingDirectorySeparator(target), StringComparison.Ordinal)
         : other.Remote is { } remote && Remote.AsSpan().SequenceEqual(remote);
+
+    internal static bool IsRemotePathOrDescendant(ReadOnlySpan<byte> path, ReadOnlySpan<byte> directory) =>
+        !directory.IsEmpty && path.StartsWith(directory) &&
+        (path.Length == directory.Length || directory[^1] == '/' || path[directory.Length] == '/');
 }
 
 internal readonly record struct TransferFileIdentity(uint Volume, ulong File);
@@ -32,36 +38,78 @@ internal interface IFileOperationIo
     TransferPath Child(TransferPath directory, string name);
     TransferPath Parent(TransferPath path);
     Task<TransferItem[]> ListAsync(TransferPath directory, CancellationToken token);
+    Task<TransferItem[]> ListAsync(TransferPath directory, CancellationToken token, Action<TransferPath, TransferItem[]> observeListing)
+        => ListAsync(directory, token);
+    Task<TransferItem[]> ListAsync(TransferPath directory, CancellationToken token, Action<TransferPath, TransferItem[]> observeListing,
+        Action<TransferAttributes> observeDirectoryAttributes) => ListAsync(directory, token, observeListing);
+    Task<TransferItem[]> ListPathEvidenceAsync(TransferPath directory, CancellationToken token,
+        Action<TransferPath, TransferItem[]>? observeListing = null) =>
+        observeListing is null ? ListAsync(directory, token) : ListAsync(directory, token, observeListing);
+    async Task<string?[]> ListRemoteNamesAsync(TransferPath directory, CancellationToken token,
+        Action<TransferPath, TransferItem[]> observeListing) =>
+        (await TransferSnapshot.ReadObservedListingAsync(this, directory, token, observeListing)).Select(row => row.Name).ToArray();
     Task<TransferAttributes?> StatAsync(TransferPath path, CancellationToken token);
+    Task<string?> GetLocalDestinationNameAsync(TransferPath path, (ulong Volume, Guid File) expected, CancellationToken token)
+        => Task.FromResult<string?>(null);
+    Task<string?> GetLocalDestinationShortNameAsync(TransferPath path, (ulong Volume, Guid File) expected, CancellationToken token)
+        => Task.FromResult<string?>(null);
     Task<bool> IsCaseSensitiveAsync(TransferPath path, CancellationToken token);
+    async Task<IEqualityComparer<string>> GetDestinationNameComparerAsync(TransferPath directory, CancellationToken token)
+        => TransferBatch.DestinationNameComparer(directory, await IsCaseSensitiveAsync(directory, token));
     Task CreateAsync(TransferPath path, CancellationToken token);
+    Task CreateAsync(TransferPath path, CancellationToken token, Action<TransferPath, TransferItem[]> observeListing)
+        => CreateAsync(path, token);
     Task RenameAsync(TransferPath source, TransferPath target, bool replace, CancellationToken token);
+    Task RenameAsync(TransferPath source, TransferPath target, bool replace, CancellationToken token,
+        Action<TransferPath, TransferItem[]> observeListing)
+        => RenameAsync(source, target, replace, token);
+    Task PublishStagedAsync(TransferPath source, TransferPath target, bool replace,
+        Action<TransferPath, TransferItem[]> observeListing, CancellationToken token)
+        => RenameAsync(source, target, replace, token);
     Task<bool> TryCommitLocalAsync(TransferPath source, TransferPath target, TransferAttributes? approved, CancellationToken token);
-    Task DeleteAsync(TransferPath path, TransferKind kind, CancellationToken token);
+    Task DeleteAsync(TransferPath path, TransferKind kind, CancellationToken token, TransferAttributes? expected = null);
     async Task DeleteStagedAsync(TransferPath path, StagedCleanup expected, CancellationToken token)
     {
-        if (path.Remote is not null)
-        {
-            if (await StatAsync(path, token) is not { } actual) return;
-            if (!expected.Matches(actual)) throw new SftpException(SftpFailure.SourceChanged);
-        }
+        if (path.Remote is not null && !await expected.VerifyRemoteAsync(this, path, token)) return;
         await DeleteAsync(path, TransferKind.File, token);
     }
     Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token, bool contentVerified = false);
+    Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token, bool contentVerified,
+        Action<TransferPath, TransferItem[]> observeListing)
+        => DeleteMovedSourceAsync(path, expected, token, contentVerified);
+    Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token, bool contentVerified,
+        Action<TransferPath, TransferItem[]> observeListing, Action<TransferAttributes> observeAttributes)
+        => DeleteMovedSourceAsync(path, expected, token, contentVerified, observeListing);
     Task RecycleAsync(TransferPath path, CancellationToken token);
     Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
         Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size = null);
-    Task<bool> TrySetStagedTimeAsync(TransferPath temporary, TransferAttributes? staged, DateTimeOffset modified,
-        CancellationToken token) => Task.FromResult(false);
-    Task<TransferAttributes?> ReadStagedHandleAttributesAsync(TransferPath temporary, CancellationToken token) =>
+    Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
+        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size,
+        Action<TransferPath, TransferItem[]> observeListing)
+        => StageAsync(source, temporary, snapshot, progress, creation, token, size);
+    Task<bool> TrySetStagedTimeAsync(TransferPath temporary, TransferAttributes staged, DateTimeOffset modified,
+        Action<TransferAttributes> observeRemote, CancellationToken token) => Task.FromResult(false);
+    Task<bool> TrySetStagedTimeAsync(TransferPath temporary, TransferAttributes staged, DateTimeOffset modified,
+        Action<TransferAttributes> observeRemote, CancellationToken token, Action<TransferPath, TransferItem[]> observeListing)
+        => TrySetStagedTimeAsync(temporary, staged, modified, observeRemote, token);
+    Task<TransferAttributes?> ReadRemoteHandleAttributesAsync(TransferPath path, CancellationToken token,
+        Action<TransferAttributes>? observe = null) =>
         Task.FromResult<TransferAttributes?>(null);
+    Task<TransferAttributes?> ReadRemoteHandleAttributesAsync(TransferPath path, CancellationToken token,
+        Action<TransferAttributes>? observe, Action<TransferPath, TransferItem[]> observeListing)
+        => ReadRemoteHandleAttributesAsync(path, token, observe);
     Task RecheckAsync(TransferPath source, TransferAttributes expected, long? length, CancellationToken token,
         TransferReadEvidence? size = null);
     bool SupportsHistory => false;
     Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
         TransferReadEvidence? size = null) =>
         Task.FromException<byte[]>(new SftpException(SftpFailure.Unsupported));
+    Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
+        TransferReadEvidence? size, Action<TransferPath, TransferItem[]> observeListing)
+        => FingerprintAsync(path, expected, token, size);
     Task<TransferPath> ResolveDirectoryAsync(TransferPath path, CancellationToken token) => Task.FromResult(path);
+    Task<TransferPath> ResolveDirectoryAsync(TransferPath path, CancellationToken token, Action<TransferPath, TransferItem[]> observeListing)
+        => ResolveDirectoryAsync(path, token);
 }
 
 internal enum TransferQuestionKind { Overwrite, Delete, PermanentDelete, Irreversible }
@@ -70,11 +118,51 @@ internal enum StageCreation { Confirmed, Unconfirmed }
 internal readonly record struct StagedCopy(bool MetadataWarning, long Bytes, DateTimeOffset? AppliedModified = null);
 internal readonly record struct StagedCleanup(TransferAttributes Observed, long? MinimumBytes, long? MaximumBytes)
 {
-    public bool Matches(TransferAttributes actual) =>
-        actual.Kind == TransferKind.File && !TransferSnapshot.ConflictsWithListing(Observed, actual) &&
-        (actual.Size is { } size ? (MinimumBytes is null || size >= MinimumBytes) &&
-            (MaximumBytes is null || size <= MaximumBytes) :
-            Observed.Size is null && MinimumBytes is null && MaximumBytes is null);
+    public Action<TransferPath, TransferItem[]>? ObserveParentListing { get; init; }
+
+    public StagedCleanup WithObservation(TransferAttributes actual) => this with { Observed = Check(actual) };
+
+    public Task<bool> VerifyRemoteAsync(IFileOperationIo files, TransferPath path, CancellationToken token)
+        => VerifyRemoteAsync(files, path, token, (parent, listToken) => files.ListPathEvidenceAsync(parent, listToken));
+
+    public async Task<bool> VerifyRemoteAsync(IFileOperationIo files, TransferPath path, CancellationToken token,
+        Func<TransferPath, CancellationToken, Task<TransferItem[]>> listDirectory)
+    {
+        if (await files.StatAsync(path, token) is not { } actual) return false;
+        Check(actual);
+        if (NeedsEvidence(actual))
+        {
+            var observe = ObserveParentListing;
+            TransferAttributes? listed = await TransferSnapshot.TryReadRemoteFileListingAsync(files, path, token,
+                observe is null ? listDirectory : async (parent, listToken) =>
+                {
+                    TransferItem[] rows = await listDirectory(parent, listToken);
+                    observe(parent, rows);
+                    return rows;
+                });
+            if (listed is null) throw new SftpException(SftpFailure.SourceChanged);
+            actual = TransferSnapshot.MergeAttributes(actual, listed);
+            Check(actual);
+            if (await files.StatAsync(path, token) is not { } latest) return false;
+            actual = TransferSnapshot.MergeFinalRemovalAttributes(latest, actual, listed.Kind, TransferKind.File);
+            Check(actual);
+            if (NeedsEvidence(actual)) throw new SftpException(SftpFailure.SourceChanged);
+        }
+        return true;
+    }
+
+    private bool NeedsEvidence(TransferAttributes actual) =>
+        actual.Kind == TransferKind.Unknown ||
+        actual.Size is null && (Observed.Size is not null || MinimumBytes is not null || MaximumBytes is not null) ||
+        actual.Modified is null && Observed.Modified is not null;
+
+    private TransferAttributes Check(TransferAttributes actual)
+    {
+        if (actual.Kind is not (TransferKind.File or TransferKind.Unknown) ||
+            actual.Size is { } size && (size < MinimumBytes || size > MaximumBytes))
+            throw new SftpException(SftpFailure.SourceChanged);
+        return TransferSnapshot.MergeAttributes(Observed, actual);
+    }
 }
 
 internal sealed class TransferReadEvidence(long? observed, long? fallback = null, long? required = null)
@@ -83,7 +171,10 @@ internal sealed class TransferReadEvidence(long? observed, long? fallback = null
     public long? ReadLimit => Observed ?? required;
     public long? Value => ReadLimit ?? fallback;
     public DateTimeOffset? Modified { get; private set; }
+    public long? CompletedLength { get; private set; }
     public bool HasConflict { get; private set; }
+
+    public void Complete(long bytes) => CompletedLength = bytes;
 
     public void Observe(long? size)
     {
@@ -91,7 +182,7 @@ internal sealed class TransferReadEvidence(long? observed, long? fallback = null
         if (Observed is { } known && known != size || required is { } saved && saved != size)
         {
             HasConflict = true;
-            throw new SftpException(SftpFailure.SourceChanged);
+            throw SftpException.PathChanged();
         }
         Observed = size;
     }
@@ -99,7 +190,7 @@ internal sealed class TransferReadEvidence(long? observed, long? fallback = null
     public void ObserveModified(DateTimeOffset? modified)
     {
         if (modified is null) return;
-        if (Modified is { } known && known != modified) throw new SftpException(SftpFailure.SourceChanged);
+        if (Modified is { } known && known != modified) throw SftpException.PathChanged();
         Modified = modified;
     }
 }
@@ -240,7 +331,10 @@ internal sealed partial class FileOperations
     private static readonly SemaphoreSlim Batches = new(4);
     private TransferBatch? transferBatch;
     private TransferBatch batch => transferBatch ??= new(files, ReserveUnresolved);
-    private IReadOnlyList<TransferBatch.RetryItem> retryItems = [];
+    private sealed record RetryState(IReadOnlyList<TransferBatch.RetryItem> Items,
+        (TransferPath Selected, TransferPath Resolved)? DestinationAlias,
+        Dictionary<TransferPath, TransferPath>? SourceDirectoryAliases);
+    private RetryState? retryState;
     private const int DetailCharacters = 2_000_000;
     internal const string Omission = "TransferResultsLimit";
     private const int DetailEntries = SftpClient.MaxEntries - 1;
@@ -250,6 +344,7 @@ internal sealed partial class FileOperations
     private readonly CancellationToken lifetime;
     private readonly ObservableCollection<FileOperationUpdate.Entry> current = [];
     private CancellationTokenSource? running;
+    private long resultGeneration;
     private int characters;
     private bool omitted;
     private int reservedEntries;
@@ -257,7 +352,7 @@ internal sealed partial class FileOperations
 
     public bool IsRunning => running is not null;
     public bool CanStart => !lifetime.IsCancellationRequested && files.IsOpen && !ownership.IsBusy && !ownership.NeedsRefresh;
-    public bool CanRetry => CanStart && retryItems.Count != 0;
+    public bool CanRetry => CanStart && retryState is not null;
     public ReadOnlyObservableCollection<FileOperationUpdate.Entry> Results { get; }
     private int DetailCount => current.Count - (omitted ? 1 : 0);
 
@@ -289,10 +384,10 @@ internal sealed partial class FileOperations
 
     private Task RunTransferAsync(TransferItem[] source, TransferPath target, Func<TransferQuestion, ValueTask<TransferChoice>> confirm,
         TransferRun effects, CancellationToken token, IReadOnlyDictionary<TransferItem, string>? names = null,
-        IReadOnlyDictionary<string, TransferSnapshot>? expected = null) =>
+        IReadOnlyDictionary<string, TransferSnapshot>? expected = null, IEnumerable<TransferItem>? reservedNames = null) =>
         batch.RunAsync(source, target,
             (item, path, attributes) => AskAsync(new(TransferQuestionKind.Overwrite, path, item, attributes), confirm, token),
-            path => WarnIrreversibleAsync(path, confirm, token), AddResult, Report, effects, token, names, expected);
+            path => WarnIrreversibleAsync(path, confirm, token), AddResult, Report, effects, token, names, expected, reservedNames);
 
     private static async ValueTask WarnIrreversibleAsync(TransferPath path, Func<TransferQuestion, ValueTask<TransferChoice>> confirm,
         CancellationToken token)
@@ -303,13 +398,48 @@ internal sealed partial class FileOperations
 
     public Task<string>? Retry(Func<TransferQuestion, ValueTask<TransferChoice>> confirm)
     {
-        if (!CanRetry) return null;
-        var previous = retryItems;
-        var effects = new TransferRun(files.SupportsHistory);
-        return Start(token => batch.RetryAsync(previous,
-            (item, path, attributes) => AskAsync(new(TransferQuestionKind.Overwrite, path, item, attributes), confirm, token),
-            path => WarnIrreversibleAsync(path, confirm, token), AddResult, Report, effects, token),
-            transfer: true, effects: effects, retry: previous);
+        if (!CanStart || retryState is not { } previous) return null;
+        var effects = new TransferRun(files.SupportsHistory)
+        {
+            DestinationAlias = previous.DestinationAlias,
+            SourceDirectoryAliases = previous.SourceDirectoryAliases,
+        };
+        return Start(async token =>
+        {
+            try
+            {
+                effects.TrackKnownSourceAliases(files);
+                foreach (var item in previous.Items)
+                    if (item.Plan.Expected is not null) effects.TrackRetrySourceDirectories(files, item.Plan.Source.Path);
+                await effects.VerifyDestinationAliasAsync(files, token);
+            }
+            catch (OperationCanceledException)
+            {
+                foreach (var item in previous.Items)
+                    AddResult(files.Display(item.Plan.Target), "TransferUnfinished");
+                throw;
+            }
+            catch (Exception error) when (TransferBatch.IsFileError(error))
+            {
+                effects.Failed = true;
+                TransferPath? selected = (error as SftpException)?.ObservedPath ?? effects.DestinationAlias?.Selected;
+                var first = previous.Items[0];
+                effects.RetryItems.Add(first);
+                string firstTarget = files.Display(first.Plan.Target);
+                AddResult(new(selected is not null ? files.Display(selected) : firstTarget, TransferBatch.ErrorKey(error),
+                    Destination: selected is null || selected.SamePath(first.Plan.Target) ? null : firstTarget)
+                { RetryId = first.FailureId });
+                foreach (var item in previous.Items.Skip(1))
+                {
+                    AddResult(files.Display(item.Plan.Target), "TransferUnfinished");
+                }
+                if (TransferBatch.StopsTraversal(error)) throw;
+                return;
+            }
+            await batch.RetryAsync(previous.Items,
+                (item, path, attributes) => AskAsync(new(TransferQuestionKind.Overwrite, path, item, attributes), confirm, token),
+                path => WarnIrreversibleAsync(path, confirm, token), AddResult, Report, effects, token);
+        }, transfer: true, effects: effects, retry: previous.Items);
     }
 
     public Task<string>? Create(TransferPath parent, string name) => Start(async token =>
@@ -331,36 +461,147 @@ internal sealed partial class FileOperations
     public Task<string>? MoveToFolder(TransferItem[] selection, TransferPath folder)
     {
         var effects = new TransferRun(files.SupportsHistory) { Move = true };
-        return Start(token => MoveWithinAsync(selection, folder, effects, token), effects: effects);
+        return Start(async token =>
+        {
+            effects.TrackRemoteDirectoryChain(files, folder);
+            var excluded = new List<TransferItem>();
+            var items = TransferSnapshot.MergeSelectedItems(selection, (item, error) =>
+            {
+                excluded.Add(item);
+                effects.Failed = true;
+                effects.RecordSourceFailure(item.Path, error);
+                AddResult(item.Label, TransferBatch.ErrorKey(error));
+            });
+            foreach (TransferItem item in items.Values)
+                effects.TrackRemoteDirectoryCandidate(files, item.Path, item.Attributes);
+            var collisions = await FindDestinationCollisionsAsync(items.Values.Concat(excluded)
+                .Select(item => (item, item.Name, items.ContainsKey(item.Path))), folder, effects, token);
+            await MoveWithinAsync(items.Values.Where(item => !collisions.Contains(item.Path)), folder, effects, token);
+        }, effects: effects);
+    }
+
+    private async Task<HashSet<TransferPath>> FindDestinationCollisionsAsync(
+        IEnumerable<(TransferItem Item, string? Name, bool Eligible)> entries,
+        TransferPath folder, TransferRun run, CancellationToken token, HashSet<TransferPath>? rejected = null)
+    {
+        var names = new List<(TransferItem Item, string Name, bool Eligible)>();
+        var blocked = rejected ?? new(TransferBatch.TransferPathComparer.Instance);
+        foreach (var (item, name, eligible) in entries)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                if (name is null) throw new SftpException(SftpFailure.InvalidName);
+                files.Child(folder, name);
+                if (folder.Remote is not null) TransferBatch.DestinationNameKey(folder, name);
+                names.Add((item, name, eligible));
+            }
+            catch (Exception error) when (TransferBatch.IsFileError(error))
+            {
+                if (!eligible) continue;
+                Reject(item, TransferBatch.DestinationNameErrorKey(error));
+            }
+        }
+        if (names.Count < 2) return blocked;
+        IEqualityComparer<string> comparer;
+        try { comparer = await run.GetDestinationNameComparerAsync(files, folder, token); }
+        catch (Exception error) when (TransferBatch.IsFileError(error))
+        {
+            if (run.GetSourceChange(folder, out TransferPath? observed) is PathChange.Missing or PathChange.Replaced)
+            {
+                var changed = observed ?? (error as SftpException)?.ObservedPath ?? folder;
+                AddResult(files.Display(changed), "SftpDestinationChanged");
+                foreach (var entry in names)
+                    if (entry.Eligible) Reject(entry.Item, "TransferUnfinished");
+                return blocked;
+            }
+            foreach (var entry in names)
+                if (entry.Eligible) Reject(entry.Item, TransferBatch.ErrorKey(error));
+            throw;
+        }
+        foreach (var group in names.GroupBy(entry => entry.Name, comparer))
+            if (group.Skip(1).Any())
+                foreach (var entry in group)
+                    if (entry.Eligible) Reject(entry.Item, "TransferCollision");
+        return blocked;
+
+        void Reject(TransferItem item, string reason)
+        {
+            blocked.Add(item.Path);
+            run.Failed = true;
+            AddResult(item.Label, reason);
+        }
     }
 
     private async Task MoveWithinAsync(IEnumerable<TransferItem> selection, TransferPath folder, TransferRun effects, CancellationToken token,
         IReadOnlyDictionary<string, TransferSnapshot>? expected = null, Func<TransferItem, Task>? remoteFallback = null)
     {
-        foreach (TransferItem item in selection)
+        // An explicit short name must be in place before a long name can claim it as an alias.
+        if (folder.Local is not null) selection = selection.OrderBy(item => TransferBatch.IsDosAliasName(item.Name) ? 0 : 1);
+        using var items = selection.GetEnumerator();
+        while (items.MoveNext())
         {
-            token.ThrowIfCancellationRequested();
+            TransferItem item = items.Current;
+            Exception? interruption = null;
+            bool copying = false;
             try
             {
+                token.ThrowIfCancellationRequested();
                 if ((item.Path.Local is null) != (folder.Local is null)) throw new SftpException(SftpFailure.Unsupported);
                 if (item.Name is null) throw new SftpException(SftpFailure.InvalidName);
+                effects.ThrowIfDestinationChanged(folder);
                 TransferPath target = files.Child(folder, item.Name);
                 TransferSnapshot? snapshot = expected?.GetValueOrDefault(TransferSnapshot.NameOf(item.Path));
-                try { await MoveWithHistoryAsync(item, target, effects, token, snapshot); }
+                try { interruption = await MoveWithHistoryAsync(item, target, effects, token, snapshot); }
                 catch (SftpException error) when (remoteFallback is not null && item.Path.Remote is not null &&
-                    snapshot is not null && error.Failure is SftpFailure.Unsupported or SftpFailure.ServerError)
+                    snapshot is not null && effects.GetCutSourceOutcome(item.Path) != CutSourceOutcome.Moved &&
+                    error.Failure is SftpFailure.Unsupported or SftpFailure.ServerError)
                 {
-                    if (await files.StatAsync(target, token) is not null) throw;
-                    await snapshot.VerifyAsync(files, item.Path, token);
+                    if (await effects.ObservePathAsync(target, () => files.StatAsync(target, token)) is not null) throw;
+                    await effects.VerifySourceAsync(files, snapshot, item.Path, token);
+                    copying = true;
                     await remoteFallback(item);
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                if (!copying) AddResult(files.Display(item.Path), "TransferUnfinished");
+                ReportRemaining();
+                throw;
+            }
+            catch (SftpException error) when (error.Failure == SftpFailure.UnknownOutcome)
+            {
+                ReportRemaining();
+                throw;
             }
             catch (Exception error) when (TransferBatch.IsFileError(error) &&
                 error is not SftpException { Failure: SftpFailure.UnknownOutcome or SftpFailure.Disconnected })
             {
                 effects.Failed = true;
+                TransferPath? observed = error is SftpException { Failure: SftpFailure.DestinationChanged } changed
+                    ? changed.ObservedPath : null;
+                if (!TransferBatch.StopsTraversal(error))
+                    observed ??= effects.ChangedDestinationDirectory(folder);
+                if (observed is not null)
+                {
+                    AddResult(files.Display(observed), "SftpDestinationChanged");
+                    AddResult(files.Display(item.Path), "TransferUnfinished");
+                    ReportRemaining();
+                    return;
+                }
                 AddResult(item.Label, TransferBatch.ErrorKey(error));
             }
+            if (interruption is not null)
+            {
+                ReportRemaining();
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(interruption);
+            }
+        }
+
+        void ReportRemaining()
+        {
+            while (items.MoveNext())
+                AddResult(files.Display(items.Current.Path), "TransferUnfinished");
         }
     }
 
@@ -369,38 +610,88 @@ internal sealed partial class FileOperations
 
     private async Task RenameItemAsync(TransferItem item, TransferPath target, CancellationToken token)
     {
-        if (await files.StatAsync(target, token) is not null) throw new SftpException(SftpFailure.ServerError);
-        if (await files.StatAsync(item.Path, token) is not { } current || ChangedAttributes(item.Attributes, current))
+        TransferRun run = activeEffects!;
+        TransferPath directory = files.Parent(target);
+        run.ThrowIfSourceChanged(item.Path);
+        run.ThrowIfDestinationChanged(directory);
+        TransferAttributes? existing;
+        try { existing = await run.ObservePathAsync(target, () => files.StatAsync(target, token)); }
+        catch (Exception error) when (TransferBatch.IsKnownPathChange(error))
+        {
+            run.ThrowIfDestinationChanged(directory);
+            throw;
+        }
+        if (existing is not null)
+            throw new SftpException(SftpFailure.ServerError);
+        if (await run.StatSourceAsync(files, item.Path, token, item.Attributes) is not { } current)
+            throw SftpException.PathMissing();
+        if (TransferAttributes.Changed(item.Attributes, current))
             throw new SftpException(SftpFailure.SourceChanged);
-        try { await files.RenameAsync(item.Path, target, replace: false, token); }
+        run.ThrowIfDestinationChanged(directory);
+        run.ThrowIfHistoryChanged();
+        try
+        {
+            await files.RenameAsync(item.Path, target, replace: false, token, (parent, rows) =>
+            {
+                run.ObserveBeforeHistoryMutation(parent, rows);
+                run.ThrowIfSourceChanged(item.Path);
+                run.ThrowIfDestinationChanged(directory);
+            });
+        }
         catch (SftpException error) when (error.Failure == SftpFailure.UnknownOutcome)
         {
             AddResult(new(files.Display(item.Path), "SftpUnknownOutcome", FileMutation.Rename, files.Display(target)));
             throw;
         }
-        activeEffects!.Modified = true;
+        catch (Exception error) when (TransferBatch.IsKnownPathChange(error))
+        {
+            if (error is SftpException { ObservedPathChange: not PathChange.None } confirmed)
+            {
+                run.RecordSourceFailure(item.Path, confirmed);
+                if (run.Move && run.GetSourceChange(item.Path) is not (PathChange.Missing or PathChange.Replaced))
+                    run.ThrowIfDestinationChanged(directory);
+            }
+            else if (run.Move && !token.IsCancellationRequested)
+            {
+                // A rename's missing status can refer to either side of the operation.
+                try { await run.StatSourceAsync(files, item.Path, token, item.Attributes); }
+                catch (Exception recheckError) when (recheckError is OperationCanceledException || TransferBatch.IsFileError(recheckError)) { }
+            }
+            throw;
+        }
+        run.Modified = true;
         AddResult(files.Display(target), "TransferDone");
     }
 
     public Task<string>? Delete(TransferPath parent, TransferItem[] items,
         Func<TransferQuestion, ValueTask<TransferChoice>> confirm, bool permanent = false) => Start(async token =>
     {
-        TransferItem[] selection = items.ToArray();
+        TransferItem[] selection = TransferSnapshot.MergeSelectedItems(items,
+            (item, error) => AddResult(files.Display(item.Path), TransferBatch.ErrorKey(error))).Values.ToArray();
+        if (selection.Length == 0) return;
         bool direct = permanent || parent.Remote is not null;
         if (direct)
         {
+            TransferRun run = activeEffects!;
             var verified = new List<TransferItem>(selection.Length);
             foreach (TransferItem item in selection)
             {
                 token.ThrowIfCancellationRequested();
                 try
                 {
-                    TransferAttributes? actual = await files.StatAsync(item.Path, token);
-                    if (actual is null || ChangedAttributes(item.Attributes, actual))
+                    TransferAttributes? actual = await run.StatSourceAsync(files, item.Path, token, item.Attributes);
+                    if (actual is null || TransferAttributes.Changed(item.Attributes, actual))
                         throw new SftpException(SftpFailure.SourceChanged);
+                    if (item.Path.Remote is not null) actual = TransferSnapshot.MergeAttributes(actual, item.Attributes);
+                    if (actual.Kind == TransferKind.Unknown)
+                        actual = await TransferSnapshot.RequirePathKindAsync(files, item.Path, actual, TransferKind.Unknown, token);
                     verified.Add(item with { Attributes = actual });
                 }
-                catch (Exception error) when (TransferBatch.IsFileError(error)) { AddResult(item.Label, TransferBatch.ErrorKey(error)); }
+                catch (Exception error) when (TransferBatch.IsFileError(error))
+                {
+                    run.RecordSourceFailure(item.Path, error);
+                    AddResult(item.Label, TransferBatch.ErrorKey(error));
+                }
             }
             selection = verified.ToArray();
             if (selection.Length == 0) return;
@@ -423,7 +714,8 @@ internal sealed partial class FileOperations
         var run = effects ?? new TransferRun(false);
         activeEffects = run;
         running = source;
-        retryItems = [];
+        resultGeneration++;
+        retryState = null;
         return RunAsync();
 
         async Task<string> RunAsync()
@@ -469,9 +761,9 @@ internal sealed partial class FileOperations
                     history = finished && !run.Failed && !run.Uncertain && run.DescribesChanges &&
                         (run.Changes.Count != 0 || nextHistory is not null)
                         ? nextHistory?.Invoke(run) ?? new(run.Changes.ToArray(), run.Move, Redo: false) : null;
-                if (finished && run.Modified && run.HistoryUnavailable && !lifetime.IsCancellationRequested)
+                if (run.Modified && run.HistoryUnavailable && !lifetime.IsCancellationRequested)
                     AddResult("", "TransferHistoryUnavailable");
-                retryItems = run.RetryItems;
+                retryState = run.RetryItems.Count == 0 ? null : new(run.RetryItems, run.DestinationAlias, run.SourceDirectoryAliases);
                 activeEffects = null;
                 running = null;
                 source.Dispose();
@@ -548,7 +840,7 @@ internal sealed partial class FileOperations
     private IDisposable ReserveUnresolved(string temporary, string destination)
     {
         const int entries = 2;
-        int size = temporary.Length + destination.Length +
+        int size = 2 * (temporary.Length + destination.Length) +
             Math.Max("TransferTemporaryCreationUnknown".Length, "TransferTemporaryRemains".Length + LongestFailureKey);
         MakeRoom(entries, size);
         if (DetailCount + entries > DetailEntries || characters + size > DetailCharacters - Omission.Length)
@@ -567,22 +859,21 @@ internal sealed partial class FileOperations
     private void Report(string path, long bytes, long? total) =>
         Changed?.Invoke(new FileOperationUpdate.Progress(path, bytes, total));
 
-    private static bool ChangedAttributes(TransferAttributes before, TransferAttributes after) =>
-        (before.Kind != TransferKind.Unknown && after.Kind != TransferKind.Unknown && before.Kind != after.Kind) ||
-        (before.Size.HasValue && after.Size.HasValue && before.Size != after.Size) ||
-        (before.Modified.HasValue && after.Modified.HasValue && before.Modified != after.Modified) ||
-        (before.LocalIdentity.HasValue && before.LocalIdentity != after.LocalIdentity);
-
     private async Task DeleteTreeAsync(bool permanent, TransferItem[] items, Func<TransferQuestion, ValueTask<TransferChoice>> confirm, CancellationToken token)
     {
         var plans = new List<Deletion>();
-        int count = 0;
-        long bytes = 0;
+        TransferRun run = activeEffects!;
+        var budget = new TransferSnapshotBudget(metadataLimit: 16 * 1024 * 1024);
         foreach (TransferItem item in items)
         {
             token.ThrowIfCancellationRequested();
             try { plans.Add(await BuildAsync(item, 0)); }
-            catch (Exception error) when (TransferBatch.IsFileError(error)) { AddResult(item.Label, TransferBatch.ErrorKey(error)); }
+            catch (Exception error) when (TransferBatch.IsFileError(error))
+            {
+                run.RecordSourceFailure(item.Path, error);
+                AddResult(error is SftpException { ObservedPath: { } observed } ? files.Display(observed) : item.Label,
+                    TransferBatch.ErrorKey(error));
+            }
         }
         int index = 0;
         try
@@ -595,7 +886,7 @@ internal sealed partial class FileOperations
                 {
                     try
                     {
-                        await files.RecheckAsync(plan.Item.Path, plan.Item.Attributes, null, token);
+                        await run.CheckSourceAsync(plan.Item.Path, () => files.RecheckAsync(plan.Item.Path, plan.Item.Attributes, null, token));
                     }
                     catch (Exception error) when (TransferBatch.IsFileError(error))
                     {
@@ -605,13 +896,13 @@ internal sealed partial class FileOperations
                     }
                     try
                     {
-                        await files.RecycleAsync(plan.Item.Path, token);
+                        await run.CheckSourceAsync(plan.Item.Path, () => files.RecycleAsync(plan.Item.Path, token));
                         activeEffects!.Modified = true;
                         plan.Reported = true;
                         AddResult(plan.Item.Label, "TransferDeleted");
                         continue;
                     }
-                    catch (IOException error) when (error is not SftpException)
+                    catch (IOException error) when (error is not SftpException && !TransferBatch.IsKnownPathChange(error))
                     {
                         if (await AskAsync(new(TransferQuestionKind.PermanentDelete, plan.Item.Path, plan.Item), confirm, token) != TransferChoice.Overwrite)
                         { ReportUnfinished(plan); continue; }
@@ -640,16 +931,28 @@ internal sealed partial class FileOperations
         async Task<Deletion> BuildAsync(TransferItem item, int depth)
         {
             token.ThrowIfCancellationRequested();
-            bytes += files.Display(item.Path).Length * 2L + 192;
-            if (++count > SftpClient.MaxEntries || depth > 128 || bytes > 16 * 1024 * 1024)
-                throw new SftpException(SftpFailure.Capacity);
-            TransferAttributes attributes = await files.StatAsync(item.Path, token) ?? throw new SftpException(SftpFailure.Missing);
-            if (attributes.Kind == TransferKind.Unknown) throw new SftpException(SftpFailure.InvalidName);
-            if (ChangedAttributes(item.Attributes, attributes))
+            run.ThrowIfSourceChanged(item.Path);
+            budget.Add(files.Display(item.Path).Length * 2L + 192, depth);
+            TransferAttributes attributes = await run.StatSourceAsync(files, item.Path, token, item.Attributes) ??
+                throw SftpException.PathChangeAt(item.Path, PathChange.Missing, SftpFailure.Missing);
+            if (item.Path.Remote is not null && attributes.Kind == TransferKind.Unknown)
+                attributes = await TransferSnapshot.RequirePathKindAsync(files, item.Path, attributes, item.Attributes.Kind, token);
+            if (attributes.Kind is TransferKind.Unknown or TransferKind.Other) throw new SftpException(SftpFailure.InvalidName);
+            if (TransferAttributes.Changed(item.Attributes, attributes))
                 throw new SftpException(SftpFailure.SourceChanged);
+            attributes = TransferSnapshot.MergeAttributes(attributes, item.Attributes);
             var children = new List<Deletion>();
             if (attributes.Kind == TransferKind.Directory)
-                foreach (TransferItem child in await files.ListAsync(item.Path, token)) children.Add(await BuildAsync(child, depth + 1));
+            {
+                var (entries, charge) = await run.CheckSourceAsync(item.Path, () =>
+                    TransferSnapshot.ReadTreeListingAsync(files, item.Path, budget, token));
+                try
+                {
+                    foreach (TransferItem child in entries)
+                        children.Add(await run.CheckSourceAsync(child.Path, () => BuildAsync(child, depth + 1)));
+                }
+                finally { budget.ReleaseListing(charge); }
+            }
             return new Deletion(item with { Attributes = attributes }, children);
         }
 
@@ -659,8 +962,10 @@ internal sealed partial class FileOperations
             {
                 token.ThrowIfCancellationRequested();
                 TransferKind expected = entry.Item.Attributes.Kind;
-                TransferAttributes? current = await files.StatAsync(entry.Item.Path, token);
-                if (current is null || current.Kind != expected || ChangedAttributes(entry.Item.Attributes, current))
+                TransferAttributes? current = await run.StatSourceAsync(files, entry.Item.Path, token, entry.Item.Attributes);
+                if (entry.Item.Path.Remote is not null && current is { Kind: TransferKind.Unknown })
+                    current = await TransferSnapshot.RequirePathKindAsync(files, entry.Item.Path, current, expected, token);
+                if (current is null || current.Kind != expected || TransferAttributes.Changed(entry.Item.Attributes, current))
                     throw new SftpException(SftpFailure.SourceChanged);
                 for (int child = 0; child < entry.Children.Count; child++)
                 {
@@ -671,12 +976,16 @@ internal sealed partial class FileOperations
                     return false;
                 }
                 token.ThrowIfCancellationRequested();
+                run.ThrowIfSourceChanged(entry.Item.Path);
                 try
                 {
-                    if ((expected is TransferKind.File or TransferKind.Directory) && entry.Item.Attributes.LocalIdentity is not null)
-                        await files.DeleteMovedSourceAsync(entry.Item.Path, entry.Item.Attributes, token);
+                    TransferAttributes approved = entry.Children.Count != 0
+                        ? entry.Item.Attributes.AfterRemovingChildren()
+                        : TransferSnapshot.MergeAttributes(current, entry.Item.Attributes);
+                    if ((expected is TransferKind.File or TransferKind.Directory) && approved.LocalIdentity is not null)
+                        await files.DeleteMovedSourceAsync(entry.Item.Path, approved, token);
                     else
-                        await files.DeleteAsync(entry.Item.Path, expected, token);
+                        await files.DeleteAsync(entry.Item.Path, expected, token, approved);
                 }
                 catch (SftpException error) when (error.Failure == SftpFailure.UnknownOutcome)
                 {
@@ -692,6 +1001,7 @@ internal sealed partial class FileOperations
             catch (Exception error) when (error is not SftpException { Failure: SftpFailure.UnknownOutcome } &&
                 TransferBatch.IsFileError(error))
             {
+                run.RecordSourceFailure(entry.Item.Path, error);
                 entry.Reported = true;
                 AddResult(files.Display(entry.Item.Path), TransferBatch.ErrorKey(error));
                 if (error is SftpException { Failure: SftpFailure.Disconnected }) throw;

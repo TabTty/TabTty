@@ -7,6 +7,7 @@ using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using TabTty.App;
 using TabTty.Core;
@@ -203,6 +204,16 @@ internal static partial class Program
             var filters = FindControls<TextBox>(transfer).Where(field => AutomationProperties.GetLabeledBy(field) is Label label &&
                 Equals(label.Content, App.Text("TransferNameFilter"))).ToArray();
             var lists = FindControls<ListView>(transfer).ToArray();
+            if (filters.Length != 2 || lists.Length != 2)
+                throw new InvalidOperationException("Each transfer pane needs one name filter and one list.");
+            foreach (var (filter, list) in filters.Zip(lists))
+            {
+                if (filter.Parent is not DockPanel filterBar || DockPanel.GetDock(filterBar) != Dock.Top ||
+                    list.Parent is not Grid { Parent: DockPanel { Parent: Border frame } listing } ||
+                    filterBar.Parent != listing || frame.BorderBrush is null || frame.BorderThickness != new Thickness(1) ||
+                    frame.CornerRadius != new CornerRadius(0) || list.BorderThickness != new Thickness(0))
+                    throw new InvalidOperationException("The name filter and list did not share one rectangular frame.");
+            }
             var localList = lists[0];
             var remoteList = lists[1];
             var buttons = FindControls<Button>(transfer).ToArray();
@@ -215,7 +226,7 @@ internal static partial class Program
             if (!Equals(upload.Content, "＞") || !Equals(download.Content, "＜") ||
                 upload.TranslatePoint(new Point(), layout).X < localList.TranslatePoint(new Point(localList.ActualWidth, 0), layout).X ||
                 download.TranslatePoint(new Point(download.ActualWidth, 0), layout).X > remoteList.TranslatePoint(new Point(), layout).X ||
-                !ReferenceEquals(retry.Parent, cancel.Parent) || Math.Abs(cancel.TranslatePoint(new Point(cancel.ActualWidth, 0), layout).X - layout.ActualWidth) > 1 ||
+                !ReferenceEquals(retry.Parent, cancel.Parent) || Math.Abs(cancel.TranslatePoint(new Point(cancel.ActualWidth, 0), layout).X - (layout.ActualWidth - 12)) > 1 ||
                 buttons.Any(button => Equals(button.Content, App.Text("TransferRename")) || Equals(button.Content, App.Text("TransferDelete"))))
                 throw new InvalidOperationException("The transfer controls did not use the center arrows, right-aligned footer, and row menus.");
             if (Math.Abs(upload.ActualWidth - upload.ActualHeight) > 1 ||
@@ -238,7 +249,7 @@ internal static partial class Program
             string missing = Path.Combine(directory, "missing-folder");
             editors[0].Text = missing;
             Press(editors[0], Key.Enter);
-            while (!FindControls<TextBlock>(transfer).Any(text => text.Text == App.Text("SftpServerError")))
+            while (!FindControls<TextBlock>(transfer).Any(text => text.Text == App.Text("SftpMissing")))
                 await Task.Delay(10, deadline.Token);
             if (editors[0].Text != missing || localList.IsEnabled || upload.IsEnabled || await CanDeleteSelectedAsync(localList))
                 throw new InvalidOperationException("Failed navigation still exposed operations on the previous directory.");
@@ -289,6 +300,7 @@ internal static partial class Program
                 {
                     app.ThemeMode = theme;
                     transfer.UpdateLayout();
+                    CheckAddressEditors();
                     folderRow = (ListViewItem)remoteList.ItemContainerGenerator.ContainerFromIndex(0);
                     var localFolder = RowIcon(localList, 0);
                     var localFile = RowIcon(localList, 1);
@@ -465,9 +477,14 @@ internal static partial class Program
             if (!ApplicationCommands.Cut.CanExecute(null, localList))
                 throw new InvalidOperationException("The selected folder did not offer the cut shortcut.");
             ApplicationCommands.Cut.Execute(null, localList);
-            if (!Directory.Exists(moveSource) || !await OpenFileMenuAsync(remoteList, remoteList) ||
-                !MenuCommand(remoteList, "Paste").IsEnabled || MenuCommand(remoteList, "TransferDelete").Visibility != Visibility.Collapsed)
-                throw new InvalidOperationException("Cut removed its source too soon or blank-space Paste exposed row commands.");
+            if (!Directory.Exists(moveSource))
+                throw new InvalidOperationException("Cut removed the source folder before Paste.");
+            if (!await OpenFileMenuAsync(remoteList, remoteList))
+                throw new InvalidOperationException("The remote background menu did not open after Cut.");
+            if (!MenuCommand(remoteList, "Paste").IsEnabled)
+                throw new InvalidOperationException("The remote background menu disabled Paste after Cut.");
+            if (MenuCommand(remoteList, "TransferDelete").Visibility != Visibility.Collapsed)
+                throw new InvalidOperationException("The remote background menu exposed Delete after Cut.");
             InvokeMenu(remoteList, "Paste");
             await WaitForListsAsync(() => remoteList.Items.Count == 4);
             if (Directory.Exists(moveSource) || !HasRow(remoteList, "clipboard-folder/"))
@@ -475,6 +492,32 @@ internal static partial class Program
             if (!await OpenFileMenuAsync(remoteList, remoteList) || !MenuCommand(remoteList, "TransferUndo").IsEnabled ||
                 MenuCommand(remoteList, "TransferRedo").IsEnabled)
                 throw new InvalidOperationException("The remote list background did not expose the undoable move.");
+            string previousLanguage = app.LanguageChoice;
+            try
+            {
+                foreach (var (language, undoLabel, redoLabel, filterLabel) in new[]
+                {
+                    ("ja", "元に戻す", "やり直す", "名前でフィルター: "), ("en", "Undo", "Redo", "Filter by name: "),
+                })
+                {
+                    remoteList.ContextMenu.IsOpen = false;
+                    await app.SaveSettingsAsync(app.SettingsRevision, new(Language: language));
+                    if (filters.Any(filter => AutomationProperties.GetLabeledBy(filter) is not Label { Content: string label } ||
+                        label != filterLabel))
+                        throw new InvalidOperationException($"The name filter did not use the {language} label.");
+                    while (!await OpenFileMenuAsync(remoteList, remoteList)) await Task.Delay(10, deadline.Token);
+                    if (MenuCommand(remoteList, "TransferUndo") is not { Header: string undoHeader, InputGestureText: "Ctrl+Z" } ||
+                        MenuCommand(remoteList, "TransferRedo") is not { Header: string redoHeader, InputGestureText: "Ctrl+Y" } ||
+                        undoHeader != undoLabel || redoHeader != redoLabel)
+                        throw new InvalidOperationException($"The history menu did not use the {language} shortcuts under de-DE.");
+                }
+            }
+            finally
+            {
+                remoteList.ContextMenu.IsOpen = false;
+                await app.SaveSettingsAsync(app.SettingsRevision, new(Language: previousLanguage));
+            }
+            while (!await OpenFileMenuAsync(remoteList, remoteList)) await Task.Delay(10, deadline.Token);
             InvokeHistoryMenu(remoteList, "TransferUndo");
             await WaitForListsAsync(() => Directory.Exists(moveSource) && !HasRow(remoteList, "clipboard-folder/"));
             if (!await OpenFileMenuAsync(localList, localList) || MenuCommand(localList, "TransferUndo").IsEnabled ||
@@ -667,6 +710,47 @@ internal static partial class Program
                 RouteDrag(remoteList, DragDrop.DropEvent, outside) != DragDropEffects.None)
                 throw new InvalidOperationException("The transfer window accepted an external drag.");
             Console.WriteLine("PASS SftpDriveListAndRootNavigation");
+
+            void CheckAddressEditors()
+            {
+                if (editors[0].Parent is not Panel { Parent: Grid panes } ||
+                    panes.Children.OfType<Border>().SingleOrDefault() is not { Background: SolidColorBrush bandFill } band ||
+                    transfer.Background is not SolidColorBrush window || bandFill.Color.R >= window.Color.R ||
+                    bandFill.Color.G >= window.Color.G || bandFill.Color.B >= window.Color.B)
+                    throw new InvalidOperationException("The transfer address fields did not have a darker background.");
+                Point origin = band.TranslatePoint(new Point(), layout);
+                if (Math.Abs(origin.X) > 1 || Math.Abs(origin.Y) > 1 || Math.Abs(band.ActualWidth - layout.ActualWidth) > 1)
+                    throw new InvalidOperationException("The transfer address background did not meet the top and sides of the window.");
+                foreach (var editor in editors)
+                {
+                    if (editor.Parent is not Panel fields || fields.Parent != panes || Grid.GetRow(fields) != Grid.GetRow(band) ||
+                        !fields.Children.OfType<TextBlock>().Any())
+                        throw new InvalidOperationException("Both endpoint headings and address fields must share the top band.");
+                }
+                var previousFocus = FocusManager.GetFocusedElement(transfer);
+                try
+                {
+                    FocusManager.SetFocusedElement(transfer, editors[0]);
+                    CheckBorder(editors[0], focused: true);
+                    CheckBorder(editors[1], focused: false);
+                    FocusManager.SetFocusedElement(transfer, editors[1]);
+                    CheckBorder(editors[0], focused: false);
+                    CheckBorder(editors[1], focused: true);
+                }
+                finally { FocusManager.SetFocusedElement(transfer, previousFocus); }
+
+                static void CheckBorder(TextBox editor, bool focused)
+                {
+                    var border = (Border)editor.Template.FindName("ContentBorder", editor);
+                    var neutral = (SolidColorBrush)editor.FindResource("ControlStrokeColorDefaultBrush");
+                    if (editor.IsFocused != focused ||
+                        editor.FindResource("TextControlBorderBrushPointerOver") is not SolidColorBrush hover || hover.Color != neutral.Color)
+                        throw new InvalidOperationException("The address field did not use the neutral hover border.");
+                    if (focused ? !Equals(border.BorderBrush, editor.FindResource("TextControlBorderBrushFocused")) :
+                        border.BorderBrush is not SolidColorBrush idle || idle.Color != neutral.Color)
+                        throw new InvalidOperationException("The address field did not use the expected focused or inactive border.");
+                }
+            }
 
             void DropInsidePane(ListView list, string folderName)
             {

@@ -10,6 +10,10 @@ retry results, tracks temporary file creation and cleanup, verifies remote
 reads and reports progress, and resumes mutations after both panes refresh.
 All four changes are ready for implementation.
 
+On 2026-11-29 the review settled how the module handles loss of a shared
+ancestor directory, reports children discovered during folder retries, and
+checks destination names before writing. These decisions are ready for implementation.
+
 The [architecture interview](../drafts/architecture-deepening.md) records the
 decisions and alternatives. The [SFTP file-transfer contract](file-transfer.md)
 continues to define file behavior, confirmation choices, path handling, limits,
@@ -70,6 +74,29 @@ An operation request captures its selected entries and destination/name as
 bounded, stable values. Preserve remote raw-name bytes and the selected path
 information; subsequent browsing does not retarget the operation. Captured
 attributes do not replace the required live rechecks.
+
+The I/O adapter reports which path it checked and whether that entry is
+present, known to be absent, or could not be verified. A successful Windows
+lookup returning no entry (`null`) confirms absence at the checked path. During
+duplicate-name selection, a vacant candidate is usable only while its required
+ancestors still pass verification. An inconclusive lookup proves neither vacancy
+nor loss of an ancestor.
+
+The module tracks which pending mutations depend on each confirmed source or
+destination ancestor directory. If any phase detects that such a directory is
+missing or has been replaced, the module blocks every dependent mutation for
+the rest of that file operation, even if the path reappears. Independent items
+can continue. Apply this check before issuing a rename. For a mutation already
+issued, retain its confirmed result or report its outcome as unknown when
+completion cannot be established.
+
+The adapter supplies exact name-encoding and directory comparison facts.
+The module uses them to check each destination name for exact representation
+and to determine which sibling names the destination can distinguish. An
+invalid name fails its item or subtree. If sibling names may collide and the
+module cannot establish that they are distinct, fail the group before writing
+any member.
+Continue with independent entries.
 
 Cross-pane move uses the same staged copy, final commit, and conflict prompts
 as an ordinary transfer. After a confirmed file commit, verify that the
@@ -184,6 +211,16 @@ progress display. As each new outcome occurs, append it before any omission
 notice. The existing retention limits apply throughout the retry. If the user
 cancels, report items the retry had yet to reach as unfinished. A subsequent
 retry selects only eligible copies that failed during this execution.
+
+If a retry discovers children of a folder before another folder detects the
+loss of a shared ancestor, keep the detecting folder's actual failure reason.
+Report a failure for each other folder selected for retry whose copy is
+blocked. Preserve outcomes already reported for their descendants. For each
+discovered descendant, including nested folders, whose copy never started and
+which has no result yet, report one unfinished result in this retry. If a
+detail cannot be retained, show the existing omission notice. The next retry
+re-enumerates eligible failed folders from the beginning. An unfinished child
+is reached through its parent only.
 
 Per-item outcome, reason, path facts, and metadata/cleanup warnings are
 independent of rendered strings. Plan, result, and retry storage share the
@@ -339,6 +376,7 @@ named operations, observation, answers, and cancellation used by the window.
 | A start is rejected, then another is accepted | Rejection preserves the latest result/retry set; acceptance replaces it together. |
 | Copy A fails. A Paste of B is first rejected, then accepted after B has changed. | After rejection, A is still displayed and eligible for retry. After the accepted Paste skips B, its result explains the skip and A is no longer eligible. |
 | A, B, and C are copied in order. Only B fails. Retry is accepted on the original live connection. | Only B is rechecked and copied. While B is running, the result list shows the successes for A and C in order, and progress identifies B. When B succeeds, the list shows A, C, B. |
+| Retry failed folder copies `A` and `B`. Enumeration finds `A/new`. Before either folder is copied, checking `B` finds their previously confirmed shared ancestor missing. The path then reappears. | `B` reports the failure observed during its check. `A` reports that its copy cannot proceed. No dependent mutation starts. This retry reports `A/new` once as unfinished, or shows the omission notice if the detail cannot be retained. Earlier retained rows outside the retried failures keep their order. The next retry re-enumerates eligible failed parents `A` and `B`, with no independent retry of `A/new`. |
 
 Retain real SSH/SFTP tests for channel separation, request draining, bytes,
 rekey, refusal, and terminal responsiveness; retain Windows tests for recycling,

@@ -28,6 +28,7 @@ internal sealed class FileTransferWindow : Window
 {
     private const int ProgressIntervalMilliseconds = 60;
     private const string DragDataFormat = "TabTty.FileTransfer";
+    private const double ContentInset = 12;
 
     private readonly TerminalSession session;
     private readonly CancellationTokenSource connection = new();
@@ -85,8 +86,8 @@ internal sealed class FileTransferWindow : Window
         SetResourceReference(BackgroundProperty, "WindowBackground");
         SetResourceReference(ForegroundProperty, "WindowForeground");
 
-        var layout = new DockPanel { Margin = new Thickness(12) };
-        var footer = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
+        var layout = new DockPanel();
+        var footer = new StackPanel { Margin = new Thickness(ContentInset, 8, ContentInset, ContentInset) };
         DockPanel.SetDock(footer, Dock.Bottom);
         layout.Children.Add(footer);
         footer.Children.Add(status);
@@ -105,11 +106,19 @@ internal sealed class FileTransferWindow : Window
         commands.Children.Add(cancel);
 
         var panes = new Grid();
+        panes.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        panes.RowDefinitions.Add(new RowDefinition());
+        panes.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(ContentInset) });
         panes.ColumnDefinitions.Add(new ColumnDefinition());
         panes.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         panes.ColumnDefinitions.Add(new ColumnDefinition());
-        FrameworkElement left = BuildPane(local, Text("TransferLocal"));
-        FrameworkElement right = BuildPane(remote, session.FileTransferEndpoint);
+        panes.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(ContentInset) });
+        var addressBackground = new Border();
+        addressBackground.SetResourceReference(Border.BackgroundProperty, "SolidBackgroundFillColorSecondaryBrush");
+        Grid.SetColumnSpan(addressBackground, panes.ColumnDefinitions.Count);
+        panes.Children.Add(addressBackground);
+        var (leftAddress, left) = BuildPane(local, Text("TransferLocal"));
+        var (rightAddress, right) = BuildPane(remote, session.FileTransferEndpoint);
         var divider = new GridSplitter
         {
             Width = 6, HorizontalAlignment = HorizontalAlignment.Center,
@@ -118,12 +127,21 @@ internal sealed class FileTransferWindow : Window
         upload = DirectionButton("TransferUpload", "＞", () => StartTransfer(Selected(local), remote.Directory));
         download = DirectionButton("TransferDownload", "＜", () => StartTransfer(Selected(remote), local.Directory));
         var direction = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Children = { upload, download } };
-        Grid.SetColumn(divider, 1);
-        Grid.SetColumn(direction, 1);
-        Grid.SetColumn(right, 2);
+        Grid.SetColumn(leftAddress, 1);
+        Grid.SetColumn(left, 1);
+        Grid.SetColumn(divider, 2);
+        Grid.SetColumn(direction, 2);
+        Grid.SetColumn(rightAddress, 3);
+        Grid.SetColumn(right, 3);
+        Grid.SetRow(left, 1);
+        Grid.SetRow(right, 1);
+        Grid.SetRow(divider, 1);
+        Grid.SetRow(direction, 1);
+        panes.Children.Add(leftAddress);
         panes.Children.Add(left);
         panes.Children.Add(divider);
         panes.Children.Add(direction);
+        panes.Children.Add(rightAddress);
         panes.Children.Add(right);
         layout.Children.Add(panes);
         Content = layout;
@@ -178,15 +196,14 @@ internal sealed class FileTransferWindow : Window
         finally { UpdateActions(); }
     }
 
-    private FrameworkElement BuildPane(Pane pane, string title)
+    private (FrameworkElement Address, FrameworkElement Content) BuildPane(Pane pane, string title)
     {
         var layout = new DockPanel { Margin = new Thickness(4, 0, 4, 0) };
-        var header = new StackPanel();
-        DockPanel.SetDock(header, Dock.Top);
-        layout.Children.Add(header);
+        var addressFields = new StackPanel { Margin = new Thickness(10, ContentInset + 4, 10, 4) };
         var heading = new TextBlock { Text = title, FontWeight = FontWeights.SemiBold };
         if (!pane.Remote) localHeading = heading;
-        header.Children.Add(heading);
+        addressFields.Children.Add(heading);
+        pane.Path.Resources.Source = new Uri("/TabTty;component/TransferAddressResources.xaml", UriKind.Relative);
         AutomationProperties.SetName(pane.Path, Text("TransferPath"));
         DataObject.AddCopyingHandler(pane.Path, (_, args) =>
         {
@@ -210,16 +227,17 @@ internal sealed class FileTransferWindow : Window
             args.Handled = true;
             _ = pane.Path.Text == pane.ListedPath ? RefreshAsync(pane) : NavigateAsync(pane, pane.Path.Text);
         };
-        header.Children.Add(pane.Path);
+        addressFields.Children.Add(pane.Path);
         var actions = new WrapPanel();
-        header.Children.Add(actions);
+        DockPanel.SetDock(actions, Dock.Top);
+        layout.Children.Add(actions);
         pane.Parent = Button("TransferParent", () => OpenParent(pane));
         actions.Children.Add(pane.Parent);
         actions.Children.Add(Button("TransferRefresh", () => _ = RefreshAsync(pane)));
         pane.NewFolder = Button("TransferNewFolder", () => StartCreate(pane));
         actions.Children.Add(pane.NewFolder);
 
-        var filterBar = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+        var filterBar = new DockPanel { Margin = new Thickness(6, 4, 6, 4) };
         var filterLabel = new Label { Content = Text("TransferNameFilter"), Target = pane.Filter, VerticalAlignment = VerticalAlignment.Center };
         labels.Add((filterLabel, "TransferNameFilter"));
         AutomationProperties.SetLabeledBy(pane.Filter, filterLabel);
@@ -230,7 +248,6 @@ internal sealed class FileTransferWindow : Window
         DockPanel.SetDock(pane.ClearFilter, Dock.Right);
         filterBar.Children.Add(pane.ClearFilter);
         filterBar.Children.Add(pane.Filter);
-        header.Children.Add(filterBar);
         pane.Filter.TextChanged += (_, _) =>
         {
             if (pane.Listing is null) return;
@@ -307,8 +324,14 @@ internal sealed class FileTransferWindow : Window
         };
         pane.NoMatches.Content = Text("TransferNoNameMatches");
         labels.Add((pane.NoMatches, "TransferNoNameMatches"));
-        layout.Children.Add(new Grid { Children = { pane.List, pane.NoMatches } });
-        return layout;
+        var listing = new DockPanel();
+        DockPanel.SetDock(filterBar, Dock.Top);
+        listing.Children.Add(filterBar);
+        listing.Children.Add(new Grid { Children = { pane.List, pane.NoMatches } });
+        var frame = new Border { Child = listing, BorderThickness = new Thickness(1), UseLayoutRounding = true };
+        frame.SetResourceReference(Border.BorderBrushProperty, "SurfaceStrokeColorDefaultBrush");
+        layout.Children.Add(frame);
+        return (addressFields, layout);
 
         void AddColumn(string key, double width, string property, DataTemplate? cell = null)
         {
@@ -351,8 +374,8 @@ internal sealed class FileTransferWindow : Window
         var cut = new MenuItem { InputGestureText = "Ctrl+X" };
         var copy = new MenuItem { InputGestureText = "Ctrl+C" };
         var paste = new MenuItem { InputGestureText = "Ctrl+V" };
-        var undo = new MenuItem { Command = ApplicationCommands.Undo, CommandTarget = pane.List, InputGestureText = "Ctrl+Z" };
-        var redo = new MenuItem { Command = ApplicationCommands.Redo, CommandTarget = pane.List, InputGestureText = "Ctrl+Y" };
+        var undo = new MenuItem { Command = ApplicationCommands.Undo, CommandTarget = pane.List };
+        var redo = new MenuItem { Command = ApplicationCommands.Redo, CommandTarget = pane.List };
         var separator = new Separator();
         var rename = new MenuItem();
         var delete = new MenuItem();
@@ -395,6 +418,8 @@ internal sealed class FileTransferWindow : Window
             paste.Header = Text("Paste");
             undo.Header = Text("TransferUndo");
             redo.Header = Text("TransferRedo");
+            undo.InputGestureText = Text("TransferUndoShortcut");
+            redo.InputGestureText = Text("TransferRedoShortcut");
             rename.Header = Text("TransferRename");
             delete.Header = Text("TransferDelete");
             cut.Visibility = copy.Visibility = separator.Visibility = rename.Visibility = delete.Visibility =
@@ -790,7 +815,8 @@ internal sealed class FileTransferWindow : Window
             Text("TransferCopySuffix"), PresentQuestion, remaining =>
             {
                 if (!ReferenceEquals(clipboard, captured)) return;
-                clipboard = remaining.Length == 0 ? null : captured with { Entries = Task.FromResult(remaining) };
+                if (remaining.Length == 0) clipboard = null;
+                else captured.Entries = Task.FromResult(remaining);
                 CommandManager.InvalidateRequerySuggested();
             }));
     }
@@ -1205,7 +1231,7 @@ internal sealed class FileTransferWindow : Window
             Visibility = Visibility.Collapsed, IsHitTestVisible = false,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
         };
-        public ListView List { get; } = new();
+        public ListView List { get; } = new() { BorderThickness = new Thickness(0) };
         public ListCollectionView? Listing;
         public Button Parent { get; set; } = null!;
         public Button NewFolder { get; set; } = null!;
@@ -1253,7 +1279,12 @@ internal sealed class FileTransferWindow : Window
         public int PreviewRevision { get; set; }
     }
 
-    private sealed record FileClipboard(bool Remote, Task<ClipboardEntry[]> Entries, bool Cut);
+    private sealed class FileClipboard(bool remote, Task<ClipboardEntry[]> entries, bool cut)
+    {
+        public bool Remote { get; } = remote;
+        public Task<ClipboardEntry[]> Entries { get; set; } = entries;
+        public bool Cut { get; } = cut;
+    }
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out System.Drawing.Point point);

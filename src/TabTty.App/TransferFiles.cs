@@ -16,11 +16,38 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
     public bool IsOpen => client.IsOpen;
     public bool SupportsHistory => true;
 
-    public async Task<TransferPath> ResolveDirectoryAsync(TransferPath path, CancellationToken token)
+    public Task<TransferPath> ResolveDirectoryAsync(TransferPath path, CancellationToken token) =>
+        ResolveDirectoryAsync(path, token, observeListing: null);
+
+    public async Task<TransferPath> ResolveDirectoryAsync(TransferPath path, CancellationToken token,
+        Action<TransferPath, TransferItem[]>? observeListing)
     {
         if (path.Remote is not { } remote) return path;
-        await RequireRemoteDirectoryAsync(path, token);
-        return new TransferPath(await client.ResolveAsync(remote, token));
+        await RequireRemoteDirectoryAsync(path, token, observeListing: observeListing);
+        try
+        {
+            byte[] canonical = await client.ResolveAsync(remote, token);
+            if (canonical.AsSpan().SequenceEqual(remote))
+            {
+                TransferPath first = path;
+                while (first.ParentPath is { } parent) first = parent;
+                if (Array.LastIndexOf(first.Remote!, (byte)'/') <= 0) return path;
+            }
+            var names = new Stack<byte[]>();
+            names.Push(canonical);
+            while (Array.LastIndexOf(names.Peek(), (byte)'/') is > 0 and var separator)
+            {
+                if (names.Count >= 128) throw new SftpException(SftpFailure.Capacity);
+                names.Push(names.Peek()[..separator]);
+            }
+            TransferPath? resolved = null;
+            while (names.TryPop(out byte[]? name)) resolved = new TransferPath(name) { ParentPath = resolved };
+            return resolved!;
+        }
+        catch (SftpException error) when (error.Failure == SftpFailure.Missing)
+        {
+            throw SftpException.PathChangeAt(path, PathChange.Missing, error.Failure);
+        }
     }
 
     public string Display(TransferPath path) => path.Local is { } local
@@ -45,7 +72,13 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
 
     public Task<string[]> ListDrivesAsync(CancellationToken token) => LocalAsync(Directory.GetLogicalDrives, token);
 
-    public async Task<TransferItem[]> ListAsync(TransferPath path, CancellationToken token)
+    public Task<TransferItem[]> ListAsync(TransferPath path, CancellationToken token) => ListAsync(path, token, observeListing: null);
+
+    public Task<TransferItem[]> ListAsync(TransferPath path, CancellationToken token, Action<TransferPath, TransferItem[]>? observeListing) =>
+        ListAsync(path, token, observeListing, observeDirectoryAttributes: null);
+
+    public async Task<TransferItem[]> ListAsync(TransferPath path, CancellationToken token,
+        Action<TransferPath, TransferItem[]>? observeListing, Action<TransferAttributes>? observeDirectoryAttributes)
     {
         if (path.Local is { } local)
             return await LocalAsync(() =>
@@ -59,23 +92,62 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
                     token.ThrowIfCancellationRequested();
                     string name = Path.GetFileName(entry);
                     string label = PermissionDisplay.Literal(name);
-                    bytes += 2L * (entry.Length + name.Length + label.Length) + 256;
+                    string key = directory.ChildObservationKey(name);
+                    bytes += 2L * (entry.Length + name.Length + label.Length + key.Length) + 256;
                     if (items.Count == SftpClient.MaxEntries || bytes > 16 * 1024 * 1024)
                         throw new SftpException(SftpFailure.Capacity);
-                    if (LocalStat(entry) is { } attributes)
-                        items.Add(new TransferItem(new TransferPath(entry) { ParentPath = path }, name, label, attributes));
+                    TransferAttributes? attributes = LocalStat(entry);
+                    TransferFileIdentity? directoryIdentity = null;
+                    if (attributes?.Kind == TransferKind.Directory)
+                    {
+                        try { attributes = TransferWindowsPath.Stat(entry, out directoryIdentity); }
+                        catch (Exception error) when (TransferBatch.IsAccessDenied(error)) { }
+                    }
+                    if (attributes is not null)
+                        items.Add(new TransferItem(new TransferPath(entry)
+                        {
+                            ParentPath = path,
+                            LocalObservationKey = key,
+                            DirectoryIdentity = directoryIdentity,
+                        }, name, label, attributes));
                 }
                 return items.ToArray();
             }, token);
-        await RequireRemoteDirectoryAsync(path, token);
+        await RequireRemoteDirectoryAsync(path, token, observeListing: observeListing, observeDirectoryAttributes: observeDirectoryAttributes);
+        return await ListCheckedRemoteDirectoryAsync(path, token, skipUnaddressablePaths: false);
+    }
+
+    public async Task<TransferItem[]> ListPathEvidenceAsync(TransferPath directory, CancellationToken token,
+        Action<TransferPath, TransferItem[]>? observeListing = null)
+    {
+        await RequireRemoteDirectoryAsync(directory, token, observeListing: observeListing);
+        return await ListCheckedRemoteDirectoryAsync(directory, token, skipUnaddressablePaths: true);
+    }
+
+    public async Task<string?[]> ListRemoteNamesAsync(TransferPath directory, CancellationToken token,
+        Action<TransferPath, TransferItem[]> observeListing)
+    {
+        await RequireRemoteDirectoryAsync(directory, token, observeListing: observeListing);
+        var names = new List<string?>();
+        TransferItem[] rows = await ListCheckedRemoteDirectoryAsync(directory, token, skipUnaddressablePaths: true, names);
+        observeListing(directory, rows);
+        return names.ToArray();
+    }
+
+    private async Task<TransferItem[]> ListCheckedRemoteDirectoryAsync(TransferPath path, CancellationToken token,
+        bool skipUnaddressablePaths, List<string?>? names = null)
+    {
         SftpEntry[] entries = await client.ListAsync(path.Remote!, token);
         var rows = new TransferItem[entries.Length];
+        int rowCount = 0;
         long rowBytes = 0;
         for (int index = 0; index < entries.Length; index++)
         {
             token.ThrowIfCancellationRequested();
             var entry = entries[index];
-            var child = new TransferPath(SftpClient.Child(path.Remote!, entry.Name)) { ParentPath = path };
+            byte[]? child = skipUnaddressablePaths
+                ? SftpClient.ChildIfPathFits(path.Remote!, entry.Name) : SftpClient.Child(path.Remote!, entry.Name);
+            if (child is null && names is null) continue;
             string? name = null;
             string label;
             try { name = client.DecodeName(entry.Name); label = PermissionDisplay.Literal(name); }
@@ -83,10 +155,13 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             {
                 label = SftpClient.DisplayBytes(entry.Name);
             }
-            rowBytes += child.Remote!.Length + 2L * ((name?.Length ?? 0) + label.Length) + 256;
+            rowBytes += (child?.Length ?? 0) + 2L * ((name?.Length ?? 0) + label.Length) + 256;
             if (rowBytes > 16 * 1024 * 1024) throw new SftpException(SftpFailure.Capacity);
-            rows[index] = new TransferItem(child, name, label, entry.Attributes);
+            names?.Add(name);
+            if (child is not null)
+                rows[rowCount++] = new TransferItem(new TransferPath(child) { ParentPath = path }, name, label, entry.Attributes);
         }
+        if (rowCount != rows.Length) Array.Resize(ref rows, rowCount);
         return rows;
     }
 
@@ -116,18 +191,41 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         {
             string? parent = Path.GetDirectoryName(local);
             using var directory = parent is null ? null : OpenDirectory(Parent(path));
-            return TransferWindowsPath.Stat(local);
+            if (directory is not null) path.LocalObservationKey ??= directory.ChildObservationKey(Path.GetFileName(local));
+            return TransferWindowsPath.Stat(local, path);
         }, token) : client.StatAsync(path.Remote!, token);
+
+    public Task<string?> GetLocalDestinationNameAsync(TransferPath path, (ulong Volume, Guid File) expected, CancellationToken token)
+        => ReadLocalDestinationNameAsync(path, expected, token, shortName: false);
+
+    public Task<string?> GetLocalDestinationShortNameAsync(TransferPath path, (ulong Volume, Guid File) expected, CancellationToken token)
+        => ReadLocalDestinationNameAsync(path, expected, token, shortName: true);
+
+    private Task<string?> ReadLocalDestinationNameAsync(TransferPath path, (ulong Volume, Guid File) expected, CancellationToken token,
+        bool shortName)
+        => LocalAsync(() =>
+        {
+            using var parent = OpenDirectory(Parent(path));
+            return TransferWindowsPath.GetVerifiedDestinationName(path.Local!, expected, shortName);
+        }, token);
 
     public Task<bool> IsCaseSensitiveAsync(TransferPath directory, CancellationToken token) => directory.Local is { } local
         ? LocalAsync(() =>
         {
-            if (!Directory.Exists(local)) return false;
+            if (directory.DirectoryIdentity is null && !Directory.Exists(local)) return false;
             using var handle = OpenDirectory(directory);
             return handle.IsCaseSensitive;
         }, token) : Task.FromResult(false);
 
-    public async Task CreateAsync(TransferPath path, CancellationToken token)
+    public async Task<IEqualityComparer<string>> GetDestinationNameComparerAsync(TransferPath directory, CancellationToken token)
+    {
+        if (directory.Remote is not null) return TransferBatch.DestinationNameComparer(directory, caseSensitive: false);
+        return await IsCaseSensitiveAsync(directory, token) ? StringComparer.Ordinal : TransferWindowsPath.CaseInsensitiveNames;
+    }
+
+    public Task CreateAsync(TransferPath path, CancellationToken token) => CreateAsync(path, token, observeListing: null);
+
+    public async Task CreateAsync(TransferPath path, CancellationToken token, Action<TransferPath, TransferItem[]>? observeListing)
     {
         if (await StatAsync(path, token) is not null) throw new SftpException(SftpFailure.ServerError);
         if (path.Local is { } local)
@@ -150,12 +248,20 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             }, token, mutation: true);
         else
         {
-            await RequireRemoteDirectoryAsync(Parent(path), token);
+            await RequireRemoteDirectoryAsync(Parent(path), token, observeListing: observeListing);
             await client.CreateDirectoryAsync(path.Remote!, token);
         }
     }
 
-    public async Task RenameAsync(TransferPath source, TransferPath target, bool replace, CancellationToken token)
+    public Task RenameAsync(TransferPath source, TransferPath target, bool replace, CancellationToken token)
+        => RenameAsync(source, target, replace, token, observeListing: null);
+
+    public Task PublishStagedAsync(TransferPath source, TransferPath target, bool replace,
+        Action<TransferPath, TransferItem[]> observeListing, CancellationToken token)
+        => RenameAsync(source, target, replace, token, observeListing);
+
+    public async Task RenameAsync(TransferPath source, TransferPath target, bool replace, CancellationToken token,
+        Action<TransferPath, TransferItem[]>? observeListing)
     {
         if (source.Local is { } local)
         {
@@ -172,9 +278,9 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         {
             TransferPath sourceParent = Parent(source);
             TransferPath targetParent = Parent(target);
-            await RequireRemoteDirectoryAsync(sourceParent, token);
+            await RequireRemoteDirectoryAsync(sourceParent, token, observeListing: observeListing);
             if (!sourceParent.Remote.AsSpan().SequenceEqual(targetParent.Remote))
-                await RequireRemoteDirectoryAsync(targetParent, token);
+                await RequireRemoteDirectoryAsync(targetParent, token, observeListing: observeListing);
             await client.RenameAsync(source.Remote!, target.Remote!, replace, token);
         }
     }
@@ -182,7 +288,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
     public Task<bool> TryCommitLocalAsync(TransferPath source, TransferPath target, TransferAttributes? approved,
         CancellationToken token) => LocalAsync(() =>
     {
-        using var directory = OpenDirectory(Parent(target));
+        using var directory = OpenPublicationDirectory(Parent(target));
         if (source.StagedIdentity is not { } identity) throw new SftpException(SftpFailure.SourceChanged);
         using var marker = source.DownloadStage ? TransferWindowsPath.OpenVerifiedDownloadMark(source.Local!, identity) : null;
         if (!TransferAttributes.SameOverwriteTarget(approved, TransferWindowsPath.Stat(target.Local!))) return false;
@@ -192,7 +298,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         return true;
     }, token, mutation: true);
 
-    public async Task DeleteAsync(TransferPath path, TransferKind kind, CancellationToken token)
+    public async Task DeleteAsync(TransferPath path, TransferKind kind, CancellationToken token, TransferAttributes? expected = null)
     {
         if (path.Local is { } local)
             await LocalAsync(() =>
@@ -212,13 +318,20 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
                 else File.Delete(local);
                 return true;
             }, token, mutation: true);
-        else
-        {
-            await RequireRemoteDirectoryAsync(Parent(path), token);
-            if ((await client.StatAsync(path.Remote!, token))?.Kind != kind)
-                throw new SftpException(SftpFailure.SourceChanged);
-            await client.RemoveAsync(path.Remote!, kind == TransferKind.Directory, token);
-        }
+        else await DeleteRemoteAsync(path, kind, expected, token);
+    }
+
+    private async Task DeleteRemoteAsync(TransferPath path, TransferKind kind, TransferAttributes? expected, CancellationToken token,
+        Action<TransferPath, TransferItem[]>? observeListing = null, Action<TransferAttributes>? observeAttributes = null)
+    {
+        TransferAttributes? current = await ReadRemoteRemovalAttributesAsync(path, kind, expected, token, observeListing, observeAttributes);
+        if (current is null || current.Kind != kind || expected is not null && TransferAttributes.Changed(expected, current))
+            throw new SftpException(SftpFailure.SourceChanged)
+            {
+                ObservedPathChange = current is { Kind: not TransferKind.Unknown } && current.Kind != kind
+                    ? PathChange.Replaced : TransferSnapshot.ObservePathChange(expected, current),
+            };
+        await client.RemoveAsync(path.Remote!, kind == TransferKind.Directory, token);
     }
 
     public Task RecycleAsync(TransferPath path, CancellationToken token) => LocalAsync(() =>
@@ -248,15 +361,26 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             await DeleteAsync(path, TransferKind.File, token);
             return;
         }
-        await RequireRemoteDirectoryAsync(Parent(path), token);
-        TransferAttributes? actual = await client.StatAsync(path.Remote!, token);
-        if (actual is null) return;
-        if (!expected.Matches(actual)) throw new SftpException(SftpFailure.SourceChanged);
-        await client.RemoveAsync(path.Remote!, directory: false, token);
+        await RequireRemoteDirectoryAsync(Parent(path), token, observeListing: expected.ObserveParentListing);
+        if (await expected.VerifyRemoteAsync(this, path, token, ListForCleanupAsync))
+            await client.RemoveAsync(path.Remote!, directory: false, token);
+
+        async Task<TransferItem[]> ListForCleanupAsync(TransferPath parent, CancellationToken listToken)
+        {
+            await RequireRemoteDirectoryAsync(parent, listToken, observeListing: expected.ObserveParentListing);
+            return await ListCheckedRemoteDirectoryAsync(parent, listToken, skipUnaddressablePaths: true);
+        }
     }
 
+    public Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
+        bool contentVerified = false) => DeleteMovedSourceAsync(path, expected, token, contentVerified, observeListing: null);
+
+    public Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
+        bool contentVerified, Action<TransferPath, TransferItem[]>? observeListing) =>
+        DeleteMovedSourceAsync(path, expected, token, contentVerified, observeListing, observeAttributes: null);
+
     public async Task DeleteMovedSourceAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
-        bool contentVerified = false)
+        bool contentVerified, Action<TransferPath, TransferItem[]>? observeListing, Action<TransferAttributes>? observeAttributes)
     {
         if (path.Local is { } local)
         {
@@ -268,29 +392,58 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             }, token, mutation: true);
             return;
         }
-        await RequireRemoteDirectoryAsync(Parent(path), token);
-        var actual = await client.StatAsync(path.Remote!, token);
-        bool directoryEntry = expected.Kind == TransferKind.Directory;
-        if (!directoryEntry && actual is { Kind: TransferKind.File } &&
-            (actual.Size is null && expected.Size.HasValue || actual.Modified is null && expected.Modified.HasValue))
+        if (expected.Kind == TransferKind.Directory)
         {
-            TransferAttributes? listed = await TransferSnapshot.TryReadRemoteFileListingAsync(this, path, token);
-            actual = TransferSnapshot.WithListedAttributes(path, actual, listed);
-            if (contentVerified)
-                actual = actual with { Size = actual.Size ?? expected.Size, Modified = actual.Modified ?? expected.Modified };
+            await DeleteRemoteAsync(path, TransferKind.Directory, expected, token, observeListing, observeAttributes);
+            return;
         }
-        if (directoryEntry ? actual?.Kind != TransferKind.Directory : !TransferAttributes.SameOverwriteTarget(expected, actual))
-            throw new SftpException(SftpFailure.SourceChanged);
-        await client.RemoveAsync(path.Remote!, directoryEntry, token);
+        var actual = await ReadRemoteRemovalAttributesAsync(path, expected.Kind, expected, token, observeListing, observeAttributes);
+        if (contentVerified && actual is { Kind: TransferKind.File })
+            actual = actual with { Size = actual.Size ?? expected.Size, Modified = actual.Modified ?? expected.Modified };
+        if (!TransferAttributes.SameOverwriteTarget(expected, actual))
+            throw new SftpException(SftpFailure.SourceChanged)
+            { ObservedPathChange = TransferSnapshot.ObservePathChange(expected, actual) };
+        await client.RemoveAsync(path.Remote!, directory: false, token);
     }
 
-    public async Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
+    private async Task<TransferAttributes?> ReadRemoteRemovalAttributesAsync(TransferPath path, TransferKind kind,
+        TransferAttributes? expected, CancellationToken token, Action<TransferPath, TransferItem[]>? observeListing,
+        Action<TransferAttributes>? observeAttributes)
+    {
+        await RequireRemoteDirectoryAsync(Parent(path), token, observeListing: observeListing);
+        TransferAttributes? current = await client.StatAsync(path.Remote!, token);
+        if (current is null) return null;
+        observeAttributes?.Invoke(current);
+        bool requireKind = current.Kind == TransferKind.Unknown;
+        if (!requireKind && (current.Kind != kind || expected is null ||
+            !(kind != TransferKind.Directory && current.Size is null && expected.Size.HasValue ||
+              current.Modified is null && expected.Modified.HasValue))) return current;
+
+        TransferAttributes? listed = await TransferSnapshot.TryReadRemoteListingAsync(this, path, kind, token,
+            observeListing is null ? null : ListAsync, requireKind);
+        if (listed is null) return current;
+        current = TransferSnapshot.MergeAttributes(current, listed);
+        if (await client.StatAsync(path.Remote!, token) is not { } latest)
+            throw SftpException.PathMissing();
+        observeAttributes?.Invoke(latest);
+        return TransferSnapshot.MergeFinalRemovalAttributes(latest, current, listed.Kind, kind);
+
+        Task<TransferItem[]> ListAsync(TransferPath parent, CancellationToken listToken)
+            => TransferSnapshot.ReadObservedListingAsync(this, parent, listToken, observeListing!, pathEvidenceOnly: true);
+    }
+
+    public Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
         Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size = null)
+        => StageAsync(source, temporary, snapshot, progress, creation, token, size, observeListing: null);
+
+    public async Task<StagedCopy> StageAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
+        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence? size,
+        Action<TransferPath, TransferItem[]>? observeListing)
     {
         token.ThrowIfCancellationRequested();
         size ??= new(snapshot.Size);
         if ((source.Local is null) == (temporary.Local is null))
-            return await StageSameSideAsync(source, temporary, snapshot, progress, creation, token, size);
+            return await StageSameSideAsync(source, temporary, snapshot, progress, creation, token, size, observeListing);
         // The provider owns its block and stream workspace until local I/O
         // and stream disposal actually return, including after channel close.
         using var storage = SftpClient.ReserveProviderStorage(2 * SftpClient.BlockSize);
@@ -303,13 +456,13 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         {
             if (source.Local is not null)
             {
-                stream = await OpenLocalAsync(source, FileMode.Open, token);
+                stream = await OpenTransferSourceAsync(() => OpenLocalAsync(source, FileMode.Open, token));
                 if (snapshot.LocalIdentity is not null &&
                     !TransferAttributes.SameOverwriteTarget(snapshot, TransferWindowsPath.ReadAttributesFrom(stream.SafeFileHandle)))
-                    throw new SftpException(SftpFailure.SourceChanged);
+                    throw SftpException.PathChanged();
                 long expectedSize = stream.Length;
                 size.Observe(expectedSize);
-                await RequireRemoteDirectoryAsync(Parent(temporary), token);
+                await RequireRemoteDirectoryAsync(Parent(temporary), token, observeListing: observeListing);
                 if (snapshot.Size is null) progress(0, expectedSize);
                 handle = await OpenRemoteStageAsync(temporary, creation, token);
                 byte[] buffer = new byte[SftpClient.BlockSize];
@@ -323,7 +476,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
                     offset = next;
                     progress(offset, expectedSize);
                 }
-                if (offset != expectedSize) throw new SftpException(SftpFailure.SourceChanged);
+                if (offset != expectedSize) throw SftpException.PathChanged();
                 bytes = offset;
                 await RecheckAsync(source, snapshot, offset, token);
                 if (snapshot.Modified is { } modified)
@@ -339,8 +492,8 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             }
             else
             {
-                await RequireRemoteDirectoryAsync(Parent(source), token);
-                handle = await client.OpenAsync(source.Remote!, write: false, token);
+                await RequireRemoteDirectoryAsync(Parent(source), token, observeListing: observeListing);
+                handle = await OpenTransferSourceAsync(() => client.OpenAsync(source.Remote!, write: false, token));
                 TransferAttributes opened = await InspectRemoteReadAsync(handle, snapshot, size, progress, token);
                 stream = await OpenLocalAsync(temporary, FileMode.CreateNew, token);
                 temporary.DownloadStage = true;
@@ -381,14 +534,15 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
     }
 
     private async Task<StagedCopy> StageSameSideAsync(TransferPath source, TransferPath temporary, TransferAttributes snapshot,
-        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence size)
+        Action<long, long?> progress, Action<StageCreation> creation, CancellationToken token, TransferReadEvidence size,
+        Action<TransferPath, TransferItem[]>? observeListing)
     {
         using var storage = SftpClient.ReserveProviderStorage(2 * SftpClient.BlockSize);
         if (source.Local is { } local)
         {
-            await using var input = await OpenLocalAsync(source, FileMode.Open, token);
+            await using var input = await OpenTransferSourceAsync(() => OpenLocalAsync(source, FileMode.Open, token));
             if (!TransferAttributes.SameOverwriteTarget(snapshot, TransferWindowsPath.ReadAttributesFrom(input.SafeFileHandle)))
-                throw new SftpException(SftpFailure.SourceChanged);
+                throw SftpException.PathChanged();
             await using var output = await OpenLocalAsync(temporary, FileMode.CreateNew, token);
             creation(StageCreation.Confirmed);
             var block = new byte[SftpClient.BlockSize];
@@ -419,9 +573,9 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             return new(warning, offset, snapshot.Modified);
         }
 
-        await RequireRemoteDirectoryAsync(Parent(source), token);
-        await RequireRemoteDirectoryAsync(Parent(temporary), token);
-        byte[] reader = await client.OpenAsync(source.Remote!, write: false, token);
+        await RequireRemoteDirectoryAsync(Parent(source), token, observeListing: observeListing);
+        await RequireRemoteDirectoryAsync(Parent(temporary), token, observeListing: observeListing);
+        byte[] reader = await OpenTransferSourceAsync(() => client.OpenAsync(source.Remote!, write: false, token));
         byte[]? writer = null;
         try
         {
@@ -448,27 +602,37 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         }
     }
 
-    public async Task<bool> TrySetStagedTimeAsync(TransferPath temporary, TransferAttributes? staged, DateTimeOffset modified,
-        CancellationToken token)
+    public Task<bool> TrySetStagedTimeAsync(TransferPath temporary, TransferAttributes staged, DateTimeOffset modified,
+        Action<TransferAttributes> observeRemote, CancellationToken token)
+        => TrySetStagedTimeAsync(temporary, staged, modified, observeRemote, token, observeListing: null);
+
+    public async Task<bool> TrySetStagedTimeAsync(TransferPath temporary, TransferAttributes staged, DateTimeOffset modified,
+        Action<TransferAttributes> observeRemote, CancellationToken token, Action<TransferPath, TransferItem[]>? observeListing)
     {
         if (temporary.Local is { } local)
         {
             return await LocalAsync(() =>
             {
-                using var directory = OpenDirectory(Parent(temporary));
+                using var directory = OpenPublicationDirectory(Parent(temporary));
                 if (temporary.StagedIdentity is not { } identity) throw new SftpException(SftpFailure.SourceChanged);
-                try { TransferWindowsPath.SetStagedTime(local, identity, modified); return true; }
+                try { TransferWindowsPath.SetStagedTime(local, identity, staged, modified); return true; }
                 catch (Exception error) when (error is not SftpException &&
-                    error is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException) { return false; }
+                    error is (IOException or UnauthorizedAccessException or ArgumentOutOfRangeException) &&
+                    !TransferBatch.FileDisappearedOrChanged(error)) { return false; }
             }, token);
         }
 
-        await RequireRemoteDirectoryAsync(Parent(temporary), token);
-        if (await StatAsync(temporary, token) is not { Kind: TransferKind.File } current ||
-            staged is not null && Changed(staged, current))
-            throw new SftpException(SftpFailure.SourceChanged);
+        await RequireRemoteDirectoryAsync(Parent(temporary), token, observeListing: observeListing);
+        TransferAttributes current = await ReadStageAttributesAsync();
+        CheckRemoteSource(staged, current, temporary);
+        observeRemote(current);
+        current = await TransferSnapshot.RequirePathKindAsync(this, temporary, current, TransferKind.File, token, ListForTimeAsync);
+        CheckRemoteSource(staged, current, temporary);
+        observeRemote(current);
         byte[] handle;
         try { handle = await client.OpenAsync(temporary.Remote!, write: false, token); }
+        catch (SftpException error) when (error.Failure == SftpFailure.Missing)
+        { throw SftpException.PathChangeAt(temporary, PathChange.Missing, SftpFailure.TemporaryMissing); }
         catch (SftpException error) when (IsMetadataRefusal(error)) { return false; }
         bool applied;
         try
@@ -476,10 +640,22 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             try
             {
                 TransferAttributes opened = await client.GetAttributesAsync(handle, token);
-                CheckRemoteSource(current, opened);
-                if (staged is not null) CheckRemoteSource(staged, opened);
-                await client.SetTimeAsync(handle, modified, accessed: null, token);
-                applied = true;
+                CheckRemoteSource(current, opened, temporary);
+                CheckRemoteSource(staged, opened, temporary);
+                TransferAttributes verified = TransferSnapshot.MergeAttributes(current, opened);
+                observeRemote(verified);
+                TransferAttributes latest = await ReadStageAttributesAsync();
+                latest = await TransferSnapshot.RequirePathKindAsync(this, temporary, latest, TransferKind.File, token, ListForTimeAsync);
+                if (verified.Modified is null && latest.Modified is null)
+                {
+                    latest = TransferSnapshot.WithListedAttributes(temporary, latest,
+                        await TransferSnapshot.TryReadRemoteFileListingAsync(this, temporary, token, ListForTimeAsync));
+                }
+                CheckRemoteSource(staged, latest, temporary);
+                CheckRemoteSource(verified, latest, temporary);
+                observeRemote(latest);
+                applied = verified.Modified is not null || latest.Modified is not null;
+                if (applied) await client.SetTimeAsync(handle, modified, accessed: null, token);
             }
             catch (SftpException error) when (IsMetadataRefusal(error)) { applied = false; }
             catch (OverflowException) { applied = false; }
@@ -492,19 +668,42 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         await client.CloseAsync(handle, CancellationToken.None);
         return applied;
 
+        async Task<TransferAttributes> ReadStageAttributesAsync()
+        {
+            TransferAttributes attributes = await StatAsync(temporary, token)
+                ?? throw SftpException.PathChangeAt(temporary, PathChange.Missing, SftpFailure.TemporaryMissing);
+            if (attributes.Kind is not (TransferKind.File or TransferKind.Unknown))
+                throw SftpException.PathChangeAt(temporary, PathChange.Replaced, SftpFailure.TemporaryChanged);
+            return attributes;
+        }
+
+        Task<TransferItem[]> ListForTimeAsync(TransferPath parent, CancellationToken listToken) => observeListing is null
+            ? ListPathEvidenceAsync(parent, listToken)
+            : TransferSnapshot.ReadObservedListingAsync(this, parent, listToken, observeListing, pathEvidenceOnly: true);
+
         static bool IsMetadataRefusal(SftpException error) =>
             error.Failure is SftpFailure.Permission or SftpFailure.Unsupported or SftpFailure.ServerError;
     }
 
-    public async Task<TransferAttributes?> ReadStagedHandleAttributesAsync(TransferPath temporary, CancellationToken token)
+    public Task<TransferAttributes?> ReadRemoteHandleAttributesAsync(TransferPath path, CancellationToken token,
+        Action<TransferAttributes>? observe = null)
+        => ReadRemoteHandleAttributesAsync(path, token, observe, observeListing: null);
+
+    public async Task<TransferAttributes?> ReadRemoteHandleAttributesAsync(TransferPath path, CancellationToken token,
+        Action<TransferAttributes>? observe, Action<TransferPath, TransferItem[]>? observeListing)
     {
-        await RequireRemoteDirectoryAsync(Parent(temporary), token);
+        await RequireRemoteDirectoryAsync(Parent(path), token, observeListing: observeListing);
         byte[] handle;
-        try { handle = await client.OpenAsync(temporary.Remote!, write: false, token); }
-        catch (SftpException error) when (error.Failure is SftpFailure.Permission or SftpFailure.Unsupported) { return null; }
+        try { handle = await OpenRemoteReadPathAsync(path, token); }
+        catch (SftpException error) when (CannotReadAttributes(error)) { return null; }
         TransferAttributes? attributes;
-        try { attributes = await client.GetAttributesAsync(handle, token); }
-        catch (SftpException error) when (error.Failure is SftpFailure.Permission or SftpFailure.Unsupported) { attributes = null; }
+        try
+        {
+            try { attributes = await client.GetAttributesAsync(handle, token); }
+            catch (SftpException error) when (CannotReadAttributes(error)) { attributes = null; }
+            // Publish the observation even if closing this handle later fails.
+            if (attributes is not null) observe?.Invoke(attributes);
+        }
         catch
         {
             await client.TryCloseAsync(handle);
@@ -512,6 +711,9 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         }
         await client.CloseAsync(handle, CancellationToken.None);
         return attributes;
+
+        static bool CannotReadAttributes(SftpException error) =>
+            error.Failure is SftpFailure.Permission or SftpFailure.Unsupported or SftpFailure.ServerError;
     }
 
     private async Task WriteRemoteStageAsync(TransferPath temporary, byte[] handle, long offset, ReadOnlyMemory<byte> block,
@@ -522,8 +724,12 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         temporary.StagedWrittenBytes = offset + block.Length;
     }
 
-    public async Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
+    public Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
         TransferReadEvidence? size = null)
+        => FingerprintAsync(path, expected, token, size, observeListing: null);
+
+    public async Task<byte[]> FingerprintAsync(TransferPath path, TransferAttributes expected, CancellationToken token,
+        TransferReadEvidence? size, Action<TransferPath, TransferItem[]>? observeListing)
     {
         using var storage = SftpClient.ReserveProviderStorage(SftpClient.BlockSize);
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -531,8 +737,10 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         if (path.Local is not null)
         {
             await using var stream = await OpenLocalAsync(path, FileMode.Open, token);
-            if (!TransferAttributes.SameOverwriteTarget(expected, TransferWindowsPath.ReadAttributesFrom(stream.SafeFileHandle)))
-                throw new SftpException(SftpFailure.SourceChanged);
+            TransferAttributes opened = TransferWindowsPath.ReadAttributesFrom(stream.SafeFileHandle);
+            if (!TransferAttributes.SameOverwriteTarget(expected, opened))
+                throw new SftpException(SftpFailure.SourceChanged)
+                { ObservedPathChange = TransferSnapshot.ObservePathChange(expected, opened) };
             var buffer = new byte[SftpClient.BlockSize];
             int count;
             while ((count = await LocalStreamAsync(inner => stream.ReadAsync(buffer, inner).AsTask(), token)) != 0)
@@ -545,20 +753,31 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         else
         {
             size ??= new(expected.Size);
-            await RequireRemoteDirectoryAsync(Parent(path), token);
-            byte[] handle = await client.OpenAsync(path.Remote!, write: false, token);
+            await RequireRemoteDirectoryAsync(Parent(path), token, observeListing: observeListing);
+            byte[] handle = await OpenRemoteReadPathAsync(path, token);
             try
             {
                 TransferAttributes opened = await InspectRemoteReadAsync(handle, expected, size, null, token);
-                await ReadRemoteAsync(path, handle, expected, opened, (_, block) =>
+                long bytes = await ReadRemoteAsync(path, handle, expected, opened, (_, block) =>
                 {
                     digest.AppendData(block);
                     return Task.CompletedTask;
                 }, size, null, token);
+                size.Complete(bytes);
             }
             finally { await client.TryCloseAsync(handle); }
         }
         return digest.GetHashAndReset();
+    }
+
+    private async Task<byte[]> OpenRemoteReadPathAsync(TransferPath path, CancellationToken token)
+    {
+        try { return await client.OpenAsync(path.Remote!, write: false, token); }
+        catch (SftpException error) when (error.Failure == SftpFailure.Missing)
+        {
+            // Only OPEN addresses the path. Later handle errors do not prove the path went away.
+            throw SftpException.PathChangeAt(path, PathChange.Missing, SftpFailure.Missing);
+        }
     }
 
     private async Task<byte[]> OpenRemoteStageAsync(TransferPath temporary, Action<StageCreation> creation, CancellationToken token)
@@ -575,9 +794,21 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         return handle;
     }
 
-    private static void CheckRemoteSource(TransferAttributes expected, TransferAttributes observed)
+    private static async Task<T> OpenTransferSourceAsync<T>(Func<Task<T>> open)
     {
-        if (Changed(expected, observed)) throw new SftpException(SftpFailure.SourceChanged);
+        try { return await open(); }
+        catch (Exception error) when (TransferBatch.IsKnownPathChange(error))
+        {
+            throw new SftpException(error is SftpException sftp ? sftp.Failure : SftpFailure.Missing, error)
+            { ObservedPathChange = TransferBatch.GetPathChange(error), ObservedPath = (error as SftpException)?.ObservedPath };
+        }
+    }
+
+    private static void CheckRemoteSource(TransferAttributes expected, TransferAttributes observed, TransferPath? temporary = null)
+    {
+        if (TransferAttributes.Changed(expected, observed))
+            throw temporary is null ? SftpException.PathChanged()
+                : SftpException.PathChangeAt(temporary, PathChange.Changed, SftpFailure.TemporaryChanged);
     }
 
     private async Task<TransferAttributes> InspectRemoteReadAsync(byte[] handle, TransferAttributes expected,
@@ -598,17 +829,19 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         long offset = 0;
         while (await client.ReadAsync(handle, offset, SftpClient.BlockSize, token) is { } block)
         {
-            long next = NextOffset(offset, block.Length, size.ReadLimit);
+            long next = NextOffset(offset, block.Length, size.ReadLimit, path);
             await consume(offset, block);
             offset = next;
             progress?.Invoke(offset, size.Observed);
         }
+        if (size.ReadLimit is { } expectedLength && offset != expectedLength)
+            throw SftpException.PathChangeAt(path, PathChange.Changed);
         TransferAttributes completed = await client.GetAttributesAsync(handle, token);
         Reconcile(completed);
-        TransferAttributes final = await StatAsync(path, token) ?? throw new SftpException(SftpFailure.SourceChanged);
+        TransferAttributes final = await StatAsync(path, token) ?? throw SftpException.PathChangeAt(path, PathChange.Missing);
         Reconcile(final);
         CheckRemoteSource(completed, final);
-        if (size.Value is { } total && total != offset) throw new SftpException(SftpFailure.SourceChanged);
+        if (size.Value is { } total && total != offset) throw SftpException.PathChangeAt(path, PathChange.Changed);
         return offset;
 
         void Reconcile(TransferAttributes observed)
@@ -618,7 +851,7 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
             size.ObserveModified(observed.Modified);
             CheckRemoteSource(expected, observed);
             CheckRemoteSource(opened, observed);
-            if (size.Observed is { } total && total != offset) throw new SftpException(SftpFailure.SourceChanged);
+            if (size.Observed is { } total && total != offset) throw SftpException.PathChangeAt(path, PathChange.Changed);
             if (previousSize != size.Observed) progress?.Invoke(offset, size.Observed);
         }
     }
@@ -629,31 +862,61 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         TransferAttributes? actual = await StatAsync(source, token);
         size?.Observe(actual?.Size);
         size?.ObserveModified(actual?.Modified);
-        if (actual is null || Changed(expected, actual) ||
-            (length.HasValue && (size?.Value ?? expected.Size ?? actual.Size) is { } total && length != total))
+        if (actual is null) throw SftpException.PathMissing();
+        TransferSnapshot.ThrowIfPathChanged(expected, actual);
+        if (length.HasValue && (size?.Value ?? expected.Size ?? actual.Size) is { } total && length != total)
+            throw SftpException.PathChanged();
+        if (TransferAttributes.Changed(expected, actual))
             throw new SftpException(SftpFailure.SourceChanged);
     }
 
-    internal static long NextOffset(long offset, int count, long? expectedSize)
+    internal static long NextOffset(long offset, int count, long? expectedSize, TransferPath? path = null)
     {
-        if (offset > (expectedSize ?? long.MaxValue) - count) throw new SftpException(SftpFailure.SourceChanged);
+        if (offset > (expectedSize ?? long.MaxValue) - count)
+            throw new SftpException(SftpFailure.SourceChanged)
+            { ObservedPathChange = expectedSize.HasValue ? PathChange.Changed : PathChange.None, ObservedPath = path };
         return offset + count;
     }
 
-    public static bool Changed(TransferAttributes before, TransferAttributes after) =>
-        (before.Kind != TransferKind.Unknown && after.Kind != TransferKind.Unknown && before.Kind != after.Kind) ||
-        (before.Size.HasValue && after.Size.HasValue && before.Size != after.Size) ||
-        (before.Modified.HasValue && after.Modified.HasValue && before.Modified != after.Modified) ||
-        (before.LocalIdentity.HasValue && before.LocalIdentity != after.LocalIdentity);
-
-    private async Task RequireRemoteDirectoryAsync(TransferPath directory, CancellationToken token)
+    private async Task RequireRemoteDirectoryAsync(TransferPath directory, CancellationToken token, int fallbackDepth = 0,
+        Action<TransferPath, TransferItem[]>? observeListing = null, Action<TransferAttributes>? observeDirectoryAttributes = null)
     {
         var chain = new Stack<TransferPath>();
         for (TransferPath? current = directory; current is not null; current = current.ParentPath) chain.Push(current);
+        TransferPath? verified = null;
         while (chain.TryPop(out TransferPath? current))
         {
-            if ((await client.StatAsync(current.Remote!, token))?.Kind != TransferKind.Directory)
+            TransferAttributes? attributes = await client.StatAsync(current.Remote!, token);
+            if (attributes is { Kind: TransferKind.Unknown })
+            {
+                TransferPath parent = Parent(current);
+                if (parent.Remote is not { Length: > 0 } || parent.SamePath(current))
+                    throw new SftpException(SftpFailure.InvalidName);
+                if (verified is null || !verified.SamePath(parent))
+                {
+                    if (fallbackDepth >= 128) throw new SftpException(SftpFailure.Capacity);
+                    await RequireRemoteDirectoryAsync(parent, token, fallbackDepth + 1, observeListing);
+                }
+                attributes = await TransferSnapshot.RequirePathKindAsync(this, current, attributes, TransferKind.Directory, token,
+                    ListAndObserveAsync);
+            }
+            if (attributes?.Kind != TransferKind.Directory)
+            {
+                if (attributes is null) throw SftpException.PathChangeAt(current, PathChange.Missing, SftpFailure.InvalidName);
+                if (attributes.Kind != TransferKind.Unknown)
+                    throw SftpException.PathChangeAt(current, PathChange.Replaced, SftpFailure.InvalidName);
                 throw new SftpException(SftpFailure.InvalidName);
+            }
+            if (observeDirectoryAttributes is not null && current.SamePath(directory))
+                observeDirectoryAttributes(attributes);
+            verified = current;
+        }
+
+        async Task<TransferItem[]> ListAndObserveAsync(TransferPath parent, CancellationToken listToken)
+        {
+            TransferItem[] rows = await ListCheckedRemoteDirectoryAsync(parent, listToken, skipUnaddressablePaths: true);
+            observeListing?.Invoke(parent, rows);
+            return rows;
         }
     }
 
@@ -682,27 +945,52 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         var opened = new TransferWindowsPath(directory.Local!);
         try
         {
+            directory.LocalObservationKey ??= opened.ObservationKey;
             for (TransferPath? current = directory; current is not null; current = current.ParentPath)
             {
                 if (current.DirectoryIdentity is not { } expected) continue;
                 using var ancestor = current == directory ? null : new TransferWindowsPath(current.Local!);
-                if ((ancestor ?? opened).Identity != expected) throw new SftpException(SftpFailure.SourceChanged);
+                current.LocalObservationKey ??= (ancestor ?? opened).ObservationKey;
+                if ((ancestor ?? opened).Identity != expected) throw SftpException.PathChangeAt(current, PathChange.Replaced);
             }
             return opened;
         }
         catch { opened.Dispose(); throw; }
     }
 
+    private TransferWindowsPath OpenPublicationDirectory(TransferPath directory)
+    {
+        try { return OpenDirectory(directory); }
+        catch (Exception error) when (TransferBatch.GetPathChange(error) is PathChange.Missing or PathChange.Replaced)
+        {
+            throw new SftpException(SftpFailure.DestinationChanged, error)
+            {
+                ObservedPath = (error as SftpException)?.ObservedPath ?? directory,
+                ObservedPathChange = TransferBatch.GetPathChange(error),
+            };
+        }
+    }
+
     private async Task<FileStream> OpenLocalAsync(TransferPath path, FileMode mode, CancellationToken token)
     {
         return await LocalAsync(() =>
         {
-            using var directory = OpenDirectory(Parent(path));
-            if (mode == FileMode.Open) return TransferWindowsPath.OpenRead(path.Local!);
+            TransferPath parent = Parent(path);
+            using var directory = mode == FileMode.CreateNew ? OpenPublicationDirectory(parent) : OpenDirectory(parent);
+            if (mode == FileMode.Open)
+            {
+                try { return TransferWindowsPath.OpenRead(path.Local!); }
+                catch (Exception error) when (TransferBatch.IsLocalPathMissing(error))
+                {
+                    throw new SftpException(SftpFailure.Missing, error)
+                    { ObservedPath = path, ObservedPathChange = PathChange.Missing };
+                }
+            }
             var stream = TransferWindowsPath.CreateDownload(path.Local!);
             try
             {
                 path.StagedIdentity = FileObjectIdentity.Read(stream.SafeFileHandle);
+                path.StagedLocalIdentity = TransferWindowsPath.ReadAttributesFrom(stream.SafeFileHandle).LocalIdentity;
                 return stream;
             }
             catch { stream.Dispose(); throw; }

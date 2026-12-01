@@ -181,6 +181,16 @@ internal static partial class Program
             TransferAttributes copiedAttributes = (await files.ListAsync(listedDestinationRoot, token)).Single().Attributes;
             TransferSnapshot copiedSnapshot = await TransferSnapshot.CaptureAsync(files, changedCopy, copiedAttributes, token);
             await copiedSnapshot.VerifyAsync(files, changedCopy, token);
+            await client.StatAsync("/fixture-undo-listing-last-removal-kind-omitted"u8.ToArray(), token);
+            try
+            {
+                await files.DeleteMovedSourceAsync(changedCopy, copiedSnapshot.Attributes, token, contentVerified: true);
+                throw new InvalidOperationException("Undo removed a file whose type was missing from both final path observations.");
+            }
+            catch (SftpException error) when (error.Failure == SftpFailure.SourceChanged) { }
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            if (await files.StatAsync(changedCopy, token) is not { Kind: TransferKind.File })
+                throw new InvalidOperationException("The regular file was not retained after the deletion type check failed.");
             await client.StatAsync("/fixture-change-undo-target"u8.ToArray(), token);
             try
             {
@@ -192,6 +202,18 @@ internal static partial class Program
                 throw new InvalidOperationException("The updated remote undo target did not survive.");
 
             TransferPath hiddenDestinationRoot = await files.ResolveAsync(true, "size-hidden-destination", home, token);
+            const string hiddenMoveName = "eof-verified-move.bin";
+            string hiddenMovePath = Path.Combine(localDestination, hiddenMoveName);
+            await File.WriteAllBytesAsync(hiddenMovePath, new byte[60], token);
+            File.SetLastWriteTimeUtc(hiddenMovePath, DateTimeOffset.FromUnixTimeSeconds(901).UtcDateTime);
+            TransferItem hiddenMove = (await files.ListAsync(local, token)).Single(item => item.Name == hiddenMoveName);
+            await operations.Move([hiddenMove], hiddenDestinationRoot, Approve)!;
+            TransferPath hiddenPublished = files.Child(hiddenDestinationRoot, hiddenMoveName);
+            if (File.Exists(hiddenMovePath) || !operations.Results.Any(entry => entry.Reason == "TransferMoved") ||
+                (await files.StatAsync(hiddenPublished, token)) is not { Size: null } ||
+                (await files.ListAsync(hiddenDestinationRoot, token)).Single(entry => entry.Name == hiddenMoveName).Attributes.Size is not null)
+                throw new InvalidOperationException("A remote move did not verify its destination at EOF with size hidden.");
+
             await operations.Copy([completeChild], hiddenDestinationRoot, Approve)!;
             await client.StatAsync("/fixture-deny-undo-parent"u8.ToArray(), token);
             if (!operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished" ||
@@ -421,17 +443,35 @@ internal static partial class Program
                 await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
             }
 
-            const string uploadName = "handle-time-upload.bin";
-            string uploadPath = Path.Combine(localDestination, uploadName);
-            await File.WriteAllBytesAsync(uploadPath, new byte[60], token);
-            File.SetLastWriteTimeUtc(uploadPath, DateTimeOffset.FromUnixTimeSeconds(901).UtcDateTime);
-            TransferItem upload = (await files.ListAsync(local, token)).Single(item => item.Name == uploadName);
-            await client.StatAsync("/fixture-undo-listing-handle-time-mismatch"u8.ToArray(), token);
-            await operations.Move([upload], metadataFolder, Approve)!;
-            if (!File.Exists(uploadPath) || operations.Results.Any(entry => entry.Reason == "TransferMoved") ||
-                !operations.Results.Any(entry => entry.Reason == "TransferMetadataWarning") ||
-                (await files.StatAsync(files.Child(metadataFolder, uploadName), token))?.Size != 60)
-                throw new InvalidOperationException("Move removed its source despite a timestamp mismatch reported by the staged handle.");
+            foreach (bool move in new[] { false, true })
+            {
+                string uploadName = move ? "handle-time-move.bin" : "handle-time-copy.bin";
+                string uploadPath = Path.Combine(localDestination, uploadName);
+                await File.WriteAllBytesAsync(uploadPath, new byte[60], token);
+                File.SetLastWriteTimeUtc(uploadPath, DateTimeOffset.FromUnixTimeSeconds(901).UtcDateTime);
+                TransferItem upload = (await files.ListAsync(local, token)).Single(item => item.Name == uploadName);
+                await client.StatAsync("/fixture-undo-listing-handle-time-mismatch"u8.ToArray(), token);
+                await (move ? operations.Move([upload], metadataFolder, Approve) : operations.Copy([upload], metadataFolder, Approve))!;
+                if (!File.Exists(uploadPath) || operations.Results.Any(entry => entry.Reason == "TransferMoved") ||
+                    !operations.Results.Any(entry => entry.Reason == "TransferMetadataWarning") ||
+                    (await files.StatAsync(files.Child(metadataFolder, uploadName), token))?.Size != 60)
+                    throw new InvalidOperationException("Publication ignored a timestamp mismatch reported by the staged handle.");
+            }
+
+            TransferItem unknownTime = items.Single(entry => entry.Name == "publish-list-time-unknown.bin");
+            await client.StatAsync("/fixture-undo-listing-setter-time-list-unknown"u8.ToArray(), token);
+            await operations.Copy([unknownTime], metadataFolder, Approve)!;
+            if (operations.Results is not [{ Reason: "TransferMetadataWarning" }] ||
+                (await files.StatAsync(files.Child(metadataFolder, unknownTime.Name!), token))?.Size != 60 ||
+                (await client.StatAsync("/fixture-unsafe-time-requests"u8.ToArray(), token))?.Size != 0)
+                throw new InvalidOperationException("Copy did not publish with a warning after skipping an unverifiable timestamp update.");
+            await client.StatAsync("/fixture-undo-listing-setter-time-always-unknown"u8.ToArray(), token);
+            const string noInitialTime = "publish-no-initial-stage-time.bin";
+            await operations.Copy([items.Single(entry => entry.Name == noInitialTime)], metadataFolder, Approve)!;
+            if (operations.Results is not [{ Reason: "TransferMetadataWarning" }] ||
+                (await files.StatAsync(files.Child(metadataFolder, noInitialTime), token))?.Size != 60 ||
+                (await client.StatAsync("/fixture-unsafe-time-requests"u8.ToArray(), token))?.Size != 0)
+                throw new InvalidOperationException("Copy set a timestamp without any timestamp evidence for the staged file.");
 
             await client.StatAsync("/fixture-undo-listing-staged-replaced"u8.ToArray(), token);
             TransferItem replaceStage = items.Single(item => item.Name == "replace-stage.bin");
@@ -440,14 +480,14 @@ internal static partial class Program
                 await files.StatAsync(files.Child(metadataFolder, replaceStage.Name!), token) is not null ||
                 !(await files.ListAsync(metadataFolder, token)).Any(item =>
                     item.Name?.EndsWith(".part", StringComparison.Ordinal) == true && item.Attributes.Size == 67) ||
-                !operations.Results.Any(entry => entry.Reason == "SftpSourceChanged") ||
+                !operations.Results.Any(entry => entry.Reason == "SftpTemporaryChanged") ||
                 !operations.Results.Any(entry => entry.Reason == "TransferTemporaryRemains"))
                 throw new InvalidOperationException("Cleanup removed a different file placed at the old staging path.");
             await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
             foreach (var (mode, reason, published) in new[]
             {
-                ("listed-time-mismatch", "SftpSourceChanged", true),
+                ("listed-time-mismatch", "TransferMetadataWarning", true),
                 ("write-replaced", "SftpPermission", false),
                 ("readback-close", "SftpPermission", false),
             })
@@ -462,39 +502,63 @@ internal static partial class Program
                 if (!File.Exists(inputPath) || !operations.Results.Any(entry => entry.Reason == reason) ||
                     (await files.StatAsync(files.Child(metadataFolder, name), token) is not null) != published ||
                     operations.Results.Any(entry => entry.Reason == "TransferMoved") ||
-                    mode == "write-replaced" && !operations.Results.Any(entry => entry.Reason == "TransferTemporaryRemains"))
+                    mode is ("write-replaced" or "readback-close") &&
+                        !operations.Results.Any(entry => entry.Reason == "TransferTemporaryRemains"))
                     throw new InvalidOperationException($"Move used unsafe evidence in the {mode} scenario.");
+                if (mode == "readback-close")
+                {
+                    string stage = operations.Results.Single(entry => entry.Reason == "TransferTemporaryRemains").Path;
+                    var surviving = (await files.ListAsync(metadataFolder, token)).SingleOrDefault(entry => files.Display(entry.Path) == stage);
+                    if (surviving?.Attributes is not { Size: 60, Modified: { } modified } || modified.ToUnixTimeSeconds() != 961 ||
+                        (await client.StatAsync("/fixture-unowned-stage-removals"u8.ToArray(), token))?.Size != 0)
+                        throw new InvalidOperationException("Cleanup tried to remove the stage changed after readback CLOSE failed.");
+                }
                 await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
             }
 
             TransferItem disappeared = items.Single(item => item.Name == "publish-disappeared.bin");
             await client.StatAsync("/fixture-undo-listing-stage-disappeared"u8.ToArray(), token);
             await operations.Copy([disappeared], metadataFolder, Approve)!;
+            var absentStage = operations.Results.SingleOrDefault(entry => entry.Reason == "SftpTemporaryMissing");
             if ((await client.StatAsync("/fixture-unowned-stage-removals"u8.ToArray(), token))?.Size != 0 ||
                 await files.StatAsync(files.Child(metadataFolder, disappeared.Name!), token) is not null ||
-                !operations.Results.Any(entry => entry.Reason == "SftpSourceChanged") ||
-                !operations.Results.Any(entry => entry.Reason == "TransferTemporaryRemains"))
+                absentStage is null || !(await files.ListAsync(metadataFolder, token))
+                    .Any(item => files.Display(item.Path) == absentStage.Path))
                 throw new InvalidOperationException("Cleanup removed an object that appeared after staging was reported missing.");
             await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
             foreach (var (mode, item, reason) in new[]
             {
-                ("hash-missing", replaceStage, "SftpMissing"),
-                ("setter-oversize", items.Single(entry => entry.Name == "publish-oversize.bin"), "SftpSourceChanged"),
+                ("hash-missing", replaceStage, "SftpTemporaryMissing"),
+                ("hash-fstat-missing", replaceStage, "SftpMissing"),
+                ("hash-read-missing", replaceStage, "SftpMissing"),
+                ("setter-oversize", items.Single(entry => entry.Name == "publish-oversize.bin"), "SftpTemporaryChanged"),
+                ("setter-oversize-without-hash", items.Single(entry => entry.Name == "publish-oversize-without-hash.bin"), "SftpTemporaryChanged"),
+                ("setter-refusal", items.Single(entry => entry.Name == "publish-setter-refusal.bin"), "SftpPermission"),
+                ("setter-mode-unverified", items.Single(entry => entry.Name == "publish-unverified-type.bin"), "SftpSourceChanged"),
+                ("setter-time-list-conflict", items.Single(entry => entry.Name == "publish-list-time-conflict.bin"), "SftpTemporaryChanged"),
             })
             {
                 await client.StatAsync(System.Text.Encoding.ASCII.GetBytes($"/fixture-undo-listing-{mode}"), token);
                 await operations.Copy([item], metadataFolder, Approve)!;
+                var stageNotice = operations.Results.SingleOrDefault(entry => entry.Reason == "TransferTemporaryRemains");
                 if (await files.StatAsync(files.Child(metadataFolder, item.Name!), token) is not null ||
                     !operations.Results.Any(entry => entry.Reason == reason) ||
-                    !operations.Results.Any(entry => entry.Reason == "TransferTemporaryRemains"))
+                    (stageNotice is null) != (mode == "hash-missing"))
                     throw new InvalidOperationException($"A copy published or removed an unverified temporary file in {mode}.");
+                if (mode is ("hash-fstat-missing" or "hash-read-missing") &&
+                    (stageNotice is null || !operations.UnresolvedForClose().Contains(stageNotice) ||
+                     !(await files.ListAsync(metadataFolder, token)).Any(entry =>
+                         files.Display(entry.Path) == stageNotice.Path && entry.Attributes.Size == 60)))
+                    throw new InvalidOperationException($"A surviving temporary file was lost from close reporting in {mode}.");
                 await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
             }
             if ((await client.StatAsync("/fixture-unsafe-time-requests"u8.ToArray(), token))?.Size != 0)
                 throw new InvalidOperationException("The timestamp setter modified a handle whose size disagreed with staged bytes.");
+            if ((await client.StatAsync("/fixture-unowned-stage-removals"u8.ToArray(), token))?.Size != 0)
+                throw new InvalidOperationException("Cleanup removed a file that replaced the verified staged file.");
 
-            foreach (string mode in new[] { "write-shrunk", "cleanup-last-size" })
+            foreach (string mode in new[] { "write-shrunk", "cleanup-last-size", "cleanup-last-fifo", "cleanup-last-socket" })
             {
                 string name = mode + ".bin";
                 string path = Path.Combine(localDestination, name);
@@ -510,6 +574,125 @@ internal static partial class Program
             }
             if ((await client.StatAsync("/fixture-unowned-stage-removals"u8.ToArray(), token))?.Size != 0)
                 throw new InvalidOperationException("Cleanup sent REMOVE after contradictory stage evidence.");
+            if ((await client.StatAsync("/fixture-special-cleanup-checks"u8.ToArray(), token))?.Size != 2)
+                throw new InvalidOperationException("Cleanup did not reach the checks for the FIFO and socket reported after listing.");
+
+            const string omittedModeName = "omitted-stage-type.bin";
+            string omittedModePath = Path.Combine(localDestination, omittedModeName);
+            await File.WriteAllBytesAsync(omittedModePath, new byte[60], token);
+            File.SetLastWriteTimeUtc(omittedModePath, DateTimeOffset.FromUnixTimeSeconds(901).UtcDateTime);
+            TransferItem omittedModeItem = (await files.ListAsync(local, token)).Single(entry => entry.Name == omittedModeName);
+            await client.StatAsync("/fixture-undo-listing-stage-mode-omitted"u8.ToArray(), token);
+            await operations.Copy([omittedModeItem], metadataFolder, Approve)!;
+            if (!operations.CanUndo || operations.Results is not [{ Reason: "TransferDone" }] ||
+                (await files.StatAsync(files.Child(metadataFolder, omittedModeName), token)) is not { Kind: TransferKind.File, Size: 60 })
+                throw new InvalidOperationException("A stage with an omitted LSTAT type could not be verified and published.");
+            await client.StatAsync("/fixture-undo-listing-stage-mode-unverified"u8.ToArray(), token);
+            await operations.Copy([omittedModeItem with { Name = "unverified-stage-type.bin" }], metadataFolder, Approve)!;
+            if (await files.StatAsync(files.Child(metadataFolder, "unverified-stage-type.bin"), token) is not null ||
+                !operations.Results.Any(entry => entry.Reason == "SftpSourceChanged"))
+                throw new InvalidOperationException("The stage was published without verifying the path type.");
+
+            await client.StatAsync("/fixture-undo-listing-published-mode-omitted"u8.ToArray(), token);
+            TransferPath omittedCopy = files.Child(metadataFolder, "omitted-type-copy.bin");
+            await operations.Copy([omittedModeItem with { Name = "omitted-type-copy.bin" }], metadataFolder, Approve)!;
+            if (!operations.CanUndo || (await files.StatAsync(omittedCopy, token))?.Kind != TransferKind.Unknown ||
+                await operations.Undo(Approve)! != "TransferFinished" || await files.StatAsync(omittedCopy, token) is not null)
+                throw new InvalidOperationException("Undo could not remove a verified copy with a type supplied by its parent listing.");
+            await operations.Move([omittedModeItem with { Name = "omitted-type-move.bin" }], metadataFolder, Approve)!;
+            if (File.Exists(omittedModePath) || !operations.Results.Any(entry => entry.Reason == "TransferMoved"))
+                throw new InvalidOperationException("Move retained the source despite the published file's verified type.");
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished" || !File.Exists(omittedModePath) ||
+                await files.StatAsync(files.Child(metadataFolder, "omitted-type-move.bin"), token) is not null)
+                throw new InvalidOperationException("Undo could not restore a moved file whose type was supplied by its parent listing.");
+            TransferItem omittedSource = (await files.ListAsync(metadataFolder, token)).Single(item => item.Name == omittedModeName);
+            var sparseDownload = new TransferPath(Directory.CreateDirectory(Path.Combine(root, "listed-type-download")).FullName);
+            await operations.Copy([omittedSource], sparseDownload, Approve)!;
+            if (!File.Exists(Path.Combine(sparseDownload.Local!, omittedModeName)) ||
+                !operations.Results.Any(entry => entry.Reason == "TransferDone"))
+                throw new InvalidOperationException("Download did not accept a source type supplied by its parent listing.");
+
+            await client.StatAsync("/fixture-undo-listing-readback-fstat-failure"u8.ToArray(), token);
+            await operations.Copy([omittedModeItem with { Name = "readback-failure.bin", Attributes = (await files.StatAsync(omittedModeItem.Path, token))! }], metadataFolder, Approve)!;
+            if (operations.Results is not [{ Reason: "TransferDone" }] ||
+                (await files.StatAsync(files.Child(metadataFolder, "readback-failure.bin"), token))?.Size != 60)
+                throw new InvalidOperationException("A generic FSTAT failure did not fall back to the known listing time.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+
+            foreach (string mode in new[] { "delete-before-remove-size", "delete-before-remove-time" })
+            {
+                string name = mode + ".bin";
+                TransferItem selected = omittedModeItem with { Name = name, Attributes = (await files.StatAsync(omittedModeItem.Path, token))! };
+                await operations.Copy([selected], metadataFolder, Approve)!;
+                TransferItem remote = (await files.ListAsync(metadataFolder, token)).Single(item => item.Name == name);
+                await client.StatAsync(System.Text.Encoding.ASCII.GetBytes($"/fixture-undo-listing-{mode}"), token);
+                await operations.Delete(metadataFolder, [remote], Approve)!;
+                if (!operations.Results.Any(entry => entry.Reason == "SftpSourceChanged") || await files.StatAsync(remote.Path, token) is null)
+                    throw new InvalidOperationException("Permanent deletion failed to recheck known attributes at REMOVE.");
+                await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            }
+
+            TransferPath emptyCopy = files.Child(metadataFolder, "empty-copy");
+            TransferPath emptyDelete = files.Child(metadataFolder, "empty-delete");
+            await files.CreateAsync(emptyCopy, token);
+            await files.CreateAsync(emptyDelete, token);
+            TransferItem[] emptyFolders = (await files.ListAsync(metadataFolder, token))
+                .Where(item => item.Name is "empty-copy" or "empty-delete").ToArray();
+            TransferItem copyFolder = emptyFolders.Single(item => item.Path.SamePath(emptyCopy));
+            TransferItem deleteFolder = emptyFolders.Single(item => item.Path.SamePath(emptyDelete));
+            await client.StatAsync("/fixture-undo-listing-directory-mode-omitted"u8.ToArray(), token);
+            await operations.Copy([copyFolder], sparseDownload, Approve)!;
+            if (!Directory.Exists(Path.Combine(sparseDownload.Local!, copyFolder.Name!)) ||
+                !operations.Results.Any(entry => entry.Reason == "TransferDone"))
+                throw new InvalidOperationException("A remote directory with a listed-only type could not be enumerated and copied.");
+            await operations.Delete(metadataFolder, [copyFolder], Approve)!;
+            if (await files.StatAsync(emptyCopy, token) is not null ||
+                !operations.Results.Any(entry => entry.Reason == "TransferDeleted"))
+                throw new InvalidOperationException("A confirmed empty directory with a listed-only type could not be deleted.");
+            await client.StatAsync("/fixture-undo-listing-delete-before-rmdir-time"u8.ToArray(), token);
+            await operations.Delete(metadataFolder, [deleteFolder], Approve)!;
+            if (!operations.Results.Any(entry => entry.Reason == "SftpSourceChanged") || await files.StatAsync(emptyDelete, token) is null)
+                throw new InvalidOperationException("Permanent deletion failed to recheck an empty directory's time at RMDIR.");
+
+            await client.StatAsync("/fixture-undo-listing-move-before-rmdir-time"u8.ToArray(), token);
+            await operations.Move([deleteFolder], sparseDownload, Approve)!;
+            if (!Directory.Exists(Path.Combine(sparseDownload.Local!, deleteFolder.Name!)) ||
+                !operations.Results.Any(entry => entry.Reason == "SftpSourceChanged") ||
+                !operations.Results.Any(entry => entry.Reason == "TransferMoveSourceRetained") ||
+                await files.StatAsync(emptyDelete, token) is null)
+                throw new InvalidOperationException("Move removed an empty directory that changed at the final LSTAT.");
+
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
+            await operations.Delete(metadataFolder, [deleteFolder], Approve)!;
+            TransferItem undoFolder = (await files.ListAsync(sparseDownload, token)).Single(item => item.Name == deleteFolder.Name);
+            await operations.Copy([undoFolder], metadataFolder, Approve)!;
+            if (!operations.CanUndo) throw new InvalidOperationException("The empty directory copy did not create an Undo entry.");
+            await client.StatAsync("/fixture-undo-listing-undo-before-rmdir-time"u8.ToArray(), token);
+            if (await operations.Undo(Approve)! != "SftpSourceChanged" || await files.StatAsync(emptyDelete, token) is null)
+                throw new InvalidOperationException("Undo removed an empty directory that changed at the final LSTAT.");
+
+            await client.StatAsync("/fixture-undo-listing-link-before-remove-time"u8.ToArray(), token);
+            var link = new TransferItem(files.Child(metadataFolder, "link-delete"), "link-delete", "link-delete",
+                new(TransferKind.Link, 0, DateTimeOffset.FromUnixTimeSeconds(901)));
+            await operations.Delete(metadataFolder, [link], Approve)!;
+            if (!operations.Results.Any(entry => entry.Reason == "SftpSourceChanged") ||
+                (await files.StatAsync(link.Path, token))?.Kind != TransferKind.Link)
+                throw new InvalidOperationException("Permanent deletion lost the link timestamp observed just before REMOVE.");
+
+            await client.StatAsync("/fixture-undo-listing-directory-mode-omitted"u8.ToArray(), token);
+            const string uploadFolderName = "empty-upload";
+            Directory.CreateDirectory(Path.Combine(localDestination, uploadFolderName));
+            TransferItem uploadFolder = (await files.ListAsync(local, token)).Single(item => item.Name == uploadFolderName);
+            TransferPath uploaded = files.Child(metadataFolder, uploadFolderName);
+            await operations.Copy([uploadFolder], metadataFolder, Approve)!;
+            if (!operations.CanUndo || await operations.Undo(Approve)! != "TransferFinished" ||
+                await files.StatAsync(uploaded, token) is not null)
+                throw new InvalidOperationException("A newly uploaded directory with a listed-only type could not be undone.");
+            await files.CreateAsync(uploaded, token);
+            await operations.Copy([uploadFolder], metadataFolder, Approve)!;
+            if (operations.Results is not [{ Reason: "TransferDone" }])
+                throw new InvalidOperationException("An existing remote directory with a listed-only type could not be merged.");
+            await client.StatAsync("/fixture-undo-listing-normal"u8.ToArray(), token);
 
             await File.WriteAllBytesAsync(Path.Combine(localDestination, "short.bin"), original, token);
             TransferPath remoteShort = files.Child(copies, "short.bin");

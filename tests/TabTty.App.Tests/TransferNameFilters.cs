@@ -16,6 +16,13 @@ internal static partial class Program
         Check("*log*", ["catalog", "app.log"], ["LOG", "text"]);
         Check("report[1-3].txt", ["report1.txt", "report3.txt"], ["report4.txt", "report12.txt"]);
         Check("[a-z]", ["b", "B"], ["é", "1"], ignoreCase: true);
+        foreach (string members in new[] { "ρς", "ρ-ς" })
+        {
+            Check($"[{members}].log", ["Σ.log", "ς.log"], ["τ.log"], ignoreCase: true);
+            Check($"[{members}].log", ["ς.log"], ["Σ.log"]);
+            Check($"[!{members}].log", ["τ.log"], ["Σ.log", "ς.log"], ignoreCase: true);
+            Check($"[^{members}].log", ["τ.log"], ["Σ.log", "ς.log"], ignoreCase: true);
+        }
         Check("[!ab][^0-9]", ["cz", "C_"], ["az", "B_", "c0"], ignoreCase: true);
         Check("[]-]", ["]", "-"], ["a"]);
         Check("[a\\-z]", ["a", "-", "z"], ["b"]);

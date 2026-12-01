@@ -25,6 +25,8 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args is ["--transfer-window-close", _])
+            System.Globalization.CultureInfo.CurrentUICulture = System.Globalization.CultureInfo.GetCultureInfo("de-DE");
         if (args is ["--macro-cloud-provider", var syncRoot])
             return CloudConstantsProvider.Run(syncRoot);
         bool nativeClipboard = args is ["--isolated-clipboard", _];
@@ -1460,10 +1462,10 @@ internal static partial class Program
                 }
             }
 
-            Color darkBackground = CheckManagementTitleBackgrounds();
+            var darkTitleBand = CheckManagementTitleBands();
             app.ThemeMode = ThemeMode.Light;
-            Color lightBackground = CheckManagementTitleBackgrounds();
-            if (lightBackground == darkBackground)
+            var lightTitleBand = CheckManagementTitleBands();
+            if (lightTitleBand.Background == darkTitleBand.Background)
                 throw new InvalidOperationException("The management title backgrounds did not update when the theme changed.");
             app.ThemeMode = ThemeMode.Dark;
 
@@ -1481,9 +1483,9 @@ internal static partial class Program
                     form.UpdateLayout();
                     CheckNavigationEditorActionsLayout(form);
                 }
-                CheckProfileTitleBackground(darkBackground);
+                CheckProfileTitleBand(darkTitleBand);
                 app.ThemeMode = ThemeMode.Light;
-                CheckProfileTitleBackground(lightBackground);
+                CheckProfileTitleBand(lightTitleBand);
                 app.ThemeMode = ThemeMode.Dark;
                 if (Environment.GetEnvironmentVariable("TABTTY_MANAGEMENT_RENDER_DIR") is { } preview)
                 {
@@ -1493,20 +1495,22 @@ internal static partial class Program
                     RenderLayoutPreview(form, editor.Background, Path.Combine(preview, "NewProfile.png"));
                 }
 
-                void CheckProfileTitleBackground(Color expected)
+                void CheckProfileTitleBand((Color Background, double VerticalInsets) expected)
                 {
                     var heading = ProfileEditorHeading(form);
                     if (heading.Parent is not Border { Background: SolidColorBrush background } band ||
-                        background.Color != expected || Math.Abs(band.ActualWidth - form.ActualWidth) > 1 ||
+                        background.Color != expected.Background || Math.Abs(band.ActualWidth - form.ActualWidth) > 1 ||
+                        Math.Abs(TitleBandInsets(band, heading) - expected.VerticalInsets) > 1 ||
                         Math.Abs(band.TranslatePoint(new Point(), form).Y) > 0.01)
                         throw new InvalidOperationException($"The profile editor title did not match Settings in {app.ThemeMode} mode.");
                 }
             }
             finally { editor.Close(); }
 
-            Color CheckManagementTitleBackgrounds()
+            (Color Background, double VerticalInsets) CheckManagementTitleBands()
             {
                 Color background = default;
+                double verticalInsets = 0;
                 for (int index = 0; index < titleKeys.Length; index++)
                 {
                     tabs.SelectedIndex = index;
@@ -1529,10 +1533,17 @@ internal static partial class Program
                         Math.Abs(titleBand.ActualWidth - form.ActualWidth) > 1 ||
                         titleBand.ActualHeight <= heading.ActualHeight)
                         throw new InvalidOperationException($"The {titleKeys[index]} title background did not meet the selected tab across the page.");
+                    double insets = TitleBandInsets(titleBand, heading);
+                    if (index == 0) verticalInsets = insets;
+                    else if (Math.Abs(insets - verticalInsets) > 1)
+                        throw new InvalidOperationException($"The {titleKeys[index]} title band did not match the other management pages' vertical spacing.");
                     background = title.Color;
                 }
-                return background;
+                return (background, verticalInsets);
             }
+
+            static double TitleBandInsets(Border band, TextBlock heading) =>
+                band.ActualHeight + band.Margin.Top - heading.ActualHeight;
 
             void Layout(Size size)
             {

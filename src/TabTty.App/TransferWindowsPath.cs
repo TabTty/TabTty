@@ -29,20 +29,57 @@ internal sealed class TransferWindowsPath : IDisposable
         {
             foreach (string ancestor in ancestors)
             {
-                SafeFileHandle handle = Open(ancestor, ReadAttributes, BackupSemantics | OpenReparsePoint);
+                string key = parents.Count == 0 ? ancestor.ToUpperInvariant() : ChildObservationKey(Path.GetFileName(ancestor));
+                SafeFileHandle handle;
+                try { handle = Open(ancestor, ReadAttributes, BackupSemantics | OpenReparsePoint); }
+                catch (IOException error) when (TransferBatch.IsLocalPathMissing(error))
+                {
+                    throw SftpException.PathChangeAt(new TransferPath(ancestor) { LocalObservationKey = key },
+                        PathChange.Missing, SftpFailure.Missing);
+                }
                 parents.Add(handle);
                 uint attributes = GetInfo(handle).Attributes;
                 if ((attributes & (DirectoryAttribute | ReparseAttribute)) != DirectoryAttribute)
-                    throw new SftpException(SftpFailure.InvalidName);
+                    throw SftpException.PathChangeAt(new TransferPath(ancestor) { LocalObservationKey = key },
+                        PathChange.Replaced, SftpFailure.InvalidName);
+                ObservationKey = key;
+                IsCaseSensitive = GetFileInformationByHandleEx(handle, 23, out uint flags, 4) && (flags & 1) != 0;
             }
         }
         catch { Dispose(); throw; }
     }
 
-    public bool IsCaseSensitive => GetFileInformationByHandleEx(parents[^1], 23, out uint flags, 4) && (flags & 1) != 0;
+    public bool IsCaseSensitive { get; private set; }
+    public string ObservationKey { get; private set; } = "";
 
-    public static TransferAttributes? Stat(string path)
+    public string ChildObservationKey(string name) => Path.Combine(ObservationKey,
+        IsCaseSensitive ? name : NameKey(name));
+
+    public static IEqualityComparer<string> CaseInsensitiveNames { get; } = EqualityComparer<string>.Create(
+        (left, right) => string.Equals(left, right, StringComparison.Ordinal) ||
+            left is not null && right is not null && NameKey(left) == NameKey(right),
+        name => NameKey(name).GetHashCode(StringComparison.Ordinal));
+
+    private static string NameKey(string name) => string.Create(name.Length, name, static (key, original) =>
     {
+        for (int index = 0; index < key.Length; index++)
+        {
+            char value = original[index];
+            key[index] = char.IsAscii(value) ? char.ToUpperInvariant(value) : (char)RtlUpcaseUnicodeChar(value);
+        }
+    });
+
+    [DllImport("ntdll.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern ushort RtlUpcaseUnicodeChar(ushort value);
+
+    public static TransferAttributes? Stat(string path, TransferPath? verifiedDirectory = null)
+        => Stat(path, out _, verifiedDirectory);
+
+    public static TransferAttributes? Stat(string path, out TransferFileIdentity? directoryIdentity,
+        TransferPath? verifiedDirectory = null)
+    {
+        directoryIdentity = null;
         using var handle = CreateFile(path, ReadAttributes, 7, 0, OpenExisting, BackupSemantics | OpenReparsePoint, 0);
         if (handle.IsInvalid)
         {
@@ -50,12 +87,40 @@ internal sealed class TransferWindowsPath : IDisposable
             if (error is 2 or 3) return null;
             throw new IOException("Unable to inspect the transfer path.", new Win32Exception(error));
         }
-        return ReadAttributesFrom(handle);
+        FileInformation info = GetInfo(handle);
+        if ((info.Attributes & (DirectoryAttribute | ReparseAttribute)) == DirectoryAttribute)
+            directoryIdentity = ReadDirectoryIdentity(info);
+        if (verifiedDirectory?.DirectoryIdentity is { } expected &&
+            expected != directoryIdentity)
+            throw SftpException.PathChangeAt(verifiedDirectory, PathChange.Replaced);
+        return ReadAttributesFrom(handle, info);
     }
 
     internal static TransferAttributes ReadAttributesFrom(SafeFileHandle handle)
+        => ReadAttributesFrom(handle, GetInfo(handle));
+
+    internal static unsafe string? GetVerifiedDestinationName(string path, (ulong Volume, Guid File) expected, bool shortName = false)
     {
-        FileInformation info = GetInfo(handle);
+        using var handle = Open(path, ReadAttributes, BackupSemantics | OpenReparsePoint);
+        if (ReadAttributesFrom(handle).LocalIdentity != expected) return null;
+        Span<char> buffer = stackalloc char[512];
+        uint length;
+        fixed (char* data = buffer)
+            length = ReadName(data, (uint)buffer.Length);
+        if (length == 0 || length > 32768) return null;
+        if (length < buffer.Length) return new string(Path.GetFileName(buffer[..(int)length]));
+
+        buffer = new char[length];
+        fixed (char* data = buffer)
+            length = ReadName(data, (uint)buffer.Length);
+        return length != 0 && length < buffer.Length ? new string(Path.GetFileName(buffer[..(int)length])) : null;
+
+        uint ReadName(char* data, uint capacity) => shortName
+            ? GetShortPathName(path, data, capacity) : GetFinalPathNameByHandle(handle, data, capacity, 0);
+    }
+
+    private static TransferAttributes ReadAttributesFrom(SafeFileHandle handle, FileInformation info)
+    {
         if ((info.Attributes & ReparseAttribute) != 0) return new(TransferKind.Link, null, null);
         DateTime modified = DateTime.FromFileTimeUtc(((long)info.WriteHigh << 32) | info.WriteLow);
         bool directory = (info.Attributes & DirectoryAttribute) != 0;
@@ -77,20 +142,19 @@ internal sealed class TransferWindowsPath : IDisposable
             throw new IOException("Unable to open the moved source for removal.", new Win32Exception(Marshal.GetLastWin32Error()));
         var actual = ReadAttributesFrom(handle);
         bool matches = expected.Kind == TransferKind.Directory
-            ? actual.Kind == TransferKind.Directory && expected.LocalIdentity == actual.LocalIdentity
+            ? actual.Kind == TransferKind.Directory && expected.LocalIdentity == actual.LocalIdentity &&
+                (expected.Modified is null || expected.Modified == actual.Modified)
             : TransferAttributes.SameOverwriteTarget(expected, actual);
-        if (expected.LocalIdentity is null || !matches) throw new SftpException(SftpFailure.SourceChanged);
+        if (expected.LocalIdentity is null || !matches)
+            throw new SftpException(SftpFailure.SourceChanged)
+            { ObservedPathChange = TransferSnapshot.ObservePathChange(expected, actual) };
         FileObjectIdentity.MarkForDeletion(handle);
     }
 
-    public TransferFileIdentity Identity
-    {
-        get
-        {
-            FileInformation info = GetInfo(parents[^1]);
-            return new(info.Volume, ((ulong)info.IndexHigh << 32) | info.IndexLow);
-        }
-    }
+    public TransferFileIdentity Identity => ReadDirectoryIdentity(GetInfo(parents[^1]));
+
+    private static TransferFileIdentity ReadDirectoryIdentity(FileInformation info)
+        => new(info.Volume, ((ulong)info.IndexHigh << 32) | info.IndexLow);
 
     public static FileStream OpenRead(string path)
     {
@@ -104,14 +168,28 @@ internal sealed class TransferWindowsPath : IDisposable
         catch { handle.Dispose(); throw; }
     }
 
-    internal static void SetStagedTime(string path, FileObjectIdentity expected, DateTimeOffset modified)
+    internal static void SetStagedTime(string path, FileObjectIdentity identity, TransferAttributes expected,
+        DateTimeOffset modified)
     {
         const uint writeAttributes = 0x100;
-        using var handle = Open(path, ReadAttributes | writeAttributes, OpenReparsePoint);
-        if ((GetInfo(handle).Attributes & (DirectoryAttribute | ReparseAttribute)) != 0 ||
-            FileObjectIdentity.Read(handle) != expected)
+        using var handle = OpenForStagedTime(path, ReadAttributes | writeAttributes);
+        TransferAttributes actual = ReadAttributesFrom(handle);
+        if (actual.Kind != TransferKind.File || FileObjectIdentity.Read(handle) != identity ||
+            TransferAttributes.Changed(expected, actual))
             throw new SftpException(SftpFailure.SourceChanged);
         File.SetLastWriteTimeUtc(handle, modified.UtcDateTime);
+    }
+
+    private static SafeFileHandle OpenForStagedTime(string path, uint access)
+    {
+        try { return Open(path, access, OpenReparsePoint, FileShare.Read); }
+        catch (IOException error) when (error.InnerException is Win32Exception { NativeErrorCode: 2 })
+        {
+            throw new SftpException(SftpFailure.TemporaryMissing, error)
+            { ObservedPath = new TransferPath(path), ObservedPathChange = PathChange.Missing };
+        }
+        catch (IOException error) when (error.InnerException is Win32Exception { NativeErrorCode: 32 })
+        { throw new SftpException(SftpFailure.SourceChanged, error); }
     }
 
     private static ReadOnlySpan<byte> InternetZone => "[ZoneTransfer]\r\nZoneId=3\r\n"u8;
@@ -203,10 +281,10 @@ internal sealed class TransferWindowsPath : IDisposable
         parents.Clear();
     }
 
-    private static SafeFileHandle Open(string path, uint access, uint flags)
+    private static SafeFileHandle Open(string path, uint access, uint flags, FileShare share = FileShare.ReadWrite)
     {
-        // Sharing read and write, but not delete, pins the path while the operation is in flight.
-        SafeFileHandle handle = CreateFile(path, access, 3, 0, OpenExisting, flags, 0);
+        // Omit delete sharing to pin the path while the operation is in flight.
+        SafeFileHandle handle = CreateFile(path, access, (uint)share, 0, OpenExisting, flags, 0);
         if (!handle.IsInvalid) return handle;
         int error = Marshal.GetLastWin32Error();
         handle.Dispose();
@@ -236,6 +314,12 @@ internal sealed class TransferWindowsPath : IDisposable
 
     [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", ExactSpelling = true, SetLastError = true)]
     private static extern bool GetFileId(SafeFileHandle handle, int kind, out FileIdInformation info, uint size);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", ExactSpelling = true)]
+    private static extern unsafe uint GetFinalPathNameByHandle(SafeFileHandle handle, char* path, uint length, uint flags);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetShortPathNameW", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern unsafe uint GetShortPathName(string path, char* shortPath, uint length);
 
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(string path, uint access, uint share, nint security, uint disposition, uint flags, nint template);
