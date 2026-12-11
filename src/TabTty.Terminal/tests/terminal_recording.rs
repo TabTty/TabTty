@@ -620,15 +620,20 @@ fn alternate_width_round_trip_keeps_the_rows_independent() {
 
 #[test]
 fn column_shifts_recheck_deferred_text_when_its_placement_changes() {
-    for (shift, expected) in [(b"\x1b[P".as_slice(), "\r\nABCD"), (b"\x1b[@", "\r\nA  BCD")] {
-        let s = Session::grid(80, 2);
-        s.threshold(3);
-        s.receive("\r\u{feff}\x1bE\x1bEA\x1b[CBC".as_bytes(), "");
-        s.receive(b"D", "\u{feff}");
-        s.feed(1, 0, &shift.repeat(300), "");
-        s.receive(b"\x1b[2G", "");
-        s.receive(shift, expected);
-        s.stop("");
+    for (columns, rows, setup, inserted) in [
+        (80, 2, "\r\u{feff}\x1bE\x1bEA\x1b[CBC", "\r\nA  BCD"),
+        (8, 3, "\r\u{feff}\x1b[3;1H\x1bE\x1b[2;7HABC\x1b[C", "\r\nABC  D"),
+    ] {
+        for (shift, expected) in [(b"\x1b[P".as_slice(), "\r\nABCD"), (b"\x1b[@", inserted)] {
+            let s = Session::grid(columns, rows);
+            s.threshold(3);
+            s.receive(setup.as_bytes(), "");
+            s.receive(b"D", "\u{feff}");
+            s.feed(1, 0, &shift.repeat(300), "");
+            s.receive(b"\x1b[2G", "");
+            s.receive(shift, expected);
+            s.stop("");
+        }
     }
 }
 

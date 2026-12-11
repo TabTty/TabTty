@@ -264,6 +264,41 @@ The public DLL and the Core test copy had SHA-256
 The Release run passed 527 migration scenarios, 201 library tests, 12 Text
 ABI tests, 49 Terminal ABI tests, two isolated work checks and 107 Core checks.
 
+## Column shifts after wrapped text
+
+On an 80×512 normal screen, 508 rows received `W` before recording began.
+With the threshold set to three, a mark in history was submitted and `ABCD`
+remained pending across the final two rows. One public ABI call sent 300 DCH
+or ICH operations at the empty column after D. The table gives the median
+time in milliseconds over 81 calls per condition, rotating the conditions
+between nine runs and excluding two warm-up calls from each run.
+
+| Operation | FDC53242, deferred | FA2590D1, deferred | FA2590D1, threshold disabled |
+| --- | ---: | ---: | ---: |
+| DCH × 300 | 5.783 | 0.164 | 0.156 |
+| ICH × 300 | 5.289 | 0.150 | 0.143 |
+
+The original DCH batch visited 307,200 rows during layout comparison. The
+isolated regression test limits both batches to 600 visits each. Both ran
+without allocating, emitted zero bytes and preserved `\r\nABCD` for cutoff.
+In a second fixture, editing the gap in wrapped `ABC D` immediately submitted
+`\r\nABCD` for DCH or `\r\nABC  D` for ICH. Cutoff then returned zero bytes.
+
+An additional 1,512 public ABI traces covering different widths, thresholds,
+edit positions and counts, wide text, TAB and U+FEFF matched FDC53242 at each
+receive and cutoff. Release verification passed 527 migration scenarios, 201
+library tests, 12 Text ABI tests, 49 Terminal ABI tests, three isolated work
+checks and 107 Core checks. All 16 build inputs matched the manifest. The
+distribution DLL and Core test copy both had SHA-256
+`FA2590D160AD8B07B093ED4DFBBB035E0F34CC5A2912FCACF7C166A1DFBEBDC6`.
+
+After the column-shift boundary check was shared, all 1,512 traces matched
+FA2590D1 at every receive and cutoff. Six additional public ABI checks placed
+DCH or ICH before, at and after a trailing U+FEFF. Edits that moved or removed
+the mark submitted the updated body immediately. Edits after the mark kept the
+body pending until cutoff. The distribution and Core test DLLs had SHA-256
+`A76ACD6DA1B59BD585752CFCFDC4FC1815963297C07F4F90694D5F490F06351E`.
+
 ## Measured model work
 
 One instrumented Windows x64 Release run used an 80-column, 24-row grid with 5,000 materialized physical rows. The oldest row contained pending A. The small edit wrote X in the last row. A subsequent NEL retired A, followed by a width change to 40 columns. Setup and output assertions ran outside each timed operation.

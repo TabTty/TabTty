@@ -49,6 +49,18 @@ fn measure(name: &str, operation: impl FnOnce()) {
         ACCOUNTED.load(Relaxed), CAPTURE.load(Relaxed), REFLOW.load(Relaxed));
 }
 
+fn check_empty_column_shifts(model: &mut Model) {
+    const EDITS: usize = 300;
+    for (name, command) in [("empty DCH", b"\x1b[P"), ("empty ICH", b"\x1b[@")] {
+        let edits = command.repeat(EDITS);
+        measure(name, || model.feed(0, &edits, 1).unwrap());
+        let visits = LAYOUT.load(Relaxed);
+        assert!(visits <= 2 * EDITS, "{name} compared {visits} rows");
+        assert!(model.terminal_threshold_deferred);
+        assert!(model.terminal_log.bytes.is_empty());
+    }
+}
+
 #[test]
 #[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
 fn sgr_does_not_scan_deferred_rows() {
@@ -68,16 +80,24 @@ fn sgr_does_not_scan_deferred_rows() {
     assert!(LAYOUT.load(Relaxed) <= 2 * 4096);
     assert!(model.terminal_threshold_deferred);
     assert!(model.terminal_log.bytes.is_empty());
-    for (name, command) in [("300 empty DCH", b"\x1b[P"), ("300 empty ICH", b"\x1b[@")] {
-        let edits = command.repeat(300);
-        measure(name, || model.feed(0, &edits, 1).unwrap());
-        let visits = LAYOUT.load(Relaxed);
-        assert!(visits <= 2 * 300, "{name} compared {visits} rows");
-        assert!(model.terminal_threshold_deferred);
-        assert!(model.terminal_log.bytes.is_empty());
-    }
+    check_empty_column_shifts(&mut model);
     measure("erase after SGR", || model.feed(0, b"\x1b[2G\x1b[X", 1).unwrap());
     assert!(LAYOUT.load(Relaxed) > 0);
+}
+
+#[test]
+#[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
+fn empty_column_shifts_at_wrapped_tail() {
+    let mut model = Model::new(80, 512, 1000, 1);
+    model.feed(0, &b"W\x1bE".repeat(508), 0).unwrap();
+    model.terminal_threshold = 3;
+    model.begin_recording(1, 1).unwrap();
+    model.feed(0, "\x1b[H\r\u{feff}\x1b[512;1H\x1bE\x1b[511;79HABCD".as_bytes(), 1).unwrap();
+    assert_eq!(model.terminal_log.bytes, b"\xff\xfe");
+    assert!(model.screen[510].soft);
+    check_empty_column_shifts(&mut model);
+    model.cutoff_recording(1, 2, false).unwrap();
+    assert_eq!(model.terminal_log.bytes, b"\r\0\n\0A\0B\0C\0D\0");
 }
 
 #[test]

@@ -3580,17 +3580,16 @@ impl Row {
         start: usize,
         count: usize,
         columns: usize,
+        content_end: usize,
         insert: bool,
         style: Style,
         revision: i64,
         continues_previous: bool,
         unpositioned_tail: bool,
     ) -> bool {
-        let content_end = self.recording_end(false);
         let moves_recording_extent = unpositioned_tail && self.soft && !self.trimmed_wrap_padding()
             && self.recorded_wrap_padding.is_empty() && usize::from(self.wrapped_columns) <= content_end;
-        let shifts_text = start < content_end
-            || self.format_views().last().map_or(false, |mark| mark.column as usize == start);
+        let shifts_text = self.shift_reaches_body(start, content_end);
         if !shifts_text && (start >= self.cells.len() && style == Style::default()
             || start + 1 == columns && self.cells.get(start).map_or(false, |cell| cell.width == 0 && cell.style() == style)
                 && self.shifted_submission.as_ref().map_or(true, |saved| !saved.contains(start))) {
@@ -4150,6 +4149,11 @@ impl Row {
     fn recording_end(&self, continues: bool) -> usize {
         let end = self.text_end().max(self.tab_extent());
         if continues { end.max(usize::from(self.wrapped_columns)) } else { end }
+    }
+
+    fn shift_reaches_body(&self, column: usize, content_end: usize) -> bool {
+        column < content_end
+            || self.format_views().last().map_or(false, |mark| mark.column as usize == column)
     }
 
     fn has_retirement_text(&self, continues: bool) -> bool {
@@ -7040,12 +7044,19 @@ impl Model {
             recording_work::visit(&recording_work::LAYOUT);
             (row.soft || row.has_text_content()).then(|| (index, row.id, row.content_revision, row.tab_revision, row.soft))
         };
-        // Column edits on a materialized, independent row can only change its
-        // own layout. Wrapped neighbors and pending redraws need the wider check.
+        // Shifting an empty suffix on the last row of a wrap cannot move text
+        // across its incoming wrap. Keep the wider check for moves within the
+        // wrapped body and for edits that can settle a previous submission.
         let local_edit = self.terminal_threshold_deferred && unit.edits_row_columns() && self.cluster_redraw.is_none()
-            && self.screen.get(self.cursor_row).map_or(false, |row| !row.soft)
-            && !self.cursor_row.checked_sub(1).and_then(|i| self.screen.get(i))
-                .or_else(|| self.history.back()).map_or(false, |row| row.soft);
+            && self.screen.get(self.cursor_row).map_or(false, |row| {
+                if row.soft { return false; }
+                let previous = self.cursor_row.checked_sub(1).and_then(|i| self.screen.get(i))
+                    .or_else(|| self.history.back());
+                !previous.map_or(false, |row| row.soft)
+                    || matches!(unit, Unit::Csi(Csi::Edit(Edit::ShiftCells { .. })))
+                        && !row.submitted.as_ref().map_or(false, |prior| prior.check_restoration)
+                        && !row.shift_reaches_body(self.column, row.recording_end(false))
+            });
         let local_row = |model: &Self| capture_row((model.cursor_row, &model.screen[model.cursor_row]));
         let local_before = local_edit.then(|| local_row(self));
         let prior = (self.terminal_threshold_deferred && !local_edit && unit.may_edit_terminal_layout(c)).then(|| {
@@ -11154,9 +11165,8 @@ impl Model {
                 else { self.column..(self.column + width).min(p.end) };
             lost.filter(|&i| !row.cells.get(i).map_or(false, |c| c.blank.erased())).count()
         });
-        let shifts_body = self.column < row.recording_end(false)
-            || row.format_views().last().map_or(false, |mark| mark.column as usize >= self.column);
-        let unpositioned_tail = if shifts_body && row.soft && row.recording_continues() {
+        let content_end = row.recording_end(false);
+        let unpositioned_tail = if row.soft && row.recording_continues() && row.shift_reaches_body(self.column, content_end) {
             let mut mark = false;
             let mut positioned = false;
             for next in RecordingLine::through_end(self.screen.iter().skip(self.cursor_row + 1),
@@ -11172,6 +11182,7 @@ impl Model {
             self.column,
             width,
             self.columns,
+            content_end,
             insert,
             self.style.erase(),
             self.content_stamp,
