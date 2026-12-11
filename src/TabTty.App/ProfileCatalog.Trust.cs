@@ -16,6 +16,7 @@ internal sealed partial class ProfileCatalog
     private long trustReset;
     private readonly Dictionary<string, long> removals = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> temporaryRecordingMappings = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim mappingChanges = new(1, 1);
 
     private enum ProfileAnswer { Cancel, Once, Remember }
     private readonly record struct TrustState(Guid? Registration, string? Version, long Reset, long Removal);
@@ -227,7 +228,7 @@ internal sealed partial class ProfileCatalog
             window => AddProfileDetails(window, path, profile, null, false),
             "PostConnectionMacroTrustProfile", null, token) == ProfileAnswer.Once;
 
-    internal async Task ApproveRecordingDestinationAsync(Window? owner, RecordingDestination destination, CancellationToken token,
+    internal async Task ApproveRecordingDestinationAsync(Window? owner, RecordingDestination destination, RecordingPreparation preparation,
         TerminalTab? tab = null)
     {
         if (destination.DriveTarget is null) return;
@@ -235,34 +236,47 @@ internal sealed partial class ProfileCatalog
         string version = Digest(destination.EffectivePath.ToUpperInvariant() + "\0" + destination.DriveTarget.ToUpperInvariant());
         while (true)
         {
-            token.ThrowIfCancellationRequested();
-            destination.Verify();
-            string? previous = RememberedMapping();
+            string? previous = await WithVerifiedMappingAsync(preparation, destination.Verify, _ =>
+                LocalState.IsTemporary ? temporaryRecordingMappings.GetValueOrDefault(key) :
+                    LocalState.ReadForRecording()[RecordingMappingsKey]?[key]?.GetValue<string>());
             if (previous == version) return;
             if (previous is not null && await AskAsync(owner, "LogDestinationReview", window =>
                 {
                     window.AddNotice("LogDestinationReviewNotice");
                     window.AddField("LogRequestedDestination", new DialogText(PermissionDisplay.Literal(destination.Path)));
                     window.AddField("LogEffectiveDestination", new DialogText(PermissionDisplay.Literal(destination.EffectivePath)));
-                }, "ApproveLogDestination", null, token, tab) == ProfileAnswer.Cancel)
+                }, "ApproveLogDestination", null, preparation.Activation, tab, preparation) == ProfileAnswer.Cancel)
                 throw new RecordingStartException(Text("LogDestinationRejected"));
 
-            token.ThrowIfCancellationRequested();
-            destination.Verify();
-            if (RememberedMapping() != previous) continue;
-            if (LocalState.IsTemporary) temporaryRecordingMappings[key] = version;
-            else LocalState.Change(state =>
+            bool saved = await WithVerifiedMappingAsync(preparation, destination.Verify, token =>
             {
-                if (state[RecordingMappingsKey] is not JsonObject mappings)
-                    state[RecordingMappingsKey] = mappings = new JsonObject();
-                mappings[key] = version;
+                token.ThrowIfCancellationRequested();
+                if (LocalState.IsTemporary)
+                {
+                    if (temporaryRecordingMappings.GetValueOrDefault(key) != previous) return false;
+                    temporaryRecordingMappings[key] = version;
+                    return true;
+                }
+                return LocalState.TryChange(state =>
+                {
+                    if (state[RecordingMappingsKey]?[key]?.GetValue<string>() != previous) return false;
+                    if (state[RecordingMappingsKey] is not JsonObject mappings)
+                        state[RecordingMappingsKey] = mappings = new JsonObject();
+                    mappings[key] = version;
+                    return true;
+                }, token);
             });
-            return;
+            if (saved) return;
         }
 
-        string? RememberedMapping() => LocalState.IsTemporary ? temporaryRecordingMappings.GetValueOrDefault(key) :
-            LocalState.ReadForRecording()[RecordingMappingsKey]?[key]?.GetValue<string>();
         static string Digest(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+    }
+
+    internal async Task<T> WithVerifiedMappingAsync<T>(RecordingPreparation preparation, Func<string> verify,
+        Func<CancellationToken, T> accessState)
+    {
+        await preparation.RunAsync(_ => verify()).ConfigureAwait(false);
+        return await preparation.RunAsync(accessState, serialization: mappingChanges).ConfigureAwait(false);
     }
 
     private async Task<ConnectionProfile> LoadForUseAsync(Window? owner, string path, CancellationToken token,
@@ -318,12 +332,13 @@ internal sealed partial class ProfileCatalog
     }
 
     private static async Task<ProfileAnswer> AskAsync(Window? owner, string title, Action<MainWindow.FormWindow> addDetails,
-        string once, string? remember, CancellationToken token, TerminalTab? tab = null)
+        string once, string? remember, CancellationToken token, TerminalTab? tab = null, RecordingPreparation? preparation = null)
     {
         token.ThrowIfCancellationRequested();
         owner = tab?.DecisionHost ?? owner;
         if (owner is { IsLoaded: false }) owner = null;
         var answer = new TaskCompletionSource<ProfileAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Action? resume = null;
         var window = new MainWindow.FormWindow(owner, Text(title))
         {
             Width = 650,
@@ -339,7 +354,20 @@ internal sealed partial class ProfileCatalog
             args.Handled = true;
             Complete(ProfileAnswer.Cancel);
         };
-        window.Closed += (_, _) => answer.TrySetResult(ProfileAnswer.Cancel);
+        if (preparation is not null)
+            window.IsVisibleChanged += (_, args) =>
+            {
+                if (args.NewValue is true && resume is null)
+                {
+                    try { resume = preparation.BeginDecision(); }
+                    catch (Exception error) when (error is RecordingStartException or OperationCanceledException)
+                    {
+                        answer.TrySetException(error);
+                        window.Dispatcher.BeginInvoke(() => window.Close());
+                    }
+                }
+            };
+        window.Closed += (_, _) => { resume?.Invoke(); answer.TrySetResult(ProfileAnswer.Cancel); };
         if (tab is not null)
         {
             await tab.PresentDecisionAsync(window, token);
@@ -355,6 +383,7 @@ internal sealed partial class ProfileCatalog
 
         void Complete(ProfileAnswer choice)
         {
+            resume?.Invoke();
             if (answer.TrySetResult(choice)) window.Close();
         }
     }

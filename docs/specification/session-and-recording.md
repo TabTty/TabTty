@@ -517,6 +517,13 @@ once. If that format already completed its first write successfully, a stalled
 subsequent write leaves the connection available. The original part owns every
 issued write through actual completion, including after disconnection.
 
+At the write deadline the part stops accepting data and reports incomplete
+status immediately. File cleanup can continue afterwards. If the write is
+unissued, both timeout and explicit discard withdraw it. If Windows completes
+an append before withdrawal takes effect, the saved prefix includes that
+append, including when a reader has the original prefix mapped. If withdrawal
+takes effect first, resuming the writer adds no bytes.
+
 Verify all three cases with a controlled clock. In the slot-wait case, keep
 all shared slots occupied and check that the file received no write before expiry. For
 an issued first write, let it return successfully after expiry and verify that

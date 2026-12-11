@@ -100,8 +100,9 @@ internal static class JsonStoreRecovery
         }
     }
 
-    public static void Save(string path, byte[] bytes, byte[]? original, Action<string> validate, bool keepPrevious = true) =>
-        RequireVerified(BeginSave(path, bytes, original, validate, keepPrevious: keepPrevious)
+    public static void Save(string path, byte[] bytes, byte[]? original, Action<string> validate,
+        bool keepPrevious = true, CancellationToken beforeIssue = default) =>
+        RequireVerified(BeginSave(path, bytes, original, validate, beforeIssue: beforeIssue, keepPrevious: keepPrevious)
             .ObserveAsync().GetAwaiter().GetResult());
 
     internal static FilePublicationOperation BeginSave(string path, byte[] bytes, byte[]? original, Action<string> validate,

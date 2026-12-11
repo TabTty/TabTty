@@ -44,23 +44,77 @@ internal static partial class Program
             // Inject a writer failure on the real session while the local terminal and peer are idle.
             var lifecycle = (RecordingLifecycle)typeof(TerminalSession).GetField("recordings",
                 BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(tab.InputSession)!;
+            var active = tab.InputSession!;
+            var firstMessages = new List<string>();
+            void OnReportAdded()
+            {
+                var current = Messages();
+                if (current.Length > firstMessages.Count) firstMessages.Add(current[^1]);
+            }
+            tab.Reports.Changed += OnReportAdded;
+            // Hold the dispatcher until both recoveries have happened on the session.
+            Task.Run(async () =>
+            {
+                lifecycle.MarkIncomplete("Part two failed.");
+                await active.ResumeRecordingAsync(timeout.Token);
+                lifecycle.MarkIncomplete("Part three failed.");
+                await active.ResumeRecordingAsync(timeout.Token);
+            }).WaitAsync(timeout.Token).GetAwaiter().GetResult();
+            await Idle();
+            tab.Reports.Changed -= OnReportAdded;
+            string Recovered(int failed, int resumed) => string.Format(App.Text("NoticeRecordingRecovered"), failed, resumed);
+            string[] Messages() => FindControls<Button>(tab.Notices).Where(b => Equals(b.Content, App.Text("OK")))
+                .Select(AutomationProperties.GetHelpText).ToArray();
+            if (!firstMessages.SequenceEqual([Recovered(2, 3), Recovered(3, 4)]) || !Messages().SequenceEqual(firstMessages))
+                throw new InvalidOperationException("Delayed failures lost their order or actual recovery parts.");
+            CheckStatus("NoticeRecordingActive", 4);
+            Acknowledge(Recovered(2, 3));
+            if (!Messages().SequenceEqual([Recovered(3, 4)]))
+                throw new InvalidOperationException("Acknowledgement cleared the wrong recording report.");
+            Acknowledge();
             lifecycle.MarkIncomplete("Writer failed.");
             while (!tab.Reports.HasReports) await Idle();
-            CheckStatus("NoticeRecordingStopped", 2);
+            CheckStatus("NoticeRecordingStopped", 4);
             await tab.ChangeRecordingAsync(true);
             host.UpdateLayout();
-            if (!FindControls<TextBlock>(tab.Notices).Any(t => t.Text == string.Format(App.Text("NoticeRecordingRecovered"), 2, 3)))
+            if (!Messages().SequenceEqual([Recovered(4, 5)]))
                 throw new InvalidOperationException("Recovery did not update the original report.");
             Acknowledge();
-            CheckStatus("NoticeRecordingActive", 3);
+            CheckStatus("NoticeRecordingActive", 5);
             lifecycle.MarkIncomplete("Second writer failed.");
             while (!tab.Reports.HasReports) await Idle();
             Acknowledge();
+            Task.Run(async () =>
+            {
+                await active.ResumeRecordingAsync(timeout.Token);
+                lifecycle.MarkIncomplete("Another failure.");
+                await active.ResumeRecordingAsync(timeout.Token);
+            }).WaitAsync(timeout.Token).GetAwaiter().GetResult();
             SendText(pane, "y");
             await peer.GetStream().ReadExactlyAsync(new byte[1], timeout.Token);
             await Idle();
-            CheckStatus("NoticeRecordingStopped", 3);
+            CheckStatus("NoticeRecordingActive", 7);
+            if (!Messages().SequenceEqual([Recovered(6, 7)]))
+                throw new InvalidOperationException("A recovery reopened an acknowledged failure.");
+            Acknowledge();
             if (tab.Reports.HasReports) throw new InvalidOperationException("A failed part was announced twice.");
+            var originalLanguage = app.LanguageChoice;
+            try
+            {
+                foreach (var (language, detail) in new[] { ("ja", "ログの書き込みがタイムアウトしました。"),
+                    ("en", "Recording write timed out.") })
+                {
+                    await app.SaveSettingsAsync(app.SettingsRevision, new(Language: language));
+                    int failed = active.RecordingStatus.Part;
+                    lifecycle.MarkIncomplete(SessionRecording.WriteTimedOut);
+                    while (!tab.Reports.HasReports) await Idle();
+                    if (!Messages().SequenceEqual([string.Format(App.Text("NoticeRecordingFailed"), failed, detail)]))
+                        throw new InvalidOperationException("The write-timeout notice used the wrong language.");
+                    Acknowledge();
+                    await tab.ChangeRecordingAsync(true);
+                }
+            }
+            finally { await app.SaveSettingsAsync(app.SettingsRevision, new(Language: originalLanguage)); }
         }
         finally
         {
@@ -87,7 +141,8 @@ internal static partial class Program
                 expectedLeft += field.ActualWidth;
             }
         }
-        void Acknowledge() => FindControls<Button>(tab.Notices).Single(b => Equals(b.Content, App.Text("OK")))
+        void Acknowledge(string? message = null) => FindControls<Button>(tab.Notices).Single(b => Equals(b.Content, App.Text("OK"))
+                && (message is null || AutomationProperties.GetHelpText(b) == message))
             .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
     }
 }

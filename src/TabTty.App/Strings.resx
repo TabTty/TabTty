@@ -894,4 +894,6 @@ The AI app can send keys and multiple lines of commands without asking again, us
   <data name="ArchiveMissingFolder" xml:space="preserve"><value>The configured folder does not exist. Choose another folder to continue.</value></data>
   <data name="StoreRechecked" xml:space="preserve"><value>The previous save was rechecked.</value></data>
   <data name="ArchiveRestoreItems" xml:space="preserve"><value>Items to restore</value></data>
+  <data name="RecordingPreparationTimedOut" xml:space="preserve"><value>Recording preparation timed out.</value></data>
+  <data name="RecordingWriteTimedOut" xml:space="preserve"><value>Recording write timed out.</value></data>
 </root>

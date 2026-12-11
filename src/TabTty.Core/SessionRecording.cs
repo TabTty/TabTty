@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using System.Threading.Channels;
+using Microsoft.Win32.SafeHandles;
 
 namespace TabTty.Core;
 
@@ -173,7 +174,9 @@ internal sealed class SessionRecording
                 var stream = new FileStream(stem + FileExtension(format), mode, FileAccess.Write, FileShare.Read,
                     bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
                 toTruncate?.Add(stream);
-                var file = new RecordingFile(stream);
+                RecordingFile file;
+                try { file = new RecordingFile(stream); }
+                catch { stream.Dispose(); throw; }
                 if (format == RecordingFormat.Terminal) terminalFile = file;
                 return file;
             }, FinishPreparation);
@@ -304,8 +307,8 @@ internal sealed class SessionRecording
         {
             if (settled) return false;
             Fail("Recording cleanup was cancelled. Capture may be incomplete.");
+            _ = abandon.CancelAsync();
         }
-        _ = abandon.CancelAsync();
         return true;
     }
 
@@ -324,13 +327,13 @@ internal sealed class SessionRecording
         }
     }
 
-    private ITimer WatchProgress(string message, CancellationTokenSource? deadline = null, bool duringStart = false) =>
+    private ITimer WatchProgress(string message, CancellationTokenSource? deadline = null) =>
         clock.CreateTimer(_ =>
         {
             lock (gate)
             {
                 if (protectClose) return;
-                Fail(message, duringStart);
+                Fail(message);
             }
             try { deadline?.Cancel(); }
             catch (ObjectDisposedException) { }
@@ -359,22 +362,15 @@ internal sealed class SessionRecording
                 foreach (var (format, batch) in batches)
                 {
                     if (batch.Buffers.Count == 0) continue;
-                    duringStart = batch.WrittenBytes == 0;
-                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(abandon.Token);
-                    await using var timeout = WatchProgress("Recording write timed out.", deadline, duringStart);
-                    await ApplicationResources.LogIo.WaitAsync(deadline.Token).ConfigureAwait(false);
-                    try
+                    foreach (var payload in batch.Buffers)
                     {
-                        await streams[format].WriteAsync(batch.Buffers,
-                            batch.WrittenBytes, deadline.Token).ConfigureAwait(false);
+                        await WritePayloadAsync(streams[format], payload, batch.WrittenBytes).ConfigureAwait(false);
+                        batch.WrittenBytes += payload.Length;
                     }
-                    finally { ApplicationResources.LogIo.Release(); }
-                    duringStart = false;
                     lock (gate)
                     {
                         pendingBytes -= batch.Bytes;
                         pendingItems -= batch.Buffers.Count;
-                        batch.WrittenBytes += batch.Bytes;
                         batch.Dirty = true;
                         batch.Bytes = 0;
                         batch.Buffers.Clear();
@@ -401,6 +397,79 @@ internal sealed class SessionRecording
             }
             payloadReservation.Dispose();
             lock (gate) settled = true;
+        }
+    }
+
+    internal const string WriteTimedOut = "Recording write timed out.";
+
+    private async Task WritePayloadAsync(IRecordingFile file, ReadOnlyMemory<byte> payload, long offset)
+    {
+        bool first = offset == 0;
+        long start = clock.GetTimestamp();
+        using var admission = CancellationTokenSource.CreateLinkedTokenSource(abandon.Token);
+        using var writeStop = new CancellationTokenSource();
+        var write = new RecordingWrite(admission.Token);
+        bool stopping = false, stoppedBeforeIssue = false;
+        void StopWrite(bool discard)
+        {
+            Action? withdraw;
+            lock (gate)
+            {
+                if (stopping || (!discard && protectClose)) return;
+                admission.Cancel();
+                var state = write.Snapshot(out withdraw);
+                if (!discard && state == RecordingWriteState.Completed) return;
+                stopping = true;
+                stoppedBeforeIssue = state == RecordingWriteState.Unissued;
+                if (!discard) Fail(WriteTimedOut, first && state == RecordingWriteState.Pending);
+            }
+            try { withdraw?.Invoke(); }
+            finally { writeStop.Cancel(); }
+        }
+
+        var timer = clock.CreateTimer(_ => StopWrite(discard: false), null, TimeSpan.FromSeconds(10), Timeout.InfiniteTimeSpan);
+        var discardRegistration = abandon.Token.Register(() => StopWrite(discard: true));
+        bool ownsSlot = false;
+        try
+        {
+            try { await ApplicationResources.LogIo.WaitAsync(admission.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (!abandon.IsCancellationRequested) { throw new IOException(WriteTimedOut); }
+            ownsSlot = true;
+            lock (gate)
+            {
+                abandon.Token.ThrowIfCancellationRequested();
+                if (!protectClose && clock.GetElapsedTime(start) >= TimeSpan.FromSeconds(10))
+                    throw new IOException(WriteTimedOut);
+                admission.Token.ThrowIfCancellationRequested();
+            }
+            try
+            {
+                await file.WriteAsync(write, payload, offset, writeStop.Token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (IsFileFailure(error))
+            {
+                lock (gate)
+                {
+                    if (!stoppedBeforeIssue && !abandon.IsCancellationRequested)
+                        Fail(error.Message, first && write.State != RecordingWriteState.Unissued);
+                }
+                throw;
+            }
+            writeStop.Token.ThrowIfCancellationRequested();
+            lock (gate)
+            {
+                abandon.Token.ThrowIfCancellationRequested();
+                if (stoppedBeforeIssue) throw new IOException(WriteTimedOut);
+            }
+        }
+        finally
+        {
+            try
+            {
+                await timer.DisposeAsync().ConfigureAwait(false);
+                await discardRegistration.DisposeAsync().ConfigureAwait(false);
+            }
+            finally { if (ownsSlot) ApplicationResources.LogIo.Release(); }
         }
     }
 
@@ -457,10 +526,12 @@ internal sealed class SessionRecording
         public bool Dirty { get; set; } = true;
     }
 
-    private sealed class RecordingFile(FileStream stream) : IRecordingFile
+    internal sealed class RecordingFile(FileStream stream, WindowsRecordingIo? io = null) : IRecordingFile
     {
         // Append opens at EOF with exclusive write access. Each writer tracks progress from its own part's start.
         private long partStart = stream.Position;
+        private readonly SafeFileHandle handle = stream.SafeFileHandle;
+        private readonly WindowsRecordingIo? windows = io ?? (OperatingSystem.IsWindows() ? new() : null);
 
         public void PrepareTerminal()
         {
@@ -468,22 +539,27 @@ internal sealed class SessionRecording
             stream.Write([0xff, 0xfe]);
             partStart = stream.Position;
         }
-        public ValueTask WriteAsync(IReadOnlyList<ReadOnlyMemory<byte>> buffers, long offset, CancellationToken token) =>
-            RandomAccess.WriteAsync(stream.SafeFileHandle, buffers, partStart + offset, token);
+        public ValueTask WriteAsync(RecordingWrite write, ReadOnlyMemory<byte> payload, long offset, CancellationToken token) =>
+            windows is not null ? windows.WriteAsync(handle, write, payload, partStart + offset, token) :
+                write.Submit(() => RandomAccess.WriteAsync(handle, payload, partStart + offset, token));
 
         public ValueTask FlushAsync(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            RandomAccess.FlushToDisk(stream.SafeFileHandle);
+            RandomAccess.FlushToDisk(handle);
             return ValueTask.CompletedTask;
         }
 
-        public ValueTask DisposeAsync() => stream.DisposeAsync();
+        public async ValueTask DisposeAsync()
+        {
+            try { windows?.Dispose(); }
+            finally { await stream.DisposeAsync().ConfigureAwait(false); }
+        }
     }
 }
 
 internal interface IRecordingFile : IAsyncDisposable
 {
-    ValueTask WriteAsync(IReadOnlyList<ReadOnlyMemory<byte>> buffers, long offset, CancellationToken token);
+    ValueTask WriteAsync(RecordingWrite write, ReadOnlyMemory<byte> payload, long offset, CancellationToken token);
     ValueTask FlushAsync(CancellationToken token);
 }

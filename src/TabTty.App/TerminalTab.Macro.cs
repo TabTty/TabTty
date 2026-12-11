@@ -122,9 +122,8 @@ internal sealed partial class TerminalTab
         object generation = ConnectionGeneration;
         try
         {
-            int recoveringPart = active.RecordingStatus.Part;
             await run.RetryRecordingAsync(() => active.RetryRecordingAsync(stop.Token));
-            ShowRecordingRecovery(active, recoveringPart);
+            PresentRecordingNotices(active, generation);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or
@@ -135,7 +134,7 @@ internal sealed partial class TerminalTab
             else if (run.Status.Actions.HasFlag(MacroAction.Stop))
             {
                 if (active.RecordingStatus.Disposition == RecordingDisposition.Incomplete)
-                    ObserveRecordingFailure(active, active.RecordingStatus, generation);
+                    PresentRecordingNotices(active, generation);
                 else SetStatus(statusKey, Text("MacroRecordingFailed"));
             }
         }

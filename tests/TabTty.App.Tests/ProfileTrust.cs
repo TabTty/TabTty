@@ -1,5 +1,7 @@
 using System.IO;
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -23,7 +25,7 @@ internal static partial class Program
     {
         var owner = app.CreateWindow(restorePlacement: false);
         owner.Show();
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(85));
         CancellationToken token = deadline.Token;
         string sourcePath = Path.Combine(directory, "profile.ttty");
         string catalogFolder = Path.Combine(directory, "profiles");
@@ -458,7 +460,10 @@ internal static partial class Program
             Map(original);
             mapped = true;
             string profilePath = Path.Combine(directory, "recording.ttty");
-            var profile = ConnectionProfile.CreateTelnet("Recording destination", "localhost", recordRaw: true);
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var profile = ConnectionProfile.CreateTelnet("Recording destination", "127.0.0.1",
+                ((IPEndPoint)listener.LocalEndpoint).Port, recordRaw: true);
             var draft = System.Text.Json.Nodes.JsonNode.Parse(profile.ToEditorJson())!;
             draft["logging"]!["directory"] = drive + "\\Logs";
             await profile.Edit(draft.ToJsonString()).SaveNewAsync(profilePath, token);
@@ -466,7 +471,7 @@ internal static partial class Program
             await AnswerAsync("ProfileTrustReview", "ProfileTrustAndConnect");
             profile = await admission;
             var destination = RecordingDestination.Capture(profilePath, profile);
-            await app.Profiles.ApproveRecordingDestinationAsync(owner, destination, token);
+            await app.Profiles.ApproveRecordingDestinationAsync(owner, destination, new RecordingPreparation(token, TimeProvider.System));
             var recording = SessionRecording.Open(profilePath, profile, destination: destination);
             try
             {
@@ -491,12 +496,105 @@ internal static partial class Program
                     .WaitAsync(TimeSpan.FromSeconds(2), token);
                 CheckMacroLaunch(trusted.TrustVersion == profile.TrustVersion, "The new mapping invalidated profile trust.");
                 var changed = RecordingDestination.Capture(profilePath, profile);
-                var rejected = app.Profiles.ApproveRecordingDestinationAsync(owner, changed, token);
+                using (var attempt = CancellationTokenSource.CreateLinkedTokenSource(token))
+                {
+                    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    int stateReads = 0;
+                    var lookup = app.Profiles.WithVerifiedMappingAsync(new RecordingPreparation(attempt.Token, TimeProvider.System), () =>
+                    {
+                        string path = changed.Verify();
+                        entered.SetResult();
+                        release.Task.WaitAsync(token).GetAwaiter().GetResult();
+                        return path;
+                    }, _ =>
+                    {
+                        Interlocked.Increment(ref stateReads);
+                        return LocalState.ReadForRecording();
+                    });
+                    try
+                    {
+                        await entered.Task.WaitAsync(token);
+                        attempt.Cancel();
+                        try { await lookup.WaitAsync(token); throw new InvalidOperationException("An ended lookup continued."); }
+                        catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
+                        if (ApplicationResources.FilePreparations.CurrentCount != 3)
+                            throw new InvalidOperationException("An outstanding drive query did not retain exactly one slot.");
+                        var independent = RecordingDestination.Capture(Path.Combine(changed.Path, "other"));
+                        await app.Profiles.ApproveRecordingDestinationAsync(owner, independent,
+                            new RecordingPreparation(token, TimeProvider.System)).WaitAsync(TimeSpan.FromSeconds(5), token);
+                    }
+                    finally { release.TrySetResult(); }
+                    while (ApplicationResources.FilePreparations.CurrentCount != 4) await Task.Delay(10, token);
+                    if (Volatile.Read(ref stateReads) != 0)
+                        throw new InvalidOperationException("An ended drive query started a state read.");
+                }
+                var mappingGate = (SemaphoreSlim)typeof(ProfileCatalog).GetField("mappingChanges",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(app.Profiles)!;
+                await mappingGate.WaitAsync(token);
+                try
+                {
+                    using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    int verified = 0;
+                    var waiters = Enumerable.Range(0, 4).Select(_ => app.Profiles.WithVerifiedMappingAsync(
+                        new RecordingPreparation(cancelled.Token, TimeProvider.System), () =>
+                        {
+                            var path = changed.Verify();
+                            Interlocked.Increment(ref verified);
+                            return path;
+                        }, _ => LocalState.ReadForRecording())).ToArray();
+                    while (Volatile.Read(ref verified) != 4 || ApplicationResources.FilePreparations.CurrentCount != 4)
+                        await Task.Delay(10, token);
+                    cancelled.Cancel();
+                    foreach (var waiter in waiters)
+                    {
+                        try { await waiter; throw new InvalidOperationException("A cancelled mapping check completed."); }
+                        catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { }
+                    }
+                    if (ApplicationResources.FilePreparations.CurrentCount != 4)
+                        throw new InvalidOperationException("Mapping waiters retained shared preparation slots.");
+                    await new RecordingPreparation(token, TimeProvider.System).RunAsync(_ => true);
+                }
+                finally { mappingGate.Release(); }
+
+                var decisionClock = new HistoryClock();
+                var expired = TerminalSession.ConnectReviewedAsync(profilePath, profile, null, token,
+                    preparationClock: decisionClock, prepareRecording: async budget =>
+                    {
+                        await app.Profiles.ApproveRecordingDestinationAsync(owner, changed, budget);
+                        return await budget.OpenAsync(t => SessionRecording.Open(profilePath, profile, destination: changed, token: t));
+                    });
+                await AnswerAsync("LogDestinationReview", "ApproveLogDestination",
+                    dialog => dialog.Closed += (_, _) => decisionClock.Advance(31_000));
+                try { await expired; throw new InvalidOperationException("Post-click dispatcher time was excluded."); }
+                catch (RecordingStartException e) when (e.Message == RecordingPreparation.TimedOut) { }
+                if (listener.Pending()) throw new InvalidOperationException("An expired approval started transport.");
+
+                // Cancel after reading the state snapshot but before the proposed mapping is published.
+                var statePath = Path.Combine(LocalState.DirectoryPath, "state.json");
+                var previousBytes = File.ReadAllBytes(statePath);
+                using (var stale = CancellationTokenSource.CreateLinkedTokenSource(token))
+                {
+                    try
+                    {
+                        LocalState.TryChange(state =>
+                        {
+                            stale.Cancel();
+                            state.Remove("recordingMappings");
+                            return true;
+                        }, stale.Token);
+                        throw new InvalidOperationException("An expired attempt published its mapping.");
+                    }
+                    catch (OperationCanceledException) when (stale.IsCancellationRequested) { }
+                }
+                if (!File.ReadAllBytes(statePath).AsSpan().SequenceEqual(previousBytes))
+                    throw new InvalidOperationException("An expired mapping edit changed persistent state.");
+                var rejected = app.Profiles.ApproveRecordingDestinationAsync(owner, changed, new RecordingPreparation(token, TimeProvider.System));
                 await AnswerAsync("LogDestinationReview", "Cancel");
                 try { await rejected; throw new InvalidOperationException("A declined mapping was accepted."); }
                 catch (RecordingStartException) { }
                 CheckMacroLaunch(!Directory.EnumerateFileSystemEntries(replacement).Any(), "Declining the mapping touched it.");
-                var accepted = app.Profiles.ApproveRecordingDestinationAsync(owner, changed, token);
+                var accepted = app.Profiles.ApproveRecordingDestinationAsync(owner, changed, new RecordingPreparation(token, TimeProvider.System));
                 await AnswerAsync("LogDestinationReview", "ApproveLogDestination");
                 await accepted;
                 await SessionRecording.Open(profilePath, profile, destination: changed).FinishAsync();
@@ -510,15 +608,63 @@ internal static partial class Program
             mapped = true;
             var retry = recording.OpenPart(3);
             await retry.FinishAsync();
+
+            var tab = new TerminalTab(profilePath);
+            try
+            {
+                tab.Start();
+                await AnswerAsync("ProfileTrustReview", "ProfileConnectOnce");
+                await AnswerAsync("LogDestinationReview", "Cancel");
+                await tab.Completion.WaitAsync(token);
+                if (listener.Pending()) throw new InvalidOperationException("Declined mapping started transport.");
+
+                tab.Start();
+                while (!tab.HasPendingDecision) await Task.Delay(10, token);
+                int held = 0;
+                try
+                {
+                    for (; held < 4; held++) await ApplicationResources.FilePreparations.WaitAsync(token);
+                    await AnswerAsync("LogDestinationReview", "ApproveLogDestination");
+                    await tab.Completion.WaitAsync(token);
+                    if (!tab.ConnectionStatus.Contains(App.Text("RecordingPreparationTimedOut")))
+                        throw new InvalidOperationException("The originating tab did not report its preparation timeout: " + tab.ConnectionStatus);
+                }
+                finally { if (held > 0) ApplicationResources.FilePreparations.Release(held); }
+                if (listener.Pending()) throw new InvalidOperationException("An expired reconnect started transport.");
+
+                tab.Start();
+                while (!tab.HasPendingDecision) await Task.Delay(10, token);
+                Map("/D");
+                mapped = false;
+                Map(replacement);
+                mapped = true;
+                await AnswerAsync("LogDestinationReview", "ApproveLogDestination");
+                await tab.Completion.WaitAsync(token);
+                if (!tab.ConnectionStatus.Contains(App.Text("RecordingDestinationChanged")) || listener.Pending())
+                    throw new InvalidOperationException("The reconnect accepted a redirected destination.");
+
+                tab.Start();
+                using var peer = await listener.AcceptTcpClientAsync(token);
+                await peer.GetStream().ReadExactlyAsync(new byte[15], token);
+                tab.Disconnect();
+                await tab.Completion.WaitAsync(token);
+            }
+            finally
+            {
+                if (tab.IsRunning) tab.Disconnect();
+                await tab.Completion.WaitAsync(token);
+                await tab.ReleaseRemovedOutputAsync();
+            }
             Console.WriteLine("PASS ReviewedRecordingDestinationRejectsChangedDriveMapping");
         }
         finally { if (mapped) Map("/D"); }
 
-        async Task AnswerAsync(string title, string action)
+        async Task AnswerAsync(string title, string action, Action<Window>? beforeClick = null)
         {
             Window? dialog;
             while ((dialog = app.Windows.OfType<Window>().FirstOrDefault(window => window.Title == App.Text(title))) is null)
                 await Task.Delay(10, token);
+            beforeClick?.Invoke(dialog);
             FindControls<Button>(dialog).Single(button => Equals(button.Content, App.Text(action)))
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         }

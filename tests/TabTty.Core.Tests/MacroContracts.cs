@@ -656,10 +656,10 @@ internal static partial class MacroContracts
                 MacroProgram? program = run.CompilePostConnection(reviewed);
                 try
                 {
-                    var logging = reviewed.RecordsOutput ? RecordingSettings.Resolve(profilePath, reviewed,
-                        run.RecordingMacroName, overrides: recording) : null;
                     Session = await TerminalSession.ConnectReviewedAsync(profilePath, reviewed, run, token, Ssh,
-                        viewport: _ => Task.FromResult((120, 40)), recording: logging);
+                        viewport: _ => Task.FromResult((120, 40)), prepareRecording: budget => budget.OpenAsync(activation =>
+                            SessionRecording.Open(profilePath, reviewed, run.RecordingMacroName, token: activation,
+                                settings: RecordingSettings.Resolve(profilePath, reviewed, run.RecordingMacroName, overrides: recording))));
                     return new(Session, program);
                 }
                 catch { program?.Dispose(); throw; }

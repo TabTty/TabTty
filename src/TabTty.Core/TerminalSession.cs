@@ -74,10 +74,11 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     }
     public Guid? HighlightSetId => profile.HighlightSetId;
     public string? RecordingError => recordings.Failure;
-    internal event Action? RecordingPartFailed
+    internal RecordingPartNotice[] DrainRecordingNotices() => recordings.DrainNotices();
+    internal event Action? RecordingNoticesChanged
     {
-        add => recordings.PartFailed += value;
-        remove => recordings.PartFailed -= value;
+        add => recordings.NoticesChanged += value;
+        remove => recordings.NoticesChanged -= value;
     }
     internal string? RecordingStartFailure => Volatile.Read(ref recordingStartFailure);
     internal RecordingStatus RecordingStatus => recordings.Status;
@@ -116,15 +117,17 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
 
     internal static Task<TerminalSession> ConnectReviewedAsync(string path, ConnectionProfile profile, MacroRun? macro,
         CancellationToken token, SshInteraction? ssh = null, Action<ConnectionProfile>? opened = null, int defaultRetainedRows = 5000,
-        Func<CancellationToken, Task<(int Columns, int Rows)>>? viewport = null, RecordingSettings? recording = null,
-        Action<TerminalSession>? retainReceiveFailure = null) =>
-        ConnectCoreAsync(path, token, ssh, opened, defaultRetainedRows, viewport, macro, profile, recording, retainReceiveFailure);
+        Func<CancellationToken, Task<(int Columns, int Rows)>>? viewport = null,
+        Func<RecordingPreparation, Task<SessionRecording>>? prepareRecording = null,
+        Action<TerminalSession>? retainReceiveFailure = null, TimeProvider? preparationClock = null) =>
+        ConnectCoreAsync(path, token, ssh, opened, defaultRetainedRows, viewport, macro, profile,
+            prepareRecording, retainReceiveFailure, preparationClock);
 
     private static async Task<TerminalSession> ConnectCoreAsync(string path, CancellationToken cancellationToken,
         SshInteraction? ssh, Action<ConnectionProfile>? opened, int defaultRetainedRows,
         Func<CancellationToken, Task<(int Columns, int Rows)>>? viewport, MacroRun? macro,
-        ConnectionProfile? reviewed = null, RecordingSettings? recordingSettings = null,
-        Action<TerminalSession>? retainReceiveFailure = null)
+        ConnectionProfile? reviewed = null, Func<RecordingPreparation, Task<SessionRecording>>? prepareRecording = null,
+        Action<TerminalSession>? retainReceiveFailure = null, TimeProvider? preparationClock = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(defaultRetainedRows, 100);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(defaultRetainedRows, 100_000);
@@ -141,12 +144,15 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         opened?.Invoke(profile);
         if (profile.Type == "ssh" && ssh is null)
             throw new InvalidOperationException("SSH requires host verification and authentication interaction.");
-        SessionRecording? recording;
-        int recordingPart;
+        SessionRecording? recording = null;
         try
         {
-            (recording, recordingPart) = await RecordingLifecycle.PrepareInitialAsync(path, profile, macro, cancellationToken,
-                recordingSettings).ConfigureAwait(false);
+            if (profile.RecordsOutput)
+            {
+                var budget = new RecordingPreparation(cancellationToken, preparationClock ?? TimeProvider.System);
+                recording = await (prepareRecording?.Invoke(budget) ?? budget.OpenAsync(token =>
+                    SessionRecording.Open(path, profile, macro?.RecordingMacroName, token: token))).ConfigureAwait(false);
+            }
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested && error is
             (IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException or NotSupportedException or
@@ -160,7 +166,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         try
         {
             if (profile.Type != "ssh") grid = await GetGridAsync(deadline.Token).ConfigureAwait(false);
-            session = new TerminalSession(null, profile, recording, defaultRetainedRows, grid, macro, recordingPart);
+            session = new TerminalSession(null, profile, recording, defaultRetainedRows, grid, macro);
             await session.transport.StartAsync(deadline.Token, ssh, GetSshGridAsync, session.ProcessPayloadAsync, cancellationToken)
                 .ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();

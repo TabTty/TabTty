@@ -361,21 +361,18 @@ internal sealed partial class TerminalTab : UserControl
                 using var embeddedStartup = postConnection is null ? null :
                     CancellationTokenSource.CreateLinkedTokenSource(startup.Token, postConnection.AttemptToken);
                 CancellationToken startupToken = embeddedStartup?.Token ?? startup.Token;
-                RecordingSettings? logging = null;
-                if (profile.RecordsOutput)
+                string? macroName = Macro?.RecordingMacroName;
+                var decisionHost = DecisionHost;
+                async Task<SessionRecording> PrepareRecordingAsync(RecordingPreparation preparation)
                 {
-                    try
-                    {
-                        logging = RecordingSettings.Resolve(attemptPath, profile, Macro?.RecordingMacroName,
-                            logDefaults, recordingOverrides);
-                        await app.Profiles.ApproveRecordingDestinationAsync(DecisionHost, logging.Destination, startupToken, this);
-                    }
-                    catch (Exception failure) when (failure is not RecordingStartException &&
-                        failure is (IOException or ArgumentException or UnauthorizedAccessException or InvalidDataException or NotSupportedException))
-                    { throw new RecordingStartException(failure.Message, failure); }
+                    var logging = await preparation.RunAsync(_ => RecordingSettings.Resolve(attemptPath, profile,
+                        macroName, logDefaults, recordingOverrides));
+                    await app.Profiles.ApproveRecordingDestinationAsync(decisionHost, logging.Destination, preparation, this);
+                    return await preparation.OpenAsync(token =>
+                        SessionRecording.Open(attemptPath, profile, macroName, settings: logging, token: token));
                 }
                 session = await TerminalSession.ConnectReviewedAsync(attemptPath, profile, Macro, startupToken, interaction,
-                    Opened, retention, Viewport, logging, retainReceiveFailure: failed => failedStartup = failed);
+                    Opened, retention, Viewport, PrepareRecordingAsync, retainReceiveFailure: failed => failedStartup = failed);
                 if (ready is not null) reviewedPostConnection = admission.TakeProgram();
             }
             session.Bell += () =>
@@ -411,8 +408,8 @@ internal sealed partial class TerminalTab : UserControl
             established = true;
             SetStatus("Connected");
             var recordingOwner = session;
-            recordingOwner.RecordingPartFailed += ShowRecordingFailure;
-            ShowRecordingFailure();
+            recordingOwner.RecordingNoticesChanged += QueueRecordingNotices;
+            PresentRecordingNotices(recordingOwner, generation);
             visibleHighlights.ResetForSession();
             highlightState.Resume();
             highlightSetId = session.HighlightSetId;
@@ -434,17 +431,13 @@ internal sealed partial class TerminalTab : UserControl
                 await ReceiveOutputAsync(recordingOwner);
                 await recordingOwner.WaitForTerminalPeerCloseAsync(stop.Token);
             }
-            finally { recordingOwner.RecordingPartFailed -= ShowRecordingFailure; }
+            finally { recordingOwner.RecordingNoticesChanged -= QueueRecordingNotices; }
             connectionEnd = session.RecordingStartFailure is null ? ConnectionEnd.Normal : ConnectionEnd.FailedAfterConnect;
             if (session.RecordingStartFailure is { } logFailure) SetStatus("Failed", LogStartError(logFailure));
             else SetStatus("Disconnected");
 
-            void ShowRecordingFailure()
-            {
-                var snapshot = recordingOwner.RecordingStatus;
-                if (snapshot.Disposition == RecordingDisposition.Incomplete)
-                    _ = Dispatcher.BeginInvoke(() => ObserveRecordingFailure(recordingOwner, snapshot, generation));
-            }
+            void QueueRecordingNotices() =>
+                Dispatcher.BeginInvoke(() => PresentRecordingNotices(recordingOwner, generation));
         }
         catch (OperationCanceledException exception) when (stop.IsCancellationRequested ||
             postConnection?.AttemptToken.IsCancellationRequested == true || exception is SshInteractionCancelledException)
@@ -506,7 +499,7 @@ internal sealed partial class TerminalTab : UserControl
                     connectionEnd = established ? ConnectionEnd.FailedAfterConnect : ConnectionEnd.FailedBeforeConnect;
                     SetStatus("Failed", LogStartError(failure));
                 }
-                else ObserveRecordingFailure(closing, closing.RecordingStatus, generation);
+                PresentRecordingNotices(closing, generation);
                 UpdateStatusText();
             }
             resizeTimer.Stop();
@@ -850,16 +843,9 @@ internal sealed partial class TerminalTab : UserControl
         if (session is not { RecordsOutput: true } active || stop.IsCancellationRequested) return;
         try
         {
-            var previous = active.RecordingStatus;
-            var outcome = await active.ChangeRecordingAsync(resume, stop.Token);
+            await active.ChangeRecordingAsync(resume, stop.Token);
             if (!ReferenceEquals(session, active)) return;
-            if (resume && previous.Disposition == RecordingDisposition.Incomplete && outcome.Status.Error is null)
-            {
-                ShowRecordingRecovery(active, previous.Part);
-                return;
-            }
-            if (outcome.Status.Error is not null) ObserveRecordingFailure(active, outcome.Status, ConnectionGeneration);
-            UpdateStatusText();
+            PresentRecordingNotices(active, ConnectionGeneration);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
@@ -984,25 +970,17 @@ internal sealed partial class TerminalTab : UserControl
         if (changed) CaptionChanged?.Invoke();
     }
 
-    private void ShowRecordingRecovery(TerminalSession active, int recoveredPart)
+    private void PresentRecordingNotices(TerminalSession source, object generation)
     {
-        if (ReferenceEquals(session, active) && active.RecordingError is null)
+        if (removed || generation != ConnectionGeneration) return;
+        foreach (var notice in source.DrainRecordingNotices())
         {
-            reports?.UpdateIfPending((ConnectionGeneration, recoveredPart),
-                string.Format(Text("NoticeRecordingRecovered"), recoveredPart, active.RecordingStatus.Part));
-            UpdateStatusText();
-        }
-    }
-
-    private void ObserveRecordingFailure(TerminalSession source, RecordingStatus snapshot, object generation)
-    {
-        if (removed || generation != ConnectionGeneration || source.RecordingStartFailure is not null ||
-            snapshot is not { Disposition: RecordingDisposition.Incomplete, Error: { } reason }) return;
-        if (reportedRecordingParts.Add(snapshot.Part))
-        {
-            Reports.Report((generation, snapshot.Part), string.Format(Text("NoticeRecordingFailed"), snapshot.Part,
-                ErrorDetail(reason)));
-            if (source.RecordingStatus.Part > snapshot.Part) ShowRecordingRecovery(source, snapshot.Part);
+            var key = (generation, notice.FailedPart);
+            string message = notice.ResumedPart is int resumed
+                ? string.Format(Text("NoticeRecordingRecovered"), notice.FailedPart, resumed)
+                : string.Format(Text("NoticeRecordingFailed"), notice.FailedPart, ErrorDetail(notice.Error));
+            if (reportedRecordingParts.Add(notice.FailedPart)) Reports.Report(key, message);
+            else reports?.UpdateIfPending(key, message);
         }
         UpdateStatusText();
     }
@@ -1013,6 +991,8 @@ internal sealed partial class TerminalTab : UserControl
     private static string? ErrorDetail(string? message) => message switch
     {
         RecordingDestinationChangedException.Description => Text("RecordingDestinationChanged"),
+        RecordingPreparation.TimedOut => Text("RecordingPreparationTimedOut"),
+        SessionRecording.WriteTimedOut => Text("RecordingWriteTimedOut"),
         ReceiveConverterInitializationException.Description => Text("ReceiveConverterInitializationFailed"),
         _ => message,
     };

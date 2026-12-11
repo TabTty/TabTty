@@ -42,6 +42,34 @@ internal static partial class ArchitectureOwnershipContracts
         await PartialPasteStopsAtACompleteUnitAsync("jis", "日本語", 4, [27, 36, 66, 0x46, 0x7c, 27, 40, 66], "日");
         await PartialPasteStopsAtACompleteUnitAsync("utf-8", "👩‍💻x", 2, "👩"u8.ToArray(), "👩", ai: true);
         await RecordingOwnershipSurvivesObserverAndWriteFailureAsync();
+        await RecordingWriteDeadlineAsync(waitForSlot: true, subsequent: false);
+        await RecordingWriteDeadlineAsync(waitForSlot: false, subsequent: false);
+        await RecordingWriteDeadlineAsync(waitForSlot: false, subsequent: false, holdSubmission: true);
+        await RecordingWriteDeadlineAsync(waitForSlot: false, subsequent: true);
+        await RecordingWriteIssueBoundaryAsync(beforeIssue: true);
+        await RecordingWriteIssueBoundaryAsync(beforeIssue: false);
+        await PausedRecordingSubmissionAsync(beforeIssue: true);
+        await PausedRecordingSubmissionAsync(beforeIssue: false);
+        if (OperatingSystem.IsWindows())
+        {
+            await WindowsRecordingBoundaryAsync(beforeIssue: true);
+            await WindowsRecordingBoundaryAsync(beforeIssue: false);
+            await WindowsPendingRecordingIoAsync();
+            await WindowsNativeIssueDeadlineAsync(usePipe: false);
+            await WindowsNativeIssueDeadlineAsync(usePipe: false, append: true);
+            await WindowsNativeIssueDeadlineAsync(usePipe: false, append: true, competingLock: true);
+            await WindowsNativeIssueDeadlineAsync(usePipe: true);
+            await WindowsNativeIssueDeadlineAsync(usePipe: false, discard: true);
+            await WindowsNativeIssueDeadlineAsync(usePipe: false, append: true, rejectLock: true);
+            await WindowsNativeIssueDeadlineAsync(usePipe: false, discard: true, rejectLock: true);
+            await WindowsBorrowedSubmissionWithdrawalAsync();
+            await WindowsWriteDuringWithdrawalAsync();
+            await UnissuedRecordingErrorAfterDeadlineAsync();
+        }
+        await InitialRecordingBudgetAsync(expireInQueue: false);
+        await InitialRecordingBudgetAsync(expireInQueue: true);
+        await LateRecordingPreparationAsync(cancel: false);
+        await LateRecordingPreparationAsync(cancel: true);
         await RecordingCloseFailureKeepsTheGroupOwnedAsync(timeOut: false);
         await RecordingCloseFailureKeepsTheGroupOwnedAsync(timeOut: true);
         await CancelledRecordingPreparationRetainsItsWholeGroupAsync(failSecondOpen: true);
@@ -732,7 +760,7 @@ internal static partial class ArchitectureOwnershipContracts
     {
         public bool Closed { get; private set; }
 
-        public ValueTask WriteAsync(IReadOnlyList<ReadOnlyMemory<byte>> buffers, long offset, CancellationToken token) =>
+        public ValueTask WriteAsync(RecordingWrite write, ReadOnlyMemory<byte> payload, long offset, CancellationToken token) =>
             throw new InvalidOperationException("Unactivated recording reached its output.");
 
         public ValueTask FlushAsync(CancellationToken token) => ValueTask.CompletedTask;
@@ -1889,18 +1917,19 @@ internal static partial class ArchitectureOwnershipContracts
         public int FlushCalls { get; private set; }
         public bool Closed { get; private set; }
 
-        public async ValueTask WriteAsync(IReadOnlyList<ReadOnlyMemory<byte>> buffers, long offset, CancellationToken token)
-        {
-            WriteCalls++;
-            WriteStarted.TrySetResult();
-            if (!holdFlush)
+        public ValueTask WriteAsync(RecordingWrite write, ReadOnlyMemory<byte> payload, long offset, CancellationToken token) =>
+            write.Submit(async () =>
             {
-                await CompleteWrite.Task;
-                Bytes.Write(buffers[0].Span[..3]);
-                throw new IOException("Fixture partial write.");
-            }
-            foreach (var buffer in buffers) Bytes.Write(buffer.Span);
-        }
+                WriteCalls++;
+                WriteStarted.TrySetResult();
+                if (!holdFlush)
+                {
+                    await CompleteWrite.Task;
+                    Bytes.Write(payload.Span[..3]);
+                    throw new IOException("Fixture partial write.");
+                }
+                Bytes.Write(payload.Span);
+            });
 
         public async ValueTask FlushAsync(CancellationToken token)
         {
@@ -1921,9 +1950,10 @@ internal static partial class ArchitectureOwnershipContracts
         }
     }
 
-    private sealed class RecordingClock : TimeProvider
+    private class RecordingClock : TimeProvider
     {
         private readonly System.Collections.Concurrent.ConcurrentQueue<Action> pending = new();
+        internal TaskCompletionSource Armed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
@@ -1931,6 +1961,7 @@ internal static partial class ArchitectureOwnershipContracts
             {
                 var timer = new InactiveTimer();
                 pending.Enqueue(() => { if (!timer.Disposed) callback(state); });
+                Armed.TrySetResult();
                 return timer;
             }
             return System.CreateTimer(callback, state, dueTime, period);

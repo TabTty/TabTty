@@ -1,5 +1,81 @@
 # Recording implementation verification
 
+## Connection, file preparation and recovery reports (#283)
+
+| Issue | Regression coverage |
+| --- | --- |
+| #284 | The [write deadline tests](../../tests/TabTty.Core.Tests/RecordingDeadlines.cs) exhaust the shared I/O slots, hold a first payload and hold a subsequent payload. Only the issued first payload timeout disconnects the session. Its late success releases the original part's resources while a replacement connection remains usable. The [file tests](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.cs) also cover queue refusal with Text pending after Raw succeeded, and first and subsequent failures in all three formats. |
+| #285 | The [preparation tests](../../tests/TabTty.Core.Tests/RecordingDeadlines.cs) charge 12 seconds for lookup, pause for two minutes of approval and charge five seconds for slot reacquisition. This leaves 13 seconds for the remaining work. They also hold Terminal initialization past the deadline and check slot retention through cleanup. The [Windows tab tests](../../tests/TabTty.App.Tests/ProfileTrust.cs) exercise declined approval, timed-out reacquisition, redirection during approval and successful reconnect. |
+| #286 | The [tab notice tests](../../tests/TabTty.App.Tests/RecordingNotices.cs) delay presentation until part 4 is active. They check the reports for parts 2 and 3 in order, acknowledgement of one report, and recovery after acknowledgement. |
+
+The write deadline tests also fire the timer immediately before issue and while
+the recorder observes an already successful first write. The former leaves the
+file empty and the latter preserves byte `0x41`. Both connections still accept
+input. Two additional checks park the writer on either side of file submission
+and fire the timer from a different thread. They check the real temporary file,
+write count, recording outcome and connection both before and after releasing
+the writer. Pre-issue expiry makes zero writes. Expiry after success preserves
+the single byte and the successful recording outcome.
+
+The [Windows file adapter tests](../../tests/TabTty.Core.Tests/WindowsRecordingDeadlines.cs)
+hold the stream handle getter during preparation and check that the payload
+deadline has not started. They then park the adapter while pinning the payload
+and while releasing its pin after the OS write. A second handle reads zero
+bytes before issue and `0x41` after success. Both sessions accept input after
+expiry. The tests also hold an overlapped pipe write pending. Draining the pipe
+completes the write. Expiring a separate first payload disconnects the original
+session once and retains the write through cancellation.
+
+The native submission tests park the writer after its final token check. A
+second thread expires the deadline, then the parked writer calls the real
+Windows WriteFile entry point. The tests check an empty new file, an unchanged
+append prefix, an empty recording pipe, zero transport closes and successful
+terminal input. A separate late-error fixture checks that a file error on
+resumption cannot promote the unissued timeout to a connection failure.
+
+For ordinary files the timeout requests a shared byte-range lock on the
+expired append. The request can queue behind a reader's exclusive lock.
+The test releases the reader's lock after expiry and before the writer
+resumes. It checks the original bytes before file cleanup as well as after
+close. Cleanup cancels and drains an outstanding lock request and explicitly
+unlocks any range Windows granted. A second handle takes an exclusive lock on
+the same byte while the original file handle is still open.
+
+The lock-rejection cases return Windows error 1 (`ERROR_INVALID_FUNCTION`)
+from the lock call and use real Windows files for payload writes. With the
+writer parked before interop borrows the submission handle, timeout leaves
+the mapped append prefix at `12`, and explicit discard leaves a new file
+empty. A separate case parks interop with a reference already borrowed and
+checks that withdrawal cannot acknowledge the still-unissued call. Releasing
+the writer allows the racing append to finish. These tests simulate the
+lock provider locally.
+
+A read-only view maps the original byte `12` while Windows completes the
+append of `41` between the unissued observation and withdrawal. The saved
+file contains `12 41` after cleanup. While withdrawal is paused, the same
+test submits a second payload and checks the incomplete notification,
+unchanged payload reservation and retained ownership. The explicit discard
+test resumes the native call after the write token signals cancellation and
+checks that the new file remains empty.
+
+Another test holds the first file call before it can return a completion
+handle. The timer disconnects the original session once while that call is
+blocked. Its late success writes byte `0x41` and leaves the replacement
+connection usable. The tab notice tests check the timeout detail in English and
+Japanese.
+
+The Windows mapping tests cancel four waiters while the mapping lock is held
+and verify that all four file preparation slots remain available. They also
+cancel an outstanding drive query and approve a different destination while the
+first query still holds its slot. Once released, the cancelled query makes zero
+calls to read the approval state. Cancellation
+after reading the approval state leaves the file byte-for-byte intact. Advancing
+the clock by 31 seconds in the approval dialog's close handler times out the
+connection attempt, and the next attempt prompts for approval again.
+
+Run the Windows Release Core test executable and the App test executable with
+`--profile-trust` and `--broadcast-splits` to exercise these paths.
+
 ## Byte-level checks
 
 The [Text ABI tests](../../src/TabTty.Terminal/tests/received_text.rs) exercise the 21 acceptance examples, including ordinary flushes, interleaved sources, interval changes and EOF. Additional cases exercise every byte split of representative operations, Shift-JIS fragments, JIS designations and independently interrupted control strings.

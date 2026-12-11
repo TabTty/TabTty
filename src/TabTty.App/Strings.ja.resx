@@ -894,4 +894,6 @@ AI アプリは個別の確認なしでキーや複数行のコマンドを入�
   <data name="ArchiveMissingFolder" xml:space="preserve"><value>設定されているフォルダーが存在しません。続けるには別のフォルダーを選んでください。</value></data>
   <data name="StoreRechecked" xml:space="preserve"><value>前回の保存結果を再確認しました。</value></data>
   <data name="ArchiveRestoreItems" xml:space="preserve"><value>復旧する項目</value></data>
+  <data name="RecordingPreparationTimedOut" xml:space="preserve"><value>ログの記録準備がタイムアウトしました。</value></data>
+  <data name="RecordingWriteTimedOut" xml:space="preserve"><value>ログの書き込みがタイムアウトしました。</value></data>
 </root>

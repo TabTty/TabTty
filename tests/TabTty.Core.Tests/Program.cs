@@ -1799,7 +1799,7 @@ static async Task FailedRecordingCannotStopTheSessionOrItsReplacementPart()
     wire.Next = "before\r\n"u8.ToArray();
     await session.ReadOutputAsync(deadline.Token);
     var failureObserved = new TaskCompletionSource<RecordingStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
-    session.RecordingPartFailed += () => failureObserved.TrySetResult(session.RecordingStatus);
+    session.RecordingNoticesChanged += () => failureObserved.TrySetResult(session.RecordingStatus);
     first.MarkIncomplete(failure);
     if (await failureObserved.Task.WaitAsync(deadline.Token) is not
         { Disposition: RecordingDisposition.Incomplete, Error: failure })
@@ -2517,8 +2517,8 @@ sealed class InterruptedInputWire : ISessionWire
 
 sealed class RejectFirstLogWrite : IRecordingFile
 {
-    public ValueTask WriteAsync(IReadOnlyList<ReadOnlyMemory<byte>> buffers, long offset, CancellationToken token) =>
-        ValueTask.FromException(new IOException("Test disk is full."));
+    public ValueTask WriteAsync(RecordingWrite write, ReadOnlyMemory<byte> payload, long offset, CancellationToken token) =>
+        write.Submit(() => ValueTask.FromException(new IOException("Test disk is full.")));
     public ValueTask FlushAsync(CancellationToken token) => ValueTask.CompletedTask;
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }

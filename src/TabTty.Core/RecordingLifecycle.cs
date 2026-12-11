@@ -4,6 +4,7 @@ internal enum RecordingDisposition { Inactive, Active, Saving, Saved, Incomplete
 
 internal readonly record struct RecordingStatus(int Part, RecordingDisposition Disposition, string? Error, bool ReleasePending);
 internal readonly record struct RecordingOperationResult(RecordingStatus Status, bool Changed);
+internal readonly record struct RecordingPartNotice(int FailedPart, string Error, int? ResumedPart);
 
 /// <summary>Owns the recording intervals and outstanding file work for one terminal generation.</summary>
 internal sealed class RecordingLifecycle(TerminalOutput terminal, SemaphoreSlim terminalOrder,
@@ -21,7 +22,31 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SemaphoreSlim 
     private Task<RecordingOperationResult>? pause, close;
 
     internal string? Failure => Volatile.Read(ref part)?.Failure;
-    internal event Action? PartFailed;
+    private readonly List<RecordingPartNotice> notices = [];
+    private int lastFailedPart;
+    internal event Action? NoticesChanged;
+
+    // The tab can drain more than one occurrence in one dispatcher turn.
+    private void RecordNotice(SessionRecording owner, int? resumedPart = null)
+    {
+        if (owner.Failure is not { } error || owner.StartFailure) return;
+        if (owner.PartNumber == lastFailedPart && resumedPart is null) return;
+        lastFailedPart = owner.PartNumber;
+        var notice = new RecordingPartNotice(owner.PartNumber, error, resumedPart);
+        if (notices.Count > 0 && notices[^1].FailedPart == owner.PartNumber) notices[^1] = notice;
+        else notices.Add(notice);
+    }
+
+    internal RecordingPartNotice[] DrainNotices()
+    {
+        lock (gate)
+        {
+            if (part is { } current) RecordNotice(current);
+            var batch = notices.ToArray();
+            notices.Clear();
+            return batch;
+        }
+    }
 
     internal RecordingStatus Status
     {
@@ -185,12 +210,14 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SemaphoreSlim 
                     activation.ThrowIfCancellationRequested();
                     if (protectedClose || !canActivate()) throw new IOException("The terminal session has ended.");
                     projections!.Start(candidate, checked(++interval));
+                    RecordNotice(previous, candidate.PartNumber);
                     Volatile.Write(ref part, candidate);
                     active = true;
                     ObserveFailure(candidate);
                     candidate = null;
                 }
                 macro?.RecordingRecovered();
+                if (previous.Failure is not null) NoticesChanged?.Invoke();
                 return new(Status, Changed: true);
             }
             finally { terminalOrder.Release(); }
@@ -251,12 +278,16 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SemaphoreSlim 
             if (!ReferenceEquals(part, owner)) return;
             if (active) StopFailedPart();
             if (owner.StartFailure) fatal = await owner.StartFailureReported.ConfigureAwait(false);
-            else macro?.RecordingFailed();
+            else
+            {
+                lock (gate) RecordNotice(owner);
+                macro?.RecordingFailed();
+            }
         }
         finally { terminalOrder.Release(); }
         if (fatal is null)
         {
-            PartFailed?.Invoke();
+            NoticesChanged?.Invoke();
             // A queue failure can precede the result of an issued first payload.
             // Retry waits for this part's release and checks its start outcome.
             await Task.WhenAny(owner.StartFailureReported, owner.ActualRelease).ConfigureAwait(false);
@@ -291,55 +322,6 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SemaphoreSlim 
         }
     }
 
-    internal static async Task<(SessionRecording? Recording, int Part)> PrepareInitialAsync(
-        string path, ConnectionProfile profile, MacroRun? macro, CancellationToken token,
-        RecordingSettings? settings = null, RecordingOverrides overrides = default)
-    {
-        int number = 1;
-        if (!profile.RecordsOutput) return (null, number);
-        string? macroName = macro?.RecordingMacroName;
-        var prepared = await PreparePartAsync(activation => SessionRecording.Open(path, profile, macroName,
-            settings: settings ?? RecordingSettings.Resolve(path, profile, macroName, overrides: overrides), token: activation), token)
-            .ConfigureAwait(false);
-        return (prepared, number);
-    }
-
-    internal static async Task<SessionRecording> PreparePartAsync(Func<CancellationToken, SessionRecording> open, CancellationToken activation)
-    {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(activation);
-        deadline.CancelAfter(TimeSpan.FromSeconds(30));
-        CancellationToken token = deadline.Token;
-        await ApplicationResources.FilePreparations.WaitAsync(token).ConfigureAwait(false);
-        var result = new TaskCompletionSource<SessionRecording>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var adoption = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                token.ThrowIfCancellationRequested();
-                var prepared = open(token);
-                result.SetResult(prepared);
-                if (!await adoption.Task.ConfigureAwait(false))
-                    await prepared.FinishAsync().ConfigureAwait(false);
-            }
-            catch (Exception error)
-            {
-                result.TrySetException(error);
-                _ = result.Task.Exception;
-            }
-            finally { ApplicationResources.FilePreparations.Release(); }
-        });
-        try
-        {
-            var prepared = await result.Task.WaitAsync(token).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-            adoption.SetResult(true);
-            return prepared;
-        }
-        catch
-        {
-            adoption.SetResult(false);
-            throw;
-        }
-    }
+    internal static Task<SessionRecording> PreparePartAsync(Func<CancellationToken, SessionRecording> open, CancellationToken activation) =>
+        new RecordingPreparation(activation, TimeProvider.System).OpenAsync(open);
 }

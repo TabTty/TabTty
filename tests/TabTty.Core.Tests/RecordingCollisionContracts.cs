@@ -171,11 +171,12 @@ internal static class RecordingCollisionContracts
     {
         internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public async ValueTask WriteAsync(IReadOnlyList<ReadOnlyMemory<byte>> buffers, long offset, CancellationToken token)
-        {
-            Started.TrySetResult();
-            await Result.Task.WaitAsync(token);
-        }
+        public ValueTask WriteAsync(RecordingWrite write, ReadOnlyMemory<byte> payload, long offset, CancellationToken token) =>
+            write.Submit(async () =>
+            {
+                Started.TrySetResult();
+                await Result.Task.WaitAsync(token);
+            });
         public ValueTask FlushAsync(CancellationToken token) => ValueTask.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }

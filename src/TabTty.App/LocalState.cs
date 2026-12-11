@@ -54,16 +54,19 @@ internal static class LocalState
         return true;
     });
 
-    public static bool TryChange(Func<JsonObject, bool> update)
+    public static bool TryChange(Func<JsonObject, bool> update, CancellationToken beforeIssue = default)
     {
         if (temporaryDefaults) throw new InvalidOperationException(App.Text("UseTemporaryState"));
         if (VerifiedFilePublication.HasPendingPublication(StatePath))
             throw new IOException(App.Text("StoreSaveUnverified"));
         var (state, original) = ReadSnapshot();
+        beforeIssue.ThrowIfCancellationRequested();
         if (!update(state)) return false;
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(state);
         if (bytes.Length > 16 * 1024 * 1024) throw new InvalidDataException(App.Text("LocalStateInvalid"));
-        JsonStoreRecovery.Save(StatePath, bytes, original, path => _ = ReadSnapshot(path), keepPrevious: false);
+        beforeIssue.ThrowIfCancellationRequested();
+        JsonStoreRecovery.Save(StatePath, bytes, original, path => _ = ReadSnapshot(path),
+            keepPrevious: false, beforeIssue: beforeIssue);
         Volatile.Write(ref verifiedBytes, bytes);
         return true;
     }
