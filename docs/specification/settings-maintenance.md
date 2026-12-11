@@ -94,6 +94,8 @@ For profile unregistration, remove trust before removing the catalog entry. If o
 
 Expose **Recheck last save** from the report for the affected unresolved save. Rechecking observes the effects of that save. **Verify backup** reads a selected ZIP. **Recreate with defaults** names the selected file and effects and requires explicit confirmation. It supports settings, highlights, the profile catalog, local state and SSH host keys as separate targets. Recreating the catalog clears registration data. Recreating local state clears placement and remembered log drive mappings. Recreating SSH host keys returns future connections to ordinary host-key review. A damaged profile or macro trust store may be recreated empty through the affected category's **Remove all**, with the affected scope shown before confirmation.
 
+Bind **Recheck last save** to the target file and the original save operation ID for every store that offers this action. Check that the same operation still awaits verification when the user invokes it. If a later save to the same file is unresolved, a recheck from the older report leaves that save pending.
+
 [Common save and recovery rules](persistence-and-windows.md#save-and-recovery) · [Microsoft user and PC protection](https://learn.microsoft.com/en-us/windows/win32/seccng/cng-dpapi-constants)
 
 ## Acceptance cases
@@ -105,3 +107,4 @@ Expose **Recheck last save** from the report for the affected unresolved save. R
 5. Cover identical and differing profile collisions, failed recycle and failed placement after successful recycle. Verify that the result names actual effects and every recycled path.
 6. Restore files alone and registrations with their files. Verify catalog rebinding and excluded registrations. Verify that neither `state.json` nor its data is in the ZIP and that restore leaves `state.json` and local trust stores unchanged. Verify that a successful `state.json` save or recreation leaves no prior-generation backup.
 7. Copy a protected file to another PC or corrupt one of the files. Verify that the other trust categories remain available and recreation is scoped. Inject failures into each registration write and its compensation, including across restart, and verify that no incomplete new trust authorizes a connection.
+8. Resolve save A from another window, then leave save B to the same file unresolved. Invoke a stale recheck action from A. B must still await verification through its own report.

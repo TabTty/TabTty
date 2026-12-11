@@ -335,34 +335,45 @@ On failure disconnect and retain the tab. Do not automatically probe Telnet/seri
 - Decide whether and how to record terminal output in the profile before
   connecting. Recording configured as enabled starts as part of the session.
 - Raw and Text are receive-only, including remote echo but excluding local
-  echo (Q90 restored). Raw must preserve original terminal-payload bytes exactly.
-  Terminal mode safely merges received output and enabled
-  local echo without original-byte fidelity (Q94 accepted). It records ordered
-  UTF-8 text and equivalent supported VT controls, keeping Q92's local Enter
-  CRLF and Q93's no-heuristic-deduplication rule. Q91's structured Raw container
-  and the earlier combined-mode line snapshots are superseded.
+  echo. Raw preserves original eligible terminal-payload bytes. Text records
+  the receive stream with printable operation markers, including formatting,
+  under the [2026-12-10 contract](../specification/text-log-format.md).
+  [Terminal](../specification/terminal-log-format.md) includes enabled local
+  echo. LF, orderly stop and alternate entry capture all eligible unwritten
+  normal content. Retirement of unwritten content and exceeding the unwritten-cell
+  threshold use the same capture scope. Consider the window showing the
+  latest position at the bottom of the combined normal-screen history and
+  display. Use the last physical rows that fit in one window at the current
+  width and height both to decide whether to capture everything and to select
+  the portion left pending on a partial capture. This also applies while a
+  user is browsing older history. If every unwritten
+  portion lies within those rows, capture all of it. Otherwise capture
+  unwritten portions outside those rows and any unwritten portion about to retire.
+  Surviving unwritten portions inside remain pending. For retirement, determine locations
+  before removing the outgoing content. Alternate exit or stop captures the
+  final screen. Terminal uses append-only UTF-16 LE with BOM.
+  The former Q94 operation stream and edited-row Text meanings are superseded.
 - Offer independent Raw, Text, and Terminal checkboxes, permitting any
   combination including all three (Q96 accepted). New profiles have all
   unchecked, meaning disabled. The former Both choice corresponds to Raw plus
   Text. Use separate files and shared pause/resume/retry for the selected set.
+- Store the optional JSON integer `logging.terminalUnwrittenCellThreshold`.
+  An omitted value defaults to 10,240, including in existing v1 profiles.
+  Explicit zero disables this trigger. Positive integers enable it. Changes
+  apply on the next connection. Count unwritten active normal-screen and
+  history cells together. When the count strictly exceeds the threshold, use
+  the actual locations of the unwritten content to select the scope described
+  above. The threshold trigger adds no trailing newline and applies only to
+  normal-screen recording. See the
+  [counting and acceptance rules](../specification/terminal-log-format.md#unwritten-cell-threshold).
 - Allow pause and resume during a session with recording enabled.
 - A session created with recording disabled cannot start recording midway.
 - Keep recording status visible. Pausing logging must not pause reception,
   terminal state updates, display, or highlighting.
-- Preserve the mode boundaries in `receive-logging-issue.md`: Raw is a headerless
-  exact received-byte stream. Normal-screen Text uses line contents after
-  received editing operations, without local-echo content or cursor changes,
-  and does not finalize on a lone CR or locally generated Enter.
-  Q92's local CRLF behavior belongs only to the new combined mode. Q94 confirms
-  recording its operations without waiting for edited-line snapshots. Its
-  interval policy is confirmed in Q98: resume new eligible complete operations
-  without a newline wait, omit units already incomplete at resume, and inject
-  no earlier screen contents or restore-state setup. Q97's display-operation
-  scope excludes non-display effects, queries/replies, and unsupported fragments.
-  Alternate-screen Text records received text with controls removed or replaced,
-  without waiting for displayed-line finalization: preserve TAB/CRLF/LF,
-  turn standalone CR into LF, and remove other terminal controls. Logging is
-  independent of tab visibility and scrollback browsing.
+- Preserve the mode boundaries in the current Text contract and
+  `receive-logging-issue.md`. Text preserves TAB/CR/LF and received control
+  spellings on both screens; do not normalize CR or wait for edited lines.
+  Logging is independent of tab visibility and scrollback browsing.
 
 The profile can specify the log folder, filename template, and log collision
 policy (`error`, `overwrite`, or `append`). The [recording contract](receive-logging-issue.md#log-filename-template-redesign)
@@ -378,25 +389,22 @@ lifecycle; see `receive-logging-issue.md` and `future-macro-design.md`.
 A pause closes the current files. Resume starts a new recording part and applies
 the captured template and collision policy. A serial allocates a new name. With
 a fixed name and `append`, recording continues at the end of the closed file.
-Both cases omit paused output. On pause, disconnect, and orderly
-exit, flush eligible incomplete normal-screen Text without adding a newline.
-This means the current edited contents eligible for that recording interval,
-not the history of keystrokes or received editing operations.
-Normal-screen Text resume/retry skips the in-progress mixed logical line,
-including newly received characters before its terminating newline, and starts
-with the next new logical line. Alternate-screen Text and Raw resume immediately
-from new received data, without replaying the existing screen or paused output.
-For Text, keep decoder/parser state without making earlier partial units
-eligible to log. Terminal likewise keeps receiver state live, excludes receive
-units incomplete at resume, and accepts independent new local operations without
-waiting for the pending receive unit. Its new part contains new eligible
-operations only and does not reconstruct the screen/state from the gap.
-
-Entering the alternate screen flushes eligible pending normal-screen text once,
-without adding a newline. Returning finishes eligible alternate-screen output
-and resumes normal-screen handling without dumping the restored screen.
-Switching screens cannot backfill missed output or duplicate unchanged text;
-it does not add diagnostic markers, blank lines, or new recording parts.
+Raw and Text omit paused bytes. Normal-screen Terminal admits display writes
+that complete while recording. An eligible extension makes the entire updated
+grapheme pending, including a base displayed during pause. Neighboring
+unchanged paused text stays excluded. Alternate-screen snapshots follow the
+rule below.
+Text's pause/EOF/close finalization retains
+eligible partial input and literal-prefix candidates as FRG, without synthetic
+newlines. Resume immediately admits new eligible bytes, including continuations
+of earlier partial units, without replaying excluded prefixes or screen content.
+Source decoder/parser context remains live through pauses. Ordinary flushes do
+not split units. Screen switching records only its received Text operation and
+does not dump pending screen rows or create another part. Terminal normal-screen
+recording applies the completion and grapheme rules above. Its alternate screen captures the
+whole current display at exit/stop after resume, including paused edits. Exit
+while still stopped settles that alternate region without output or backfill.
+Entering alternate drains normal pending content without pausing the group.
 
 Connect, reconnect, resume, and recording retry start a recording part.
 File size alone never starts another part.
@@ -405,7 +413,9 @@ Explorer is not required and is excluded; a dedicated log viewer/search UI is
 also outside the initial scope.
 
 Any [recording start failure](receive-logging-issue.md#log-filename-template-redesign)
-fails the connection, including on resume or retry. A later write failure stops
+fails the connection, including on resume or retry. Writing the Terminal BOM
+is part of file preparation. The first Terminal payload write must still
+succeed, including when the writer batches it with the BOM. A later write failure stops
 all selected recordings, reports a persistent error, and keeps the connection
 usable. Explicit retry opens new parts for all selected formats.
 Accepted Q147-Q148 require bounded background writes, a roughly one-second
@@ -413,8 +423,8 @@ normal buffering target, and explicit durable flush requests at eligible pause,
 EOF, disconnect, and orderly-close boundaries. Neither queue admission nor that
 target guarantees disk durability. Keep failed I/O ownership separate from new
 parts and report incomplete recording rather than silently discarding it.
-Detailed screen-derived text semantics and remaining bounds are tracked in
-`receive-logging-issue.md`.
+Use the [Text receive format](../specification/text-log-format.md) and [Terminal
+display format](../specification/terminal-log-format.md) for the per-mode acceptance cases.
 
 ## Confirmed disconnect and reconnect behavior
 

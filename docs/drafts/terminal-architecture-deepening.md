@@ -1,5 +1,7 @@
 # Terminal architecture deepening interview
 
+> The recording representation and projection examples in this November interview describe the earlier implementation. For current recording operations and their acceptance outputs use the [Text receive contract](../specification/text-log-format.md) and [Terminal display contract](../specification/terminal-log-format.md).
+
 Status: all three candidates confirmed and ready for separately requested
 implementation, 2026-11-16. Q14 completes the final shared-understanding review.
 The user selected all three

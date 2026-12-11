@@ -1,5 +1,7 @@
 # Whole-codebase architecture deepening interview
 
+> The [Text receive format](../specification/text-log-format.md) and [Terminal display format](../specification/terminal-log-format.md) supersede this November interview's recording projections, serialized Text-position model and old writer examples. Source observations describe the implementation reviewed at that time.
+
 Status: design review complete, 2026-11-18. The user selected all six candidates
 from the whole-codebase review for sequential exploration and has now finalized
 candidate 6 and the entire review. Candidates 1-5 are design-ready through
@@ -3276,19 +3278,11 @@ its existing bounded external pages and continuation validation. If a caller's
 text allowance cannot fit the next supported complete cluster, return the
 existing `resource_limit` without progress, not an endless empty continuation.
 
-The serialized Text-position owner remains distinct from the editable grid and
-from stored-span observation. It accounts for newly emitted text, previous/new
-width and serialized TAB position without replaying an emitted prefix. Never
-infer a TAB from an unproved column: use the existing final-spaces/text
-representation when faithful TAB expansion cannot be established. Whether an
-internal position is represented as unknown is an implementation choice, not
-approval of the current source's particular `known=false` threshold. Q25's
-bounded retention is normal continued processing, not a source/grid failure;
-exporting multiple stored spans must not manufacture an oversized authoritative
-cluster. Normal-screen Text uses the retained receive-only spelling, while
-alternate Text, Terminal and Raw keep their respective eligible original input.
-Serialized-position capacity handling cannot silently discard stored content
-or turn a logging-only problem into a new terminal failure policy.
+Raw retains eligible bytes and Text retains eligible scalars in receive order
+on both screens. Display storage saturation does not truncate either stream.
+Terminal, copy and observations use the retained spelling. Tab spans and
+pending display content are serialized by the Terminal contract. Bounded
+per-grapheme retention is a normal case for the grid and its consumers.
 
 #### Capacity, cancellation and contextual failures
 
@@ -3446,7 +3440,7 @@ do not add a Unicode test-only production port.
 | 12 | Initial UTF-8 signature per source, interior/repeated FEFF and isolated marks | Existing decoder/zero-cell/drawing-only behavior; aid excluded from text/copy/logs and offsets |
 | 13 | DATA/stderr/local echo, VT cutoff, independent REP/grid/Text tails and saturation | Preserve provenance and independent break state; no whole-source early return or duplicate prefix; REP replays its retained spelling |
 | 14 | Right-edge width growth/shrink, wrap on/off, whole-cluster erase and resize/reflow | Correct complete placement, revisions, retained anchors and recording content under all relevant chunk splits |
-| 15 | Serialized Text continuation, retirement, TAB fidelity and concatenation of stored spans | Independent bounded position; normal Text uses retained spelling, alternate Text/Terminal/Raw preserve their eligible original input; no invented overflow or TAB without proven faithful expansion |
+| 15 | Text and Terminal across grapheme saturation, retirement and TAB | Text preserves eligible scalars and received TAB on both screens. Terminal captures retained spellings and uses display-span TAB rules. Raw preserves the original eligible bytes. |
 | 16 | Same complete finalized paste without a live terminal and in preview/send paths | Identical counts and semantic units; no captured live-session state in shared analysis |
 | 17 | Source exceeds its captured maximum, target's final-page unencodable suffix or unsuccessful reservation | Whole pre-send refusal; broadcast sends no payload/start marker to any target when one required preparation fails |
 | 18 | Shared paste sent to targets with different encodings, Ambiguous width and bracket modes | Shared segmentation but target-specific bytes, closure, stopping and echo; source limit is checked before target conversion, with no separate encoded-payload cap; application/target admission remains required |
@@ -3649,26 +3643,18 @@ External clipboard text contains the retained original scalars only.
 | Consumer or projection | Consequence of storage saturation |
 | --- | --- |
 | Screen, scrollback, copy, UIA, screen/history observation and search | Use retained text and authoritative spans; omitted continuations are absent |
-| Normal-screen Text recording | Uses the receive-only projection's retained edited text, so its omitted continuations are absent |
-| Alternate-screen Text recording | Continues to receive original eligible incoming scalars under its existing streaming contract; grid-storage omission does not remove them |
-| Terminal recording | Continues to receive original eligible graphic/local-echo operations under its existing canonical-stream contract; grid-storage omission does not remove them |
+| Text recording on either screen | Preserves every eligible received scalar, including continuations omitted from the display |
+| Terminal recording on either screen | Captures only the retained spelling, at most 256 scalars per grapheme, including eligible enabled local echo |
 | Raw recording | Continues to admit original terminal-payload bytes before decoding under the existing interval/I/O policy |
 | REP | Replays the source-local retained spelling, at most 256 scalars, through the existing resolved-text path; it cannot reconstruct an omitted suffix |
 | Outgoing paste | Must not reuse a display prefix as its payload or silently discard input; its large-single-grapheme handling is resolved separately in Q27 |
 | Local-echo display | Uses the same retained-prefix policy even when the corresponding submitted input was longer; existing receive-only Raw/Text exclusions remain |
 
-Do not describe all Text recording as cell-derived: the normal and alternate
-screen contracts differ. Current source evidence is `model.rs:1543-1577`, where
-`operation_scalar` and alternate `text_scalar` run before grid insertion, and
-`model.rs:1465-1476`, where REP uses the source spelling. These are ownership
-evidence, not runtime verification of the proposed behavior.
-
-The serialized Text-position owner must not become a text-discarding mechanism.
-Keep bounded position reasoning and the existing rule that a TAB is emitted
-only when its serialized expansion is proven faithful; otherwise use its final
-spaces/text. An internal unknown position does not erase already emitted text
-or justify session failure. Do not copy a grid tail or introduce a full-text
-archive merely for this calculation.
+For an intact received TAB, Text records TAB regardless of display position.
+Terminal uses its [display TAB rules](../specification/terminal-log-format.md)
+when a contributing tab span survives. The location of the serialized cursor
+in the historical edited-row Text implementation does not determine either
+format's eligible source content.
 
 This specific storage omission is normal continued processing. It does not set
 the existing fatal terminal/incomplete status or fail the recording group,
@@ -3697,8 +3683,8 @@ the revised matrix above incorporates the following required cases:
 - Saturation around Indic, Prepend, Hangul, RI and VT continuation cutoffs;
   interleaved DATA/stderr/local echo; independent source/grid/recording tails;
   REP of a capped spelling; identical Estimate/Execute classification.
-- Normal Text/copy/history use the capped spelling while Raw, Terminal and
-  alternate Text retain their respective original eligible input. No hidden
+- Terminal, copy and history use the capped spelling. Raw preserves its
+  eligible bytes and Text preserves eligible scalars on both screens. No hidden
   whole-operation early return, prefix replay or recording-failure notification.
 
 This keeps the module's depth and locality: ordinary callers still use C's

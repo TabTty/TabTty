@@ -78,6 +78,19 @@ public sealed class ConnectionProfile
     public bool RecordText => Logging.GetProperty("text").GetBoolean();
     public bool RecordTerminal => Logging.GetProperty("terminal").GetBoolean();
     public bool RecordsOutput => RecordRaw || RecordText || RecordTerminal;
+    public ulong TerminalUnwrittenCellThreshold => ReadTerminalThreshold(Logging);
+
+    private static ulong ReadTerminalThreshold(JsonElement logging)
+    {
+        if (!logging.TryGetProperty("terminalUnwrittenCellThreshold", out var value)) return 10_240;
+        if (value.ValueKind == JsonValueKind.Number)
+        {
+            if (value.TryGetUInt64(out ulong cells)) return cells;
+            // A larger integer can never be exceeded by the retained grid.
+            if (value.GetRawText().All(char.IsAsciiDigit)) return ulong.MaxValue;
+        }
+        throw new InvalidDataException("Invalid profile field: terminalUnwrittenCellThreshold.");
+    }
     public string LogDirectory => Logging.TryGetProperty("directory", out var value) ? value.GetString()! : "";
     public string LogFilenameTemplate => Logging.TryGetProperty("filenameTemplate", out var value) ? value.GetString()! : "";
     public LogCollisionPolicy LogCollision { get; }
@@ -493,6 +506,7 @@ public sealed class ConnectionProfile
         Boolean(logging, "raw");
         Boolean(logging, "text");
         Boolean(logging, "terminal");
+        _ = ReadTerminalThreshold(logging);
         OptionalLogText("directory", 32760);
         OptionalLogText("filenameTemplate", RecordingNameTemplate.MaximumLength);
         LogCollisionPolicy policy = LogCollisionPolicy.Error;

@@ -22,9 +22,10 @@ substitution; this is not a full semantic profile-approval gate.
 
 Continue counting active normal-screen rows plus scrollback at the current
 width. The cap is physical rows, not logical lines or only the currently visible
-viewport. Preserve Q106's oldest-content retirement/reflow policy and Text's
-eligible pre-retirement flush without added newlines. Scrolling the viewport
-does not retire content or produce log records. Keep active-screen height at
+viewport. If unwritten content retires, [Terminal](../specification/terminal-log-format.md#normal-screen-capture-boundaries-and-scope)
+selects unwritten content relative to the latest-position window before
+displacement. The same range defines threshold capture after a display change.
+Scrolling the viewport does not retire content or produce log records. Keep active-screen height at
 or below the selected cap; do not increase the cap automatically for a large window.
 
 An increasing saved value does not restore discarded history. Reconnection
@@ -32,7 +33,7 @@ creates a new session under its captured settings rather than resizing old
 history retroactively. The UI does not offer an unlimited value.
 
 This row range alone is not a complete memory bound. Maximum columns, cell/text/
-combining-sequence storage, alternate-screen and receive-only Text projection,
+combining-sequence storage, alternate-screen snapshots, Text conversion state,
 aggregate session memory, and cache/worker budgets remain technical contracts
 to complete before implementation. Do not claim that 100,000 arbitrarily wide
 or large-text rows fit a particular memory size or promise throughput without
@@ -50,15 +51,15 @@ Bound queue item/metadata counts and aggregate sessions separately. Shared stora
 can be counted once only if ownership and lifetime actually justify that count.
 
 Serialize/write in bounded units and preserve each file's ordering. A batch
-may be split for I/O without changing logical content, log parts, or Text
-finalization rules. Do not force an incomplete editable Text line to disk just
-because the I/O queue is approaching its budget. A retained-content retirement
-still submits its eligible snapshot or reports a recording failure before
-discarding the terminal backing state under Q106.
+may be split for I/O without changing any format's capture rules or part
+boundaries. Queue pressure does not trigger Terminal display capture. When
+unwritten content retires, submit the selected Terminal payload or report
+recording failure before discarding its backing state.
 
 If a record cannot be admitted within the budget, stop accepting records for
-all selected formats, mark recording failed/incomplete, and report a persistent
-status while reception, terminal processing, and the connection continue.
+all selected formats and report a persistent incomplete status. Failure on a
+part's first payload write for a selected format fails the connection. A later
+write failure keeps reception and terminal processing active.
 Do not drop an old queue item to accept a new one while claiming a complete
 recording. Do not stop serial reads or change handshake settings merely to let
 the disk catch up. This extends the accepted mid-write-failure policy, not an
@@ -176,7 +177,7 @@ pausing reads is not a general substitute for flow control.
 ## Remaining technical contracts
 
 Complete aggregate memory/item/worker limits, terminal cell/column/cluster bounds,
-nonlinear Text provenance, event cutoffs and failed-part accounting, bounded
+Terminal unwritten-content tracking, event cutoffs and failed-part accounting, bounded
 serializer/writer ownership, pause/resume/close races, initial-file-open deadlines,
 and driver-cancellation cleanup. Preserve the no-profile-approval trust boundary
 while applying required resource guards. Later authorized performance/failure

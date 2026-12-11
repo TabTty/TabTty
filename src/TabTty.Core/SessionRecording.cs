@@ -29,7 +29,7 @@ internal sealed class SessionRecording
     private bool stopped, protectClose, receiveFlushQueued, settled;
     private readonly record struct Work(RecordingFormat Format, byte[]? Payload, bool Flush = false);
     private string? failure;
-    private bool startFailure;
+    private readonly TaskCompletionSource<string> startFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ResourceReservation payloadReservation = ApplicationResources.LogPayload.Reserve(0);
     private readonly CancellationTokenSource abandon = new();
     private readonly TaskCompletionSource incomplete = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -104,7 +104,8 @@ internal sealed class SessionRecording
     }
 
     public string? Failure => Volatile.Read(ref failure);
-    internal bool StartFailure => Volatile.Read(ref startFailure);
+    internal bool StartFailure => startFailure.Task.IsCompletedSuccessfully;
+    internal Task<string> StartFailureReported => startFailure.Task;
     public static SessionRecording Open(string profilePath, ConnectionProfile profile, string? macroName = null,
         int part = 1, RecordingDestination? destination = null, TimeProvider? timeProvider = null,
         RecordingSettings? settings = null, CancellationToken token = default,
@@ -163,6 +164,7 @@ internal sealed class SessionRecording
                 _ => throw new InvalidDataException("Invalid log collision policy.")
             };
             List<FileStream>? toTruncate = collision == LogCollisionPolicy.Overwrite ? [] : null;
+            RecordingFile? terminalFile = null;
             return AcquireFiles(selected, format =>
             {
                 activation.ThrowIfCancellationRequested();
@@ -171,18 +173,25 @@ internal sealed class SessionRecording
                 var stream = new FileStream(stem + FileExtension(format), mode, FileAccess.Write, FileShare.Read,
                     bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
                 toTruncate?.Add(stream);
-                return new RecordingFile(stream);
-            }, toTruncate is not null ? TruncateFiles : null);
+                var file = new RecordingFile(stream);
+                if (format == RecordingFormat.Terminal) terminalFile = file;
+                return file;
+            }, FinishPreparation);
 
-            void TruncateFiles()
+            void FinishPreparation()
             {
                 // Acquire all selected files before replacing any recorded content.
                 destination?.Verify();
-                foreach (FileStream stream in toTruncate!)
+                if (toTruncate is not null)
                 {
-                    activation.ThrowIfCancellationRequested();
-                    stream.SetLength(0);
+                    foreach (FileStream stream in toTruncate)
+                    {
+                        activation.ThrowIfCancellationRequested();
+                        stream.SetLength(0);
+                    }
                 }
+                activation.ThrowIfCancellationRequested();
+                terminalFile?.PrepareTerminal();
             }
         }
     }
@@ -304,9 +313,9 @@ internal sealed class SessionRecording
     {
         lock (gate)
         {
+            if (duringStart) startFailure.TrySetResult(message);
             if (failure is null)
             {
-                Volatile.Write(ref startFailure, duringStart);
                 Volatile.Write(ref failure, message);
             }
             stopped = true;
@@ -451,7 +460,14 @@ internal sealed class SessionRecording
     private sealed class RecordingFile(FileStream stream) : IRecordingFile
     {
         // Append opens at EOF with exclusive write access. Each writer tracks progress from its own part's start.
-        private readonly long partStart = stream.Position;
+        private long partStart = stream.Position;
+
+        public void PrepareTerminal()
+        {
+            if (stream.Length != 0) return;
+            stream.Write([0xff, 0xfe]);
+            partStart = stream.Position;
+        }
         public ValueTask WriteAsync(IReadOnlyList<ReadOnlyMemory<byte>> buffers, long offset, CancellationToken token) =>
             RandomAccess.WriteAsync(stream.SafeFileHandle, buffers, partStart + offset, token);
 

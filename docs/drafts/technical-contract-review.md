@@ -40,8 +40,9 @@ valid multibyte continuation that resembles a printable VT delimiter remains
 part of the character. Exact malformed-unit consumption vectors are still
 required for each codec family.
 
-The following Text behavior follows Q149-Q151, rather than copying a reference
-application's logger:
+The table below records the former Q149–Q151 edited-row Text design. Current
+recording acceptance follows the [Text receive format](../specification/text-log-format.md)
+and the [Terminal capture rules](../specification/terminal-log-format.md).
 
 | Received operation | Display effect | Normal-screen Text consequence |
 | --- | --- | --- |

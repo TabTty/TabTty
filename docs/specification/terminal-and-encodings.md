@@ -1,5 +1,13 @@
 # Initial terminal and encoding contract
 
+> Logging update, 2026-12-10: the [Text receive-log contract](text-log-format.md)
+> governs recording independently of display execution below. Controls ignored
+> by the display can still be recorded; formatting is retained, REP stays an
+> operation, and partial/invalid input uses explicit markers. Historical Text
+> edited-row/omission references below do not override that contract.
+> The [Terminal log](terminal-log-format.md) uses the retained display spelling
+> on both screens and applies the capture rules for the active screen.
+
 Implementation allocation update, 2026-11-16: the
 [complete Rust terminal design](native-terminal-core.md) implements the
 behavior below without managed fallback, including all supported encodings
@@ -122,10 +130,11 @@ not. An incrementally extended cluster can change its width; recompute its
 cell placement before publishing the next snapshot. Keep the last editable
 cluster's provenance and apply the bounded stored-prefix rule below. Layout
 reflow joins only soft-wrapped normal lines and
-preserves anchors, attributes, clusters, recorded revisions, and explicit
-hard boundaries. Enforce the captured physical-row quota before publishing;
-retirement records eligible Text without LF. Alternate resize clips/pads,
-does not reflow, and parks normal content until its eventual return/reflow.
+preserves anchors, attributes, clusters, Terminal written state, and explicit
+hard boundaries. Enforce the captured physical-row quota before publishing.
+Qualifying retirement uses the [Terminal capture rules](terminal-log-format.md).
+Reflow and retirement produce no Text output of their own. Alternate resize
+clips/pads, does not reflow, and parks normal content until its return/reflow.
 
 ### Pinned emoji recognition
 
@@ -169,30 +178,32 @@ next real grapheme break or existing VT continuation cutoff. Repeatedly testing
 the truncated prefix against the next scalar is insufficient: a retained ZWJ
 must not absorb a later independent cluster after its omitted continuation.
 
-The source-local last-graphic/REP spelling, each editable-grid projection and
-serialized Text-position state remain independent. One owner's saturation must
+The source-local last-graphic/REP spelling, editable-grid state and receive-log
+conversion remain independent. One owner's saturation must
 not stop the whole source operation: other projections, recording eligibility
 and full-stream break state still advance. Width, recognition and drawing-aid
 eligibility use each owner's retained prefix through scalar 256; omitted
 VS15/VS16 or other suffixes do not alter its stored geometry. Estimate and
 Execute use the same classification from their independent states.
 
-Screen, scrollback, copy, UIA, screen/history observations, search and normal-
-screen Text recording use the corresponding retained spelling. Alternate-screen
-Text and Terminal recording still receive their original eligible scalar or
-operation stream; Raw still receives original terminal-payload bytes. Storage
-saturation must not bypass those independent paths. Existing recording interval,
-source-provenance and I/O-failure rules still apply, with no backfill or claim
-of file durability. REP replays its source-local retained spelling through the
-existing resolved-text path and cannot reconstruct omitted continuations.
+Screen, scrollback, copy, UIA, screen/history observations, search and Terminal
+recording use retained display spellings. On either screen, for a received
+`e` followed by 256 combining U+0301 marks, the retained cluster contains
+`e` and the first 255 marks. Capture this retained spelling when eligible.
+An omitted continuation beyond scalar 256 advances segmentation but cannot by
+itself change the spelling or make a previously written cluster unwritten.
+On both screens Text records all 257 eligible scalars. Raw records their original
+eligible bytes. For display execution REP reuses its source-local retained
+spelling. Text records the received REP operation. Recording interval, source
+ordering and I/O failure rules continue to apply.
 
 Reflow, selection and observations use authoritative stored spans. Freshly
 segmenting exported concatenated prefixes may produce different spans and must
 not redefine the stored ones. Add no invisible separators to copied text.
 UIA's full-result promise covers retained text and permits no additional
-provider-time truncation. Serialized Text position remains bounded and does not
-discard stream text; emit TAB only when its expansion is provably faithful,
-otherwise use the existing final-spaces/text representation.
+provider-time truncation. Terminal preserves an intact TAB and serializes an
+edited tab span under its [spacing rules](terminal-log-format.md#newlines-spacing-and-tabs).
+Text preserves the received TAB on either screen.
 
 This omission is normal continued processing, without a per-scalar warning,
 new dialog, fatal incomplete status or recording failure. Actual resource,

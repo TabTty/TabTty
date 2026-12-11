@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn received_edits_fit_the_preflight_allowance_when_split_or_batched() {
+    let insert = b"\x1b[2;1H\x1b[L\x1b[L\x1b[1;4r";
+    let insert_text = br#"!!![[CUP:2;1]]!!!![[IL]]!!!![[IL]]!!!![[CSI:"1;4r"]]!!"#;
+    for split in [true, false] {
+        let mut model = Model::new(3, 24, 100, 1);
+        model.set_receive_only();
+        model.begin_recording(2, 1).unwrap();
+        model.feed(0, b"AAABBB\r\n\x1b[H!", 2).unwrap();
+        assert_eq!(model.text_log.bytes, b"AAABBB\r\n!![[CUP]]!!");
+        let scroll = b"\x1b[2T";
+        let packets = if split { vec![insert.to_vec(), scroll.to_vec()] } else { vec![[insert.as_slice(), scroll].concat()] };
+        let mut seen = Vec::new();
+        for packet in packets {
+            let limit = model.preflight(0, 0, &packet, 2).unwrap();
+            model.set_limit(limit).unwrap();
+            model.admit(0, 0, &packet, 2).unwrap();
+            model.feed(0, &packet, 2).unwrap();
+            assert!(model.quota_bytes() <= limit);
+            seen.extend_from_slice(&model.text_log.bytes);
+        }
+        assert_eq!(seen, [insert_text.as_slice(), b"!![[SD:2]]!!"].concat());
+    }
+}
+
+#[test]
 fn printable_ascii_cluster_count_keeps_unicode_boundaries_exact() {
     let unicode = Unicode::new();
     for start in 0..95 {
@@ -86,6 +111,42 @@ fn prepared_admission_is_bounded_and_operation_specific() {
     assert_eq!(model.prepared.operation, 1);
     model.complete(0).unwrap();
     assert_eq!(model.admit(0, 0, &[], 0), Err(UNSUPPORTED));
+}
+
+#[test]
+fn preparing_or_rejecting_a_resize_does_not_consume_received_data() {
+    let mut model = Model::new(8, 2, 3, 1);
+    model.set_receive_only();
+    model.feed(0, b"abcdefgh", 2).unwrap();
+    assert_eq!(model.text_log.bytes, b"abcdefgh");
+    model.flush(2).unwrap();
+    assert!(model.text_log.bytes.is_empty());
+    model.feed(0, b"ijklmnopqrstuvwx\x1b[", 2).unwrap();
+    assert_eq!(model.text_log.bytes, b"ijklmnopqrstuvwx");
+    let pending = model.prepare_resize(4, 2).unwrap();
+    model.snapshot().unwrap();
+    assert_eq!(model.apply_resize(pending), Err(1));
+    assert_eq!(model.text_log.bytes, b"ijklmnopqrstuvwx");
+    model.resize(4, 2).unwrap();
+    assert!(model.text_log.bytes.is_empty());
+    model.feed(0, b"3G\n", 2).unwrap();
+    assert_eq!(model.text_log.bytes, b"!![[CHA:3]]!!\n");
+}
+
+#[test]
+fn reflow_preserves_the_received_format_character_without_reemission() {
+    let mut model = Model::new(4, 1, 3, 1);
+    model.set_receive_only();
+    model.feed(0, "abcd\u{feff}".as_bytes(), 2).unwrap();
+    assert_eq!(model.text_log.bytes, "abcd\u{feff}".as_bytes());
+    model.flush(2).unwrap();
+    assert!(model.text_log.bytes.is_empty());
+    model.feed(0, b"efghi", 2).unwrap();
+    assert_eq!(model.text_log.bytes, b"efghi");
+    model.resize(8, 1).unwrap();
+    assert!(model.text_log.bytes.is_empty());
+    model.feed(0, b"\n", 2).unwrap();
+    assert_eq!(model.text_log.bytes, b"\n");
 }
 
 fn assert_probe_equal(left: &Probe, right: &Probe) {

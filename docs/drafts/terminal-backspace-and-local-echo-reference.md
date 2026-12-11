@@ -33,11 +33,13 @@ timestamps off. `U+0008` denotes an actual Backspace control character.
 
 ## Reading the example against TabTty's specification
 
-TabTty also specifies **`ABZ` on screen**. Its normal-screen **Text log records
-`AZ`** because its cursor receives only `AB` before BS moves it back onto
-`B`. The **Raw log** holds `41 42 08 5A 0D 0A`. The **Terminal log** includes
-the locally echoed `x` and the subsequent BS as ordered display operations,
-so this ASCII example has bytes `41 42 78 08 5A 0D 0A`. RLogin LINE and
-TabTty Text both record edited text, but the former reads the visible row and
-the latter reads the receive-only row. [TabTty receive and display contract](../specification/session-and-recording.md#receive-and-display-operations),
-[TabTty Terminal recording](../drafts/receive-logging-issue.md#live-display-boundary-independent-of-log-format).
+With logging active throughout and no earlier capture, the visible first row
+is **`ABZ`**. The three files have the following complete output for this input.
+
+| Mode | Expected file content |
+| --- | --- |
+| Raw | `41 42 08 5A 0D 0A` |
+| Text | UTF-8 `AB!![[BS]]!!Z\r\n` |
+| Terminal | A new file contains `FF FE 41 00 42 00 5A 00 0D 00 0A 00`. The received Z replaced the locally echoed x before the CRLF capture. |
+
+See the [Text conversion table](../specification/text-log-format.md) and the [Terminal capture contract](../specification/terminal-log-format.md).

@@ -83,7 +83,14 @@ not change terminal cells, terminal theme defaults, or logging eligibility.
 
 ## Logging and lifecycle boundaries
 
-Preserve existing recording policy independently of these accepted UI effects.
+The 2026-12-10 [Text receive-log contract](../specification/text-log-format.md)
+supersedes the Text/Terminal logging exclusions in the historical paragraph
+below. New Text includes BEL, formatting and complete string payloads (including
+hidden OSC URLs/title/clipboard data) as escaped markers. This changes what is
+recorded, not which external effects are executed. Revised Terminal captures
+display results; its representation and detailed lifecycle remain open.
+
+Historical policy, retained for provenance:
 Raw retains exact eligible received terminal-payload bytes, including these
 controls and their payloads, even when no side effect is executed. Text excludes
 the nonprinting controls and retains eligible visible text under its screen-mode

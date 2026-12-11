@@ -31,16 +31,22 @@ scope is a TabTty choice, not a claim about Tera Term 5.7.1 runtime behavior.
 
 ## Q126: UTF-8 initial signature without automatic detection
 
-Do not automatically insert a BOM in transmitted terminal data, Text logs,
-or Terminal logs. Raw remains a headerless exact receive-payload stream and
-preserves every received byte, including an actual peer-supplied BOM. Deliberately
+Transmitted terminal data and Text logs have no writer-added BOM. A
+[Terminal log](../specification/terminal-log-format.md) uses UTF-16 LE and
+writes its file BOM once on preparing a new or empty file. Raw remains a
+headerless exact receive-payload stream and preserves every received byte,
+including an actual peer-supplied BOM. Deliberately
 entered/pasted U+FEFF is user content, not an automatic preamble: do not strip it
 under this rule; apply the ordinary transmit encoding/control validation.
 
 Only when receive encoding is already UTF-8, recognize one complete `EF BB BF`
 at byte offset zero of a newly connected terminal receive stream as an initial
-signature. Suppress that signature from terminal text/display and therefore
-Text/Terminal output; Raw still captures it. Recognition can span read chunks.
+signature. Consume it for display and for the Terminal display payload.
+[Text](../specification/text-log-format.md) also consumes a signature received
+across ordinary reads from the same source. If a recording boundary or an
+intervening SSH source has already forced Text to emit the eligible prefix as
+FRG, emit eligible continuations as FRG in receive order. Raw still captures
+the eligible original bytes.
 A mismatched or incomplete prefix follows normal decoding/finalization rules.
 Never select UTF-8 based on these bytes when another encoding is configured.
 

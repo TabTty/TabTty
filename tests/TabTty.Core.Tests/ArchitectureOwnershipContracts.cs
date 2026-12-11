@@ -1,4 +1,5 @@
 using System.Text;
+using System.Net.Sockets;
 using TabTty.Core;
 
 internal static partial class ArchitectureOwnershipContracts
@@ -68,6 +69,9 @@ internal static partial class ArchitectureOwnershipContracts
         await PendingTerminalInputLeavesReceiveAvailableAsync(ai: true);
         await CancelledSerialOpenRetainsTheDeviceUntilItClosesAsync();
         await SerialReceiveFailurePreservesAcceptedOutputAsync();
+        await ReceiveConverterFailureOnlyEndsItsOwnSessionAsync();
+        await ReceiveConverterFailureDoesNotRelabelPausedPartAsync();
+        await ReceiveConverterFailureDuringSshDrainMarksCaptureIncompleteAsync();
     }
 
     private static async Task TelnetConsumerFailureSettlesOnlyItsOriginalDeliveryAsync()
@@ -477,11 +481,11 @@ internal static partial class ArchitectureOwnershipContracts
                 (nextEmoji.Length != 0 && (cells[1].Text != nextEmoji || cells[1].Width != 2 || cells[2].Column != width + 2)))
                 throw new InvalidOperationException($"Stored spans changed with alternate={alternate}, fragment={fragment}.");
             await session.PauseRecordingAsync(deadline.Token);
-            byte[] text = Encoding.UTF8.GetBytes(alternate ? original : retained + tail);
-            byte[] terminal = Encoding.UTF8.GetBytes(original);
+            byte[] text = Encoding.UTF8.GetBytes((alternate ? "!![[SM:?1049]]!!" : "") + original);
+            byte[] terminal = Encoding.Unicode.GetBytes(retained + nextEmoji + "X" + (alternate ? "" : "\r\n"));
             if (!files[RecordingFormat.Raw].Bytes.ToArray().AsSpan().SequenceEqual(stream) ||
                 !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual(text) ||
-                !files[RecordingFormat.Terminal].Bytes.ToArray().AsSpan().EndsWith(terminal))
+                !files[RecordingFormat.Terminal].Bytes.ToArray().AsSpan().SequenceEqual(terminal))
                 throw new InvalidOperationException($"Recording bytes changed with alternate={alternate}, fragment={fragment}.");
         }
     }
@@ -797,8 +801,8 @@ internal static partial class ArchitectureOwnershipContracts
         }
 
         if (!files[RecordingFormat.Raw].Bytes.ToArray().AsSpan().SequenceEqual(new byte[] { 65, 0xe3, 66, 0xe3 }) ||
-            !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual("AB��"u8) ||
-            !files[RecordingFormat.Terminal].Bytes.ToArray().AsSpan().SequenceEqual("AB��"u8) ||
+            !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual("A!![[FRG:hex=E3]]!!B!![[FRG:hex=E3]]!!"u8) ||
+            !files[RecordingFormat.Terminal].Bytes.ToArray().AsSpan().SequenceEqual(Encoding.Unicode.GetBytes("AB��")) ||
             files.Any(pair => !pair.Value.Closed || pair.Value.FlushCalls !=
                 (failRawFlush && pair.Key != RecordingFormat.Raw ? 0 : 1)))
             throw new InvalidOperationException("EOF did not finalize each decoder and log exactly once.");
@@ -1414,6 +1418,144 @@ internal static partial class ArchitectureOwnershipContracts
             throw new InvalidOperationException("Stop repeated or split an already submitted UTF-8 chunk.");
     }
 
+    private static async Task ReceiveConverterFailureOnlyEndsItsOwnSessionAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var token = deadline.Token;
+        var failReceive = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var failedWire = new HeldWriteWire("ready\r\n"u8.ToArray(), nextInput: failReceive.Task);
+        using var workingWire = new HeldWriteWire("other"u8.ToArray(), nextInput: Task.FromResult<byte[]>([0xA4, 0xA2]));
+        var profile = ConnectionProfile.CreateSerial("ICU receive failure", new("COM254"), recordRaw: true);
+        var untouched = ConnectionProfile.CreateSerial("Working ICU receive", new("COM253"), receiveEncoding: "euc-jp");
+        var file = new HeldRecordingFile(holdFlush: true);
+        file.CompleteFlush.SetResult();
+        var part = new SessionRecording([RecordingFormat.Raw], TimeProvider.System, _ => file);
+        await using var failed = new TerminalSession(failedWire, profile, part, 100);
+        await using var working = new TerminalSession(workingWire, untouched, null, 100);
+        try
+        {
+            if (!(await failed.ReadOutputAsync(token))!.Contains("ready") || !(await working.ReadOutputAsync(token))!.Contains("other"))
+                throw new InvalidOperationException("The sessions did not receive their initial output.");
+
+            failReceive.SetException(new ReceiveConverterInitializationException());
+            try
+            {
+                await failed.ProcessOutputAsync(token);
+                throw new InvalidOperationException("The ICU receive failure was not reported.");
+            }
+            catch (ReceiveConverterInitializationException) { }
+
+            await failedWire.CloseStarted.Task.WaitAsync(token);
+            await part.Incomplete.WaitAsync(token);
+            if (await failed.ProcessOutputAsync(token) || !(await failed.GetOutputAsync(token)).Contains("ready") ||
+                failed.RecordingStatus is not { Disposition: RecordingDisposition.Incomplete, Error: ReceiveConverterInitializationException.Description })
+                throw new InvalidOperationException("The failed session did not retain its output and incomplete capture status.");
+            if (!(await working.ReadOutputAsync(token))!.Contains("otherあ") || workingWire.CloseCalls != 0)
+                throw new InvalidOperationException("The other session stopped receiving after the ICU failure.");
+        }
+        finally
+        {
+            await failed.ReleaseRetainedOutputAsync();
+            await working.ReleaseRetainedOutputAsync();
+        }
+    }
+
+    private static async Task ReceiveConverterFailureDoesNotRelabelPausedPartAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var token = deadline.Token;
+        var failReceive = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var wire = new HeldWriteWire("ready"u8.ToArray(), nextInput: failReceive.Task);
+        var profile = ConnectionProfile.CreateSerial("JIS receive after pause", new("COM254"),
+            recordRaw: true, recordTerminal: true, receiveEncoding: "jis");
+        var raw = new HeldRecordingFile(holdFlush: true);
+        var terminal = new HeldRecordingFile(holdFlush: true);
+        raw.CompleteFlush.SetResult();
+        terminal.CompleteFlush.SetResult();
+        var part = new SessionRecording([RecordingFormat.Raw, RecordingFormat.Terminal], TimeProvider.System,
+            format => format == RecordingFormat.Raw ? raw : terminal);
+        await using var session = new TerminalSession(wire, profile, part, 100);
+        try
+        {
+            await session.ReadOutputAsync(token);
+            await session.PauseRecordingAsync(token);
+            var saved = session.RecordingStatus;
+            var rawBytes = raw.Bytes.ToArray();
+            var terminalBytes = terminal.Bytes.ToArray();
+            if (saved is not { Part: 1, Disposition: RecordingDisposition.Saved, Error: null, ReleasePending: false } ||
+                !rawBytes.AsSpan().SequenceEqual("ready"u8) || !terminalBytes.AsSpan().SequenceEqual(Encoding.Unicode.GetBytes("ready")))
+                throw new InvalidOperationException("Pause did not save the initial recording part.");
+
+            await session.ProcessPayloadAsync(TerminalReceiveSource.Data, "\u001b$B$"u8.ToArray(), token);
+            failReceive.SetException(new ReceiveConverterInitializationException());
+            try
+            {
+                await session.ProcessOutputAsync(token);
+                throw new InvalidOperationException("The session did not propagate the converter failure.");
+            }
+            catch (ReceiveConverterInitializationException) { }
+
+            await session.DisposeAsync().AsTask().WaitAsync(token);
+            if (session.RecordingStatus != saved || !rawBytes.AsSpan().SequenceEqual(raw.Bytes.ToArray()) ||
+                !terminalBytes.AsSpan().SequenceEqual(terminal.Bytes.ToArray()) || !(await session.GetOutputAsync(token)).Contains("ready"))
+                throw new InvalidOperationException($"The converter failure changed the saved part to {session.RecordingStatus}.");
+        }
+        finally { await session.ReleaseRetainedOutputAsync(); }
+    }
+
+    private static async Task ReceiveConverterFailureDuringSshDrainMarksCaptureIncompleteAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var token = deadline.Token;
+        var profile = ConnectionProfile.CreateSsh("SSH drain", "localhost", "fixture",
+            recordRaw: true, receiveEncoding: "euc-jp", recordTerminal: true);
+        var interaction = new SshInteraction((_, _) => Task.FromResult(true), (_, _) => Task.FromResult<VaultSecret?>(null));
+        using var socket = new TcpClient();
+        using var packets = new MemoryStream();
+        using var wire = new SshSessionWire(socket, packets, SshDestination.Parse("localhost", 22), profile, interaction);
+        var raw = new HeldRecordingFile(holdFlush: true);
+        var terminal = new HeldRecordingFile(holdFlush: true);
+        raw.CompleteFlush.SetResult();
+        terminal.CompleteFlush.SetResult();
+        var recording = new SessionRecording([RecordingFormat.Raw, RecordingFormat.Terminal], TimeProvider.System,
+            format => format == RecordingFormat.Raw ? raw : terminal);
+        var session = new TerminalSession(wire, profile, recording, 100);
+        try
+        {
+            await session.ProcessPayloadAsync(TerminalReceiveSource.Data, "ready"u8.ToArray(), token);
+            // Inject the terminal failure during the disconnect-owned receive callback.
+            session.Bell += () => throw new ReceiveConverterInitializationException();
+            using var data = new SshWriter();
+            data.Byte(94); // SSH_MSG_CHANNEL_DATA
+            data.Number(0);
+            data.String([7]);
+            await wire.ProcessAsync(data.Memory.ToArray(), token);
+            using var stderr = new SshWriter();
+            stderr.Byte(95); // SSH_MSG_CHANNEL_EXTENDED_DATA
+            stderr.Number(0);
+            stderr.Number(1);
+            stderr.String([0xa4, 0xa2]);
+            await wire.ProcessAsync(stderr.Memory.ToArray(), token);
+            await wire.ProcessAsync([96, 0, 0, 0, 0], token); // SSH_MSG_CHANNEL_EOF
+            wire.Dispose();
+            try
+            {
+                await session.DisposeAsync().AsTask().WaitAsync(token);
+                throw new InvalidOperationException("SSH drain did not report the converter failure.");
+            }
+            catch (ReceiveConverterInitializationException) { }
+
+            if (session.RecordingStatus is not { Disposition: RecordingDisposition.Incomplete,
+                Error: ReceiveConverterInitializationException.Description, ReleasePending: false })
+                throw new InvalidOperationException($"SSH drain left the recording {session.RecordingStatus}.");
+            if (!(await session.GetOutputAsync(token)).Contains("ready") ||
+                terminal.Bytes.ToArray().Length != 0 ||
+                !raw.Bytes.ToArray().AsSpan().SequenceEqual("ready\a"u8))
+                throw new InvalidOperationException("SSH drain changed the retained output or consumed data after the failure.");
+        }
+        finally { await session.ReleaseRetainedOutputAsync(); }
+    }
+
     private static async Task RecordingOwnershipSurvivesObserverAndWriteFailureAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -1712,14 +1854,14 @@ internal static partial class ArchitectureOwnershipContracts
             if (session.RecordingStatus is not
                 { Disposition: RecordingDisposition.Active, Part: 2 })
                 throw new InvalidOperationException("Retry did not start a new recording part after actual release.");
-            // The first line contains pre-retry text and remains ineligible in Text recording.
+            // The new part starts at its first eligible received byte.
             nextInput.SetResult(" mixed\r\nnew"u8.ToArray());
             await session.ReadOutputAsync(deadline.Token);
             await session.PauseRecordingAsync(deadline.Token);
             if (!raw.Bytes.ToArray().AsSpan().SequenceEqual("old"u8) ||
                 !text.Bytes.ToArray().AsSpan().SequenceEqual("old"u8) ||
                 !nextRaw.Bytes.ToArray().AsSpan().SequenceEqual(" mixed\r\nnew"u8) ||
-                !nextText.Bytes.ToArray().AsSpan().SequenceEqual("new"u8) ||
+                !nextText.Bytes.ToArray().AsSpan().SequenceEqual(" mixed\r\nnew"u8) ||
                 !wire.Written.ToArray().AsSpan().SequenceEqual("terminal remains active"u8))
                 throw new InvalidOperationException($"The recording retry mixed intervals or affected terminal input: " +
                     $"old Raw={Convert.ToHexString(raw.Bytes.ToArray())}, old Text={Convert.ToHexString(text.Bytes.ToArray())}, " +

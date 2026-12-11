@@ -359,6 +359,9 @@ These are product policies, not measured capacity or universal OS guarantees.
 
 ## Confirmed normal-screen Text editing (Q149-Q151)
 
+This section records the November interview. The current [Text receive format](../specification/text-log-format.md)
+and [Terminal display format](../specification/terminal-log-format.md) define editing, retirement and acceptance.
+
 `text-editing-proposals.md` records acceptance on 2026-11-09: apply destructive
 edits without pre-edit snapshots, finalize on received LF/CRLF without treating
 cursor movement as a boundary, and preserve eligible output actually displaced

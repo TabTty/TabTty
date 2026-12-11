@@ -2,18 +2,124 @@
 
 > The 2026-11-10 baseline was consolidated in the [session and recording contract](../specification/session-and-recording.md). See [implementation status](../specification/implementation-status.md) for validation evidence.
 
-Working issue-body draft. Raw preserves received terminal bytes exactly; Text
-records readable received output. Both exclude locally generated echo. The
-accepted Terminal mode safely merges received output and local echo
-as ordered UTF-8 text and VT controls; its remaining details are under design.
-Confirmed requirements and remaining proposals are separated.
-No implementation or tests are authorized.
+Working issue-body draft. The accepted 2026-12-10
+[Text receive-log specification and conversion table](../specification/text-log-format.md)
+([Japanese](../specification/text-log-format-ja-jp.md)) supersede conflicting
+Text/Terminal mode descriptions and byte eligibility below. Historical
+interview answers remain evidence, not competing current contracts. This
+update authorizes documentation only, not implementation or prototypes.
 
-The 2026-11-10 source review in `technical-contract-review.md` distinguishes
-received LF/CRLF from other controls that move the cursor vertically. Display
-movement alone is not a received newline or permission to add a Text-log LF.
-Reference erase behavior must not silently override Q149's destructive-edit
-policy.
+## Revised Terminal purpose (2026-12-10)
+
+The final [Terminal contract](../specification/terminal-log-format.md)
+([Japanese](../specification/terminal-log-format-ja-jp.md)) supersedes Q94/Q97/Q98
+and intermediate whole-line revision proposals. Raw preserves received bytes;
+Text preserves the annotated receive stream; both exclude local echo. Terminal
+includes enabled local echo and preserves surviving display results.
+
+Normal-screen written state belongs to content and moves with it. Every write,
+even the same character, makes that content unwritten. Determine eligibility
+when the display operation completes. If a write while recording extends a
+grapheme, capture its entire retained spelling. For example, with あは written
+while paused, U+3099 and LF after resume produce `は\u3099\n`. Adjacent あ
+stays excluded. Preserve scalar order and the display's 256-scalar storage
+limit for Terminal. Text uses its independent received stream.
+
+LF, orderly stop and alternate entry collect all eligible unwritten history
+and active normal-screen content in order. The 2026-12-11 clarification
+uses the window showing the latest position for unwritten retirement and
+threshold excess. Take the last window-height rows of all retained physical
+normal-screen and history rows at the current wrap. Inspect each pending
+item's position before moving or discarding retiring content, or after
+applying the display change for a threshold event. If every pending item
+lies inside the window, emit all. Written-only rows outside do not affect
+this choice. If any pending item lies outside, emit all outside pending
+items plus any pending item about to retire, once each in order. Keep all
+surviving inside content pending. Make this selection once per trigger, even
+when writing the outside items leaves only inside content. Use the same
+reference while a pane browses older rows or the tab is hidden.
+The [normal-screen trigger table](../specification/terminal-log-format.md#normal-screen-capture-boundaries-and-scope)
+defines the scope of each trigger. An explicit deletion, insertion
+truncation or erase (including ED3) discards the affected pending content.
+Scroll displacement triggers retirement when pending content passes beyond
+all retention. Written-only retirement adds no output by itself. Ordinary
+file flush writes only already-produced payload.
+
+Alternate-screen entry first drains normal content without pausing the group.
+All alternate cells remain unwritten while recording, but LF produces no log
+output. Exit/stop captures the whole final alternate screen. Exit while stopped
+settles that region as written without output or later backfill. Resume while
+still alternate makes the whole current screen eligible, including paused
+edits. Normal and alternate output in the same file uses an inter-row CRLF
+when two nonempty screen captures would run together. Normal A, alternate X,
+then B on the restored normal row yields `A\r\nX\r\nB`.
+
+Use append-only UTF-16 LE with BOM once per new/empty file, intact TABs,
+necessary spaces and no soft-wrap newline. The BOM is file preparation. A
+successful BOM-only write leaves the first payload subject to the usual
+startup failure policy. A failure writing the first payload disconnects the
+session. Failure writing subsequent payload stops the recording group.
+The optional profile field `logging.terminalUnwrittenCellThreshold` defaults
+to 10,240 when omitted. Zero disables this trigger. A saved change takes
+effect on the next connection. Count currently occupied unwritten cells in
+normal history and the active normal grid. The comparison is strictly greater
+than the threshold. For example, at threshold 3, with all four pending cells
+ABCD on one row inside the window showing the latest position, D triggers
+`ABCD`. With the same geometry and pending cell count but pending A outside
+and BCD on an independent row inside, D
+triggers only `A`. The next LF emits `\r\nBCD\n`. Alternate screens are exempt.
+See the formal base and threshold
+acceptance tables and the [reviewer guidance](text-log-format-reviewer-handoff.md).
+Implementation requires a separate request.
+
+## Accepted Text notation and boundaries (2026-12-10)
+
+The user confirmed the final shared understanding after Q1-Q19 and requested
+formal specification and an operation table, explicitly without implementation.
+The formal contract linked above is authoritative. The decision trail is:
+
+| Interview decisions | Accepted outcome |
+| --- | --- |
+| Q1, revised after Q10 | Printable `!![[NAME:arguments]]!!`; NAME has two/three uppercase letters. US delimiter proposal is withdrawn. Literal `!![[` becomes `!![[!![[]]!!`. |
+| Q2, Q12 | Preserve received operation identity and argument spelling, including omitted fields, zeroes, leading zeroes, private prefixes and original separators. Do not normalize aliases or use clipped display coordinates. The earlier comma-separated coordinate proposal is superseded. |
+| Q3, Q5 | One marker per received operation unless boundary fragments are necessary. No combination or inverse cancellation. Include queries, resets, modes, screen changes, bells and REP; do not expand REP. |
+| Q6, amended by user | Include colors, formatting and cursor appearance. The earlier formatting-omission proposal is withdrawn. |
+| Q7, Q11, Q13 | Keep full string payloads, including titles/URLs/clipboard data; quote and escape them. No independent readability truncation. This does not enable external effects. |
+| Q8 | Record charset switching and interpret following text with that charset. |
+| Q4, Q9, Q14-Q16 | UNK retains complete unknown control bytes; BAD retains invalid encoded bytes; FRG retains partial/cancelled/interval fragments. Preserve string terminator identity. |
+| Q10 clarified through Q14 | Match Raw byte eligibility and retain eligible partial suffixes after resume. Do not insert paused input or invented stop/EOF events. |
+| Q17 | Preserve source receive order by fragmenting interrupted units rather than reordering or combining sources. |
+| Q18 | At interval end, escape a pending literal-prefix candidate `!`, `!!` or `!![` as FRG to prevent collisions across appended intervals. |
+| Q19 | Ordinary flush writes ready output; it does not create a semantic boundary, finalize partial units, or make chunking affect representation. |
+
+The review confirmed that Text follows Raw's eligible receive order. Source A's
+initial `EF`, source B's `X`, then A's `BB BF` produce
+`!![[FRG:hex=EF]]!!X!![[FRG:hex=BBBF]]!!`. A complete source-initial BOM
+split only across ordinary reads is consumed by the UTF-8 decoder. For
+malformed CSI followed by valid ordinary input, end the fragment and reprocess
+that input: UTF-8 `ESC [ 3` followed by `あmZ` produces
+`!![[FRG:hex=1B5B33]]!!あmZ`. The literal-delimiter example follows Q18 and
+Q19, retaining a trailing candidate through ordinary flush until it can be
+resolved or the interval ends.
+
+TAB/CR/LF remain unchanged on both screens. Text is no longer an edited-row
+snapshot: overwrites and their inverses remain separate received operations.
+No use of a previously submitted row, source width, or resize may suppress a
+newly received Text operation. The final agreed format replaces both the US
+proposal and the earlier semicolon-terminated notation.
+
+Text's behavioral contract and table are ready for separately requested
+implementation; the separate Terminal contract is now also settled. No runtime
+validation of the new format has been performed. See the
+[reviewer handoff](text-log-format-reviewer-handoff.md) for superseded rules,
+exact-byte acceptance criteria and limits of earlier DLL evidence.
+
+## Historical baseline below
+
+The remaining sections preserve the earlier interview and lifecycle history.
+Their edited-row Text, control-omission, whole-unit resume and Terminal
+operation-stream clauses are superseded by the accepted contract above. File
+ownership, successful-recording bounds and unrelated profile policies remain.
 
 ## Confirmed resize policy (Q106 accepted)
 
@@ -197,11 +303,15 @@ part of the open implementation specification, not an implementation request.
 ### Later edits to recorded rows (Q57 accepted)
 
 - Append finalized snapshots; never rewrite previously stored log contents.
-- If a previously finalized row is edited again, append its updated version only
+- If a previously finalized logical output line is edited again, append its updated version only
   when that version is finalized again. An unchanged redraw alone does not
   duplicate a previously finalized row.
-- This is tracking of an individual row's recorded versions, not global text
-  deduplication. Distinct new output rows with identical contents still count
+- The revision belongs to the logical output line at the time of the edit,
+  not to each physical display row. Later splits preserve its submitted body
+  spans and track each resulting ending separately, as specified in
+  [Text recording when a logical line is split](../specification/session-and-recording.md#text-recording-when-a-logical-line-is-split).
+- This is tracking of that logical line's recorded versions, not global text
+  deduplication. Distinct new output lines with identical contents still count
   as distinct received output.
 
 ## Confirmed alternate-screen Text scope (Q58 revised)
@@ -602,7 +712,7 @@ mode without original-byte fidelity. Withdraw the container proposal; Raw
 does not need source tags because it contains only received bytes. This does
 not authorize a replay format, viewer, or implementation.
 
-## Confirmed Terminal recording (Q94 accepted)
+## Earlier Terminal operation recording (Q94, superseded in purpose)
 
 Record the common ordered text/display operations before their effects are
 reduced to final screen cells. Use UTF-8 text and equivalent supported VT controls,
@@ -797,8 +907,12 @@ secret text; no general-purpose secret detector is claimed.
 range, preserving the 5,000 default. The combined per-session pending-log payload
 budget is 8 MiB, including queued, staged, and still-owned in-flight bytes across
 all selected formats. Failed admission or ten seconds without completed pending
-I/O progress stops recording with a persistent incomplete status; reception and
-the connection continue. Never drop old queued records and claim completeness.
+I/O progress stops recording with a persistent incomplete status. The session
+continues on admission failure, on a timeout waiting for a shared write slot,
+or on a subsequent write timeout. An issued first data write that times out or
+reports an I/O failure ends the connection, including after a queue refusal.
+See [Writers and failures](../specification/session-and-recording.md#writers-and-failures).
+Never drop old queued records and claim completeness.
 
 Use bounded background batches with an approximately one-second buffering target
 under normal conditions, not a durability/loss guarantee. At eligible pause,
@@ -847,6 +961,10 @@ stripped receive stream. Preserve CR/BS/erase behavior and local-wrap suppressio
 
 ## Remaining decisions
 
+This list records the earlier interview's open questions. For present recording
+requirements, use the [Text contract](../specification/text-log-format.md) and
+[Terminal contract](../specification/terminal-log-format.md).
+
 - The 5,000-row default with application/profile inheritance, alternate-screen
   serialization/resume, screen switches, TAB/space representation, append-only
   revisions, normal-screen mixed-line exclusion, initial file organization,
@@ -874,8 +992,11 @@ stripped receive stream. Preserve CR/BS/erase behavior and local-wrap suppressio
 
 ## Agreed acceptance cases
 
-Q94 cases use ordered operation recording. Edited-line and sanitized alternate-
-screen cases below belong to Text. Q95-Q98 cases reflect the accepted revisions.
+The cases below preserve the earlier Q94–Q98 review. For current acceptance
+use the [Text byte examples](../specification/text-log-format.md#exact-acceptance-examples),
+[Terminal examples](../specification/terminal-log-format.md#exact-output-acceptance-examples)
+and [threshold cases](../specification/terminal-log-format.md#threshold-acceptance-cases).
+The [file lifecycle cases](#acceptance-cases-for-the-redesign) also apply.
 
 - Raw contains exactly the received terminal-payload bytes in recording order,
   including invalid/incomplete characters, received BOMs, and controls. No

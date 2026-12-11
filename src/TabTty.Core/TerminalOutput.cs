@@ -68,6 +68,7 @@ public sealed class TerminalOutput
     public void Receive(TerminalReceiveSource source, ReadOnlySpan<byte> payload) => Receive(source, payload, default);
 
     internal void ConfigureReceiveOnly() => native.ConfigureReceiveOnly();
+    internal void SetRecordingThreshold(ulong cells) => native.SetRecordingThreshold(cells);
 
     private NativeTerminalCore.ReceiveProjection RecordingProjection => new(native, recordingFlags, textRecord);
 
@@ -146,7 +147,7 @@ public sealed class TerminalOutput
     internal void Resize(int width, int height, NativeTerminalCore.PreparedResize? plan)
     {
         if (plan is null) return;
-        plan.Apply(textRecord);
+        plan.Apply(textRecord, terminalRecord);
         columns = width;
         rows = Math.Min(height, Math.Min(512, retainedRowLimit));
     }
@@ -174,7 +175,7 @@ public sealed class TerminalOutput
     internal void EndRecording(int interval, bool abort)
     {
         if (recordingFlags == 0) return;
-        native.EndRecording(recordingFlags, interval, abort, abort ? null : textRecord);
+        native.EndRecording(recordingFlags, interval, abort, abort ? null : textRecord, abort ? null : terminalRecord);
         recordingFlags = 0;
         native.RecordingRefused = null;
         textRecord = terminalRecord = null;

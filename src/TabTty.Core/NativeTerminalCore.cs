@@ -5,8 +5,14 @@ using Microsoft.Win32.SafeHandles;
 
 namespace TabTty.Core;
 
-internal sealed class NativeTerminalExecutionException(Exception cause)
-    : IOException("The admitted terminal operation failed during execution.", cause);
+internal class NativeTerminalExecutionException(Exception? cause,
+    string message = "The admitted terminal operation failed during execution.") : IOException(message, cause);
+
+internal sealed class ReceiveConverterInitializationException()
+    : NativeTerminalExecutionException(null, Description)
+{
+    internal const string Description = "The Windows ICU receive converter could not be initialized. Capture is incomplete.";
+}
 
 internal static class NativeTerminalCoreDiagnostics
 {
@@ -236,7 +242,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         if (sizeof(EffectsView) != 72 || sizeof(CellView) != 32 || sizeof(RowView) != 88 ||
             sizeof(SnapshotView) != 48 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
-            Native.AbiVersion() != 15)
+            Native.AbiVersion() != 16)
             throw new InvalidOperationException("The native terminal ABI does not match this application.");
         this.quota = quota;
         // Admission precedes native allocation; unused temporary allowance is released
@@ -267,6 +273,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     }
 
     internal void ConfigureReceiveOnly() => Check(Native.ReceiveOnly(handle), "configure receive-only recording");
+    internal void SetRecordingThreshold(ulong cells) => Check(Native.SetTerminalThreshold(handle, cells), "set recording threshold");
 
     internal bool TryFeed(uint source, ReadOnlySpan<byte> payload, uint flags,
         Action<byte[]>? textSink, Action<byte[]>? terminalSink, CancellationToken token = default,
@@ -308,14 +315,14 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         ReconcileMemoryCharge();
     }
 
-    internal void EndRecording(uint flags, int epoch, bool abort, Action<byte[]>? textSink)
+    internal void EndRecording(uint flags, int epoch, bool abort, Action<byte[]>? textSink, Action<byte[]>? terminalSink)
     {
         if (!abort && !TryPrepare(2, 0, [], flags)) throw new ResourceLimitException();
         try
         {
             Check(Native.CutoffRecording(handle, flags, checked((uint)epoch), abort ? 1U : 0U, out var effects),
                 "end recording");
-            PublishEffects(effects, textSink, null, null, null);
+            PublishEffects(effects, textSink, terminalSink, null, null);
         }
         finally { ReconcileMemoryCharge(); }
     }
@@ -432,10 +439,10 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             SetHandle(plan);
         }
 
-        internal void Apply(Action<byte[]>? textSink)
+        internal void Apply(Action<byte[]>? textSink, Action<byte[]>? terminalSink = null)
         {
             Check(Native.ResizeApply(owner.handle, projection.Handle, this, out var effects, out var textEffects), "resize");
-            owner.PublishEffects(effects, textSink, null, null, null);
+            owner.PublishEffects(effects, textSink, terminalSink, null, null);
             projection.Core?.PublishEffects(textEffects, projection.TextSink, null, null, null);
         }
 
@@ -694,6 +701,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     {
         if (status == 0) return;
         if (status == 2) throw Unsupported(operation);
+        if (status == 9) throw new ReceiveConverterInitializationException();
         throw new InvalidDataException($"Native terminal {operation} failed with status {status}.");
     }
 
@@ -872,6 +880,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             uint flushText, out EffectsView effects, out EffectsView textEffects);
         [DllImport(Library, EntryPoint = "tc_receive_only", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ReceiveOnly(CoreHandle handle);
+        [DllImport(Library, EntryPoint = "tc_set_terminal_threshold", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int SetTerminalThreshold(CoreHandle handle, ulong cells);
         [DllImport(Library, EntryPoint = "tc_flush_text", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int FlushText(CoreHandle handle, uint flags, out EffectsView effects);
         [DllImport(Library, EntryPoint = "tc_begin_recording", CallingConvention = CallingConvention.Cdecl)]

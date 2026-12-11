@@ -7,6 +7,11 @@ using TabTty.Core;
 
 try
 {
+    if (args is ["--recording-formats"])
+    {
+        await RecordingCollisionContracts.RunAsync();
+        return 0;
+    }
     if (args is ["--recording-names"])
     {
         await ProfileAndRecordingPathsUseOrdinaryFiles();
@@ -1658,6 +1663,8 @@ static async Task RawResumeStartsANewPartWithoutBackfilling()
     ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0001.raw.tttylog").Single()), [67]);
 }
 
+static byte[] TerminalLogBytes(string text) => [0xff, 0xfe, .. System.Text.Encoding.Unicode.GetBytes(text)];
+
 static async Task RecordingFormatsProjectTheSameSessionIndependently()
 {
     using var folder = new TemporaryDirectory();
@@ -1679,9 +1686,9 @@ static async Task RecordingFormatsProjectTheSameSessionIndependently()
     ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*.raw.tttylog").Single()),
         "old\rnew\a\u001b[6n\r\ntail"u8.ToArray());
     ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*.log").Single()),
-        "new\r\ntail"u8.ToArray());
+        "old\rnew!![[BEL]]!!!![[DSR:6]]!!\r\ntail"u8.ToArray());
     ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*.term.tttylog").Single()),
-        "echoold\rnew\r\ntail"u8.ToArray());
+        TerminalLogBytes("newoold\r\ntail"));
 }
 
 static async Task RecordingResumeDoesNotBackfillSplitUnits()
@@ -1710,8 +1717,8 @@ static async Task RecordingResumeDoesNotBackfillSplitUnits()
     string directory = Path.Combine(folder.Path, "Logs");
     ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0001.raw.tttylog").Single()),
         [0x82, 13, 10, 66]);
-    ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0001.log").Single()), [66]);
-    ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0001.term.tttylog").Single()), [13, 10, 66]);
+    ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0001.log").Single()), "!![[FRG:hex=82]]!!\r\nB"u8.ToArray());
+    ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0001.term.tttylog").Single()), TerminalLogBytes("あ\r\nB"));
 }
 
 static async Task ResizeKeepsTextRecordingBoundaries()
@@ -1815,9 +1822,9 @@ static async Task FailedRecordingCannotStopTheSessionOrItsReplacementPart()
     foreach (string extension in new[] { "raw.tttylog", "log", "term.tttylog" })
     {
         ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(logs, "*_0000." + extension).Single()),
-            "before\r\n"u8.ToArray());
+            extension == "term.tttylog" ? TerminalLogBytes("before\r\n") : "before\r\n"u8.ToArray());
         ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(logs, "*_0001." + extension).Single()),
-            "after\r\n"u8.ToArray());
+            extension == "term.tttylog" ? TerminalLogBytes("after\r\n") : "after\r\n"u8.ToArray());
     }
 }
 
@@ -1838,7 +1845,7 @@ static async Task TextTabsUseTheSerializedLogicalColumn()
     server.Client.Shutdown(SocketShutdown.Send);
     while (await session.ProcessOutputAsync(deadline.Token)) { }
     byte[] bytes = await File.ReadAllBytesAsync(Directory.GetFiles(Path.Combine(folder.Path, "Logs"), "*.log").Single());
-    ExpectBytes(bytes, "ABCDEFGHIJA       B\r\nA\tB\r\n"u8.ToArray());
+    ExpectBytes(bytes, "ABCDEFGHIJA\tB\r\nA\tB\r\n"u8.ToArray());
 }
 
 static async Task PasteUsesNegotiatedBracketsWithoutAppendingEnter()
@@ -1997,7 +2004,7 @@ static async Task FailedUtf8InputDoesNotEchoOrReplay()
     ExpectBytes(wire.Submitted[1], "未送信"u8[..2].ToArray());
     await session.DisposeAsync();
     string file = Directory.EnumerateFiles(folder.Path, "*.term.tttylog", SearchOption.AllDirectories).Single();
-    ExpectBytes(await File.ReadAllBytesAsync(file), "済"u8.ToArray());
+    ExpectBytes(await File.ReadAllBytesAsync(file), TerminalLogBytes("済"));
     await session.ReleaseRetainedOutputAsync();
 }
 
@@ -2435,7 +2442,8 @@ static async Task RecordingPreservesUnicodeAcrossLargeLogBuffers()
     finally { await recording.FinishAsync(); }
     if (recording.Failure is { } failure) throw new InvalidOperationException(failure);
     string directory = Path.Combine(folder.Path, "Logs");
-    foreach (string pattern in new[] { "*.raw.tttylog", "*.log", "*.term.tttylog" })
+    ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*.term.tttylog").Single()), TerminalLogBytes(text));
+    foreach (string pattern in new[] { "*.raw.tttylog", "*.log" })
         ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, pattern).Single()), expected);
 }
 

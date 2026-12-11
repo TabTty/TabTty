@@ -1,5 +1,22 @@
 # Implementation and validation status
 
+## Logging specification change, 2026-12-10: not implemented
+
+The [new Text contract and operation table](text-log-format.md) replace edited-row
+Text with a receive stream using `!![[...]]!!` markers, including formatting and
+Raw-aligned partial-byte eligibility. The user authorized specification changes
+only. No runtime code, DLL, packaging or executable tests were changed/run for
+this format. All earlier DLL hashes and validation counts below describe the
+earlier contracts; they are not evidence of new-format conformance. The
+[Terminal contract](terminal-log-format.md) is now also settled: unwritten normal
+content, whole alternate-screen snapshots, and UTF-16 LE with BOM. A profile
+threshold defaults to 10,240 unwritten normal cells, with zero disabling it.
+The byte examples in both contracts define the checks for a future implementation.
+The Terminal tables distinguish capture of history from capture of the active
+screen and specify interval-spanning graphemes. Both new contracts
+are ready for separately requested implementation, which has not started. See the
+[reviewer handoff](../drafts/text-log-format-reviewer-handoff.md).
+
 ## Terminal, macro, and WPF refactors, 2026-11-25
 
 The refactors in [#177](https://github.com/TabTty/TabTty/issues/177),

@@ -357,7 +357,8 @@ safe replacement support.
 ## Recording and terminal input
 
 Choose the recording formats and directory in the profile before connecting.
-Relative directories resolve from the profile file's opening location.
+Relative directories resolve from the profile file's opening location. The
+current build writes the following formats.
 
 - Raw stores received terminal payload bytes in `.raw.tttylog` files.
 - Text stores the receive-only display transcript in `.log` files. Received LF
@@ -366,8 +367,14 @@ Relative directories resolve from the profile file's opening location.
 - Terminal stores UTF-8 resolved display operations, including local echo,
   in `.term.tttylog` files.
 
-Pause finishes a part. Resume creates new numbered parts without backfilling
-paused output. Recording failures are visible. Retry uses a new part and never
+The next Text and Terminal formats are specified and await implementation.
+Text will preserve received text and controls in order, including color and
+formatting as `!![[...]]!!` markers, in UTF-8 without an added BOM. Terminal
+will write unwritten normal-screen content and final alternate-screen snapshots,
+including enabled local echo, in UTF-16 LE with a BOM. [Text format](docs/specification/text-log-format.md) · [Terminal format](docs/specification/terminal-log-format.md)
+
+Pause finishes a part. Resume opens a new part using the connection's filename
+template and collision policy. Recording failures are visible. Retry uses a new part and never
 replays uncertain writes. A slow close offers continued waiting or explicit
 close with possible loss of pending log data.
 

@@ -97,6 +97,25 @@ Choose the owner before choosing the control. A terminal feature uses its `Termi
 
 For example, a recording write failure changes the current recording state and publishes one incident. Explicit recovery updates the pending incident with the new part number. Pressing **OK** resolves that incident across its surfaces. Future features can follow the same pattern without managing window focus, duplicate reports or stack coordinates. [NoticeStack](../../src/TabTty.App/NoticeStack.cs) · [ViewNotifications](../../src/TabTty.App/ViewNotifications.cs) · [Tab decisions](../../src/TabTty.App/TerminalTab.Decisions.cs) · [FormView](../../src/TabTty.App/FormView.cs)
 
+### Recording failure reports
+
+The tab keeps one report per failed recording part in its connection attempt.
+It uses the failed and resumed part numbers supplied by the recording lifecycle.
+If recording has already resumed by the first presentation, show both facts in
+that first report. The failed part remains incomplete. The status bar shows
+the current recording state. **OK** acknowledges only the selected report
+across its presentations. A late recovery update leaves an acknowledged report
+closed.
+
+Verify delayed presentation within one connection attempt. Let part 2 fail,
+resume in part 3, let part 3 fail, and resume in part 4 before processing the
+tab's notices. The first report shows that part 2 stopped and recording resumed
+in part 3. The second shows that part 3 stopped and recording resumed in part
+4. The status bar shows part 4 recording. Acknowledge the first report and
+verify the second stays visible and part 4 keeps recording. Repeat with the
+first report acknowledged before its recovery update reaches the tab. Only
+the second report should remain.
+
 ## Migration from the previous implementation
 
 This table records the earlier migration from `f37d1c4`. The status bar scope above specifies the subsequent layout change.
@@ -104,7 +123,7 @@ This table records the earlier migration from `f37d1c4`. The status bar scope ab
 | Area | Behavior after migration from `f37d1c4` |
 | --- | --- |
 | Shared floating layout | The earlier migration placed mouse hints, AI controls and the broadcast fallback in the upper-right stack while keeping search available. The status bar scope above supersedes that broadcast fallback. [Mouse routing](../../src/TabTty.App/TerminalTab.Mouse.cs) · [AI controls](../../src/TabTty.App/TerminalTab.Ai.cs) · [Historical broadcast fallback](../../src/TabTty.App/MainWindow.xaml) |
-| Status and recording | The status bar shows recording state independently of terminal input. Failure to open a part or make its first write still fails the connection. A later write failure keeps the terminal usable, marks recording stopped and raises one persistent report. [Terminal tab](../../src/TabTty.App/TerminalTab.cs) · [Recording contract](session-and-recording.md) |
+| Status and recording | The status bar shows recording state independently of terminal input. A part preparation failure (including the Terminal BOM) or a format's first payload write failure fails the connection. A later write failure keeps the terminal usable, marks recording stopped and raises one persistent report. [Terminal tab](../../src/TabTty.App/TerminalTab.cs) · [Recording contract](session-and-recording.md) |
 | Reconnect, credential and input failures | A changed destination produces one report with both endpoints. An inactive tab also announces it in a modeless window. A fatal saved-credential failure shows the failed state and one reason. AI and broadcast failures report the target and the known extent of delivery. [Terminal tab](../../src/TabTty.App/TerminalTab.cs) · [Broadcast input](../../src/TabTty.App/BroadcastInput.cs) |
 | AI and macro controls | AI actions update in place. A macro has its own run-bound intervention controls. The end reason and source position remain available in the status bar after completion. Macro questions use an answering dialog. [AI collaboration](ai-collaboration.md) · [Macro controls](../../src/TabTty.App/TerminalTab.Macro.cs) |
 | Background delivery | Unread and awaiting-answer indicators identify the tab. Reports and decisions follow it between windows and share one acknowledgement or answer. Background arrival preserves the current keyboard target. [Tab headers](../../src/TabTty.App/MainWindow.cs) · [Reconnect tests](../../tests/TabTty.App.Tests/BroadcastAndSplitViews.cs) |

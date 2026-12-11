@@ -10,6 +10,7 @@ internal static class NativeTerminalContracts
         RefusedSnapshotKeepsTheNativeTerminal();
         FailedPairedResizeLeavesBothModelsUntouched();
         HeightOnlyResizeKeepsRetainedRowIdentities();
+        HeightResizeAdmitsDeferredRecordingOutput();
         LegacyNativeAdmissionDoesNotConsumeTheLiveDecoder();
         FragmentedReceiveSurvivesResizeAndEof();
         CommonShellControlsKeepTheNativePath();
@@ -151,6 +152,26 @@ internal static class NativeTerminalContracts
         finally { terminal.ReleaseNativeState(); }
     }
 
+    private static void HeightResizeAdmitsDeferredRecordingOutput()
+    {
+        var quota = new ResourceQuota(32 * 1024 * 1024, collectOnPressure: false);
+        using var display = new NativeTerminalCore(80, 24, 1000, 1, quota);
+        display.SetRecordingThreshold(511);
+        display.BeginRecording(1, 1);
+        var output = new List<byte>();
+        string letters = new string('A', 511) + "B";
+        string setup = "\r\uFEFF" + string.Concat(Enumerable.Repeat("\u001bE", 24)) + letters;
+        if (!display.TryFeed(0, Encoding.UTF8.GetBytes(setup), 1, null, output.AddRange)
+            || !output.SequenceEqual(Encoding.Unicode.GetBytes("\uFEFF")))
+            throw new InvalidOperationException("Expected only the history mark before resizing.");
+
+        output.Clear();
+        using (var resize = display.PrepareResize(80, 25))
+            resize.Apply(null, output.AddRange);
+        if (!output.SequenceEqual(Encoding.Unicode.GetBytes("\r\n" + letters)))
+            throw new InvalidOperationException("The admitted resize lost the deferred Terminal body.");
+    }
+
     private static void LegacyNativeAdmissionDoesNotConsumeTheLiveDecoder()
     {
         var quota = new ResourceQuota(128 * 1024 * 1024, collectOnPressure: false);
@@ -166,13 +187,16 @@ internal static class NativeTerminalContracts
         Feed(1, "stderr "u8);
         byte[] invalid = Encoding.ASCII.GetBytes("\u001b[" + new string('1', 4097) + "m");
         if (native.TryFeed(0, invalid, 1, null, terminal.AddRange, replySink: replies.AddRange) ||
-            !terminal.SequenceEqual("stderr "u8.ToArray()))
+            terminal.Count != 0)
             throw new InvalidOperationException("JIS admission published effects for a rejected batch.");
         Feed(0, "\"\u001b(B\u001b[6n"u8);
         if (!native.TrySnapshot(out var snapshot) || snapshot![0] != "stderr あ" ||
-            !terminal.SequenceEqual("stderr あ"u8.ToArray()) ||
+            terminal.Count != 0 ||
             !replies.SequenceEqual("\u001b[1;10R"u8.ToArray()))
             throw new InvalidOperationException("A rejected batch changed JIS state, output, or cursor reports.");
+        Feed(0, "\n"u8);
+        if (!terminal.SequenceEqual(Encoding.Unicode.GetBytes("stderr あ\n")))
+            throw new InvalidOperationException("The first LF did not capture the completed JIS character.");
     }
 
     private static void FailedPairedResizeLeavesBothModelsUntouched()
@@ -229,35 +253,40 @@ internal static class NativeTerminalContracts
         var budget = new ResourceQuota(128L * 1024 * 1024, collectOnPressure: false);
         using var native = new NativeTerminalCore(80, 24, 100, 1, budget);
         var text = new List<byte>();
+        using var received = new NativeTerminalCore(80, 24, 100, 1, budget);
+        received.ConfigureReceiveOnly();
+        var projection = new NativeTerminalCore.ReceiveProjection(received, 2, text.AddRange);
         var display = new List<byte>();
         var replies = new List<byte>();
-        if (!native.TryFeed(0, "saved 界\r\n\u001b[?6n"u8, 3, text.AddRange, display.AddRange,
-            replySink: replies.AddRange) ||
+        if (!native.TryFeed(0, "saved 界\r\n\u001b[?6n"u8, 1, null, display.AddRange,
+            replySink: replies.AddRange, projection: projection) ||
             !native.TrySnapshot(out TerminalSnapshot? before))
             throw new InvalidOperationException("The native test operation did not reach its admitted effect boundary.");
-        byte[] expected = "saved 界\r\n"u8.ToArray();
-        if (!text.SequenceEqual(expected) || !display.SequenceEqual(expected) || !replies.SequenceEqual("\u001b[?2;1R"u8.ToArray()))
+        byte[] expectedText = "saved 界\r\n!![[DSR:?6]]!!"u8.ToArray();
+        byte[] expectedDisplay = Encoding.Unicode.GetBytes("saved 界\r\n");
+        if (!text.SequenceEqual(expectedText) || !display.SequenceEqual(expectedDisplay) || !replies.SequenceEqual("\u001b[?2;1R"u8.ToArray()))
             throw new InvalidOperationException("The admitted operation did not deliver the exact Text and Terminal bytes.");
         long beforeRejection = budget.Used;
         try
         {
-            native.TryFeed(0, "cancelled\r\n"u8, 3, text.AddRange, display.AddRange, new CancellationToken(true));
+            native.TryFeed(0, "cancelled\r\n"u8, 1, null, display.AddRange, new CancellationToken(true), projection: projection);
             throw new InvalidOperationException("Cancelled native execution reached the terminal.");
         }
         catch (OperationCanceledException) { }
         try
         {
-            native.TryFeed(0, "rejected\r\n\u001b[5n"u8, 3, text.AddRange, display.AddRange,
-                replySink: replies.AddRange, pendingReplies: 128);
+            native.TryFeed(0, "rejected\r\n\u001b[5n"u8, 1, null, display.AddRange,
+                replySink: replies.AddRange, pendingReplies: 128, projection: projection);
             throw new InvalidOperationException("A full reply queue admitted a responding operation.");
         }
         catch (ResourceLimitException) { }
         byte[] rejected = Encoding.ASCII.GetBytes(new string('x', 2048) + "\u001b[" + new string('1', 4097) + "m");
-        if (native.TryFeed(0, rejected, 3, text.AddRange, display.AddRange) ||
-            !text.SequenceEqual(expected) || !display.SequenceEqual(expected) || budget.Used != beforeRejection)
+        if (native.TryFeed(0, rejected, 1, null, display.AddRange, projection: projection) ||
+            !text.SequenceEqual(expectedText) || !display.SequenceEqual(expectedDisplay) || budget.Used != beforeRejection)
             throw new InvalidOperationException("Rejected operation changed an effect or retained its preparation charge.");
         if (!native.TrySnapshot(out TerminalSnapshot? after) || !before!.SequenceEqual(after!))
             throw new InvalidOperationException("Rejected operation changed the original screen.");
+        received.Dispose();
         native.Dispose();
         if (budget.Used == 0 || before is null || !before.Contains("saved 界") || before.GetCells(0).IsEmpty)
             throw new InvalidOperationException("The owned snapshot lost its data or charge when native state was released.");

@@ -411,6 +411,11 @@ pane focus, and pane scrolling do not change that grid. Outer group/window
 resizing and shared font/zoom changes may resize it through the existing
 normal-screen reflow/alternate-screen clipping contract. Do not count individual
 pane scrollbars as reductions to this hypothetical unsplit rectangle.
+The shared grid also determines the latest-position window for Terminal
+recording. Splitting the tab or browsing older rows in a pane leaves both
+the full-capture test and the content deferred on partial capture unchanged.
+[Terminal capture scope](terminal-log-format.md#normal-screen-capture-boundaries-and-scope)
+
 Each pane aligns its rows to the top of its viewport. At the bottom of its
 scrollback, any fractional row height below the last complete row uses the
 terminal background. While browsing, this space can show part of the next row.

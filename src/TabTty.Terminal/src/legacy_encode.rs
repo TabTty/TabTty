@@ -221,37 +221,19 @@ fn icu_name(page: u32, flags: u32) -> Option<&'static [u8]> {
 }
 
 #[cfg(windows)]
-fn euc_unit(input: &[u8]) -> bool {
+pub(crate) fn euc_unit(input: &[u8]) -> bool {
     matches!(
         input,
         [0..=0x7f] | [0x8e, 0xa1..=0xdf] | [0xa1..=0xfe, 0xa1..=0xfe]
     )
 }
 
-pub(crate) fn decode_unit(page: u32, input: &[u8]) -> Option<u16> {
+pub(crate) fn decode_windows_unit(page: u32, input: &[u8]) -> Option<u16> {
     if windows_page(page) {
-        return windows::decode(page, input);
-    }
-    #[cfg(windows)]
-    if let Some(name) = if page == 51932 {
-        if !euc_unit(input) {
-            return None;
-        }
-        Some(windows_icu::EUC_JP)
+        windows::decode(page, input)
     } else {
-        windows_icu::iso_name(page)
-    } {
-        return windows_icu::with_converter(name, |converter| {
-            let mut decoded = [0; 2];
-            if converter.decode(input, &mut decoded)? == 1 {
-                Ok(decoded[0])
-            } else {
-                Err(1)
-            }
-        })
-        .ok();
+        None
     }
-    None
 }
 
 #[cfg(windows)]
@@ -353,10 +335,10 @@ mod tests {
     #[test]
     fn windows_mappings_leave_undefined_units_undefined() {
         for byte in [0xa0, 0xfd, 0xfe, 0xff] {
-            assert_eq!(decode_unit(932, &[byte]), None);
+            assert_eq!(decode_windows_unit(932, &[byte]), None);
         }
-        assert_eq!(decode_unit(857, &[0xd5]), None);
-        assert_eq!(decode_unit(950, &[0xa2, 0xa4]), Some(0x2550));
+        assert_eq!(decode_windows_unit(857, &[0xd5]), None);
+        assert_eq!(decode_windows_unit(950, &[0xa2, 0xa4]), Some(0x2550));
         assert_eq!(bytes(932, "\u{301c}", 0), Err(1));
     }
 
@@ -365,13 +347,11 @@ mod tests {
         assert_eq!(bytes(28600, "Į", 0).unwrap(), [0xc7]);
         assert_eq!(bytes(28601, "ก", 0).unwrap(), [0xa1]);
         assert_eq!(bytes(28604, "Ḃ", 0).unwrap(), [0xa1]);
-        assert_eq!(decode_unit(28601, &[0xdb]), None);
         assert_eq!(
             bytes(51932, "～①纊", 0).unwrap(),
             [0xa1, 0xc1, 0xad, 0xa1, 0xf9, 0xa1]
         );
         assert_eq!(bytes(51932, "¥", 0), Err(1));
-        assert_eq!(decode_unit(51932, &[0x8f, 0xa1, 0xa1]), None);
         assert_eq!(bytes(50220, "～", 0).unwrap(), b"\x1b$B!A\x1b(B");
         assert_eq!(bytes(50220, "ｶ", 0).unwrap(), [0xb6]);
         assert_eq!(bytes(50220, "ｶ", 8).unwrap(), [0x0e, 0x36, 0x0f]);

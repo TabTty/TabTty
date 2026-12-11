@@ -125,21 +125,16 @@ The received Raw payload boundary is terminal-channel payload after SSH
 decryption, verification, and channel extraction, before terminal decoding.
 Remote echo is included. There is no separate transmit log.
 Raw must preserve those received bytes exactly and exclude local echo. Text
-also remains receive-only (Q90 restored). Q94 accepts Terminal mode
-of ordered UTF-8 text and supported VT controls in `receive-logging-issue.md`,
-with Q92's local Enter CRLF and Q93's no-heuristic-deduplication rule. Q91's structured
-Raw container is superseded. SSH local echo remains off in the initial release,
-so that mode has no local-echo source for SSH. None of these choices
-adds authentication/transport packets to the terminal-payload boundary.
-
-Protocol packets, authentication exchanges, and local diagnostics are not
-terminal payloads. Their optional presentation or diagnostics retention must be
-specified separately; do not merge them into the receive stream as a side effect.
-Text logs remain UTF-8 without a BOM. On the normal screen they derive content
-from terminal display state after editing; a lone CR is a cursor operation,
-not a text-log flush boundary. Alternate-screen Text also records received text,
-with terminal controls removed or replaced. See `receive-logging-issue.md` for
-finalized-line semantics and the alternate-screen fallback.
+records decoded characters and printable markers for received operations,
+including formatting, in receive order on both screens, as UTF-8 without a
+writer-added BOM. SSH local echo is off. Terminal captures display results as
+UTF-16 LE plain text, with a BOM for a new or empty file. Normal retirement
+and threshold excess use the latest-position window. Alternate exit or stop
+captures the final alternate screen. Protocol packets, authentication exchanges
+and local diagnostics remain outside the terminal payload. See the [Text
+conversion table](../specification/text-log-format.md), the [Terminal capture
+rules](../specification/terminal-log-format.md), and the [SSH source-order
+rules](ssh-session-proposals.md#q141-normal-channel-output-and-extended-stderr-accepted).
 
 ## Product decisions still to resolve
 

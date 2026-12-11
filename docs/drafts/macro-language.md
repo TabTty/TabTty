@@ -18,6 +18,10 @@ comments and non-nested `/* ... */` comments before/after it. Zero or more
 `#constants` declarations may follow the version directive, before the first
 statement or function. An unknown or misplaced directive, a missing or
 unsupported version, or a malformed comment is a source error.
+The directive spelling is `#tttym`, one ASCII space and a decimal number
+in ASCII digits, with no leading zero except in `0`. A well-formed leading
+`#tttym 2` declares an unsupported version. Both `# tttym 2` and
+`#tttym 01` are malformed. See the [editor's version directive rules](macro-issue.md#version-directive-completion).
 BOM handling is outside this grammar. Preserve literal string contents while
 counting CRLF/CR/LF source positions as specified in the main contract.
 
@@ -106,6 +110,17 @@ parameters. They can call builtins, which operate on the same run/session.
 Helpers have positional arguments and no `ref`, `out`, optional parameters or
 user overloads. Only the explicitly listed builtin options accept a named
 argument. An alternatives literal is admitted only by the multi-pattern waits.
+
+During whole-source checking, bind each local read or write, including compound
+assignment and increment or decrement, to its declaration in that source
+snapshot. Execution uses the checked declaration directly. Go to Definition
+on the same source identifies that declaration.
+
+Each helper call initializes its own parameters and locals. A variable declared
+in a `for` initializer lives through the loop. Each entry into the loop body
+initializes its body locals again. Leaving a block, including through
+`continue`, `break` or `return`, releases the references held by that block.
+A list assigned to an outer variable remains accessible through that variable.
 
 ### Parentheses in assignments and call statements
 
@@ -322,9 +337,13 @@ even if their operands happen to be constant. Optimizations preserve that rule.
 
 Support ordinary `"text"`, verbatim `@"text"`, interpolated `$"text"`, and
 interpolated-verbatim `$@"text"` / `@$"text"`. Raw triple-quoted strings and char
-literals are not supported. Ordinary strings cannot contain a physical newline.
+literals are not supported. A physical newline in ordinary string text,
+including the text of an ordinary interpolated string, is a source error.
 Verbatim strings preserve physical CR/LF and other literal contents; `""` inside
 one represents a quote. Backslash is ordinary in verbatim strings.
+Inside the braces of an interpolation, an expression may continue across
+lines, including in an ordinary interpolated string. The enclosing string's
+text rules resume after the matching closing brace.
 
 Ordinary escapes are `\0`, `\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`,
 `\'`, `\"`, `\x` with exactly two ASCII hex digits, `\u` with exactly 4 and `\U` with exactly
@@ -474,6 +493,14 @@ Signatures use `T` only to describe builtin list operations and documented
 overloads, not to grant user-defined generics. No unspecified members exist.
 Arguments are positional except for the explicitly named options below.
 
+For a complete call, the type checker records the selected same-file helper or
+built-in overload on the call. The evaluator invokes that target and VS Code
+highlights its signature. For an unfinished call, the shared analysis uses the
+types of arguments already written to select an overload as soon as only one
+candidate fits. At `FormatNumber(`, VS Code lists the
+`long` and `double` overloads in declaration order. At `FormatNumber(1.5, `,
+it highlights the `double` overload with `format` as the active parameter.
+
 For `Connect` and `WriteLine`, keep each named option's spelling, type and
 destination parameter together in the builtin definition. The parser and
 editor use that definition even while the author is still typing an option.
@@ -501,7 +528,7 @@ it once and pass the value to its destination.
 | `WaitAnyLine([name: pattern, ...])` / overload with `long timeoutMs` | Return a WaitMatch for the winning named candidate on a completed line |
 | `WaitAnyPrompt([name: pattern, ...])` / overload with `long timeoutMs` | Return a WaitMatch; the current unfinished line is also eligible |
 | `void Sleep(long milliseconds)` | Pause-aware local delay; 0 yields/checks cancellation |
-| `void MinimizeWindow()` / `void RestoreWindow()` | Current run-tab host, including deferred-dialog rule |
+| `void MinimizeWindow()` / `void RestoreWindow()` | Minimize or restore the window currently hosting the run's tab. A pending decision in that window can defer minimization. [Window operation rules](macro-specification.md#dialogs-and-windows) |
 
 There is no implicit conversion from string to WaitPattern. Each multi-pattern
 wait snapshots its labels and evaluated candidates at entry. A no-timeout overload is indefinite; a finite

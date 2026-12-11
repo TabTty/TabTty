@@ -352,7 +352,15 @@ Look up the current record for each launch. A missing record triggers review.
 An unreadable store, invalid record or failed decision write stops the launch
 with a localized error. Do not fall back to cached decisions, file metadata or
 ordinary settings. Rechecking or repairing the store must be possible without
-executing a macro. [Settings maintenance](../specification/settings-maintenance.md#separate-stores-and-local-recovery)
+executing a macro.
+
+The module that changes macro trust decisions registers one application-wide
+operation report if the save remains unresolved. This applies to remembering
+an allow or block, forgetting one decision and resetting all decisions. The
+requesting window explains a failed launch even when the user will recheck
+the save in another window. Rechecking observes the original save. A fresh
+launch request evaluates the resulting decision before a macro can run.
+[Settings maintenance](../specification/settings-maintenance.md#separate-stores-and-local-recovery)
 
 ## Connection and path handling
 
@@ -660,6 +668,16 @@ generation changes and re-evaluate on Resume. At expiry, evaluate a frozen
 cutoff of input admitted before the deadline. Later input cannot rescue it;
 pause freezes only the remaining unsettled local budget (Q74).
 
+The macro run orders pause, resume and stop and supplies the clock that counts
+active time. For both completed-line waits and prompt waits, the receive wait
+owns the deadline cutoff, the search and the decision to accept its result.
+It captures the eligible history under the existing run lock and searches the
+snapshot outside the lock so terminal reception can continue. Back under that
+same lock, it checks that the result belongs to the current wait and that the
+pause and cursor generations still match. It commits a valid match and advances
+the cursor through the match end in one step, preserving the remaining suffix
+for later waits. A discarded result or a timeout consumes no input.
+
 Ordinary errors can be caught only where documented in the language contract.
 An uncaught error ends the macro with source location and a non-secret reason.
 User Stop, disconnect and alternate-screen termination bypass catch. A known
@@ -693,12 +711,29 @@ is minimized, keep it minimized and make the decision dialog reachable from
 the taskbar. A background request preserves the user's current keyboard target.
 An answer clears only the hold for that question. [Notification policy](../specification/notification-policy.md)
 
-Minimize/Restore target the window currently hosting the run's tab, including
-after moves. Restore is a no-op unless minimized and preserves pre-minimize
-normal/maximized state. Defer a macro Minimize while that window has any pending
-user-action dialog. Reevaluate the host before a deferred action. User window
-controls remain available. A pending obsolete window action must not affect a
-different window or stopped run. Normal completed actions are not undone.
+`MinimizeWindow()` belongs to the run that issued it. Check the run's holds,
+stop state and current tab host when applying the window change, even if the
+request is already in the UI queue. Pause keeps the request pending. After
+Resume, once all holds have cleared, reevaluate the current host and apply the
+request once. If the tab moved from A to B before the change, evaluate B's
+pending decisions and minimize only B. Stop before the change discards the
+request. Stop after the change leaves the window as the user sees it.
+
+Defer minimization while an operation in that host is waiting for the user's
+answer. This includes another tab's paste confirmation or a macro dialog with
+only an OK button. An open Operation reports window or a notice acknowledging
+a past event permits minimization. A decision in another host also permits
+minimization. Stopping the requesting run leaves a sibling tab's question
+available to answer.
+
+User window controls remain available. A pending `MinimizeWindow()` request
+stays pending through manual minimization and restoration. Once the run can
+continue and its current host has no pending decision, apply the request once
+and continue to the next statement. If the user restored the host, it minimizes
+again. If it is already minimized, it stays minimized.
+An explicit `RestoreWindow()` targets the run's current
+host and restores its prior normal or maximized state if it is minimized.
+Otherwise it leaves the window as it is.
 
 Include active runs in the existing combined close confirmation even before
 connection. Hold new macro operations at their safe boundary during review;
@@ -719,9 +754,10 @@ name.
 A user's deliberate recording Pause leaves the macro running. Resume creates
 new parts without backfill. A later write failure in an active part pauses the macro;
 successful explicit Retry is necessary, followed by separate explicit macro
-Resume. Show the gap and failed/new-part status. Normal Text's mixed-line skip,
-Raw/Terminal eligibility and incomplete I/O handling retain the recording
-contract. No macro execution-trace file is introduced. Show run state, location
+Resume. Show the gap and failed/new-part status. Raw and Text immediately
+admit newly eligible received bytes. Text records an eligible continuation of a
+paused unit as a fragment. Terminal uses its normal and alternate interval rules.
+No macro execution-trace file is introduced. Show run state, location
 and bounded error details without copying arguments, sent text or captures into
 diagnostics automatically.
 

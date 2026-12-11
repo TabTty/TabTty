@@ -50,9 +50,12 @@ TCP/SSH can stop admitting new payload while backpressure works; resume when
 budget becomes available. Serial uses its selected handshake and explicit
 overrun policy, not invented lossless backpressure. Unresolvable parser or
 terminal-state allocation failure cannot wait forever
-while claiming a healthy connection. Narrow failures remain narrow: log I/O
-failure stops recording, regex timeout suspends the rule, and search/cache
-pressure degrades only the recomputable operation.
+while claiming a healthy connection. Log file preparation or a selected format's
+first payload write failure fails the connection. A write failure after that
+format's first successful payload stops the recording group and keeps the
+connection usable. [Recording lifecycle](session-and-recording.md#recording-state-and-boundaries)
+A regex timeout suspends the rule. Search/cache pressure degrades only the
+recomputable operation.
 Long grapheme continuations follow the bounded retention policy; reaching the
 256-scalar stored prefix alone is not such a failure. Observations preserve the
 authoritative stored spans rather than re-segmenting concatenated prefixes.
@@ -361,7 +364,8 @@ The [desktop and device acceptance inventory](desktop-acceptance-inventory.md) t
 | Input | All key/mouse modes, per-connection mouse routing, IME once-only commit, strict whole-unit rejects, preview/control filtering, pacing bounds/remember lifetime, Stop/rekey/disconnect, replies after paste |
 | Shared grapheme contract | Pinned independent Unicode vectors; 255/256/257 and longer continuations with complete incoming break state, retained-prefix width and authoritative spans; original outgoing text versus bounded display; independent REP/grid/recording tails |
 | Paste admission | One physically shared original; actual copies/capture overlap inside the shared 4 GiB envelope; existing target 2 MiB/256-unit competition with ordinary input; configured source maximum and 1,024-byte/CR-LF confirmation boundaries, in-flight setting capture and bounded full-text preview; reserved send/Stop/closure capacity and actual release; original 30-second broadcast deadline and final preflight expiry check before any send |
-| Logging | Every nonempty format combination plus Off; exact Raw payload; edited receive-only Text; complete Terminal operations; wrap/CRLF/CR/BS/TAB; resume partial units; alternate screens; EOF/CLOSE; no UI-scroll effect |
+| Logging | Exercise Off and all seven format combinations. Compare eligible received bytes for Raw, the [Text conversion examples](text-log-format.md) and the [Terminal capture and threshold examples](terminal-log-format.md) with independent expected bytes at every operation through two ordinary flushes. Cover receive splits, pause/resume, local echo, soft wraps, CR/LF/BS/TAB, history retirement, threshold boundaries, alternate screens, BOM and first payload failure, and EOF/close. Repeat with panes browsing different history rows. |
+| Terminal retirement and threshold capture | At the same window size and pending cell count, test two layouts for each trigger. Put all unwritten content in the window showing the latest position, then put one unwritten portion above that window. Verify the initial bytes and the next capture after editing the portion left inside. Scrolling a pane up must produce the same sequence as following the latest output. |
 | SFTP | [File transfer acceptance cases](file-transfer.md#acceptance-cases), including an independent OpenSSH server, inactive-tab targeting, cross-pane drag-and-drop, recursive file operations, safe overwrite and cancellation, and terminal/Raw isolation under load |
 | Storage faults | Partial/late/failed writes, disk full/disconnected share, stalled flush, five-second close choice, retry without replay, initial-file timeout, maximum abandoned-I/O admission |
 | Security | Known-answer crypto vectors; key validation/import envelopes and Q161; host-change rejection/replacement; MFA/banners; malformed protocol/KDF/container inputs; vault copy/restore/password-change/conflict; owned-secret cleanup |

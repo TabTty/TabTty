@@ -85,7 +85,7 @@ internal sealed partial class SshSessionWire : ISessionWire
 
     public SshNegotiatedAlgorithms? Algorithms => exchange.Algorithms;
 
-    private SshSessionWire(TcpClient client, Stream packetStream, SshDestination destination,
+    internal SshSessionWire(TcpClient client, Stream packetStream, SshDestination destination,
         ConnectionProfile profile, SshInteraction interaction)
     {
         this.client = client;
@@ -1026,7 +1026,7 @@ internal sealed partial class SshSessionWire : ISessionWire
         finally { send.Release(); }
     }
 
-    private async ValueTask ProcessAsync(byte[] packet, CancellationToken token, bool duringExchange = false)
+    internal async ValueTask ProcessAsync(byte[] packet, CancellationToken token, bool duringExchange = false)
     {
         if (HandleTransport(packet, authenticate: false)) return;
         var reader = new SshReader(packet);

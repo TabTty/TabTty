@@ -85,14 +85,10 @@ order within every payload. Exclude channel/extended-type headers and do not
 add source markers. This preserves the accepted terminal-payload boundary,
 not encrypted packet capture or separable reconstruction of the two sources.
 
-For display, Text, and Terminal, maintain independent incremental character
-decoder states and incomplete terminal-control parsing states for normal DATA
-and extended stderr, using the same selected receive encoding. A partial
-multibyte character or control sequence from one source must not consume bytes
-from the other. Process messages in receive order and emit each complete text
-or control operation when it becomes available; an incomplete source does not
-block complete operations from the other source. Screen/cursor/attributes and
-other applied terminal state are shared, not separate virtual screens.
+For display, maintain independent incremental character decoders and partial
+control parsers for normal DATA and extended stderr, using the same receive
+encoding. Apply completed operations to one shared screen. Terminal captures
+that display under its normal and alternate screen rules.
 
 For example, UTF-8 normal DATA `E3 81`, extended stderr `21`, then normal DATA
 `82` produces Raw bytes `E3 81 21 82`. The safe display operations are `!` then
@@ -102,14 +98,15 @@ of writes in remote processes. This is a deliberate TabTty rule consistent
 with its source-isolated receive/local-echo design, not a claim of identical
 Tera Term or OpenSSH rendering.
 
-Both sources are received data eligible for Text's received-state projection
-and Terminal's operation stream. SSH local echo remains off. Preserve existing
-normal/alternate-screen semantics, recording interval eligibility, and no-backfill
-rules per source. A source's incomplete unit at resume does not become eligible
-merely because another source emits output. UTF-8 leading-signature handling
-is clarified for Q126 to apply independently at byte offset zero of each new
-source stream, with Raw still preserving the bytes; it does not restart on log
-parts, reflow, or rekey. This Q126 clarification is accepted with Q141.
+Both sources supply eligible Raw and Text bytes. [Text](../specification/text-log-format.md)
+preserves receive order. If one source has a partial unit when the other
+intervenes, Text represents the eligible prefix and continuation as fragments
+on their respective sides of the intervening bytes. On resume, eligible
+continuation bytes of a paused unit are also fragments. Each source's decoder
+recognizes an uninterrupted initial UTF-8 signature at byte offset zero.
+Interleaving during that signature follows the same Text fragment rule. A
+part boundary, reflow or rekey does not restart signature recognition. SSH
+local echo remains off.
 
 Only the selected terminal channel's normal DATA and defined stderr are terminal
 payload. Do not reinterpret unknown extended-data types or unrelated channels

@@ -118,22 +118,30 @@ pub(crate) fn with_converter<T>(
     in_apartment(|| operation(&mut Converter::open(name, true)?))
 }
 
-pub(crate) fn in_apartment<T>(operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
-    struct Apartment(bool);
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
+pub(crate) struct Apartment(bool);
+
+impl Apartment {
+    pub(crate) fn enter() -> Result<Self, i32> {
+        // A WPF UI thread can already have a different apartment. In that
+        // case it is ready to call ICU and we leave its COM ownership alone.
+        let status = unsafe { CoInitializeEx(null_mut(), 0) };
+        if status < 0 && status != 0x80010106u32 as i32 {
+            return Err(3);
+        }
+        Ok(Self(status >= 0))
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
         }
     }
-    // A WPF UI thread can already have a different apartment. In that case
-    // it is ready to call ICU and we leave its COM ownership alone.
-    let status = unsafe { CoInitializeEx(null_mut(), 0) };
-    if status < 0 && status != 0x80010106u32 as i32 {
-        return Err(3);
-    }
-    let _apartment = Apartment(status >= 0);
+}
+
+pub(crate) fn in_apartment<T>(operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
+    let _apartment = Apartment::enter()?;
     operation()
 }
 

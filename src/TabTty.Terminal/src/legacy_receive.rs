@@ -1,18 +1,84 @@
-use crate::legacy_encode::{decode_unit, supports};
-use crate::windows_icu::{self, Converter};
+use crate::legacy_encode::{decode_windows_unit, euc_unit, supports};
+use crate::windows_icu::{self, Apartment, Converter};
 
 const JIS: u32 = 50220;
 const EUC_JP: u32 = 51932;
 const REPLACEMENT: u32 = 0xfffd;
 // Both source converters and one temporary ICU clone can coexist during admission.
-pub(crate) const JIS_WORKSPACE_BYTES: u64 = 32 * 1024;
+const JIS_WORKSPACE_BYTES: u64 = 32 * 1024;
+const STATELESS_WORKSPACE_BYTES: u64 = 16 * 1024;
+pub(crate) const ICU_RECEIVE_INITIALIZATION: i32 = 9;
 
 pub(crate) fn workspace_bytes(page: u32) -> u64 {
     if page == JIS {
         JIS_WORKSPACE_BYTES
+    } else if page == EUC_JP || windows_icu::iso_name(page).is_some() {
+        STATELESS_WORKSPACE_BYTES
     } else {
         0
     }
+}
+
+#[derive(Default)]
+pub(crate) struct BatchConverter {
+    // Close the converter before releasing the apartment that opened it.
+    icu: Option<(Converter, Apartment)>,
+}
+
+impl BatchConverter {
+    fn decode_unit(&mut self, page: u32, bytes: &[u8]) -> Result<u32, i32> {
+        let name = if page == EUC_JP {
+            if !euc_unit(bytes) { return Ok(REPLACEMENT); }
+            Some(windows_icu::EUC_JP)
+        } else {
+            windows_icu::iso_name(page)
+        };
+        let name = match name {
+            Some(name) => name,
+            None => return Ok(decode_windows_unit(page, bytes).map_or(REPLACEMENT, u32::from)),
+        };
+        if self.icu.is_none() {
+            let apartment = receive_apartment()?;
+            let converter = open_receive_converter(name, true)?;
+            self.icu = Some((converter, apartment));
+        }
+        let (converter, _) = self.icu.as_mut().unwrap();
+        let mut decoded = [0; 2];
+        // Each input is a complete unit. ICU resets the converter for decode.
+        Ok(match converter.decode(bytes, &mut decoded) {
+            Ok(1) => decoded[0].into(),
+            _ => REPLACEMENT,
+        })
+    }
+}
+
+fn open_receive_converter(name: &'static [u8], strict: bool) -> Result<Converter, i32> {
+    #[cfg(test)]
+    OPEN_ATTEMPTS.with(|attempts| {
+        let next = attempts.get() + 1;
+        attempts.set(next);
+        if FAIL_ON_OPEN.with(|failure| failure.get()) == Some(next) {
+            Err(ICU_RECEIVE_INITIALIZATION)
+        } else {
+            Ok(())
+        }
+    })?;
+    Converter::open(name, strict).map_err(|_| ICU_RECEIVE_INITIALIZATION)
+}
+
+fn receive_apartment() -> Result<Apartment, i32> {
+    Apartment::enter().map_err(|_| ICU_RECEIVE_INITIALIZATION)
+}
+
+pub(crate) fn in_receive_apartment<T>(f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
+    let _apartment = receive_apartment()?;
+    f()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static OPEN_ATTEMPTS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    pub(crate) static FAIL_ON_OPEN: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
 }
 
 #[repr(C)]
@@ -146,7 +212,8 @@ impl Receiver {
     }
 
     pub(crate) fn clone_state(&self) -> Result<Self, i32> {
-        let jis = self.jis.as_ref().map(Converter::clone_state).transpose()?;
+        let jis = self.jis.as_ref().map(Converter::clone_state).transpose()
+            .map_err(|_| ICU_RECEIVE_INITIALIZATION)?;
         Ok(Self {
             page: self.page,
             shift_kana: self.shift_kana,
@@ -163,11 +230,16 @@ impl Receiver {
     }
 
     pub fn step(&mut self, byte: Option<u8>, in_vt: bool, interval: u32) -> Result<Decoded, i32> {
+        let mut batch = BatchConverter::default();
         if self.requires_apartment() {
-            windows_icu::in_apartment(|| self.decode_byte(byte, in_vt, interval))
+            in_receive_apartment(|| self.decode_byte(&mut batch, byte, in_vt, interval))
         } else {
-            self.decode_byte(byte, in_vt, interval)
+            self.decode_byte(&mut batch, byte, in_vt, interval)
         }
+    }
+
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.count + self.designation_length + usize::from(self.jis_partial)
     }
 
     pub(crate) fn requires_apartment(&self) -> bool {
@@ -176,6 +248,7 @@ impl Receiver {
 
     pub(crate) fn decode_byte(
         &mut self,
+        batch: &mut BatchConverter,
         byte: Option<u8>,
         in_vt: bool,
         interval: u32,
@@ -184,7 +257,7 @@ impl Receiver {
         if self.page == JIS {
             self.jis_step(byte, in_vt, interval, &mut decoded)?;
         } else if let Some(byte) = byte {
-            self.stateless_step(byte, in_vt, interval, &mut decoded);
+            self.stateless_step(batch, byte, in_vt, interval, &mut decoded)?;
         } else if self.count != 0 {
             self.count = 0;
             decoded.push(REPLACEMENT, self.unit_interval);
@@ -194,17 +267,24 @@ impl Receiver {
         Ok(decoded)
     }
 
-    fn stateless_step(&mut self, byte: u8, in_vt: bool, interval: u32, decoded: &mut Decoded) {
+    fn stateless_step(
+        &mut self,
+        batch: &mut BatchConverter,
+        byte: u8,
+        in_vt: bool,
+        interval: u32,
+        decoded: &mut Decoded,
+    ) -> Result<(), i32> {
         if self.count != 0 {
             if self.accepts_continuation(byte) {
                 self.unit[self.count] = byte;
                 self.count += 1;
                 if self.page != EUC_JP || self.unit[0] != 0x8f || self.count != 2 {
-                    let scalar = decode_unit(self.page, &self.unit[..self.count]);
+                    let scalar = batch.decode_unit(self.page, &self.unit[..self.count])?;
                     self.count = 0;
-                    decoded.push(scalar.map_or(REPLACEMENT, u32::from), self.unit_interval);
+                    decoded.push(scalar, self.unit_interval);
                 }
-                return;
+                return Ok(());
             }
             self.count = 0;
             decoded.push(REPLACEMENT, self.unit_interval);
@@ -226,10 +306,11 @@ impl Receiver {
             let scalar = if byte < 0x20 || byte == 0x7f {
                 byte.into()
             } else {
-                decode_unit(self.page, &[byte]).map_or(REPLACEMENT, u32::from)
+                batch.decode_unit(self.page, &[byte])?
             };
             decoded.push(scalar, interval);
         }
+        Ok(())
     }
 
     fn starts_unit(&self, byte: u8) -> bool {
@@ -339,7 +420,7 @@ impl Receiver {
             } else {
                 windows_icu::JIS_EIGHT_BIT_KANA
             };
-            self.jis = Some(Converter::open(name, false)?);
+            self.jis = Some(open_receive_converter(name, false)?);
         }
         let mut output = [0; 16];
         let (written, pending) = self

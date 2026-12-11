@@ -60,6 +60,15 @@ otherwise. Defaults describe newly created profiles, not missing-field repair.
 | retainedRows | `mode`: `inherit` or `override`; `value`: null when inherited, otherwise integer 100-100000 |
 | logging | `raw`: false, `text`: false, `terminal`: false, `directory`: `Logs`. Optional `collision` accepts `error` (default), `overwrite`, or `append`. |
 
+The optional JSON integer `logging.terminalUnwrittenCellThreshold` defaults to
+10,240 when omitted, including in existing v1 profiles. Zero disables this
+Terminal capture trigger. A positive value enables it when the total unwritten
+cell count exceeds the configured value. Reject negative, fractional and
+non-numeric values. Preserve an explicit zero on save. An unrelated edit can
+leave an omitted field absent. Connect and reconnect capture the saved value
+for that connection, including its later recording parts. See the
+[Terminal counting and capture rules](terminal-log-format.md#unwritten-cell-threshold).
+
 A profile belongs to one group when `groupName` is set. Trim surrounding
 whitespace and compare group names ordinally without case. Accept at most 256
 Unicode scalar values and reject embedded control characters. An omitted,
@@ -195,6 +204,24 @@ and live source checks. Candidates depend on the caret position, the embedded
 language subset and the locals in scope. An unfinished call shows its current
 argument. An error is underlined in the body and explained below it with its
 one-based line and column. Editing and checking require no session or vault.
+
+Immediately after `==` or `!=`, use the shared type checker on the complete
+left operand in its current scope, even when the right operand is empty. Offer
+values that can start a compatible right operand. With an integer `n` and a
+Boolean `flag` in scope, the right side of `(n == 1) ==` or `!flag !=` offers
+`false`, `flag` and `true` both before and after the author fills in `false`
+at that position. For a string comparison, a wait result named `reply` is
+also a valid start because `reply.AlternativeName` yields a string. At the
+start of an `if` condition, still offer `n` to start a comparison such as
+`n == 1`.
+
+When the left operand is unresolved, invalid, or has a type that the
+comparison does not support, leave the right-side value suggestions empty.
+For example, `n.AlternativeName ==` has no value suggestions. Correcting
+`n` to the wait result `reply` immediately restores string-compatible
+suggestions. Keep completion independent of diagnostics. An empty right
+operand still reports the missing expression. Completing it in
+`n.AlternativeName == "ok"` exposes the invalid member on the integer.
 
 ## Connecting multiple profiles
 

@@ -20,18 +20,15 @@ right margin is layout, not received text to copy, search, or log.
 
 Preserve cursor/content anchors through reflow, including a pending delayed wrap.
 Do not treat new physical row numbers as new output identities. Preserve
-recorded content ranges, content revisions, and interval eligibility separately
-from layout changes. Changing width, colors, or overlays alone does not create
-a new Text snapshot revision. Preserve a selection/search target when its
-content survives; apply existing clearing rules when the selected content or
+Terminal's written state and interval eligibility with the surviving content.
+A layout change alone preserves that state. Preserve a selection/search
+target when its content survives; apply existing clearing rules when the selected content or
 current result is changed or evicted. Browsing anchors follow surviving content
 without jumping to the bottom merely because the window is resized.
 
 Resize is an ordered local terminal event, not receive data. It must not flush
 an incomplete character/control sequence or separate received CR from a
-subsequent LF. Apply geometry changes to the receive-only Text state as well
-as the combined display, without importing local-echo content or cursor effects.
-Use the Text state's own content retirement to determine Text eligibility.
+subsequent LF. Raw and Text continue to follow eligible received bytes on both screens.
 
 ### Preserve the 5,000-physical-row meaning
 
@@ -39,23 +36,19 @@ The configured limit continues to mean normal-screen active rows plus retained
 scrollback, counted at the current terminal width. Do not silently change it to
 5,000 logical lines or an unbounded retained character count.
 
-Narrowing can increase the physical row count without any new reception.
-If the new layout exceeds the limit, retire the oldest portions. Immediately
-before retirement, submit eligible, changed/unrecorded portions to the Text
-writer using the existing eviction rule. Add no newline for the local wrap or
-resize. Do not record an already-recorded range again, or make paused/excluded
-content eligible. Expanding later cannot recover already retired contents.
+Narrowing can increase the physical row count without new reception. If the
+new layout exceeds the limit, retire the oldest portions. When unwritten
+content retires, use the positions before displacement. The last window-height
+physical rows of the combined normal display and history define the latest
+window even while the user browses older rows. If all unwritten content lies
+inside, collect it all. Otherwise collect retiring and outside unwritten
+content once in order, preserving surviving inside content for a later capture.
+A written-only retirement causes no capture itself. Recheck an enabled cell
+threshold after a qualifying change under the [Terminal capture rules](../specification/terminal-log-format.md#normal-screen-capture-boundaries-and-scope).
 
-This is the precise exception to "resize does not affect logs": reflow itself
-creates no record, but actual quota eviction can cause an earlier Text flush.
-Moving an active row into retained scrollback without eviction still creates
-no record. UI scrolling does not change either behavior.
-
-Transfer the eligible snapshot and its provenance to the bounded recording
-writer before discarding its backing content. This does not require waiting for
-each disk flush on the UI thread. A writer that cannot accept the data follows
-the agreed recording-error policy; never silently discard it as a successful log.
-Queue limits and detailed failure handling remain a separate bounded-I/O review.
+Transfer collected payload to the bounded writer before dropping its backing
+content, or report recording failure. Scrolling a pane through history does
+not change recording state. Resize never adds a synthetic line ending.
 
 For geometry validation, keep a minimum of two terminal columns so a double-width
 character can be represented. Do not let the effective active-screen height
@@ -69,9 +62,9 @@ limit. Broader numeric limits remain part of capacity/validation design.
 Use traditional cell-grid resizing without reflow for the alternate screen.
 Preserve in-bounds cells, discard out-of-bounds cells as needed, and allow the
 peer's actual redraw to update the display. Notify size changes through the
-transport's supported mechanism. Do not inject a full-screen snapshot into logs.
-Alternate-screen Text already records sanitized receive-order output, so clipping
-display cells does not require a last-moment screen dump.
+transport's supported mechanism. Terminal takes its alternate snapshot on
+exit or orderly stop. Resize can change the cells present at that later capture.
+Text records the received stream independently of clipping.
 
 While the alternate screen is active, retain the saved normal screen at its
 existing geometry. Reflow it once to the final geometry when returning, applying
@@ -84,25 +77,22 @@ width is applied when reflow actually occurs.
 Raw records no local resize events. Terminal mode adds no synthetic resize
 control, redraw copy, padding, or line ending. Actual peer output caused by the
 size notification remains ordinary received output and may appear in logs.
-Terminal mode still does not promise identical standalone screen replay without
-the original size history.
-
-This decision resolves local resize behavior; general nonlinear cursor edits,
-interleaved partial-line finalization, and detailed writer limits remain
-separate open logging work.
 
 ### Acceptance examples for later implementation
 
+Assume ongoing recording, the normal screen and a disabled cell threshold
+unless a row says otherwise. Terminal payload examples omit the file BOM.
+
 | Scenario | Required outcome |
 | --- | --- |
-| Receive `ABCDEFGHIJKL\r\n` at width 6, then resize to width 3 and back | Text contains `ABCDEFGHIJKL\r\n` once; display wrapping changes only. |
-| For illustration, a 3-row limit contains `ABCDEFGHIJKLMNOPQR` without a newline at width 6; resize to width 3 | Six rows would be needed. Before the oldest three retire, write eligible `ABCDEFGHI` without a newline. |
-| Receive LF after the preceding retirement | Write the eligible remaining `JKLMNOPQR` and LF; do not repeat the prefix. |
-| The retired prefix was already recorded or excluded by pause/resume | Do not append it during resize; preserve the same recording provenance. |
-| Receive `abc\r`, resize, then receive LF | Preserve the single received CRLF boundary. |
-| Resize during a multi-byte character or VT sequence | Keep parser/decoder state; do not invent replacements or complete the unit early. |
-| A wide character moves to the next row | Keep the character whole; do not log or copy layout padding as a space. |
-| Resize an alternate screen | No screen dump; record only actual eligible receive/local-echo operations according to each mode. |
+| Receive `ABCDEFGHIJKL\r\n` at width 6, then resize to width 3 and back without eviction | Text records the received spelling once. Terminal captures the body and CRLF once. Both subsequent resizes add zero bytes. |
+| At width 6 all 18 characters `ABCDEFGHIJKLMNOPQR` are unwritten on one soft-wrapped line. For illustration, the retention limit and active height are both three rows. Resize to width 3 | In the reflowed layout the oldest three rows retire. The latest three contain J through R. Terminal emits only `ABCDEFGHI`. Raw and Text add zero bytes during resize. |
+| Receive LF after that retirement | Terminal emits `JKLMNOPQR\n`. Text appends the received LF. |
+| The retiring prefix was already written and the threshold is disabled | Terminal emits zero bytes during resize. |
+| Receive `abc\r`, resize without retirement, then receive LF | Preserve the received CRLF boundary. |
+| Resize during a multibyte character or VT sequence | Keep source decoder/parser state across the local change. |
+| A wide character moves to the next row | Keep the character whole and exclude layout-only padding from copying and recording. |
+| Resize an alternate screen | The resize emits zero bytes. Subsequent received bytes follow Raw/Text rules. Terminal captures the resulting alternate display on exit or orderly stop. |
 
 ### Reference and deliberate adaptation
 

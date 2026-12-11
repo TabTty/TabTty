@@ -80,6 +80,12 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SemaphoreSlim 
             if (projections is null) terminal.CompleteReceive();
             else projections.CompleteReceive(flushText: keepInterval && active);
         }
+        catch (Exception exception) when (exception is ResourceLimitException or NativeTerminalExecutionException)
+        {
+            // Record the receive failure before cutoff sees the failed model.
+            MarkIncomplete(exception.Message);
+            throw;
+        }
         finally
         {
             if (keepInterval)
@@ -108,6 +114,8 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SemaphoreSlim 
 
     internal void MarkIncomplete(string message)
     {
+        // Receive work after cutoff belongs to the session, outside this part.
+        if (!active) return;
         Volatile.Read(ref part)?.MarkIncomplete(message);
         EndInterval();
     }
@@ -165,7 +173,8 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SemaphoreSlim 
                 throw new IOException("The previous recording part still owns its files.");
             starting = true;
             await previous.ActualRelease.WaitAsync(activation).ConfigureAwait(false);
-            if (previous.StartFailure) throw new RecordingStartException(previous.Failure!);
+            if (previous.StartFailure)
+                throw new RecordingStartException(await previous.StartFailureReported.ConfigureAwait(false));
             int next = checked(++number);
             candidate = await PreparePartAsync(token => previous.OpenPart(next, token), activation).ConfigureAwait(false);
             await terminalOrder.WaitAsync(activation).ConfigureAwait(false);
@@ -241,12 +250,20 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SemaphoreSlim 
         {
             if (!ReferenceEquals(part, owner)) return;
             if (active) StopFailedPart();
-            if (owner.StartFailure) fatal = owner.Failure;
+            if (owner.StartFailure) fatal = await owner.StartFailureReported.ConfigureAwait(false);
             else macro?.RecordingFailed();
         }
         finally { terminalOrder.Release(); }
-        if (fatal is not null) failConnection(fatal);
-        else PartFailed?.Invoke();
+        if (fatal is null)
+        {
+            PartFailed?.Invoke();
+            // A queue failure can precede the result of an issued first payload.
+            // Retry waits for this part's release and checks its start outcome.
+            await Task.WhenAny(owner.StartFailureReported, owner.ActualRelease).ConfigureAwait(false);
+            if (!owner.StartFailure || !ReferenceEquals(Volatile.Read(ref part), owner)) return;
+            fatal = await owner.StartFailureReported.ConfigureAwait(false);
+        }
+        failConnection(fatal);
     }
 
     private void StopFailedPart()

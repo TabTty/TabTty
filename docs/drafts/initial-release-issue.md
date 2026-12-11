@@ -153,9 +153,8 @@ baseline and readiness of later scope additions are tracked in
 - Q106 accepts normal-screen reflow, non-reflowing alternate-screen resize,
   and preserved selection/search/recording provenance. Keep the retained limit
   as 5,000 physical rows by default. A shrink can retire old content at that
-  limit; flush eligible unrecorded Text before retirement without newlines or
-  duplicated ranges. Raw/Terminal receive no synthetic resize records. See
-  `resize-and-vault-proposals.md`.
+  limit. Terminal applies its [normal-screen capture rules](../specification/terminal-log-format.md#normal-screen-capture-boundaries-and-scope)
+  if unwritten content retires. A local resize adds no Raw or Text input.
 - Q107-Q108 accept a narrow TabTty `.tttykey` vault container using Argon2id,
   a wrapped random data key, and whole-payload AES-256-GCM, with bounded encrypted
   JSON contents and transient plaintext handling. Accept the documented password
@@ -174,9 +173,10 @@ baseline and readiness of later scope additions are tracked in
   no flow control. Offer None, XON/XOFF, RTS/CTS, and DSR/DTR flow control.
   Save an explicit COM name; keep manual reconnect and no automatic substitution.
 - Keep eventual Microsoft Store publication in scope.
-- Q125-Q128 fix encoding settings for each connection, omit automatic BOM
-  emission, and suppress only a UTF-8 receive stream's initial signature from
-  interpreted text while Raw preserves it. Literal search wraps at buffer ends,
+- Q125-Q128 fix encoding settings for each connection. Outgoing terminal data
+  and Text files have no writer-added BOM. The decoder consumes an uninterrupted
+  initial UTF-8 signature per source. Raw preserves those bytes. A new or empty
+  Terminal file starts with a UTF-16 LE BOM. Literal search wraps at buffer ends,
   remembers queries only for a tab, and uses bounded result caching without
   restricting the searched retained buffer. Screen switches clear selection
   and suspend/resume normal-screen search without an automatic viewport jump.
@@ -202,72 +202,32 @@ baseline and readiness of later scope additions are tracked in
   headerless `.tttylog` stream. For SSH, capture terminal-channel payload after
   decryption, verification, and channel extraction, before terminal decoding.
   Protocol/authentication exchanges and local diagnostics are separate.
-  Provide Terminal mode combining received output and local echo
-  without original-byte fidelity. Revised Q94 is accepted: record ordered
-  UTF-8 text and equivalent supported VT controls, including editing operations,
-  without waiting for final-line snapshots. Q92's local Enter CRLF and Q93's
-  no-heuristic-deduplication rule apply to this mode only.
-  Q91's source-tagged Raw container is superseded, not accepted.
+  [Text](../specification/text-log-format.md) preserves eligible characters and
+  represents received controls, including colors and formatting, in receive
+  order on both screens. TAB, CR and LF retain their received spellings.
+  [Terminal](../specification/terminal-log-format.md) captures surviving display
+  content, including enabled local echo, as UTF-16 LE plain text.
 - Configure recording in the connection profile. Enabled recording starts with
   the session and supports pause/resume. A session with recording disabled cannot
   enable it midway. Offer independent Raw, Text, and Terminal selections,
   defaulting all off. Any combination is allowed; write separate files and
-  share pause/resume/retry. Initial open failure prevents transport startup;
-  any mid-session write failure stops all selected recordings, keeping the
-  connection alive. Q95/Q96 in `receive-logging-issue.md` are accepted with the
-  Terminal name and provisional shared `.tttylog` extension.
+  share pause/resume/retry. Preparation failure prevents startup. Failure on
+  the first payload write of any selected format fails the connection, including
+  on resume or retry. Later write failures stop the group and retain the connection.
   Profile destination/authentication/logging
   edits take effect on the next connection; reconnect uses the latest saved settings.
-- Normal-screen Text logging records line contents after received terminal editing,
-  including cursor movement, overwrite, and erasure, without local-echo events.
-  This receive-only state can differ from the combined visible display.
-  Finalize on a received newline to avoid logging intermediate command edits.
-  A received lone CR edits the current row without finalizing it; keep the
-  latest visible progress value.
-  Preserve genuine CRLF/LF line endings without duplicating a split CRLF.
-  Do not add log newlines for local display wrapping, even at a coincident
-  right-margin/received-newline boundary. Preserve received newlines even when
-  the remote application generated them to fit the reported terminal width.
-  Preserve received TABs while their final spans remain faithfully representable
-  with ordinary eight-column stops; otherwise use final displayed text/spaces.
-  Preserve explicit received spaces still present in the final text, including
-  trailing spaces, but omit unused/erased trailing cells. Do not pad to screen width.
-  Do not log unseen key input.
-  Before a newline, record eligible, unrecorded rows just before they are evicted
-  from the retained terminal buffer, which includes the active screen and
-  scrollback. Merely leaving the active screen or browsing with the mouse does
-  not trigger recording. Do not flush editable text at an arbitrary byte threshold
-  or duplicate previously recorded rows/prefixes on eviction.
-  Later edits do not rewrite recorded contents; append an updated version when
-  finalized again, without duplicating unchanged redraws.
-  Q149 applies destructive edits without pre-edit snapshots of removed text;
-  a screen/history clear leaves already written logs intact. Q151 flushes eligible
-  unrecorded content when output scrolling actually displaces it out of all
-  retained Text state, without inventing LF or duplicating recorded content.
-  Q150 keeps received LF/CRLF as the finalization boundary without cursor-movement
-  triggers or shell-command inference. Accept imperfect Text layout/order during
-  complex multiline editing, including backslash-escaped newlines; preserve
-  ordinary terminal edit/wrap semantics. See `text-editing-proposals.md`.
-  Store text as UTF-8 without a BOM, independently of connection encoding.
-  File naming, pause/resume parts, incomplete-tail flushing, and recording-error
-  behavior are confirmed in `receive-logging-issue.md`, with remaining details
-  listed there. Local input does not itself finalize receive-only Text.
-- For the new combined mode, locally echoed Enter creates a CRLF display/log
-  boundary independently of its outgoing sequence (Q92). Echo-off input does
-  not create a local boundary. Do not infer and remove duplicate local/remote
-  echoes (Q93). Accepted Q94 records the combined operations, including edit
-  history, rather than only resolved lines. Earlier combined-mode line-snapshot
-  rules are superseded; Text retains its own edited-line policy. The new mode's
-  control scope and interval behavior are confirmed in Q97/Q98: record supported
-  display operations, exclude non-display effects/queries/unsupported fragments,
-  and resume new eligible operations without line waiting or screen/state dumps.
-  Receive units incomplete at resume remain ineligible after completion.
-- Also record alternate-screen Text with terminal controls removed or replaced,
-  accepting reduced readability and repeated redraw text. Append printable text
-  sequentially without waiting for displayed-line finalization; preserve TAB and
-  CRLF/LF, replace standalone CR with LF, and remove other terminal controls.
-  This does not change normal-screen edited-display semantics or enable
-  alternate-screen highlighting.
+- On the normal screen, Terminal captures all unwritten content at LF, orderly
+  stop or alternate entry. For unwritten retirement or threshold excess,
+  compare pending positions with the last window-height physical rows of the
+  combined normal grid and history. Capture everything if all pending content
+  lies there. Otherwise capture pending content outside that range and any
+  outgoing unwritten content, leaving surviving inside content pending. A pane
+  browsing history uses the same latest-position window. Explicit erasure
+  discards removed pending content. The optional unwritten-cell threshold
+  defaults to 10,240 and triggers strictly above a positive setting. Zero disables it.
+- On alternate exit or stop, Terminal captures the final alternate screen.
+  Exiting while stopped settles it without output. Resuming before exit makes
+  the current alternate screen eligible, including edits made while paused.
 - Default retained normal-screen output to 5,000 rows including the active screen
   and scrollback. Each profile inherits the application setting or supplies an
   explicit override. Resolve the limit when connecting; setting changes apply
@@ -284,15 +244,10 @@ baseline and readiness of later scope additions are tracked in
   (default) or Close with unsaved log data. Preserve chosen waiting against the
   active-I/O stall timer and retain safe ownership until actual I/O completion.
   See `retention-and-log-io-proposals.md` for accepted failure/retry details.
-- Normal-screen Text resume/retry excludes the in-progress mixed logical line,
-  including new content before its terminating newline, then records the next
-  new logical line. Alternate-screen Text and Raw resume immediately from new
-  received data without replaying paused output or copying the existing screen.
-- When entering the alternate screen, flush eligible normal-screen pending text
-  once without adding a newline. On returning, finish eligible alternate-screen
-  output and continue normal-screen handling without dumping restored content.
-  Screen switches cannot backfill missed output or add duplicate text, synthetic
-  labels, blank lines, or recording parts.
+- Raw and Text immediately admit eligible received bytes on resume or retry.
+  Text represents an eligible continuation of an excluded partial unit as a
+  fragment. Terminal normal-screen eligibility follows completion of display
+  writes. A newly eligible extension makes the entire retained grapheme pending.
 - Do not split recordings automatically by file size. Connect, reconnect,
   resume, and recording retry each start a recording part. Logging paths
   may be absolute or relative to the directory containing the profile file.
@@ -460,8 +415,12 @@ Sources:
 
 ## Logging acceptance cases
 
-The agreed receive-stream, newline, encoding, and profile-mode acceptance cases
-are maintained in `receive-logging-issue.md`.
+Use the [Text byte examples](../specification/text-log-format.md), the
+[Terminal base and threshold matrices](../specification/terminal-log-format.md)
+and the [reviewer procedure](text-log-format-reviewer-handoff.md). Check each
+operation from first output through repeated flush against independently
+specified bytes. The [file lifecycle cases](receive-logging-issue.md#acceptance-cases-for-the-redesign)
+cover the selected formats as a group.
 
 ## Implementation contracts and verification obligations
 
@@ -483,7 +442,7 @@ release work remain. Do not treat historical wording here as unanswered question
   paste framing details, cancellation races, and accessibility implementation
   contracts/acceptance cases. Q117-Q120 settle display and accessibility scope.
   Q106 resolves
-  local resize/reflow, selection anchoring, and quota-induced Text retirement.
+  local resize/reflow and selection anchoring. Terminal owns quota-induced capture.
   Clipboard commands/content, newline confirmation/preview, peer-enabled bracketed paste,
   mouse ownership, scroll following, retained-output search, and display
   precedence, payload validation/limit, and ordered transmission/Stop are agreed
@@ -493,23 +452,17 @@ release work remain. Do not treat historical wording here as unanswered question
   stability during output edits/eviction, and live search updates are agreed
   there as Q85-Q87. Enter/Backspace, Japanese IME, and local-echo policy are
   agreed in Q88-Q90. Raw/Text exclude local echo; a new combined mode inherits
-  Q92/Q93's local newline and duplicate handling. Q91 is superseded; Q94's
-  Terminal representation is accepted. Q95-Q98 are confirmed with the revised
-  name/extension/marker. Q99 confirms shared basic output-control semantics and
-  minimal local key mapping, without peer-editing emulation or guarded local
-  deletion. Detailed serialization and event ordering remain open in the logging
-  and terminal-interaction drafts. Keep receiver
+  Q92/Q93's local newline and duplicate handling. The Text and Terminal
+  contracts above supersede the interview's recording representations. Q99
+  confirms shared basic output-control semantics and minimal local key mapping.
+  Keep receiver
   decoding/parsing separate from local echo independently of recording mode.
 - Aggregate highlighting worker/cache limits, exact overlay styles, and later
   verification of accepted initial limits. Q121-Q124 settle cursor-addressed
   text-change scheduling, regex semantics, shared editing, and overload policy.
-- Text-log event ordering, wrapped-row serialization, exact recording eligibility
-  at boundaries, aggregate queue/cleanup bounds, and partial-write/shutdown
-  transitions under accepted Q146-Q148. The 100-100,000 row range, 5,000-row default,
-  application/profile inheritance, alternate-screen serialization/resume,
-  screen-switch behavior, TAB/space representation, append-only row revisions,
-  normal-screen mixed-line exclusion, initial file organization, extensible
-  naming, and retention/UI scope are agreed.
+- Receive-log byte ordering, display capture eligibility, interval boundaries,
+  queue ownership and failed-part handling use the contracts above. Q146-Q148
+  retain the 100-100,000 row range, 5,000-row default and profile inheritance.
 - Transport protocol contracts/resource limits, character-encoding details, exact key validation
   and credential/host-identity schemas, and authentication protocol state/resource
   bounds. Q133-Q136 settle methods/retries, key/import scope, canonical vaulted

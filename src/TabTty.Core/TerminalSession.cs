@@ -26,6 +26,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     private readonly object closeGate = new();
     private Task? transportClose;
     private string? recordingStartFailure;
+    private System.Runtime.ExceptionServices.ExceptionDispatchInfo? receiveFinalizationFailure;
     private readonly ResourceQuota inputBytes = new(2 * 1024 * 1024, message: "The terminal input budget reached its limit.");
     private readonly ResourceQuota inputUnits = new(256, message: "The terminal input queue reached its limit.");
 
@@ -115,13 +116,15 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
 
     internal static Task<TerminalSession> ConnectReviewedAsync(string path, ConnectionProfile profile, MacroRun? macro,
         CancellationToken token, SshInteraction? ssh = null, Action<ConnectionProfile>? opened = null, int defaultRetainedRows = 5000,
-        Func<CancellationToken, Task<(int Columns, int Rows)>>? viewport = null, RecordingSettings? recording = null) =>
-        ConnectCoreAsync(path, token, ssh, opened, defaultRetainedRows, viewport, macro, profile, recording);
+        Func<CancellationToken, Task<(int Columns, int Rows)>>? viewport = null, RecordingSettings? recording = null,
+        Action<TerminalSession>? retainReceiveFailure = null) =>
+        ConnectCoreAsync(path, token, ssh, opened, defaultRetainedRows, viewport, macro, profile, recording, retainReceiveFailure);
 
     private static async Task<TerminalSession> ConnectCoreAsync(string path, CancellationToken cancellationToken,
         SshInteraction? ssh, Action<ConnectionProfile>? opened, int defaultRetainedRows,
         Func<CancellationToken, Task<(int Columns, int Rows)>>? viewport, MacroRun? macro,
-        ConnectionProfile? reviewed = null, RecordingSettings? recordingSettings = null)
+        ConnectionProfile? reviewed = null, RecordingSettings? recordingSettings = null,
+        Action<TerminalSession>? retainReceiveFailure = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(defaultRetainedRows, 100);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(defaultRetainedRows, 100_000);
@@ -182,13 +185,19 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         {
             if (session is not null)
             {
-                if (exception is ResourceLimitException) session.recordings.MarkIncomplete(exception.Message);
+                bool receiveFailure = exception is ReceiveConverterInitializationException;
+                if (receiveFailure) session.FailTerminalOperation(exception);
+                else if (exception is ResourceLimitException) session.recordings.MarkIncomplete(exception.Message);
                 try
                 {
                     if (macro is not null) await session.ReleaseMacroObservationsAsync(macro).ConfigureAwait(false);
                     await session.DisposeAsync().ConfigureAwait(false);
                 }
-                finally { await session.ReleaseRetainedOutputAsync().ConfigureAwait(false); }
+                finally
+                {
+                    if (receiveFailure && retainReceiveFailure is not null) retainReceiveFailure(session);
+                    else await session.ReleaseRetainedOutputAsync().ConfigureAwait(false);
+                }
             }
             else if (recording is not null) await recording.FinishAsync().ConfigureAwait(false);
             if (session?.RecordingStartFailure is { } failure && exception is not RecordingStartException)
@@ -244,23 +253,14 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         catch (Exception exception) when (exception is ResourceLimitException or NativeTerminalExecutionException)
         {
             await state.WaitAsync().ConfigureAwait(false);
-            try { FailTerminalOperation(exception); }
+            try { if (!ended) FailTerminalOperation(exception); }
             finally { state.Release(); }
             throw;
         }
     }
 
-    private async Task ConsumeTransportPayloadAsync(TerminalReceiveSource source, byte[] payload, CancellationToken token)
-    {
-        await state.WaitAsync(token).ConfigureAwait(false);
-        try
-        {
-            if (ended) return;
-            await ProcessPayloadAsync(source, payload, token).ConfigureAwait(false);
-        }
-        finally { state.Release(); }
-        await SendRepliesAfterConsumptionAsync(token).ConfigureAwait(false);
-    }
+    private Task ConsumeTransportPayloadAsync(TerminalReceiveSource source, byte[] payload, CancellationToken token) =>
+        ConsumeTransportReceiveAsync(source, payload, token);
 
     private async Task ApplyRemoteEchoAsync(bool enabled, CancellationToken token)
     {
@@ -269,22 +269,41 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         finally { state.Release(); }
     }
 
-    private async Task ConsumeTransportEofAsync(byte[] tail, CancellationToken token)
+    private Task ConsumeTransportEofAsync(byte[] tail, CancellationToken token) =>
+        ConsumeTransportReceiveAsync(null, tail, token);
+
+    private async Task ConsumeTransportReceiveAsync(TerminalReceiveSource? source, byte[] bytes, CancellationToken token)
     {
         await state.WaitAsync(token).ConfigureAwait(false);
         try
         {
             if (ended) return;
-            await ProcessBatchAsync(() =>
+            if (source is { } origin)
             {
-                Receive(TerminalReceiveSource.Data, tail);
-                recordings.CompleteReceive(keepInterval: transport.CanSendAfterEof && !disconnected);
-                terminal.ReceiveObserver?.Invoke(new(TerminalReceiveEventKind.Eof));
-            }, token).ConfigureAwait(false);
-            ended = true;
-            SignalAiActivity();
+                await ProcessPayloadAsync(origin, bytes, token).ConfigureAwait(false);
+            }
+            else
+            {
+                await ProcessBatchAsync(() => CompleteReceive(bytes, keepInterval: transport.CanSendAfterEof && !disconnected),
+                    token).ConfigureAwait(false);
+                ended = true;
+                SignalAiActivity();
+            }
+        }
+        catch (Exception exception) when (exception is ResourceLimitException or NativeTerminalExecutionException)
+        {
+            FailTerminalOperation(exception);
+            throw;
         }
         finally { state.Release(); }
+        if (source.HasValue) await SendRepliesAfterConsumptionAsync(token).ConfigureAwait(false);
+    }
+
+    private void CompleteReceive(byte[] tail, bool keepInterval)
+    {
+        Receive(TerminalReceiveSource.Data, tail);
+        recordings.CompleteReceive(keepInterval);
+        terminal.ReceiveObserver?.Invoke(new(TerminalReceiveEventKind.Eof));
     }
 
     private async Task SendRepliesAfterConsumptionAsync(CancellationToken token)
@@ -963,6 +982,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         lock (closeGate) close = transportClose!;
         await transport.DeliverySettled.ConfigureAwait(false);
         await Task.WhenAll(recordings.CompleteDisconnectAsync(), close).ConfigureAwait(false);
+        receiveFinalizationFailure?.Throw();
     }
 
     internal async Task ReleaseRetainedOutputAsync()
@@ -1000,9 +1020,12 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         }
         try
         {
-            Receive(TerminalReceiveSource.Data, transport.CompleteReceive());
-            recordings.CompleteReceive(keepInterval: false);
-            terminal.ReceiveObserver?.Invoke(new(TerminalReceiveEventKind.Eof));
+            CompleteReceive(transport.CompleteReceive(), keepInterval: false);
+        }
+        catch (ReceiveConverterInitializationException exception)
+        {
+            receiveFinalizationFailure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception);
+            recordings.MarkIncomplete(exception.Message);
         }
         catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException or
             ResourceLimitException or NativeTerminalExecutionException)

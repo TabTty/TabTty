@@ -440,6 +440,34 @@ For an unknown member, Editor Q4 underlines the full member name. The
 [member and index diagnostic examples](macro-language.md#source-positions-for-member-and-index-access)
 give the matching positions for editing, launch checks and runtime failures.
 
+### Basic syntax highlighting for strings
+
+The VS Code TextMate grammar follows the [macro string forms](macro-language.md#strings).
+In the text of an ordinary string (`"` or `$"`), a physical line ending ends
+the string highlighting if the closing quote is missing. In verbatim text
+(`@"`, `$@"` or `@$"`), keep highlighting across lines until the closing
+quote or end of file. A doubled quote in verbatim text represents one
+literal quote.
+
+Inside an interpolation, highlight the expression as ordinary macro code,
+including across line breaks. The matching `}` resumes the enclosing
+string's text. Braces in nested strings or comments belong to those strings
+or comments. In interpolated text, `{{` and `}}` stay in the text. Apply
+the same highlighting rules in `.tttyc` so a mistyped interpolation ends
+at the correct quote. The shared constants parser still reports the
+forbidden interpolation. Basic highlighting also remains available for an
+unsupported macro version under Editor Q11.
+
+Check the token scopes over source ranges with the grammar shipped in the VSIX.
+Use the same source examples to check the shared parser's diagnostics.
+
+| Source in the editor | Expected scopes and diagnostics |
+| --- | --- |
+| Write `var label = $"marker={Length("/*")}";` followed by `Sleep(0);` on the next line. Repeat with `"//"` inside the call. | The quoted argument is a string inside the expression. The following statement has its usual code scopes. Both macros pass source checking. |
+| Split `var text = $"value={1 + 2} units";` immediately before `2`. | The second line starts with a number in the expression. The space and `units` are string text. The macro passes source checking. |
+| Leave a quote open at the end of a line of ordinary or ordinary interpolated text. Then try a verbatim string spanning two lines, including both spellings of the interpolated verbatim prefix. | In the ordinary forms the next line starts as code and the parser reports the invalid newline. In the verbatim forms the next line starts as string text. |
+| In a `.tttyc` file write `string Label = $"{{value}} {Length("/*")}";` followed by `long Next = 2;`. | The doubled braces are literal text and the inner quoted argument has string scope. The next declaration has ordinary declaration scopes. The constants parser reports interpolation in `Label`. |
+
 ### Signature help and quick fixes for call arguments
 
 Use the shared parser's call and argument structure at the cursor for Editor
@@ -479,14 +507,30 @@ same document version to wrap the original text in the author's choice of
 
 ### Version directive completion
 
+Use the same directive spelling for launch validation, the editor's version
+diagnostic and completion. After leading whitespace and complete comments,
+read `#tttym`, one ASCII space, and a nonempty decimal version number on
+the same line. Use ASCII digits with no leading zero except for `0` itself.
+The number ends immediately at CR, LF, CRLF or end of file. Only version
+`1` is supported for execution. A well-formed leading declaration of any
+other version, including `0`, triggers Editor Q11. Report the supported
+version once, keep basic highlighting, and suspend type checking and function
+completion. A malformed declaration has a syntax diagnostic and does not
+activate the unsupported-version editing restrictions.
+
 Use the current document for Editor Q10. A valid insertion position is outside
 comments, with only whitespace and complete comments before it. This includes
 the start of an empty file, a position within leading whitespace and the start
 of the first body token. When the author has already typed `#` at such a
 position, replace that character only. Otherwise insert at the cursor.
 Preserve the surrounding text and place the cursor after the inserted line
-break. An existing version directive anywhere in the document, including an
-unsupported version under Q11, suppresses the suggestion.
+break. On a line already containing an unfinished or malformed version
+declaration such as `#tttym` or `# tttym 2`, omit the insertion suggestion so
+the author can correct that line in place. The suggestion remains available
+on a separate blank line before it. Accepting it there preserves the original
+line. A well-formed version directive anywhere in the document suppresses
+insertion of a second one. Only a declaration in the leading position selects
+the file's version.
 
 | Editor action | Expected result |
 | --- | --- |
@@ -494,6 +538,8 @@ unsupported version under Q11, suppresses the suggestion.
 | Type `#` after `/* memo */ ` at the start of the file and accept the suggestion. | The line becomes `/* memo */ #tttym 1`, followed by a line break. The comment and space are preserved. |
 | Invoke completion at the end of `// memo`, then immediately after its line ending. Repeat with CR, LF and CRLF. | The suggestion is absent inside the comment and available at the start of the next line for all three endings. |
 | Invoke completion on a blank line before an existing `#tttym 1`. Repeat with `#tttym 2`. | Neither document offers a second version directive. The unsupported version keeps its Q11 diagnostic. |
+| Compare `#tttym 2` and `#tttym 0` with `# tttym 2`, `#tttym 01`, `#tttym 1D`, `#tttym 1.0` and `#tttym 2 // memo`. Also split `#tttym` and `2` across two lines. | Only the first two declarations trigger Q11. The others have a directive syntax error. Launch rejects all of these files. |
+| Invoke completion at the start of a malformed `# tttym 2` line, then on a blank line immediately before it. | The malformed line has no insertion suggestion. On the separate blank line, accepting the suggestion inserts `#tttym 1` and leaves the malformed line available to edit. |
 
 ### Shared constants files during editing
 
@@ -580,12 +626,29 @@ Keep the initializer diagnostic and exclude the new variable from completion
 in its own initializer. TabTty still checks the complete program before a
 macro can run.
 
+During editing, the parser uses the enclosing statement's grammar to
+recover from a syntax error. When a `for` condition is unfinished but the
+initializer and the extent of the loop body are clear, the variable declared
+in the initializer remains visible in the body. Its scope ends at the loop's
+closing brace. A name written as a declaration in the condition slot
+introduces no variable. The two semicolons inside the header separate its
+clauses, so recovery continues to recognize declarations after the loop.
+
+If a declaration is missing its final semicolon and the next tokens
+unambiguously start another declaration in the same scope, report the
+missing semicolon and resume parsing at the second declaration. A line
+break can also occur inside a valid initializer. In that case, continue
+parsing the expression across the line break.
+
 | Editor scenario | Expected through the VS Code extension |
 | --- | --- |
 | Declare `var ratio = 1 + 0.5;`, use `ratio`, then start an unfinished `WaitPrompt(` | At the use, hover shows `double` and Go to Definition reaches the declaration. Changing `0.5` to `2` in the unsaved text changes the hover to `long` while the call remains unfinished. |
 | Declare `var n = -1D;`, use `n` in `double copy = n;`, then start an unfinished `Sleep(` later in the file. Change the initializer to `1D +`, leaving the semicolon in place. | Before the edit, completion and hover at the use report `double`. After the edit they identify `n` with an undetermined type. Completing the initializer as `1D + 2` restores `double` while `Sleep(` remains unfinished. |
 | Write `long retries = ;` followed by `Sleep(retries);`, then change `long` to `var` | At the later use, completion and Go to Definition identify `retries` in both versions. Hover changes from `long` to an undetermined type. The initializer diagnostic remains until the author supplies the expression. |
 | Complete a `catch (MacroError err)` block, then start an unfinished call after its closing brace | Inside the handler, completion offers `err` and Go to Definition reaches its declaration. After the handler, that declaration is unavailable to completion, hover and Go to Definition. |
+| Write `for (var i = 0; i < ; i++) { Sleep(i); }` followed by `long i = 9; Sleep(i);`. | The incomplete condition has a diagnostic. At each use, completion and hover identify the corresponding `long i`. Go to Definition leads to the initializer inside the loop and to the later declaration outside it. |
+| Write `for (; long phantom = 7;) {}` followed by `long actual = 10; Sleep(actual); Sleep(phantom);`. | The condition has a diagnostic. After the loop, completion offers `actual` and its use resolves to its declaration. `phantom` has no completion entry, hover information or definition target. |
+| On successive lines, write `long first = 1`, `long second = 2;` and `Sleep(second);`. Then replace the second line with `+ 2;` and the third with `Sleep(first);`. | In the first draft, the missing semicolon has a diagnostic and the use of `second` resolves to its declaration. The revised draft is valid and the use of `first` resolves to the declaration with the multiline initializer. |
 
 ## Historical branch inventory
 
@@ -789,10 +852,11 @@ Related documents: [future macro constraints](future-macro-design.md),
   and [UTF-32](https://learn.microsoft.com/en-us/dotnet/api/system.text.utf32encoding.-ctor?view=net-10.0).
   Do not claim that strict decoding detects every file written in an unintended
   encoding when its bytes are also valid in the selected one.
-- Existing recording failure/retry keeps the connection/receiver active,
-  creates new parts on explicit retry, and never backfills the missing interval.
-  Normal-screen Text additionally skips a mixed line already in progress at
-  retry. Macro pause cannot stop remote execution or promise complete recording.
+- After a later payload failure stops recording, the connection and receiver
+  stay active. Explicit retry opens new parts. Raw and Text immediately admit
+  newly eligible received bytes. Text emits an eligible continuation as a
+  fragment. Failure of a part's first payload follows the recording-start
+  policy, including on retry. Macro pause does not stop remote execution.
   See [session and recording](../specification/session-and-recording.md).
 - Pause requests and send completion need a separate contract from Stop.
   Cancelling a prefix and then replaying a whole send on Resume would violate

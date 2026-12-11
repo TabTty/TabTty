@@ -1,5 +1,14 @@
 # Complete Rust terminal module design
 
+> Recording semantics update, 2026-12-10: the [Text receive-log
+> contract](text-log-format.md) supersedes edited-row Text/whole-unit logging
+> eligibility assumptions in this design. Preserve source spellings before
+> display normalization; Text is not serialized from edited screen rows.
+> ADR 0007's Rust semantics / C# file-lifecycle allocation is unchanged.
+> The [Terminal contract](terminal-log-format.md) now defines incremental normal
+> content and final alternate-screen snapshots. This is documentation only,
+> not implementation or validation of either new recording format.
+
 Architecture direction accepted on 2026-11-16 in
 [ADR 0007](../adr/0007-complete-terminal-processing-in-rust.md).
 The [implementation status](implementation-status.md) records the implemented
@@ -41,8 +50,8 @@ For EUC-JP and ISO-8859-10/11/14 receive conversion, the Rust receive module
 opens an ICU converter on first use within each walk of a source's input
 batch. Estimate and Execute each reuse their converter for the rest of that
 walk and release it when the walk ends. If a character spans batches, the
-receiver retains the pending bytes and the recording interval of the first
-byte. For JIS, each source keeps its stateful converter across batches to
+receiver retains the pending bytes and their byte-level recording eligibility.
+For JIS, each source keeps its stateful converter across batches to
 preserve character-set designations. Estimate uses an independent copy of
 the source state, and Execute starts from that source's live state.
 
@@ -70,7 +79,7 @@ extension. The SSH allocation in ADR 0001 and the tab identity in ADR 0002 remai
 | All 47 receive/transmit encodings, independent source state, exact-send and malformed-unit behavior | Rust terminal module calling the approved converters |
 | VT parsing, charset/rendition/modes, normal/alternate screens, Unicode clusters/width, retained rows, reflow and anchor/revision metadata | Rust terminal module |
 | Terminal-dependent key/mouse encoding, replies, strict input preflight, codec closure and local-echo effects | Rust terminal module |
-| Receive-only Text and combined display/Terminal projections, recording eligibility/revisions, serialized Text position, bounded Text/Terminal bytes | Rust terminal module |
+| Receive-only Text conversion, combined display and Terminal capture, bounded output bytes and interval/fragment state | Rust terminal module |
 | Bounded screen/history capture, literal history search, checkpoints and content/retention validation | Rust terminal module |
 | Connection/profile snapshots, session generations/order, input permissions/queue, paste pacing, broadcast recipients, transport writes and acknowledgements | Existing C# session/application modules |
 | Recording format/projection selection, Raw admission, file names/parts, file preparation, disk writes and actual I/O cleanup | Existing C# recording modules |
@@ -83,14 +92,13 @@ authoritative state. C# may hold owned immutable snapshots and presentation
 caches; it does not maintain a mutable C# terminal replica or call managed
 codecs/parsers to complete a Rust terminal operation.
 
-Text recording still needs a receive-only projection when configured. It and
-the combined receive/local-echo projection use the same Rust editing engine
-but can have different content and cursor positions. Two projections serve
-different recording semantics; they are not native/managed shadow copies.
+When Text is selected, Rust converts eligible received bytes in arrival order.
+Terminal captures eligible retained display content, including enabled local
+echo. Both use the same source decoding and VT interpretation rules.
 
 C# submits each receive, resize and receive-EOF event once in session order.
-Rust applies it to the display and, when configured, to the receive-only Text
-state. Only the display produces replies for transmission. Apply these three
+Rust updates the display and delivers eligible recording output under the
+selected format contracts. Only the display generates replies. Apply these three
 operations together when moving coordination into Rust. Verify that a cursor
 position query produces one reply and that EOF flushes an eligible Text tail
 once. Enabling Text must preserve the same display and cursor as disabling it.
@@ -102,19 +110,17 @@ releases it; reconnect creates a new session generation.
 ### Moving rows into and out of scrollback
 
 The normal screen selects which terminal rows move into scrollback and which
-return to the screen. Scrollback updates its byte count, pending Text log units,
+return to the screen. Scrollback updates its byte count, unwritten Terminal cells,
 cell capacity and history index as its rows change. For example, shrinking a
 four-row screen to two rows moves the top two rows into scrollback. Growing it
 back immediately restores those same rows with their original identities.
 
-When the retained-row limit removes a row, a shared step in the Rust terminal
-model handles Text recording for both normal scrolling and reflow. Before
-releasing or reusing the row, it passes any eligible, unrecorded spans from
-the receive-only projection to Text recording once, in order, without adding
-a line feed. Moving a row into scrollback keeps it in the retained buffer.
-During resize preparation, the model stages these Text bytes and the resulting
-recording position. Both take effect when the resize is applied. A rejected
-or discarded resize leaves Text output and the live recording position intact.
+When scrolling or reflow causes a qualifying retirement, the Rust model stages
+the Terminal bytes and corresponding written state before releasing the content.
+Use the [normal-screen capture scope](terminal-log-format.md) for the trigger.
+Rows moved into scrollback remain retained. A rejected resize commits neither
+staged bytes nor changes to written state. Text records the received stream
+independently of row movement.
 
 When only the height of the normal screen changes, preserve the prepared index
 coverage of rows that stay in scrollback. Limit index maintenance to the rows
@@ -132,11 +138,10 @@ the row in that order. Each consumer takes the facts it needs. History
 verification can stop at the end of the requested range. Simple rows with
 one display column per UTF-16 unit can keep their positions implicit.
 
-Text recording decides when a surviving tab span qualifies for a literal tab.
-For example, with default tab stops, a row starting with `A`, a tab and `界`
-has seven spaces between the two characters in display text. Text recording
-can preserve the tab. Both uses read `界` once as a character occupying two
-columns.
+For default tab stops, display text for a row starting with `A`, TAB and `界`
+has seven spaces between the characters. Terminal preserves the intact TAB
+and reads `界` once as a two-cell character. Text records the received TAB
+regardless of subsequent edits to its display span.
 
 When a snapshot needs a changed row, derive its display text and any required
 position mapping in one traversal of the stored cells. Decide whether explicit
@@ -277,15 +282,17 @@ complete scalar or required larger indivisible codec/control unit, even inside
 a grapheme, while keeping CRLF indivisible. Internal chunk completion is neither
 a completed grapheme count nor an additional pacing delay.
 
-Keep source/REP spelling, editable-grid tails for each projection and serialized
-Text position independent. Each stored spelling retains its first 256 scalars,
+Keep source/REP spelling, editable-grid tails and receive-log conversion state
+independent. Each stored cluster spelling retains its first 256 scalars,
 while bounded break state advances over all eligible input, including omitted
 continuations. Width/drawing-aid facts use the retained prefix. One owner's
 saturation cannot return early from an entire source operation or bypass another
 projection or eligible recording stream. Estimate and Execute share definitions
 but start from their own valid state. Preserve ordered intermediate width changes
 through retained scalar 256; later omitted suffixes do not alter stored geometry.
-The normal/alternate Text, Terminal, Raw and REP consequences are defined in the
+Terminal captures the retained display spelling on both screens. Text converts
+every eligible received scalar and operation, and Raw preserves the eligible
+bytes. REP uses the retained source spelling for display execution. See the
 [bounded-spelling contract](terminal-and-encodings.md#bounded-stored-spelling-and-complete-stream-segmentation).
 This normal storage omission does not invoke session or recording failure.
 
@@ -355,8 +362,8 @@ complete CSI sequence. For example, `CSI 2 J` erases the active screen and
 `CSI 3 J` requests scrollback erasure. Estimate uses the interpreted operation
 to bound resource needs. Execute applies it to the current screen state. For
 `CSI 3 L`, Execute inserts as many of the three requested lines as fit in the
-scrolling region. The canonical Terminal log operation keeps the requested
-count of three even when only one line fits.
+scrolling region. Text retains the request as `!![[IL:3]]!!`. Terminal
+reflects the actual display edit at its applicable capture boundary.
 
 ### Shared admission and execution walks (accepted Q7)
 
@@ -418,23 +425,24 @@ neither implementation nor prototyping is authorized.
 ## Recording and observation continuity
 
 Keep the recording group's selection, start/stop requests, part ownership and
-file failures in C#, under session ordering. Rust handles the terminal-side
-eligibility changes, incomplete decoder/parser units, normal/alternate Text
-rules, canonical Terminal operations, and serialized Text column/grapheme state.
-Pause preserves reception and projection updates. Resume starts eligible new
-content without backfill. Orderly cutoff, final EOF, and fatal abort retain
-their distinct outcomes.
+file failures in C#, under session ordering. Rust handles source decoding,
+Text byte eligibility and partial units, and Terminal written state and
+screen captures. During pause, reception and display continue. On resume,
+each mode applies its eligibility and capture rules. Orderly cutoff, receive
+EOF and fatal abort retain their distinct outcomes.
 
-Recording admission/I/O failure still stops all selected recording formats
-while a healthy terminal connection continues. Initial recording preparation must
-succeed before transport startup. Unrecoverable terminal-state failure follows
-the affected-session policy in [resources and validation](resources-and-validation.md).
+Recording admission or I/O failure stops the selected recording group and
+preserves valid display effects. Initial preparation must succeed before
+transport startup. Part preparation (including its Terminal BOM) or first
+payload write failure fails the connection. Later write failures leave a
+healthy transport usable. See the [recording lifecycle](session-and-recording.md)
+and [terminal-state failure policy](resources-and-validation.md).
 Under accepted Q3, if preparation succeeds for only some projections, the new
 interval remains inactive for every selected format. The recording module owns
 that group outcome and actual file cleanup; the terminal module cleans up its
-attachment and eligibility state without caller-managed repair. A healthy Rust
-terminal continues receiving. This is not an all-effects rollback: already
-written bytes remain written.
+attachment and eligibility state without caller-managed repair. The recording
+owner handles the applicable connection outcome. Previously written bytes
+remain in the file.
 
 ### Recording operation interface (accepted Q4)
 
@@ -450,8 +458,8 @@ adapter. The names specify terminal meanings, not a new native ABI.
 Projection selection comes from the fixed connection snapshot. C# owns the
 recording group state, part numbers, Raw admission, and retry policy; Rust does
 not duplicate Opening/Pausing/Paused/Failed or distinguish resume from retry.
-The receive-only projection, when configured, continues updating while
-recording is inactive. Neither cutoff nor abort destroys terminal state.
+Source decoding and VT interpretation continue while recording is inactive.
+Neither cutoff nor abort destroys terminal state.
 Receive EOF finalizes its source; it does not end the retained terminal's
 lifetime or replace recording cutoff. Subsequent cutoff must not resubmit
 content already finalized at EOF.
@@ -477,7 +485,7 @@ Accepted Q5 completes this interface contract:
   usability, and any failure reason. The C# module owns the corresponding
   all-formats group result; native activity does not describe Raw admission.
 - Begin while already active is rejected before mutation, preserving the
-  existing interval and serialized Text position. Q3 applies to preparation
+  existing interval and pending recording state. Q3 applies to preparation
   failure for a valid new interval. C# handles an already-recording public
   Resume as a no-op without calling Begin.
 - Inactive Cutoff/Abort completes without output, interval increments, or
@@ -504,8 +512,8 @@ Accepted Q5 completes this interface contract:
 ### Observation continuity
 
 AI content/revision/retention checks use the Rust model, including edit-then-
-restore detection; final text equality alone is insufficient. Text logging's
-content revisions and AI change evidence retain their different semantics.
+restore detection. Final text equality alone is insufficient. AI change evidence
+is independent of Text receive order and Terminal written state.
 Literal search preserves the contracted Ordinal/OrdinalIgnoreCase comparison,
 UTF-16 query/overlap limits, whole-cluster positions, and UTF-8 response limits.
 Rust lowercase or normalization is not a substitute for those comparison rules.
@@ -553,9 +561,9 @@ remain necessary. Test-only C# comparisons can preserve a migration reference;
 independent specified expected output also remains required.
 
 Replace tests of the obsolete managed-handoff export with production snapshots,
-history reads, recording effects and follow-up input. Check edited screen text
-against previously recorded text, independently fragmented UTF-8 and SSH stderr
-control sequences, and repetition of the last graphic. Check parser recovery
+history reads, recording effects and follow-up input. Check exact Text receive
+markers and Terminal display captures against their independent format examples,
+including fragmented UTF-8, interleaved SSH stderr and REP. Check parser recovery
 after CSI and OSC limit rejection and surviving grapheme and UTF-16 offsets
 after scrollback retirement. Preserve ABI and preparation-invalidation tests.
 Once these checks cover the observable effects, retire the test-only exporter,
@@ -569,7 +577,7 @@ See [#179](https://github.com/TabTty/TabTty/issues/179).
 | Encoding and input | All 47 identities, chunk splits/malformed input, independent sources, Windows/ICU mappings, strict rejected sends, terminal keys/mouse, paste closure and accepted local echo |
 | Shared interpretation | Independent expected state/replies/recording bytes; full command spelling, partial and EOF behavior, embedded controls once, parser limits and numeric overflow; no authoritative native state/effect change on admission rejection |
 | Terminal state | Contracted control/mode combinations, full-screen use, reflow/retirement, alternate parked output, reset, Unicode clusters, snapshots and retained disconnected tabs |
-| Recording lifecycle | All format selections, every old/new part's complete bytes, partial units at pause/resume, tabs/serialized position, alternate transitions, EOF, failure/retry, repeated/invalid operations, cancellation before/after activation, stale writer failure, and valid non-recording effects despite recording rejection |
+| Recording lifecycle | All format selections, every old/new part's complete bytes, partial units at pause/resume, literal-prefix and TAB boundaries, alternate transitions, EOF, failure/retry, repeated/invalid operations, cancellation before/after activation, stale writer failure, and valid non-recording effects despite recording rejection |
 | Observation | Screen/history/search with native state, edit-then-restore, eviction, Unicode offset units, permission/cancellation/expiry and queue-rejection races |
 | Ownership and overload | Pre-mutation rejection, bounded working/results memory, delayed native-result disposal, stale generation completion and actual I/O cleanup |
 | Performance and presentation | Existing responsiveness, retention and recording workloads, now also crossing resize/alternate-screen/recording/observation paths; real WPF frames and memory peaks |

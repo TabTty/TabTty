@@ -9,9 +9,9 @@ separated below. No implementation or prototyping is authorized.
 
 `resize-and-vault-proposals.md` specifies normal-screen reflow with preserved
 content/selection/search anchors, non-reflowing alternate screens, and delayed
-reflow of a parked normal screen. Its explicit quota-eviction exception preserves
-the existing Text logging rules. The user accepted this policy, including
-preserving recording provenance and selection/search anchors through reflow.
+reflow of a parked normal screen. Terminal preserves the written state of
+surviving content during reflow and applies its [capture rules](../specification/terminal-log-format.md#normal-screen-capture-boundaries-and-scope)
+when unwritten content retires. A local resize produces no Raw or Text input.
 
 ## Confirmed external-effect and notification scope (Q152-Q154)
 
@@ -29,8 +29,9 @@ inactive tab is acknowledged. Do not play sound, flash the terminal/taskbar,
 show a toast, or steal focus. An OSC-terminating BEL is not a bell notification.
 The detailed indicator lifetime and log boundaries are recorded in that document.
 
-Raw still retains eligible received control bytes. Their presence in an exact
-Raw log does not authorize their effects; Text/Terminal exclusions remain intact.
+Raw retains eligible control bytes and [Text](../specification/text-log-format.md)
+represents received controls as readable operations. Neither executes an
+external effect. Terminal records surviving display content.
 
 ## Established constraints
 
@@ -415,13 +416,9 @@ See the [split-view contract](../specification/broadcast-and-split-views.md).
   received data. Manually entered secrets displayed through local echo may
   appear in the new combined mode; application-managed
   authentication values remain excluded from local echo and its recording.
-  Q92/Q93 now apply only to the new mode. Q91's Raw container is superseded;
-  Revised Q94 is accepted: record the combined operations as UTF-8 text and
-  equivalent supported VT controls without waiting for final-line snapshots.
-  Q95-Q98 of `receive-logging-issue.md` are accepted, with mode name Terminal,
-  provisional `.tttylog` extension, and `.term` filename marker. Local rendering
-  and the preference for shared terminal semantics are confirmed in Q99 below;
-  detailed event ordering remains open.
+  The [Terminal recording contract](../specification/terminal-log-format.md)
+  applies to surviving displayed content, including local echo. Local Enter
+  keeps its CRLF display meaning. Terminal uses the `.term.tttylog` suffix.
 
 ## Confirmed submitted text echo (Q99 accepted)
 
@@ -439,9 +436,8 @@ and the small key mapping below over additional local heuristics.
 ## Confirmed shared control semantics and key mapping (Q99 revised, accepted)
 
 - Use the same terminal output operations for echoed BS, TAB, CR, and LF as
-  for received controls. Record their equivalent control characters in Terminal
-  mode in the common application order. Logging those controls does not require
-  converting them to edited text or deleting their history.
+  for received controls. Terminal records their display results at the applicable
+  capture boundary. Text represents received controls under its own conversion rules.
 - BS moves the cursor left under ordinary terminal bounds/modes; it does not
   erase a character. TAB moves to the next tab stop without erasure. CR/LF use
   the same output semantics as received CR/LF. For example, `abc`, BS leaves
@@ -474,11 +470,9 @@ and the small key mapping below over additional local heuristics.
   Keep source identity internally for receive-only Raw/Text, receive observers,
   and recording-interval eligibility. This is shared display/log processing,
   not injection into the actual receive-data stream.
-- Terminal remains a display-operation log under Q94/Q97. Controls that are
-  not echoed or do not produce an eligible display operation are not added just
-  because they were transmitted. Recording every transmitted control, including
-  non-display/unsupported controls, would require an explicit scope change.
-  Raw and Text continue to exclude all locally generated echo.
+- Terminal includes visible results of eligible local echo. With normal-screen
+  `abc`, locally echoed BS and `X`, the first CRLF captures `abX\r\n` when all
+  content is still unwritten. Raw and Text receive no bytes from local echo.
 
 Prefer the common terminal renderer and control semantics for later refinements.
 Do not add inferred peer-editing behavior, source-owned deletion heuristics,
@@ -500,11 +494,9 @@ decision rather than an attempt to imitate an unknown remote application.
   in the reference baseline; mode changes, coordinate bounds/release behavior,
   and scrollback input routing remain open.
 - Enter/Backspace, Japanese IME, and local-echo policy are agreed in Q88-Q90.
-  Raw/Text exclude local echo. Q94 accepts operation-stream recording, preserving
-  Q92's local Enter CRLF and Q93's duplicate handling. Q95-Q98 are confirmed
-  in `receive-logging-issue.md` with the Terminal name and shortened `.term`
-  filename marker. Q99's submitted text echo, shared basic control semantics,
-  minimal key mapping, and avoidance of peer-emulation heuristics are accepted.
+  Raw/Text exclude local echo. Terminal captures its surviving display results.
+  The Q99 shared control semantics, submitted text echo and minimal key mapping
+  apply independently of format selection.
   Other keyboard mappings, detailed Unicode/legacy-width cases, and exact
   local-echo event ordering remain open. Q117-Q120 settle font/zoom, Unicode
   width direction, fixed cursor behavior, and initial accessibility scope.
@@ -530,9 +522,9 @@ decision rather than an attempt to imitate an unknown remote application.
   without local/remote source labels. Raw/Text do not gain the local input.
 - A physical Backspace transmitted as either BS or DEL generates local BS,
   leaving existing text in place while moving the caret left under the same
-  terminal rules as received BS. For `abc`, BS, `X`, Terminal retains the
-  ordered text/BS/text operations and the displayed result is `abX`.
-  No source-owned deletion or receive-interruption editing guard is applied.
+  terminal rules as received BS. For `abc`, BS, `X`, the display becomes
+  `abX`. With the row still unwritten, a following CRLF captures `abX\r\n`
+  in Terminal. BS alone does not create a payload.
 - Navigation/Delete/function/Escape/control-key sequences are transmitted under
   their mappings without creating local display operations. Received output
   resulting from those inputs is processed normally. Ordinary printable text
@@ -557,10 +549,9 @@ decision rather than an attempt to imitate an unknown remote application.
   active, it is eligible for the new combined mode, never existing Raw/Text.
   Remote echo remains received data. Uncommitted input,
   unsent paste remainder, protocol/framing bytes, and application-managed
-  authentication values do not become local-echo records. The new mode's
-  local CRLF and duplicate handling follow accepted Q92/Q93. Q94's accepted
-  operation stream replaces earlier line-snapshot rules: record eligible text
-  and controls in operation order without waiting for a newline.
+  authentication values do not become local-echo records. Terminal preserves
+  the surviving content at the applicable capture boundary, including local Enter's
+  CRLF on the normal screen. Text preserves the received stream on both screens.
 - Incomplete receive characters/control sequences remain isolated from local
   echo, which reaches terminal state as independent text/display operations.
   Correct screen behavior does not depend on choosing a structured Raw file.

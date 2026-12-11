@@ -144,7 +144,7 @@ accepted performance targets and measured results.
 | Branch | Completed contract |
 | --- | --- |
 | Profile/settings schemas, storage/recovery, registration identity, activation, windows/DPI | [Persistence and windows](persistence-and-windows.md) |
-| Session generations, receive-source isolation, input ordering, recording eligibility, Text revisions/retirement, file ownership | [Session and recording](session-and-recording.md) |
+| Session generations, receive-source isolation, input ordering, recording eligibility and file ownership | [Session and recording](session-and-recording.md), [Text receive stream](text-log-format.md), [Terminal capture and retirement](terminal-log-format.md) |
 | VT/key/mouse baseline, Unicode width, IME/UIA, JIS/EUC mapping, malformed units | [Terminal and encodings](terminal-and-encodings.md) |
 | Complete Rust terminal ownership without managed fallback; detailed design in progress | [Native terminal module](native-terminal-core.md) |
 | SSH identity/framing/rekey/auth/channel, Telnet negotiation/NVT, serial controls/errors | [Transports and authentication](transports-and-authentication.md) |
@@ -180,8 +180,9 @@ development tasks within these contracts, not unresolved product choices.
   on-demand channel within the invoking tab's authenticated SSH connection.
   Remote names use the effective terminal transmit encoding captured when the
   transfer window opens. See the [SFTP contract](file-transfer.md).
-- Raw and Text receive-only, Terminal includes enabled local echo; exact mode
-  semantics, filenames, pause/retry, resize/retirement, and failure policies stand.
+- Raw preserves eligible received bytes. Text records the receive stream and
+  Terminal captures display results including enabled local echo. Verify the new
+  formats against their documented byte examples and the session lifecycle.
 - Portable shared `.tttykey`, shared unlock until manual lock or exit, transient selected
   secrets, explicit host-key trust/replacement, and UTF-8-only source-key import
   passphrases without normalization or automatic encoding retries.

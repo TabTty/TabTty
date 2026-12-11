@@ -16,6 +16,7 @@ internal sealed class TerminalRecordings
         this.refuse = refuse;
         raw = profile.RecordRaw;
         recordTerminal = profile.RecordTerminal;
+        if (recordTerminal) terminal.SetRecordingThreshold(profile.TerminalUnwrittenCellThreshold);
         if (profile.RecordText)
         {
             receiveOnly = new TerminalOutput(grid.Columns, retainedRows, grid.Rows,

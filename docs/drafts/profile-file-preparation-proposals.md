@@ -48,6 +48,9 @@ time. File/cloud/network-provider waiting during an issued stage does count.
 Do not restart the budget for each metadata call, read chunk, directory, file,
 or partial progress. Keep the exact generation/cutoff order in the connection
 attempt contract. There is no additional user-configurable timeout initially.
+The [initial recording preparation contract](../specification/session-and-recording.md#initial-recording-preparation)
+covers releasing the file preparation slot while awaiting drive-mapping
+approval and reacquiring it within the remaining time.
 
 Show the active stage and a Cancel action without blocking the UI. On user
 cancellation or expiry, invalidate the attempt, report cancelled/timed out as

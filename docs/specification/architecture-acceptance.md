@@ -8,6 +8,9 @@ check where the condition specifies one.
 
 The last column records acceptance evidence and identifies work still open in this checkout.
 External checks are recorded separately under Environment-limited checks.
+The Text and Terminal byte checks here exercised the formats in that checkout,
+including its mixed-line suppression on resume. The replacement formats have
+their own acceptance examples. [Text](text-log-format.md) · [Terminal](terminal-log-format.md)
 
 | Issue | Conditions with production implementation | Acceptance evidence and open work |
 | --- | --- | --- |

@@ -294,6 +294,7 @@ internal sealed partial class TerminalTab : UserControl
         pendingFrame = null;
         ResetMouseRouting();
         bool established = false;
+        TerminalSession? failedStartup = null;
         MacroRun? postConnection = null;
         MacroProgram? reviewedPostConnection = null;
         bool postConnectionStarted = false;
@@ -374,7 +375,7 @@ internal sealed partial class TerminalTab : UserControl
                     { throw new RecordingStartException(failure.Message, failure); }
                 }
                 session = await TerminalSession.ConnectReviewedAsync(attemptPath, profile, Macro, startupToken, interaction,
-                    Opened, retention, Viewport, logging);
+                    Opened, retention, Viewport, logging, retainReceiveFailure: failed => failedStartup = failed);
                 if (ready is not null) reviewedPostConnection = admission.TakeProgram();
             }
             session.Bell += () =>
@@ -457,8 +458,10 @@ internal sealed partial class TerminalTab : UserControl
             or InvalidDataException or CryptographicException or DllNotFoundException or EntryPointNotFoundException
             or FormatException or System.Text.Json.JsonException or KeyNotFoundException or MacroError or MacroSourceException)
         {
+            session ??= failedStartup;
             ready?.TrySetException(exception);
-            if (stop.IsCancellationRequested && session?.RecordingStartFailure is null)
+            if (exception is not ReceiveConverterInitializationException && stop.IsCancellationRequested &&
+                session?.RecordingStartFailure is null)
             {
                 connectionEnd = established || reconnect ? ConnectionEnd.Normal : ConnectionEnd.InitialCancelled;
                 SetStatus("Disconnected");
@@ -480,6 +483,7 @@ internal sealed partial class TerminalTab : UserControl
             {
                 if (ClosePending) closing.ProtectRecordingClose();
                 try { await closing.DisposeAsync(); }
+                catch (ReceiveConverterInitializationException exception) { ShowConnectionFailure(exception, established); }
                 finally
                 {
                     lastRecordingStatus = closing.RecordingStatus;
@@ -958,6 +962,7 @@ internal sealed partial class TerminalTab : UserControl
         {
             _ when credentialError is not null => null,
             RecordingStartException recording => LogStartError(recording.Message),
+            ReceiveConverterInitializationException => ReceiveConverterInitializationException.Description,
             OperationCanceledException => Text("TimedOut"),
             DllNotFoundException or EntryPointNotFoundException => Text("VaultCryptoUnavailable"),
             MacroSourceException macroError => PostConnectionSourceError(macroError),
@@ -996,19 +1001,25 @@ internal sealed partial class TerminalTab : UserControl
         if (reportedRecordingParts.Add(snapshot.Part))
         {
             Reports.Report((generation, snapshot.Part), string.Format(Text("NoticeRecordingFailed"), snapshot.Part,
-                reason == RecordingDestinationChangedException.Description ? Text("RecordingDestinationChanged") : reason));
+                ErrorDetail(reason)));
             if (source.RecordingStatus.Part > snapshot.Part) ShowRecordingRecovery(source, snapshot.Part);
         }
         UpdateStatusText();
     }
 
     private static string LogStartError(string message) => string.Format(Text("RecordingStartFailed"),
-        message == RecordingDestinationChangedException.Description ? Text("RecordingDestinationChanged") : message);
+        ErrorDetail(message));
+
+    private static string? ErrorDetail(string? message) => message switch
+    {
+        RecordingDestinationChangedException.Description => Text("RecordingDestinationChanged"),
+        ReceiveConverterInitializationException.Description => Text("ReceiveConverterInitializationFailed"),
+        _ => message,
+    };
 
     private void UpdateStatusText()
     {
-        string? detail = error == RecordingDestinationChangedException.Description
-            ? Text("RecordingDestinationChanged") : error;
+        string? detail = ErrorDetail(error);
         string text = detail is null ? Text(statusKey) : $"{Text(statusKey)} — {detail}";
         if (session is { } active)
         {

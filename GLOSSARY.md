@@ -191,6 +191,11 @@ than returned by the connected peer.
 A recording of terminal output whose sources and representation depend on the
 selected recording mode, distinct from a record of every transmission or keystroke.
 
+**Recording part**:
+A numbered interval of session logging shared by all selected formats in one
+connection attempt. Resuming or retrying starts a new part, even when its
+output is appended to the same files.
+
 **Log filename template**:
 A text pattern for the base name shared by a recording part's files, using
 literal text and optional placeholders such as the connection profile name.
@@ -264,11 +269,11 @@ and excluding local echo. It is distinct from network packet capture,
 authentication exchanges, and local connection diagnostics.
 
 **Text log**:
-A readable recording of received terminal output, with edited line contents on
-the normal screen and controls removed or replaced on an alternate screen.
-Locally generated echo is excluded.
+A readable receive-only stream of decoded text and annotated control operations,
+including colors and formatting. It follows reception rather than edited-line
+finalization and excludes local echo.
 
 **Terminal log**:
-A recording of received output and enabled local echo as ordered text and
-terminal-control operations. It retains editing operations rather than only
-final line contents, without promising original-byte fidelity.
+An append-only plain-text recording of surviving unwritten normal-screen
+content and final alternate-screen snapshots, including enabled local echo.
+It preserves editing results rather than the intermediate operations.
