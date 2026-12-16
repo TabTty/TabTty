@@ -11,7 +11,7 @@ internal static class TerminalHistory
     private const int ControlWorkBytes = 4 * 1024 * 1024;
     private static readonly ResourceQuota TransientWork = new(64 * 1024 * 1024, collectOnPressure: false);
     internal static readonly ResourceQuota WorkQuota = new(64 * 1024 * 1024 - ControlWorkBytes,
-        TransientWork, collectOnPressure: false);
+        TransientWork, collectOnPressure: false, trackPeak: true);
     internal static readonly ResourceQuota ControlWorkQuota = new(ControlWorkBytes,
         TransientWork, collectOnPressure: false);
     [StructLayout(LayoutKind.Sequential)]

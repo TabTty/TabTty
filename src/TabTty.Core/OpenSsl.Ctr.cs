@@ -47,19 +47,14 @@ internal static unsafe partial class OpenSsl
         }
     }
 
-    public static byte[] Hmac(string algorithm, ReadOnlySpan<byte> key, uint sequence, ReadOnlySpan<byte> length,
-        ReadOnlySpan<byte> body)
+    public static byte[] Hmac(string algorithm, ReadOnlySpan<byte> key, ReadOnlySpan<byte> input)
     {
-        using var input = new SshWriter(8 + body.Length);
-        input.Number(sequence);
-        input.Raw(length);
-        input.Raw(body);
         byte[] result = new byte[algorithm == "SHA512" ? 64 : 32];
         fixed (byte* secret = key)
-        fixed (byte* message = input.Span)
+        fixed (byte* message = input)
         fixed (byte* destination = result)
             Require(EVP_Q_mac(Context.Value, "HMAC", "provider=default", algorithm, 0, secret, (nuint)key.Length,
-                message, (nuint)input.Span.Length, destination, (nuint)result.Length, out nuint written) != 0 &&
+                message, (nuint)input.Length, destination, (nuint)result.Length, out nuint written) != 0 &&
                 written == (nuint)result.Length);
         return result;
     }

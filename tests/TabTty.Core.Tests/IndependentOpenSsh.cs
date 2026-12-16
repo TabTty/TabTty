@@ -3,7 +3,8 @@ using TabTty.Core;
 
 internal static class IndependentOpenSsh
 {
-    internal static async Task RunAsync(int port, string username, string userKey, string hostFingerprint, string sharedDirectory)
+    internal static async Task RunAsync(int port, string username, string userKey, string hostFingerprint, string sharedDirectory,
+        string hostFormat = "ssh-ed25519")
     {
         using var local = new TemporaryDirectory();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
@@ -17,7 +18,7 @@ internal static class IndependentOpenSsh
         int verifiedKeys = 0;
         var interaction = new SshInteraction((key, _) =>
         {
-            bool approved = key.Format == "ssh-ed25519" && key.Destination.Port == port && key.Fingerprint == hostFingerprint;
+            bool approved = key.Format == hostFormat && key.Destination.Port == port && key.Fingerprint == hostFingerprint;
             if (approved) verifiedKeys++;
             return Task.FromResult(approved);
         }, (_, _) => throw new InvalidOperationException("The public-key fixture requested a password."),
@@ -43,12 +44,18 @@ internal static class IndependentOpenSsh
             await transfer.CloseAsync(output, token);
             await transfer.RenameAsync(staged, final, replace: false, token);
             var entries = await transfer.ListAsync(directory, token);
-            if (!entries.Any(entry => transfer.DecodeName(entry.Name) == file))
-                throw new InvalidOperationException("Independent SFTP did not list the published file.");
+            var listed = entries.Single(entry => entry.Name.AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(file)));
+            var metadata = await transfer.StatAsync(final, token);
+            if (metadata?.Kind != TransferKind.File || metadata.Size != payload.Length ||
+                listed.Attributes.Kind != metadata.Kind || listed.Attributes.Size != metadata.Size)
+                throw new InvalidOperationException("Independent SFTP disagreed on the published file's type or size.");
             if (!(await File.ReadAllBytesAsync(Path.Combine(sharedDirectory, file), token)).AsSpan().SequenceEqual(payload))
                 throw new InvalidDataException("The host file did not match the uploaded bytes.");
 
             byte[] input = await transfer.OpenAsync(final, write: false, token);
+            var opened = await transfer.GetAttributesAsync(input, token);
+            if (opened.Size != metadata.Size || opened.Kind != metadata.Kind || opened.Modified != metadata.Modified)
+                throw new InvalidOperationException("SFTP handle attributes differed from the published file.");
             using var downloaded = new MemoryStream();
             while (await transfer.ReadAsync(input, downloaded.Length, SftpClient.BlockSize, token) is { } bytes)
                 downloaded.Write(bytes);

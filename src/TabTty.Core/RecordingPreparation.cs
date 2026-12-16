@@ -35,7 +35,7 @@ internal sealed class RecordingPreparation(CancellationToken activation, TimePro
         RunAsync(open, static part => part.FinishAsync());
 
     internal async Task<T> RunAsync<T>(Func<CancellationToken, T> work, Func<T, Task>? release = null,
-        SemaphoreSlim? serialization = null)
+        SemaphoreSlim? serialization = null, Func<T, CancellationToken, Task>? initialize = null)
     {
         using var timeout = new CancellationTokenSource(Remaining(), clock);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(activation, timeout.Token);
@@ -52,28 +52,43 @@ internal sealed class RecordingPreparation(CancellationToken activation, TimePro
                 Remaining();
                 return work(token);
             });
+            Task? initialization = null;
             try
             {
                 var value = await issued.WaitAsync(token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 Remaining();
+                // Deferred overwrite and BOM writes still own this preparation slot.
+                if (initialize is not null)
+                {
+                    initialization = initialize(value, token);
+                    await initialization.WaitAsync(token).ConfigureAwait(false);
+                }
                 ReleaseSlots();
                 return value;
             }
             catch
             {
-                _ = ReleaseAfterCompletionAsync(issued);
+                // A rejected handoff owns an already opened group. Close it
+                // before callers can inspect or reopen the previous files.
+                // An abandoned open still releases its own slot when it returns.
+                var cleanup = ReleaseAfterCompletionAsync(issued, initialization);
+                if (initialization is { IsCompleted: true }) await cleanup.ConfigureAwait(false);
                 throw;
             }
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !activation.IsCancellationRequested)
         { throw new RecordingStartException(TimedOut); }
 
-        async Task ReleaseAfterCompletionAsync(Task<T> issued)
+        async Task ReleaseAfterCompletionAsync(Task<T> issued, Task? initialization)
         {
             try
             {
                 var value = await issued.ConfigureAwait(false);
+                // A deadline ends the caller's wait. Keep admission charged until
+                // the in-flight initializer and its file cleanup actually settle.
+                if (initialization is not null)
+                    await initialization.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 if (release is not null) await release(value).ConfigureAwait(false);
             }
             catch (Exception) when (issued.IsFaulted || issued.IsCanceled) { }

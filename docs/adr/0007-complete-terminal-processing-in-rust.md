@@ -14,10 +14,27 @@ performance and memory benefits conditional on avoiding those operations.
 Rust owns the authoritative terminal state and the terminal semantics required
 by the existing product contracts, including all supported receive/transmit
 encodings, VT processing, reflow, input-mode interpretation, recording
-projections, and bounded screen/history observation. C# owns the application
-and session orchestration, transports, actual file writes, authorization,
-publication, and WPF presentation. A managed adapter exposes the Rust module;
-it does not contain a second production terminal implementation.
+projections, and bounded screen/history observation.
+
+The [connection migration](https://github.com/TabTty/TabTty/issues/294)
+extends that responsibility to the Telnet, serial and SSH connections and
+the order of operations within each terminal session. Placing receive,
+terminal replies and user input under one session owner lets the terminal
+apply protocol changes at the corresponding payload boundary. The application
+owns file-backed profiles, authorization and vault interaction, cross-tab
+coordination, physical recording-file writes, publication and WPF presentation.
+A managed adapter exposes the Rust session to those callers. The
+[session contract](../specification/session-and-recording.md#ownership-and-lifecycle)
+defines the observable order and completion conditions.
+
+Rust determines the content of every selected recording format. For
+[Raw](https://github.com/TabTty/TabTty/issues/299), the Rust session selects
+the original terminal-payload bytes after protocol processing and before
+character decoding. It delivers those bytes in receive order through the same
+managed adapter as Text and Terminal. Deciding eligibility in the operation
+that orders reception and recording cutoffs gives each byte one owner even
+when a pause splits a character. C# binds the output to the corresponding
+recording part and owns writer admission, file I/O and finalization.
 
 ## Consequences
 

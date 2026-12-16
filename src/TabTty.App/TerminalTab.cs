@@ -73,6 +73,7 @@ internal sealed partial class TerminalTab : UserControl
     }
     private string statusKey = "Connecting";
     private string? error;
+    private Exception? statusFailure;
     private int pendingSends;
     private int pendingMouse;
     private bool HasPendingInput => pendingSends > 0 || pasteStop is not null;
@@ -87,8 +88,8 @@ internal sealed partial class TerminalTab : UserControl
     private readonly ResourceReservation searchMemory = ApplicationResources.SearchCache.Reserve(0);
     private string? searchStatusKey;
     private readonly List<string> sshMessages = [];
-    private Channel<TerminalMouseInput> mouseInput = Channel.CreateBounded<TerminalMouseInput>(256);
-    private Task mousePump = Task.CompletedTask;
+    private Channel<TerminalMouseInput?> mouseInput = Channel.CreateBounded<TerminalMouseInput?>(256);
+    private Task<Exception?> mousePump = Task.FromResult<Exception?>(null);
     private string baseFontFamily = "Consolas";
     private double baseFontSize = DefaultTerminalFontSize;
     private double zoomFontSize = DefaultTerminalFontSize;
@@ -272,8 +273,8 @@ internal sealed partial class TerminalTab : UserControl
         if (reconnect)
         {
             stop = new CancellationTokenSource();
-            mouseInput = Channel.CreateBounded<TerminalMouseInput>(256);
-            mousePump = Task.CompletedTask;
+            mouseInput = Channel.CreateBounded<TerminalMouseInput?>(256);
+            mousePump = Task.FromResult<Exception?>(null);
             pendingMouse = 0;
             pendingSends = 0;
             pasteReview = null;
@@ -295,6 +296,7 @@ internal sealed partial class TerminalTab : UserControl
         ResetMouseRouting();
         bool established = false;
         TerminalSession? failedStartup = null;
+        Action? queueRecordingNotices = null;
         MacroRun? postConnection = null;
         MacroProgram? reviewedPostConnection = null;
         bool postConnectionStarted = false;
@@ -392,6 +394,7 @@ internal sealed partial class TerminalTab : UserControl
                 }));
             };
             stop.Token.ThrowIfCancellationRequested();
+            session.EnsureSshStartupActive();
             var destination = ConnectionDestination.From(session);
             if (lastDestination is { } previousDestination && previousDestination != destination)
             {
@@ -408,7 +411,9 @@ internal sealed partial class TerminalTab : UserControl
             established = true;
             SetStatus("Connected");
             var recordingOwner = session;
-            recordingOwner.RecordingNoticesChanged += QueueRecordingNotices;
+            queueRecordingNotices = () =>
+                Dispatcher.BeginInvoke(() => PresentRecordingNotices(recordingOwner, generation));
+            recordingOwner.RecordingNoticesChanged += queueRecordingNotices;
             PresentRecordingNotices(recordingOwner, generation);
             visibleHighlights.ResetForSession();
             highlightState.Resume();
@@ -426,34 +431,27 @@ internal sealed partial class TerminalTab : UserControl
                 postConnectionStarted = true;
             }
             if (ready?.TrySetResult(new(session, reviewedPostConnection)) == true) reviewedPostConnection = null;
-            try
-            {
-                await ReceiveOutputAsync(recordingOwner);
-                await recordingOwner.WaitForTerminalPeerCloseAsync(stop.Token);
-            }
-            finally { recordingOwner.RecordingNoticesChanged -= QueueRecordingNotices; }
+            await ReceiveOutputAsync(recordingOwner);
             connectionEnd = session.RecordingStartFailure is null ? ConnectionEnd.Normal : ConnectionEnd.FailedAfterConnect;
-            if (session.RecordingStartFailure is { } logFailure) SetStatus("Failed", LogStartError(logFailure));
+            if (session.RecordingStartFailure is { } logFailure) ShowRecordingStartFailure(logFailure, session.TransportStatus.DeliveryFailure);
             else SetStatus("Disconnected");
 
-            void QueueRecordingNotices() =>
-                Dispatcher.BeginInvoke(() => PresentRecordingNotices(recordingOwner, generation));
         }
         catch (OperationCanceledException exception) when (stop.IsCancellationRequested ||
             postConnection?.AttemptToken.IsCancellationRequested == true || exception is SshInteractionCancelledException)
         {
+            session ??= failedStartup;
             ready?.TrySetException(exception);
             connectionEnd = established || reconnect ? ConnectionEnd.Normal : ConnectionEnd.InitialCancelled;
             SetStatus("Disconnected");
         }
-        catch (Exception exception) when (exception is IOException or SocketException or NotSupportedException
-            or UnauthorizedAccessException or ArgumentException or InvalidOperationException or OperationCanceledException
-            or InvalidDataException or CryptographicException or DllNotFoundException or EntryPointNotFoundException
-            or FormatException or System.Text.Json.JsonException or KeyNotFoundException or MacroError or MacroSourceException)
+        catch (Exception exception) when (IsConnectionFailure(exception))
         {
             session ??= failedStartup;
             ready?.TrySetException(exception);
-            if (exception is not ReceiveConverterInitializationException && stop.IsCancellationRequested &&
+            // Disconnect can cancel a pending read, but cannot undo an observed line fault.
+            if (exception is not (ReceiveConverterInitializationException or SerialLineException { Fault: not SerialReceiveFault.Read }) &&
+                stop.IsCancellationRequested &&
                 session?.RecordingStartFailure is null)
             {
                 connectionEnd = established || reconnect ? ConnectionEnd.Normal : ConnectionEnd.InitialCancelled;
@@ -463,54 +461,75 @@ internal sealed partial class TerminalTab : UserControl
         }
         finally
         {
-            reviewedPostConnection?.Dispose();
-            if (postConnectionStarted) postConnection!.Stop("Disconnected");
-            else if (postConnection is not null) ClearPostConnectionMacro();
-            AiCollaboration.EndControl(this);
-            transferWindow?.ConnectionEnded();
-            stop.Cancel();
-            UpdateMouseRouting();
-            mouseInput.Writer.TryComplete();
-            await mousePump;
-            if (session is { } closing)
+            try
             {
-                if (ClosePending) closing.ProtectRecordingClose();
-                try { await closing.DisposeAsync(); }
-                catch (ReceiveConverterInitializationException exception) { ShowConnectionFailure(exception, established); }
-                finally
+                reviewedPostConnection?.Dispose();
+                if (postConnectionStarted) postConnection!.Stop("Disconnected");
+                else if (postConnection is not null) ClearPostConnectionMacro();
+                AiCollaboration.EndControl(this);
+                transferWindow?.ConnectionEnded();
+                stop.Cancel();
+                UpdateMouseRouting();
+                mouseInput.Writer.TryComplete();
+                var mouseFailure = await mousePump;
+                if (session is { } closing)
                 {
-                    lastRecordingStatus = closing.RecordingStatus;
-                    session = null;
-                    if (removed) await closing.ReleaseRetainedOutputAsync();
-                    else retainedAiSession = closing;
-                }
-                if (!removed)
-                {
-                    try
+                    if (mouseFailure is not null && connectionEnd == ConnectionEnd.Normal)
+                        ShowConnectionFailure(closing.TransportStatus.DeliveryFailure ?? mouseFailure, established);
+                    if (ClosePending) closing.ProtectRecordingClose();
+                    try { await closing.DisposeAsync(); }
+                    catch (SerialSignalException release) when (closing.TransportStatus.DeliveryFailure is SerialLineException receive)
                     {
-                        var rows = await closing.GetOutputAsync();
-                        if (!removed) Display(rows);
+                        ShowConnectionFailure(new AggregateException(receive, release), established);
                     }
-                    catch (Exception exception) when (exception is IOException or InvalidOperationException)
-                    { if (!removed) SetStatus("Failed", exception.Message); }
+                    catch (Exception exception) when (IsConnectionFailure(exception))
+                    { ShowConnectionFailure(exception, established); }
+                    finally
+                    {
+                        // File close may report a timeout while disposal still owns the handles.
+                        closing.RecordingNoticesChanged -= queueRecordingNotices;
+                        lastRecordingStatus = closing.RecordingStatus;
+                        session = null;
+                        if (removed) await closing.ReleaseRetainedOutputAsync();
+                        else retainedAiSession = closing;
+                    }
+                    if (!removed)
+                    {
+                        try
+                        {
+                            var rows = await closing.GetOutputAsync();
+                            if (!removed) Display(rows);
+                        }
+                        catch (Exception exception) when (exception is IOException or InvalidOperationException)
+                        { if (!removed) SetStatus("Failed", exception.Message); }
+                    }
+                    if (closing.RecordingStartFailure is { } failure)
+                    {
+                        connectionEnd = established ? ConnectionEnd.FailedAfterConnect : ConnectionEnd.FailedBeforeConnect;
+                        ShowRecordingStartFailure(failure, closing.TransportStatus.DeliveryFailure);
+                    }
+                    PresentRecordingNotices(closing, generation);
+                    UpdateStatusText();
                 }
-                if (closing.RecordingStartFailure is { } failure)
-                {
-                    connectionEnd = established ? ConnectionEnd.FailedAfterConnect : ConnectionEnd.FailedBeforeConnect;
-                    SetStatus("Failed", LogStartError(failure));
-                }
-                PresentRecordingNotices(closing, generation);
-                UpdateStatusText();
             }
-            resizeTimer.Stop();
-            if (postConnectionStarted) await postConnection!.Completion;
-            foreach (var pane in panes.Keys) pane.SetConnected(false);
-            IsRunning = false;
-            stop.Dispose();
-            CaptionChanged?.Invoke();
-            if (IsDisconnected) Disconnected?.Invoke();
+            finally
+            {
+                resizeTimer.Stop();
+                if (postConnectionStarted) await postConnection!.Completion;
+                foreach (var pane in panes.Keys) pane.SetConnected(false);
+                IsRunning = false;
+                stop.Dispose();
+                CaptionChanged?.Invoke();
+                if (IsDisconnected) Disconnected?.Invoke();
+            }
         }
     }
+
+    private static bool IsConnectionFailure(Exception exception) =>
+        exception is IOException or SocketException or NotSupportedException
+            or UnauthorizedAccessException or ArgumentException or InvalidOperationException or OperationCanceledException
+            or InvalidDataException or CryptographicException or DllNotFoundException or EntryPointNotFoundException
+            or FormatException or System.Text.Json.JsonException or KeyNotFoundException or MacroError or MacroSourceException;
 
     internal Task ReleaseRemovedOutputAsync()
     {
@@ -532,31 +551,52 @@ internal sealed partial class TerminalTab : UserControl
         return owner?.ReleaseRetainedOutputAsync() ?? Task.CompletedTask;
     }
 
-    private async Task ReceiveOutputAsync(TerminalSession active)
-    {
-        // SSH owns its receive cutoff and drains its admitted generation through
-        // peer CLOSE/grace even after the UI stops admitting new input.
-        CancellationToken readLifetime = active.IsSsh ? CancellationToken.None : stop.Token;
-        while (await active.ProcessOutputAsync(readLifetime).ConfigureAwait(false))
+    private Task ReceiveOutputAsync(TerminalSession active) =>
+        active.ReceiveUntilClosedAsync(() =>
         {
             if (Interlocked.Exchange(ref receivedRevision, 1) == 0)
                 _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
                 {
                     if (!ReferenceEquals(session, active) || removed) return;
                     ScheduleFrame();
-                    if (active.RecordingStartFailure is { } failure) SetStatus("Failed", LogStartError(failure));
+                    if (active.RecordingStartFailure is { } failure) ShowRecordingStartFailure(failure, active.TransportStatus.DeliveryFailure);
                 }));
-        }
+        }, stop.Token);
+
+    // A null item requests cleanup after all preceding reports have settled.
+    internal void EnqueueMouse(TerminalMouseInput? input)
+    {
+        Interlocked.Increment(ref pendingMouse);
+        if (mouseInput.Writer.TryWrite(input)) return;
+        Interlocked.Decrement(ref pendingMouse);
+        SetStatus("Failed", Text("InputQueueFull"));
+        Disconnect();
     }
 
-    private async Task SendMouseAsync(TerminalSession active)
+    private async Task<Exception?> SendMouseAsync(TerminalSession active)
     {
+        TransportSendResult? delivery = null;
+        Action<TransportSendResult> record = result => delivery = result;
         try
         {
-            await foreach (TerminalMouseInput input in mouseInput.Reader.ReadAllAsync(stop.Token))
+            await foreach (var input in mouseInput.Reader.ReadAllAsync(stop.Token))
             {
-                try { await active.SendMouseAsync(input, stop.Token); }
-                finally { Interlocked.Decrement(ref pendingMouse); }
+                delivery = null;
+                try
+                {
+                    if (input is { } report) await active.DeliverMouseAsync(report, stop.Token, record);
+                    else await active.ReleaseManualMouseAsync(stop.Token, record);
+                }
+                catch (Exception error) when (error is SerialBreakInProgressException or InputQueueFullException ||
+                    delivery is { DefinitelyUnsent: true } && error is SerialWriteException)
+                {
+                    if (session == active && !stop.IsCancellationRequested) ShowConnectionCommandFailure(error);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref pendingMouse);
+                    if (session == active) ReportInputDelivery(delivery);
+                }
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -565,10 +605,11 @@ internal sealed partial class TerminalTab : UserControl
         {
             if (!stop.IsCancellationRequested)
             {
-                SetStatus("Failed", exception.Message);
                 Disconnect();
+                return exception;
             }
         }
+        return null;
     }
 
     private void ScheduleResize()
@@ -596,7 +637,7 @@ internal sealed partial class TerminalTab : UserControl
         catch (Exception exception) when (exception is IOException or SocketException or InvalidOperationException
             or CryptographicException)
         {
-            if (IsRunning) SetStatus("Connected", exception.Message);
+            if (IsRunning && session == active && !stop.IsCancellationRequested) ShowConnectionCommandFailure(exception);
         }
     }
 
@@ -744,7 +785,8 @@ internal sealed partial class TerminalTab : UserControl
 
     public void ShowConnectionCommands()
     {
-        if (session is not { } active || stop.IsCancellationRequested) return;
+        var active = session ?? retainedAiSession;
+        if (active is null || (session is null || stop.IsCancellationRequested) && !active.IsSsh) return;
         if (HasPendingInput)
         {
             SetStatus("Connected", Text("InputBusy"));
@@ -779,9 +821,14 @@ internal sealed partial class TerminalTab : UserControl
                     IsCheckable = true, IsChecked = active.EchoPolicy == policy };
                 item.Click += async (_, _) =>
                 {
-                    try { await active.SetLocalEchoAsync(policy, stop.Token); UpdateStatusText(); }
-                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-                    catch (IOException exception) { SetStatus(statusKey, exception.Message); }
+                    if (session != active || stop.IsCancellationRequested) return;
+                    var generation = stop;
+                    try { await active.SetLocalEchoAsync(policy, generation.Token); UpdateStatusText(); }
+                    catch (OperationCanceledException) when (generation.IsCancellationRequested) { }
+                    catch (IOException exception)
+                    {
+                        if (session == active && !generation.IsCancellationRequested) ShowConnectionCommandFailure(exception);
+                    }
                 };
                 echo.Items.Add(item);
             }
@@ -803,6 +850,13 @@ internal sealed partial class TerminalTab : UserControl
                 form.AddField("SshReceiveCipher", new DialogText(algorithms.ReceiveCipher));
                 if (algorithms.ReceiveMac is { } receiveMac) form.AddField("SshReceiveMac", new DialogText(receiveMac));
                 form.AddField("SshStrictExchange", new DialogText(Text(algorithms.StrictKeyExchange ? "Yes" : "No")));
+                var exit = active.SshExit;
+                if (exit?.Status is { } code)
+                    form.AddField("SshExitStatus", new DialogText(code.ToString(CultureInfo.CurrentCulture)));
+                if (exit?.Signal is { } signal)
+                    form.AddField("SshExitSignal", new DialogText(signal));
+                if (exit is { Status: null, Signal: null } && !IsRunning)
+                    form.AddField("SshExitStatus", new DialogText(Text("SshExitUnknown")));
             }
             form.AddCloseAction();
             ((App)Application.Current).Modal(form.ShowDialog);
@@ -827,10 +881,10 @@ internal sealed partial class TerminalTab : UserControl
                 pendingSends++;
                 try { await command(); }
                 catch (OperationCanceledException) when (generation.IsCancellationRequested) { }
-                catch (Exception exception) when (exception is IOException or InvalidOperationException)
+                catch (Exception exception) when (IsConnectionFailure(exception))
                 {
                     if (ReferenceEquals(stop, generation) && !generation.IsCancellationRequested)
-                        SetStatus("Connected", exception.Message);
+                        ShowConnectionCommandFailure(exception);
                 }
                 finally { if (ReferenceEquals(stop, generation)) pendingSends--; }
             };
@@ -855,8 +909,8 @@ internal sealed partial class TerminalTab : UserControl
         {
             if (IsRunning && ReferenceEquals(session, active))
             {
-                if (active.RecordingStartFailure is { } failure) SetStatus("Failed", LogStartError(failure));
-                else SetStatus("Connected", exception.Message);
+                if (active.RecordingStartFailure is { } failure) ShowRecordingStartFailure(failure, active.TransportStatus.DeliveryFailure);
+                else SetStatus("Connected", failure: exception);
             }
         }
     }
@@ -937,6 +991,8 @@ internal sealed partial class TerminalTab : UserControl
     internal void ShowConnectionFailure(Exception exception, bool established)
     {
         connectionEnd = established ? ConnectionEnd.FailedAfterConnect : ConnectionEnd.FailedBeforeConnect;
+        if (session?.IsSsh == true && exception is EndOfStreamException)
+            exception = SessionProtocolErrors.Connection(SessionProtocolError.SshRemoteDisconnect);
         string? credentialError = exception switch
         {
             SshCredentialFailureException => exception.Message,
@@ -944,28 +1000,72 @@ internal sealed partial class TerminalTab : UserControl
             CredentialLookupException { Code: MacroErrorCode.CredentialUnavailable } => Text("SshCredentialMissing"),
             _ => null,
         };
-        SetStatus("Failed", session?.RecordingStartFailure is { } failure ? LogStartError(failure) : exception switch
+        var (receive, _) = SerialReceiveFailure(exception);
+        bool serialFailure = receive is not null || exception is SerialOpenException or SerialSignalException or SerialWriteException;
+        // External macros may show fixed data-loss notices, never driver diagnostics.
+        if (IsExternalMacro && receive is not null) exception = receive;
+        bool typedFailure = IsExternalMacro
+            ? IsReceiveLoss(exception)
+            : serialFailure || exception is TerminalEngineException || SessionProtocolErrors.Code(exception) is not null;
+        if (session?.RecordingStartFailure is { } failure)
+            ShowRecordingStartFailure(failure, exception);
+        else SetStatus("Failed", exception switch
         {
             _ when credentialError is not null => null,
             RecordingStartException recording => LogStartError(recording.Message),
+            _ when typedFailure => null,
             ReceiveConverterInitializationException => ReceiveConverterInitializationException.Description,
             OperationCanceledException => Text("TimedOut"),
+            TransportClosedException or InputQueueFullException => FailureDetail(exception),
             DllNotFoundException or EntryPointNotFoundException => Text("VaultCryptoUnavailable"),
             MacroSourceException macroError => PostConnectionSourceError(macroError),
             MacroError macroError when macroError.DisplayDetail is { } detail => detail,
             _ => !IsExternalMacro ? exception.Message : Text("MacroErrorConnectionFailed"),
-        });
+        }, typedFailure ? exception : null);
         if (credentialError is not null && !removed)
             Reports.Report(ConnectionGeneration, $"{PermissionDisplay.Literal(TabCaption)} — {credentialError}");
     }
 
+    private static (SerialLineException? Line, SerialSignalException? Release) SerialReceiveFailure(Exception? failure) =>
+        failure switch
+        {
+            SerialLineException line => (line, null),
+            AggregateException { InnerExceptions: [SerialLineException line, SerialSignalException release] } => (line, release),
+            _ => default,
+        };
+
+    private static bool IsReceiveLoss(Exception? error) => error is SerialLineException
+        { Fault: SerialReceiveFault.Overrun or SerialReceiveFault.ParityOrFraming or SerialReceiveFault.OverrunAndParityOrFraming };
+
+    internal void ShowRecordingStartFailure(string reason, Exception? cause)
+    {
+        // Final disposal can report the log failure again after the session has been detached.
+        // Retain line faults independently, without exposing driver diagnostics to external macros.
+        var (receive, release) = SerialReceiveFailure(cause);
+        var (previous, previousRelease) = SerialReceiveFailure(statusFailure);
+        Exception? line = cause;
+        if (receive is null || (release is null && previousRelease is not null && ReferenceEquals(receive, previous)))
+        {
+            line = previous is null ? null : statusFailure;
+            receive = previous;
+        }
+        if (IsExternalMacro) line = IsReceiveLoss(receive) ? receive : null;
+        SetStatus("Failed", LogStartError(reason), line);
+    }
+
+    internal void ShowConnectionCommandFailure(Exception error)
+    {
+        SetStatus(error is TransportClosedException ? "Disconnected" : "Connected", failure: error);
+    }
+
     internal void ReportTransferCloseFailure() => SetStatus(statusKey, Text("SftpCloseReportFailed"));
 
-    private void SetStatus(string key, string? detail = null)
+    private void SetStatus(string key, string? detail = null, Exception? failure = null)
     {
         bool changed = statusKey != key;
         statusKey = key;
         error = detail;
+        statusFailure = failure;
         UpdateStatusText();
         if (changed) CaptionChanged?.Invoke();
     }
@@ -978,28 +1078,129 @@ internal sealed partial class TerminalTab : UserControl
             var key = (generation, notice.FailedPart);
             string message = notice.ResumedPart is int resumed
                 ? string.Format(Text("NoticeRecordingRecovered"), notice.FailedPart, resumed)
-                : string.Format(Text("NoticeRecordingFailed"), notice.FailedPart, ErrorDetail(notice.Error));
+                : string.Format(Text("NoticeRecordingFailed"), notice.FailedPart, RecordingNoticeDetail(notice.Failure));
             if (reportedRecordingParts.Add(notice.FailedPart)) Reports.Report(key, message);
             else reports?.UpdateIfPending(key, message);
         }
         UpdateStatusText();
     }
 
+    internal string RecordingNoticeDetail(RecordingFailure failure) =>
+        IsExternalMacro && failure.SerialFault is { } fault
+            ? SerialReceiveDetail(fault, string.Empty).TrimEnd()
+            : RecordingFailureDetail(failure);
+
+    internal static string RecordingFailureDetail(RecordingFailure failure) => failure switch
+    {
+        { ProtocolError: { } code } => Text(code.ToString()),
+        { SerialFault: { } fault } => SerialReceiveDetail(fault, failure.Message),
+        { Kind: RecordingFailureKind.Other } => ErrorDetail(failure.Message) ?? failure.Message,
+        _ => RecordingDetail(failure.Kind, failure.Message),
+    };
+
+    private static string RecordingDetail(RecordingFailureKind kind, string message) => kind switch
+    {
+        RecordingFailureKind.WriteTimeout => Text("RecordingWriteTimedOut"),
+        RecordingFailureKind.FlushTimeout => Text("RecordingFlushTimedOut"),
+        RecordingFailureKind.CloseTimeout => Text("RecordingCloseTimedOut"),
+        RecordingFailureKind.PreparationTimeout => Text("RecordingPreparationTimedOut"),
+        RecordingFailureKind.DestinationChanged => Text("RecordingDestinationChanged"),
+        RecordingFailureKind.OperationPending => Text("RecordingOperationPending"),
+        RecordingFailureKind.FilesInUse => Text("RecordingFilesInUse"),
+        RecordingFailureKind.InputQueueLimit => Text("InputQueueFull"),
+        RecordingFailureKind.QueueLimit => Text("RecordingQueueLimit"),
+        RecordingFailureKind.ApplicationLimit => Text("RecordingApplicationLimit"),
+        RecordingFailureKind.EngineFailure => Text("TerminalExecutionFailed"),
+        RecordingFailureKind.ResourceLimit => Text("RecordingResourceLimit"),
+        _ => message,
+    };
+
     private static string LogStartError(string message) => string.Format(Text("RecordingStartFailed"),
         ErrorDetail(message));
 
     private static string? ErrorDetail(string? message) => message switch
     {
-        RecordingDestinationChangedException.Description => Text("RecordingDestinationChanged"),
-        RecordingPreparation.TimedOut => Text("RecordingPreparationTimedOut"),
-        SessionRecording.WriteTimedOut => Text("RecordingWriteTimedOut"),
         ReceiveConverterInitializationException.Description => Text("ReceiveConverterInitializationFailed"),
-        _ => message,
+        TerminalEngineException.Unavailable => EngineDetail(TerminalEngineFailure.Unavailable),
+        TerminalEngineException.AbiMismatch => EngineDetail(TerminalEngineFailure.AbiMismatch),
+        _ when SessionProtocolErrors.FromDiagnostic(message) is { } code => Text(code.ToString()),
+        null => null,
+        _ => RecordingDetail(RecordingFailure.Classify(message), message),
     };
+
+    private static string SerialReceiveDetail(SerialReceiveFault fault, string detail) => fault switch
+    {
+        SerialReceiveFault.Overrun => Text("SerialReceiveOverrun"),
+        SerialReceiveFault.ParityOrFraming => Text("SerialReceiveParityOrFraming"),
+        SerialReceiveFault.OverrunAndParityOrFraming => Text("SerialReceiveOverrun") + " " + Text("SerialReceiveParityOrFraming"),
+        SerialReceiveFault.StatusQuery => string.Format(Text("SerialReceiveStatusFailed"), detail),
+        SerialReceiveFault.Read => string.Format(Text("SerialReadFailed"), detail),
+        _ => throw new ArgumentOutOfRangeException(nameof(fault)),
+    };
+
+    private static string EngineDetail(TerminalEngineFailure kind) => kind switch
+    {
+        TerminalEngineFailure.Unavailable => Text("TerminalEngineUnavailable"),
+        TerminalEngineFailure.AbiMismatch => Text("TerminalEngineAbiMismatch"),
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
+
+    internal static string FailureDetail(Exception failure)
+    {
+        if (SessionProtocolErrors.Code(failure) is { } code)
+            return Text(code.ToString());
+        return failure switch
+        {
+            TerminalSession.MouseTrackingChangedException => Text("MouseTrackingChanged"),
+            RecordingReceiveEndedException => Text("RecordingReceiveEnded"),
+            RecordingOperationException operation => RecordingFailureDetail(operation.Failure),
+            TerminalEngineException engine => EngineDetail(engine.Kind),
+            TransportClosedException => Text("TerminalSessionEnded"),
+            InputQueueFullException => Text("InputQueueFull"),
+            PasteReplyException { InnerException: { } cause } => cause is OperationCanceledException
+                ? Text("PasteReplyTimedOut") : string.Format(Text("PasteReplyFailed"), FailureDetail(cause)),
+            InputEncodingResetException { InnerException: { } cause } => cause is OperationCanceledException
+                ? Text("InputEncodingResetTimedOut") : string.Format(Text("InputEncodingResetFailed"), FailureDetail(cause)),
+            PasteEncodingResetException { InnerException: { } cause } => cause is OperationCanceledException
+                ? Text("PasteEncodingResetTimedOut") : string.Format(Text("PasteEncodingResetFailed"), FailureDetail(cause)),
+            PasteCloseException { InnerException: { } cause } => string.Format(Text("PasteCloseFailed"),
+                cause is OperationCanceledException ? Text("PasteCloseTimedOut") : FailureDetail(cause)),
+            PasteWriteException { InnerException: PasteOpeningTimeoutException } => Text("PasteOpeningTimedOut"),
+            PasteWriteException { Submission: TransportSubmission.NotIssued, InnerException: TimeoutException }
+                => Text("PasteBodyTimedOut"),
+            PasteWriteException { LastWrite: TransportSubmission.NotIssued or TransportSubmission.ZeroByteCompletion,
+                InnerException: { } cause } => FailureDetail(cause),
+            PasteWriteException => Text("PasteDeliveryUncertain"),
+            SerialOpenException com => string.Format(Text(com.Fault switch
+            {
+                SerialOpenFault.Missing => "SerialPortMissing",
+                SerialOpenFault.BusyOrDenied => "SerialPortBusy",
+                SerialOpenFault.Configuration => "SerialSettingsRejected",
+                _ => "SerialOpenFailed",
+            }), com.Port),
+            AggregateException when SerialReceiveFailure(failure) is ({ } receive, { } release) =>
+                FailureDetail(receive) + "  " + FailureDetail(release),
+            SerialLineException line => SerialReceiveDetail(line.Fault, line.Message),
+            SerialSignalException signal => string.Format(Text(signal.Signal switch
+            {
+                SerialSignal.SetDtr or SerialSignal.ClearDtr => "SerialDtrFailed",
+                SerialSignal.SetRts or SerialSignal.ClearRts => "SerialRtsFailed",
+                SerialSignal.StartBreak => "SerialBreakStartFailed",
+                SerialSignal.ClearBreak => "SerialBreakClearFailed",
+                _ => throw new ArgumentOutOfRangeException(nameof(signal)),
+            }), signal.Message),
+            SerialBreakInProgressException => Text("SerialBreakInProgress"),
+            SerialWriteException { InnerException: { } driver } => string.Format(Text("SerialWriteFailed"), driver.Message),
+            SerialWriteException => Text("SerialWriteTimedOut"),
+            _ => ErrorDetail(failure.Message) ?? failure.Message,
+        };
+    }
 
     private void UpdateStatusText()
     {
         string? detail = ErrorDetail(error);
+        if (statusFailure is { } failure)
+            detail = detail is null ? FailureDetail(failure) : FailureDetail(failure) + "  " + detail;
         string text = detail is null ? Text(statusKey) : $"{Text(statusKey)} — {detail}";
         if (session is { } active)
         {
@@ -1464,8 +1665,8 @@ internal sealed partial class TerminalTab : UserControl
                 return;
         }
 
-        if (InputSession is not { } active) return;
-        if ((active.ApplicationKeypad || IsBroadcastActive) && modifiers == ModifierKeys.None)
+        if (InputSession is null) return;
+        if (modifiers == ModifierKeys.None)
         {
             TerminalKey? keypad = key switch
             {
@@ -1522,7 +1723,8 @@ internal sealed partial class TerminalTab : UserControl
         if (InputSession is not { } active || HasPendingInput || Window.GetWindow(this) is not { } owner) return;
         var app = (App)Application.Current;
         var operated = output;
-        CancellationToken sourceLifetime = stop.Token;
+        var generation = stop;
+        CancellationToken sourceLifetime = generation.Token;
         if (pasteReview is not null) return;
         using var cancellation = new CancellationTokenSource();
         using var review = CancellationTokenSource.CreateLinkedTokenSource(sourceLifetime, cancellation.Token);
@@ -1587,8 +1789,20 @@ internal sealed partial class TerminalTab : UserControl
         catch (Exception exception) when (exception is IOException or SocketException or ArgumentException
             or InvalidOperationException or ExternalException)
         {
+            if (!removed && ReferenceEquals(generation, stop))
+            {
+                if ((exception as PasteCompletionException ?? (exception as PasteWriteException)?.CloseFailure) is { } completion)
+                    ReportDeliveryPrefix(FailureDetail(completion), completion.ConfirmedPayloadBytes);
+                else if (exception is PasteWriteException paste &&
+                    (paste.ConfirmedPayloadBytes > 0 || paste.InnerException is TimeoutException ||
+                        paste.Submission is TransportSubmission.Partial or TransportSubmission.Uncertain))
+                    ReportDeliveryPrefix(FailureDetail(paste), paste.ConfirmedPayloadBytes);
+            }
             if (session == active && !sourceLifetime.IsCancellationRequested)
-                SetStatus("Connected", exception.Message);
+            {
+                if (exception is PasteCompletionException && !active.AcceptsInput) SetStatus("Failed", failure: exception);
+                else ShowConnectionCommandFailure(exception);
+            }
         }
         finally
         {
@@ -1672,6 +1886,7 @@ internal sealed partial class TerminalTab : UserControl
         }
         var generation = stop;
         var lifetime = generation.Token;
+        TransportSendResult? delivery = null;
         pendingSends++;
         try
         {
@@ -1681,7 +1896,7 @@ internal sealed partial class TerminalTab : UserControl
                 if (await send && session == active && !lifetime.IsCancellationRequested) operated.RevealCursor();
                 return;
             }
-            await active.DeliverInputAsync(input, lifetime);
+            await active.DeliverInputAsync(input, lifetime, result => delivery = result);
             if (session == active && !lifetime.IsCancellationRequested)
             {
                 operated.RevealCursor();
@@ -1695,11 +1910,24 @@ internal sealed partial class TerminalTab : UserControl
         }
         catch (Exception exception) when (exception is IOException or SocketException or ArgumentException or InvalidOperationException)
         {
-            if (session == active && !lifetime.IsCancellationRequested) SetStatus("Connected", exception.Message);
+            if (session == active && !lifetime.IsCancellationRequested) ShowConnectionCommandFailure(exception);
         }
         finally
         {
-            if (ReferenceEquals(stop, generation)) pendingSends--;
+            if (ReferenceEquals(stop, generation))
+            {
+                pendingSends--;
+                ReportInputDelivery(delivery);
+            }
         }
     }
+
+    private void ReportInputDelivery(TransportSendResult? delivery)
+    {
+        if (!removed && delivery is { Status: TransportSubmission.Partial or TransportSubmission.Uncertain } result)
+            ReportDeliveryPrefix(Text("InputDeliveryUncertain"), result.DefiniteBytes);
+    }
+
+    internal void ReportDeliveryPrefix(string reason, long confirmed) =>
+        Reports.Report(new object(), reason + "  " + string.Format(Text("ConfirmedInputPrefix"), confirmed));
 }

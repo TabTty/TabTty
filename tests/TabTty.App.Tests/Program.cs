@@ -86,6 +86,18 @@ internal static partial class Program
                 Console.WriteLine("PASS MaintenanceTabInBothLanguages");
                 return 0;
             }
+            if (args is ["--session-error-localization"])
+            {
+                RunScenario(application.Dispatcher, () => CheckSessionErrorLocalizationAsync(application, settingsDirectory));
+                Console.WriteLine("PASS recording and protocol errors in English and Japanese");
+                return 0;
+            }
+            if (args is ["--serial-profile-error"])
+            {
+                RunScenario(application.Dispatcher, () => CheckSerialProfileErrorAsync(application, settingsDirectory));
+                Console.WriteLine("PASS serial status, key, mouse and paste in English and Japanese");
+                return 0;
+            }
             if (args is ["--maximized-work-area"])
             {
                 RunScenario(application.Dispatcher, () => CheckMaximizedWorkAreaAsync(application));
@@ -219,16 +231,20 @@ internal static partial class Program
                 return 0;
             }
             if (args is ["--visual-bell" or "--native-utf8-baseline" or "--disconnected-tabs" or "--terminal-tab-close" or "--broadcast-splits" or
-                "--tab-interactions" or "--profile-editor-heading" or "--profile-log-collision" or "--macro-profile-connect" or
+                "--telnet-profile-addresses" or "--tab-interactions" or "--profile-editor-heading" or "--profile-log-collision" or "--macro-profile-connect" or
                     "--macro-launch" or "--macro-network" or "--macro-cloud" or "--profile-trust" or "--vault-first-use" or "--vault-rename" or
                     "--post-connection-macro" or "--post-connection-editor"] or
-                ["--transfer-window-close" or "--fullscreen-vim" or "--overload-controls" or "--sftp-batch" or "--transfer-followups", _] or
+                ["--transfer-window-close" or "--fullscreen-vim" or "--overload-controls" or "--sftp-batch" or "--transfer-followups" or "--mixed-network-profiles", _] or
+                ["--ssh-profile-dialogs", _, _] or
                 ["--macro-reset-relaunch", _, _])
             {
                 RunScenario(application.Dispatcher, () => args[0] switch
                 {
                     "--visual-bell" => TerminalBellFlashesTheWholeStatusBar(settingsDirectory),
                     "--native-utf8-baseline" => TerminalReceivesWhilePresentationIsPaused(verifyNativeResidency: true),
+                    "--telnet-profile-addresses" => CheckTelnetProfileAddresses(),
+                    "--ssh-profile-dialogs" => CheckSshProfileDialogs(application, settingsDirectory, int.Parse(args[1]), args[2]),
+                    "--mixed-network-profiles" => CheckMixedNetworkProfiles(application, settingsDirectory, int.Parse(args[1])),
                     "--disconnected-tabs" => DisconnectedTabsRespectSettingsAndBulkClose(application, settingsPath),
                     "--terminal-tab-close" => CheckTerminalClosure(application, settingsDirectory),
                     "--profile-editor-heading" => CheckProfileEditorHeadingAsync(application, settingsDirectory),
@@ -393,6 +409,7 @@ internal static partial class Program
             RunScenario(application.Dispatcher, () => CheckAiHighlightCoverageAsync(application, settingsDirectory));
             Console.WriteLine("PASS AiHighlightCoverage");
             RunScenario(application.Dispatcher, () => CheckAiPasteFailureDispositionAsync(application, settingsDirectory));
+            RunScenario(application.Dispatcher, () => CheckAiMouseReleaseAsync(application, settingsDirectory));
             Console.WriteLine("PASS AiPasteFailureDisposition");
             RunScenario(application.Dispatcher, () => CheckAiQueuedPasteTakeoverAsync(application, settingsDirectory));
             Console.WriteLine("PASS AiQueuedPasteTakeover");
@@ -2093,13 +2110,22 @@ internal static partial class Program
         }
     }
 
-    private static async Task TerminalReceivesWhilePresentationIsPaused(bool verifyNativeResidency)
+    private static async Task CheckTelnetProfileAddresses()
+    {
+        foreach (string host in new[] { "localhost", "127.0.0.1", "::1" })
+        {
+            await TerminalReceivesWhilePresentationIsPaused(verifyNativeResidency: true, host);
+            Console.WriteLine($"PASS Telnet profile {host}");
+        }
+    }
+
+    private static async Task TerminalReceivesWhilePresentationIsPaused(bool verifyNativeResidency, string peerHost = "127.0.0.1")
     {
         long initialModels = Interlocked.Read(ref NativeTerminalCoreDiagnostics.CreatedModels);
         long initialFedBytes = Interlocked.Read(ref NativeTerminalCoreDiagnostics.FedBytes);
         string directory = Directory.CreateTempSubdirectory("TabTty-presentation-test-").FullName;
         string path = Path.Combine(directory, "recording.ttty");
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var listener = new TcpListener(peerHost == "::1" ? IPAddress.IPv6Loopback : IPAddress.Loopback, 0);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var terminal = new TerminalTab(path);
         var sessionTab = new TabItem { Content = terminal };
@@ -2115,7 +2141,7 @@ internal static partial class Program
         {
             listener.Start();
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            await ConnectionProfile.CreateTelnet("Presentation test", "127.0.0.1", port, recordRaw: true,
+            await ConnectionProfile.CreateTelnet("Presentation test", peerHost, port, recordRaw: true,
                     recordText: true, recordTerminal: verifyNativeResidency)
                 .SaveNewAsync(path, deadline.Token);
             host.Show();
@@ -2159,41 +2185,45 @@ internal static partial class Program
             }
 
             string visibleLine = verifyNativeResidency ? "visible 表示" : "visible";
-            string editedLinePrefix = "";
+            const string query = "!![[DSR:5]]!!";
+            string expectedText = "";
             if (verifyNativeResidency)
             {
                 await SendOutputAsync("\rABCD\r\u001b[2G\u001b[2P\u001b[2@Z\r\n");
                 await WaitForLineAsync("AZ D");
-                editedLinePrefix = "AZ D\r\n";
+                expectedText = "\rABCD\r!![[CHA:2]]!!!![[DCH:2]]!!!![[ICH:2]]!!Z\r\n" + query +
+                    "!![[OSC:0,\"Presentation test\",end=BEL]]!!!![[SM:?2004]]!!";
             }
             await SendOutputAsync((verifyNativeResidency ? "\u001b]0;Presentation test\u0007\u001b[?2004h" : "") + visibleLine + "\r\n");
             await WaitForLineAsync(visibleLine);
+            expectedText += visibleLine + "\r\n" + query;
 
             SystemCommands.MinimizeWindow(host);
             await WaitUntilAsync(() => host.WindowState == WindowState.Minimized);
-            await CheckPausedAsync("minimizex\bd\r\n", editedLinePrefix + visibleLine + "\r\nminimized\r\n");
+            expectedText += "minimizex!![[BS]]!!d\r\n" + query;
+            await CheckPausedAsync("minimizex\bd\r\n", expectedText);
             SystemCommands.RestoreWindow(host);
             await WaitForLineAsync("minimized");
 
             tabs.SelectedItem = otherTab;
             host.UpdateLayout();
-            string committedText = editedLinePrefix + visibleLine + "\r\nminimized\r\nbackground\r\n";
-            await CheckPausedAsync("\u001b[32mbackground\u001b[0m\r\n", committedText);
+            expectedText += "!![[SGR:32]]!!background!![[SGR:0]]!!\r\n" + query;
+            await CheckPausedAsync("\u001b[32mbackground\u001b[0m\r\n", expectedText);
             tabs.SelectedItem = sessionTab;
             await WaitForLineAsync("background");
 
             SystemCommands.MinimizeWindow(host);
             await WaitUntilAsync(() => host.WindowState == WindowState.Minimized);
-            await CheckPausedAsync("final line", committedText);
-            string finalText = committedText + "final line";
+            expectedText += "final line" + query;
+            await CheckPausedAsync("final line", expectedText);
             if (verifyNativeResidency)
             {
-                finalText += "ALT\r\n";
-                await CheckPausedAsync("\u001b[?1049hALT\r\n\u001b[?1049l", finalText);
+                expectedText += "!![[SM:?1049]]!!ALT\r\n!![[RM:?1049]]!!" + query;
+                await CheckPausedAsync("\u001b[?1049hALT\r\n\u001b[?1049l", expectedText);
             }
             peer.Client.Shutdown(SocketShutdown.Send);
             await terminal.Completion.WaitAsync(deadline.Token);
-            Equal(await File.ReadAllTextAsync(textLog, deadline.Token), finalText);
+            Equal(await File.ReadAllTextAsync(textLog, deadline.Token), expectedText);
             string log = Directory.EnumerateFiles(directory, "*.raw.tttylog", SearchOption.AllDirectories).Single();
             byte[] recorded = await File.ReadAllBytesAsync(log, deadline.Token);
             if (!recorded.AsSpan().SequenceEqual(received.ToArray()))
@@ -2203,7 +2233,9 @@ internal static partial class Program
             {
                 string terminalLog = Directory.EnumerateFiles(directory, "*.term.tttylog", SearchOption.AllDirectories).Single();
                 string operations = await File.ReadAllTextAsync(terminalLog, deadline.Token);
-                if (!operations.StartsWith("変換\rABCD", StringComparison.Ordinal) ||
+                if (!operations.StartsWith("AZ D", StringComparison.Ordinal) ||
+                    !operations.Contains("background", StringComparison.Ordinal) ||
+                    !operations.Contains("ALT", StringComparison.Ordinal) ||
                     operations.Contains("入力", StringComparison.Ordinal) ||
                     operations.Contains("\u001b[5n", StringComparison.Ordinal))
                     throw new InvalidOperationException("The Terminal log did not preserve only committed local echo and display operations.");

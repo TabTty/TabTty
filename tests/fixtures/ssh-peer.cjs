@@ -15,14 +15,43 @@ if (process.env.TABTTY_INTEROP_USER_KEY) {
   fixtureParsed = utils.parseKey(type + ' ' + publicBlob.toString('base64'));
   if (fixtureParsed instanceof Error) throw fixtureParsed;
 }
-const key = fs.readFileSync(require('node:path').join(__dirname, process.env.TABTTY_INTEROP_HOST_FILE || 'fixture_host'));
+// ssh2 occasionally cannot parse its own generated OpenSSH encoding. Validate
+// the synthetic key before starting a listener or replacing a working key.
+function ephemeralHostKey() {
+  let parsed;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    parsed = utils.parseKey(utils.generateKeyPairSync('ed25519').private);
+    if (!(parsed instanceof Error)) return parsed;
+  }
+  throw parsed;
+}
+const key = process.env.TABTTY_INTEROP_EPHEMERAL_HOST === '1'
+  ? { key: ephemeralHostKey() }
+  : fs.readFileSync(require('node:path').join(__dirname, process.env.TABTTY_INTEROP_HOST_FILE || 'fixture_host'));
 const algorithms = {};
 if (process.env.TABTTY_INTEROP_KEX) algorithms.kex = [process.env.TABTTY_INTEROP_KEX];
 if (process.env.TABTTY_INTEROP_HOST_SIGNATURE) algorithms.serverHostKey = [process.env.TABTTY_INTEROP_HOST_SIGNATURE];
 if (process.env.TABTTY_INTEROP_CIPHER) algorithms.cipher = [process.env.TABTTY_INTEROP_CIPHER];
 if (process.env.TABTTY_INTEROP_MAC) algorithms.hmac = [process.env.TABTTY_INTEROP_MAC];
-const server = new Server({ hostKeys: [key], algorithms }, client => {
+function serve(client) {
+  const rekeyTrial = process.env.TABTTY_INTEROP_REKEY_PROMPTS;
+  if (rekeyTrial === 'ssh-rekey-initial' || rekeyTrial === 'ssh-rekey-stalled')
+    client.once('handshake', () => setTimeout(() => {
+      if (rekeyTrial === 'ssh-rekey-stalled') client._sock.pause();
+      client.rekey(() => {});
+    }, 100));
+  if (rekeyTrial === 'ssh-rekey-service') {
+    const accept = client._protocol.serviceAccept.bind(client._protocol);
+    client._protocol.serviceAccept = name => rotateHost(() => setTimeout(() => accept(name), 3000));
+  }
+  function rotateHost(afterExchange) {
+    client._protocol._hostKeys['ssh-ed25519'] = ephemeralHostKey();
+    client.rekey(error => { if (!error) afterExchange(); });
+  }
   let username;
+  let keyFactorComplete = false;
+  let refusedSignature = false;
+  let refusedProbe = false;
   let ownedTerminal;
   let clipboardTerminal;
   let pasted = Buffer.alloc(0);
@@ -30,6 +59,10 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
   let ownedSessions = 0;
   let delayedSessionCount = 0;
   let openLate, closeLate, delayedTerminal;
+  let transferShell;
+  let transfersOnShell = 0;
+  let splitMkdirCount = 0;
+  let splitMkdirReplies = 0;
   const transferFollowups = process.env.TABTTY_TRANSFER_FOLLOWUPS === '1';
   const followupFiles = new Map();
   const followupTimes = new Map();
@@ -40,30 +73,122 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
   let heldTransferClose;
   let requestedCloseRelease;
   client.on('error', error => console.error(error.message));
+  if (process.env.TABTTY_INTEROP_CLOSE_PROMPT === '1')
+    client.once('handshake', () => setTimeout(() => client.end(), 450));
   client.on('authentication', ctx => {
     username = ctx.username;
+    if (username === 'tabtty-cross-open' && ctx.method === 'password') {
+      // The last allowed control slot contains the final extension. Its
+      // required success packet must still be read before opening the shell.
+      const writer = client._protocol._packetRW.write;
+      const finalize = writer.finalize;
+      let type = 2;
+      writer.finalize = function (packet) {
+        packet[this.allocStart] = type;
+        return finalize.call(this, packet);
+      };
+      try {
+        for (let i = 0; i < 127; ++i) client._protocol.channelSuccess(0);
+        type = 7;
+        client._protocol.channelSuccess(0);
+      } finally { writer.finalize = finalize; }
+      return ctx.accept();
+    }
+    if (['tabtty-short-confirm', 'tabtty-short-global', 'tabtty-refuse-open', 'tabtty-cross-open',
+         'tabtty-rekey-service', 'tabtty-rekey-disconnect', 'tabtty-rekey-history',
+         'tabtty-rekey-open-history', 'tabtty-rekey-open-close', 'tabtty-rekey-close', 'tabtty-rekey-pty', 'tabtty-rekey-shell'].includes(username))
+      return ctx.method === 'password' ? ctx.accept() : ctx.reject(['password']);
+    if (username === 'tabtty-rekey-cancel') {
+      ctx.reject(['password']);
+      setTimeout(() => rotateHost(() => {}), 120);
+      return;
+    }
+    if (username === 'tabtty-rekey-auth') {
+      if (ctx.method === 'none') return rotateHost(() => ctx.reject(['password']));
+      if (ctx.method === 'password') return ctx.accept();
+      return ctx.reject(['password']);
+    }
+    if (username === 'tabtty-close-prompt') {
+      ctx.reject(['password']);
+      setTimeout(() => client.end(), 450);
+      return;
+    }
+    if (username === 'tabtty-status' || username === 'tabtty-signal') {
+      if (ctx.method !== 'password') return ctx.reject(['password']);
+      if (username === 'tabtty-status') return setTimeout(() => ctx.accept(), 1800);
+      return ctx.accept();
+    }
+    if (username === 'tabtty-expired' || username === 'tabtty-rejected') {
+      if (keyFactorComplete) return ctx.reject(['password']);
+      if (ctx.method === 'password') {
+        if (username === 'tabtty-rejected') return ctx.reject(['publickey']);
+        // ssh2 1.17 does not mark requestChange as an initial response.
+        // Let the next method replace the unsupported change conversation.
+        ctx._initialResponse = true;
+        ctx.requestChange('Expired', () => ctx.reject());
+        ctx._protocol._authsQueue.shift();
+        return;
+      }
+      if (ctx.method !== 'publickey') return ctx.reject(['password', 'publickey']);
+    }
+    if (username === 'tabtty-reprobe' && !keyFactorComplete) {
+      if (!refusedProbe && ctx.method === 'publickey' && !ctx.signature && ctx.key.data.equals(publicBlob)) {
+        refusedProbe = true;
+        return ctx.reject(['password']);
+      }
+      if (refusedProbe && ctx.method === 'password' && ctx.password === 'local-test-password') {
+        keyFactorComplete = true;
+        return ctx.reject(['publickey'], true);
+      }
+      return ctx.reject(['publickey', 'password']);
+    }
     if (username === 'tabtty-auth-fallback') {
       if (ctx.method === 'password' && ctx.password === 'local-test-password') return ctx.accept();
       return ctx.reject(['publickey', 'password']);
     }
-    if (ctx.username === 'tabtty-key') {
+    if (ctx.username === 'tabtty-mfa' && keyFactorComplete) {
+      if (ctx.method !== 'keyboard-interactive') return ctx.reject(['keyboard-interactive']);
+      return ctx.prompt([{prompt: 'Second factor', echo: false}], 'Verification', '', answers => {
+        if (answers.length === 1 && answers[0] === 'local-second-factor') ctx.accept();
+        else ctx.reject(['keyboard-interactive']);
+      });
+    }
+    if (ctx.username === 'tabtty-denied-signature' && refusedSignature) {
+      if (ctx.method === 'password' && ctx.password === 'local-test-password') return ctx.accept();
+      return ctx.reject(['password']);
+    }
+    if (['tabtty-key', 'tabtty-mfa', 'tabtty-denied-signature', 'tabtty-expired', 'tabtty-rejected', 'tabtty-reprobe'].includes(username)) {
       if (ctx.method !== 'publickey' || !ctx.key.data.equals(publicBlob)) {
         if (ctx.method === 'publickey') console.error('Fixture public key mismatch', ctx.key.algo, ctx.key.data.length, publicBlob.length);
-        return ctx.reject(['publickey']);
+        return ctx.reject(ctx.username === 'tabtty-denied-signature' ? ['publickey', 'password'] : ['publickey']);
       }
       // ssh2 1.17 normalizes this name before PK_OK. Echo the requested RSA SHA-2 name.
       if (!ctx.signature && ctx.key.algo === 'ssh-rsa')
         ctx.key.algo = ctx.hashAlgo === 'sha512' ? 'rsa-sha2-512' : 'rsa-sha2-256';
       const verified = !ctx.signature || (fixtureParsed ? fixtureParsed.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true :
           crypto.verify(null, ctx.blob, publicKey, ctx.signature));
+      if (verified && ctx.signature && ctx.username === 'tabtty-denied-signature') {
+        refusedSignature = true;
+        return ctx.reject(['password']);
+      }
+      if (verified && ctx.signature && (username === 'tabtty-expired' || username === 'tabtty-rejected')) {
+        keyFactorComplete = true;
+        return ctx.reject(['password'], true);
+      }
+      if (verified && ctx.signature && ctx.username === 'tabtty-mfa') {
+        keyFactorComplete = true;
+        return ctx.reject(['keyboard-interactive'], true);
+      }
       if (verified)
         return ctx.accept();
       console.error('Fixture signature verification failed', ctx.key.algo, ctx.hashAlgo, ctx.signature.length);
       return ctx.reject(['publickey']);
     }
-    if (ctx.method === 'password' && ['tabtty-ownership', 'tabtty-eof', 'tabtty-clipboard',
-        'tabtty-send-progress', 'tabtty-paste-progress', 'tabtty-delayed-sftp',
-        'tabtty-shell-refused', 'tabtty-shell-cancelled', 'tabtty-stderr-burst'].includes(ctx.username)
+    if (ctx.method === 'password' && ['tabtty-ownership', 'tabtty-eof', 'tabtty-early-eof', 'tabtty-clipboard',
+        'tabtty-send-progress', 'tabtty-paste-progress', 'tabtty-delayed-sftp', 'tabtty-transfer-eof', 'tabtty-window-stop', 'tabtty-split-mkdir',
+        'tabtty-key-timeout', 'tabtty-mouse-eof', 'tabtty-macro-fast', 'tabtty-macro-slow',
+        'tabtty-shell-refused', 'tabtty-shell-cancelled', 'tabtty-stderr-burst', 'tabtty-startup-order',
+        'tabtty-startup-credit', 'tabtty-startup-timeout', 'tabtty-startup-limit', 'tabtty-startup-drain'].includes(ctx.username)
         && ctx.password === 'local-test-password')
       return ctx.accept();
     if (ctx.method === 'password' && ['tabtty-interop', 'tabtty-sftp', 'tabtty-sftp-denied'].includes(ctx.username) && ctx.password === 'local-test-password')
@@ -81,10 +206,44 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
   });
   client.on('ready', () => client.on('session', function acceptSession(accept, reject, openingLate = false) {
     if (transferFollowups) reopenRequests++;
+    if (username === 'tabtty-refuse-open') return reject();
+    if (username === 'tabtty-cross-open') {
+      client._protocol.openssh_authAgent(50, 32768, 32768);
+      const terminal = accept();
+      terminal.on('pty', yes => yes());
+      terminal.on('shell', yes => yes().write('crossed'));
+      return;
+    }
+    if (username === 'tabtty-short-confirm' || username === 'tabtty-short-global') {
+      // Send only the message type and a zero uint32, using the fixture's
+      // ordinary packet protection for this five-byte payload.
+      const writer = client._protocol._packetRW.write;
+      const finalize = writer.finalize;
+      writer.finalize = function (packet) {
+        packet[this.allocStart] = username === 'tabtty-short-global' ? 80 : 91;
+        return finalize.call(this, packet);
+      };
+      try { client._protocol.channelSuccess(0); }
+      finally { writer.finalize = finalize; }
+      return;
+    }
+    if (username === 'tabtty-rekey-open-history' || username === 'tabtty-rekey-open-close') {
+      return rotateHost(() => {
+        const id = accept()._chanInfo.outgoing.id;
+        client._protocol.channelData(id, Buffer.from('trusted'));
+        setTimeout(() => {
+          if (username === 'tabtty-rekey-open-close') client._protocol.channelClose(id);
+          else rotateHost(() => client._protocol.channelData(id, Buffer.from('withheld')));
+        }, 180);
+      });
+    }
     const ownership = username === 'tabtty-ownership';
     const clipboard = username === 'tabtty-clipboard';
     const pasteProgress = username === 'tabtty-paste-progress';
+    const tinyWindow = username === 'tabtty-window-stop';
+    const splitMkdir = username === 'tabtty-split-mkdir';
     const delayedSftp = username === 'tabtty-delayed-sftp';
+    const transferEof = username === 'tabtty-transfer-eof';
     if (delayedSftp && !openingLate && delayedSessionCount++ === 1) {
       openLate = () => acceptSession(accept, reject, true);
       delayedTerminal.write('old open pending\n');
@@ -92,9 +251,20 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
     }
     const originalConfirm = client._protocol.channelOpenConfirm;
     let session;
-    if (ownership && ownedSessions++ === 0) {
+    if (username === 'tabtty-startup-credit' || username === 'tabtty-startup-timeout' || (ownership && ownedSessions++ === 0)) {
       client._protocol.channelOpenConfirm = function (recipient, sender, window, limit) {
         return originalConfirm.call(this, recipient, sender, 0, limit);
+      };
+    }
+    if (splitMkdir) {
+      client._protocol.channelOpenConfirm = function (recipient, sender, window, limit) {
+        return originalConfirm.call(this, recipient, sender, window, recipient === 0 ? limit : 16);
+      };
+    }
+    const macroWindow = username === 'tabtty-macro-fast' || username === 'tabtty-macro-slow';
+    if (tinyWindow || username === 'tabtty-key-timeout' || macroWindow) {
+      client._protocol.channelOpenConfirm = function (recipient, sender, window, limit) {
+        return originalConfirm.call(this, recipient, sender, 2, limit);
       };
     }
     if (pasteProgress) {
@@ -104,6 +274,20 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
     }
     try { session = accept(); }
     finally { client._protocol.channelOpenConfirm = originalConfirm; }
+    if (username === 'tabtty-startup-order') {
+      const id = session._chanInfo.outgoing.id;
+      client._protocol.channelData(id, Buffer.from('open'));
+      rotateHost(() => {});
+      session.on('pty', acceptPty => acceptPty());
+      session.on('shell', acceptShell => {
+        client._protocol.channelData(id, Buffer.from('pri'));
+        client._protocol.channelExtData(id, Buffer.from('or'), 1);
+        acceptShell().on('error', () => {});
+        client._protocol.channelData(id, Buffer.from('later'));
+        rotateHost(() => {});
+      });
+      return;
+    }
     if (openingLate) {
       session.once('close', () => {
         closeLate = () => client._protocol.channelClose(session._chanInfo.outgoing.id);
@@ -111,7 +295,8 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       });
     }
     session.on('sftp', (acceptSftp, rejectSftp) => {
-      if (!ownership && !clipboard && !delayedSftp && username !== 'tabtty-send-progress') {
+      if (transferEof && (!transferShell || transfersOnShell >= 2)) return rejectSftp();
+      if (!ownership && !clipboard && !delayedSftp && !transferEof && !splitMkdir && username !== 'tabtty-send-progress') {
         if (username !== 'tabtty-sftp') return rejectSftp();
       }
       const channel = acceptSftp();
@@ -137,11 +322,22 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       session.on('close', () => channel.destroy());
       const data = transferFollowups ? followupFiles : new Map();
       const fileTimes = transferFollowups ? followupTimes : new Map();
+      // The high-offset fixture stores just the written tail, never the preceding gap.
+      const tailPath = '/home/high-offset.bin';
+      const tailStart = 2 ** 32 + 1;
       const heldReads = [];
       if (ownership) data.set('/home/held-reads', Buffer.from('01234567'));
+      if (transferEof) {
+        // Both SFTP channels must belong to this authenticated shell.
+        if (++transfersOnShell === 1) data.set('/home/pending', Buffer.from('first'));
+        else transferShell.once('data', bytes => {
+          if (bytes.equals(Buffer.from('B'))) data.set('/home/reopened', Buffer.from('again'));
+        });
+      }
       const directories = transferFollowups ? followupDirectories : new Set(['/', '/home']);
       const directory = { mode: 0o40755, uid: 0, gid: 0, size: 0, atime: 1, mtime: 1 };
-      const file = (size, path) => ({ ...directory, ...fileTimes.get(path), mode: 0o100644, size });
+      const file = (size, path) => ({ ...directory, ...fileTimes.get(path), mode: 0o100644,
+        size: path === tailPath && size ? tailStart + size : size });
       const withoutTime = ({ atime, mtime, ...attrs }) => attrs;
       const cases = new Map();
       let listedFolderReads = 0;
@@ -411,6 +607,19 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         else status(id, 2);
       });
       channel.on('MKDIR', (id, path, attrs) => {
+        if (splitMkdir) {
+          ++splitMkdirCount;
+          setTimeout(() => {
+            const result = path === '/home/split' && splitMkdirCount === 1 ? 0 :
+              path === '/home/deny!' && splitMkdirCount === 2 ? 3 :
+              path === '/home/after' && splitMkdirCount === 3 ? 0 : 4;
+            status(id, attrs.mode === 0o700 ? result : 4);
+            ++splitMkdirReplies;
+            if (path === '/home/after') transferShell.write(String(splitMkdirReplies));
+            client._protocol.channelClose(channel.outgoing.id);
+          }, 80);
+          return;
+        }
         if (attrs.mode !== 0o700) return status(id, 3);
         if (directories.has(path) || data.has(path)) return status(id, 4);
         directories.add(path);
@@ -549,6 +758,7 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           return status(id, 3);
         }
         if (transferFollowups && path.startsWith('/home/lost-cleanup/')) return status(id, 3);
+        if (path === tailPath) offset -= tailStart;
         if (offset !== data.get(path).length) return status(id, 4);
         data.set(path, Buffer.concat([data.get(path), chunk]));
         status(id, 0);
@@ -558,6 +768,30 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           return status(id, 2);
         const content = data.get(handle.toString());
         if (!content) return status(id, 2);
+        if (handle.toString() === tailPath) {
+          if (offset < tailStart) return status(id, 4);
+          offset -= tailStart;
+          if (offset === 0 && content.length && count) {
+            // Keep ssh2's response framing and split only the SSH DATA delivery.
+            // Three bytes at 800 ms intervals outlast a two-second inactivity limit.
+            const tail = content.subarray(0, count);
+            const protocol = client._protocol;
+            const original = protocol.channelData;
+            protocol.channelData = (recipient, frame) => {
+              const send = bytes => original.call(protocol, recipient, bytes);
+              if (recipient !== channel.outgoing.id) return send(frame);
+              let position = frame.length - tail.length;
+              send(frame.subarray(0, position));
+              const timer = setInterval(() => {
+                if (channel.outgoing.state !== 'open') return clearInterval(timer);
+                send(frame.subarray(position, position + 1));
+                if (++position === frame.length) clearInterval(timer);
+              }, 800);
+            };
+            try { return channel.data(id, tail); }
+            finally { protocol.channelData = original; }
+          }
+        }
         const test = cases.get(handle.toString());
         if (test) {
           const short = test.name.endsWith('short') || test.name === 'history-short-once' && test.opens === 1;
@@ -575,6 +809,15 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
         }
         if (ownership && handle.toString() === '/home/held-reads') {
           heldReads.push(() => channel.data(id, content.subarray(offset, offset + count)));
+          return;
+        }
+        if (transferEof && handle.toString() === '/home/pending') {
+          transferShell.once('data', bytes => {
+            if (!bytes.equals(Buffer.from('A'))) return status(id, 4);
+            channel.data(id, content.subarray(offset, offset + count));
+          });
+          transferShell.write('read pending');
+          transferShell.eof();
           return;
         }
         channel.data(id, content.subarray(offset, offset + count));
@@ -708,6 +951,9 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
     session.on('pty', (acceptPty, rejectPty, size) => {
       if (testStartup && (size.cols !== 120 || size.rows !== 40))
         throw Error('Expected the actual 120x40 viewport at PTY startup.');
+      if (username === 'tabtty-rekey-close')
+        return rotateHost(() => setTimeout(() => client._protocol.channelClose(session._chanInfo.outgoing.id), 200));
+      if (username === 'tabtty-rekey-pty') return rotateHost(() => acceptPty());
       acceptPty();
     });
     session.on('window-change', (accept, reject, size) => {
@@ -715,6 +961,59 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       if (accept) accept();
     });
     session.on('shell', (acceptShell, rejectShell) => {
+      if (transferEof) {
+        if (transferShell) return rejectShell();
+        transferShell = acceptShell();
+        return;
+      }
+      if (username === 'tabtty-early-eof') {
+        const id = session._chanInfo.outgoing.id;
+        client._protocol.channelData(id, Buffer.from('early '));
+        client._protocol.channelExtData(id, Buffer.from('stderr\xe3', 'latin1'), 1);
+        client._protocol.channelEOF(id);
+        const channel = acceptShell();
+        let input = '';
+        channel.on('data', bytes => {
+          input += bytes.toString();
+          if (input === 'reverse') channel.exit(7);
+        });
+        return;
+      }
+      if (username === 'tabtty-startup-timeout') {
+        client._protocol.channelData(session._chanInfo.outgoing.id, Buffer.from('SAFE\x1b[6n'));
+        acceptShell().on('error', () => {});
+        return;
+      }
+      if (username === 'tabtty-startup-credit') {
+        const id = session._chanInfo.outgoing.id;
+        const protocol = client._protocol;
+        protocol.channelData(id, Buffer.from('\x1b[6n'));
+        const stream = acceptShell();
+        const adjust = protocol._handlers.CHANNEL_WINDOW_ADJUST;
+        protocol._handlers.CHANNEL_WINDOW_ADJUST = (p, recipient, amount) => {
+          adjust(p, recipient, amount);
+          protocol.channelWindowAdjust(id, 4096);
+        };
+        let input = '';
+        stream.on('data', bytes => {
+          input += bytes.toString('ascii');
+          if (input === '\x1b[1;1RK') stream.write('ordered');
+        });
+        for (let i = 0; i < 16; i++) protocol.channelData(id, Buffer.alloc(32768));
+        return;
+      }
+      if (username === 'tabtty-startup-limit') {
+        const text = 'SAFE\r\n'.padEnd(1024, ' ') + '\x1b[5n'.repeat(129);
+        client._protocol.channelData(session._chanInfo.outgoing.id, Buffer.from(text));
+        return rejectShell();
+      }
+      if (username === 'tabtty-startup-drain') {
+        acceptShell().on('error', () => {});
+        client._protocol.channelData(session._chanInfo.outgoing.id, Buffer.from('AFTER'));
+        return rotateHost(() => {});
+      }
+      if (username === 'tabtty-rekey-shell') return rotateHost(() => acceptShell());
+      if (username === 'tabtty-rekey-pty') return acceptShell();
       if (username === 'tabtty-shell-refused' || username === 'tabtty-shell-cancelled') {
         const recipient = session._chanInfo.outgoing.id;
         client._protocol.channelData(recipient, Buffer.from('early data '));
@@ -725,6 +1024,31 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       }
       const start = () => {
         const channel = acceptShell();
+        if (username === 'tabtty-rekey-auth' || username === 'tabtty-rekey-service') return;
+        if (username === 'tabtty-rekey-history') {
+          setTimeout(() => rotateHost(() => {
+            channel.write('trusted');
+            setTimeout(() => rotateHost(() => channel.write('withheld')), 180);
+          }), 100);
+          return;
+        }
+        if (username === 'tabtty-rekey-disconnect') {
+          setTimeout(() => rotateHost(() => {
+            // Fill the trust hold queue exactly. DISCONNECT still belongs to
+            // the transport and must cancel the decision at this boundary.
+            for (let i = 0; i < 128; i++) channel.write('a');
+            setTimeout(() => client.end(), 250);
+          }), 150);
+          return;
+        }
+        if (username === 'tabtty-status' || username === 'tabtty-signal') {
+          channel.once('data', () => {
+            if (username === 'tabtty-status') channel.exit(37);
+            else channel.exit('TERM', false, 'Peer diagnostic');
+            channel.end('after notification');
+          });
+          return;
+        }
         if (username === 'tabtty-stderr-burst') {
           channel.once('data', request => {
             if (request.toString() !== 'burst') return channel.close();
@@ -758,7 +1082,43 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
           });
           return;
         }
-        if (username === 'tabtty-send-progress' || pasteProgress) {
+        if (macroWindow) {
+          let observed = '';
+          channel.on('data', bytes => {
+            observed += bytes.toString('hex');
+            if (observed === 'e697') setTimeout(() => {
+              if (!channel.destroyed) client._protocol.channelWindowAdjust(channel.outgoing.id, 16);
+            }, username === 'tabtty-macro-fast' ? 50 : 1550);
+            if (observed === 'e697a50d58') channel.close();
+          });
+          return;
+        }
+        if (username === 'tabtty-key-timeout') {
+          channel.once('data', bytes => channel.write(bytes.toString('hex') + '\n'));
+          return;
+        }
+        if (tinyWindow) {
+          let observed = '';
+          channel.on('data', bytes => {
+            observed += bytes.toString('ascii');
+            if (observed === 'AB') {
+              rotateHost(() => client._protocol.channelWindowAdjust(channel.outgoing.id, 2));
+            } else {
+              channel.write(observed, () => channel.close());
+            }
+          });
+          return;
+        }
+        if (splitMkdir) {
+          transferShell = channel;
+          channel.on('data', () => channel.write(splitMkdirCount === splitMkdirReplies ? String(splitMkdirCount) : '!'));
+          return;
+        }
+        if (username === 'tabtty-send-progress') {
+          channel.on('data', bytes => channel.write(bytes));
+          return;
+        }
+        if (pasteProgress) {
           channel.resume();
           return;
         }
@@ -773,6 +1133,16 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
             }
           });
           channel.write('\x1b[?2004hclipboard fixture ready');
+          return;
+        }
+        if (username === 'tabtty-mouse-eof') {
+          let reports = '';
+          channel.on('data', bytes => {
+            reports += bytes.toString();
+            if (reports === '\x1b[<0;2;2M') channel.eof();
+            if (reports === '\x1b[<0;2;2M\x1b[<0;2;2mK') channel.close();
+          });
+          channel.write('\x1b[?1000h\x1b[?1006hready');
           return;
         }
         if (username === 'tabtty-eof') {
@@ -835,6 +1205,16 @@ const server = new Server({ hostKeys: [key], algorithms }, client => {
       } else start();
     });
   }));
-});
+}
+const rotationFile = process.env.TABTTY_INTEROP_ROTATION_FILE;
+const banner = rotationFile ? 'TabTty integration peer banner' : undefined;
+const server = new Server({ hostKeys: [key], algorithms, banner }, serve);
 server.on('error', error => { console.error(error); process.exitCode = 1; });
-server.listen(0, '127.0.0.1', () => fs.writeFileSync(process.argv[2], String(server.address().port)));
+let listener = server;
+if (rotationFile) {
+  const rotated = new Server({ hostKeys: [{ key: ephemeralHostKey() }], algorithms, banner }, serve);
+  listener = require('node:net').createServer(socket => {
+    (fs.existsSync(rotationFile) ? rotated : server).injectSocket(socket);
+  });
+}
+listener.listen(0, '127.0.0.1', () => fs.writeFileSync(process.argv[2], String(listener.address().port)));

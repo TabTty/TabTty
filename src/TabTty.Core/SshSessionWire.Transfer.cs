@@ -2,11 +2,11 @@ namespace TabTty.Core;
 
 internal sealed partial class SshSessionWire
 {
-    private static readonly ResourceQuota TransferBuffers = new(32 * 1024 * 1024);
+    private static readonly ResourceQuota TransferBuffers = new(32 * 1024 * 1024, trackPeak: true);
+    internal static long TransferBytesReserved => TransferBuffers.Used;
+    internal static long PeakTransferBytesReserved => TransferBuffers.Peak;
     private readonly object transferGate = new();
     private TransferChannel? transfer;
-    private uint nextTransferId;
-    private bool transferReopenWaiting;
 
     internal static ResourceReservation ReserveTransferStorage(int bytes)
     {
@@ -17,8 +17,8 @@ internal sealed partial class SshSessionWire
     public async Task<SftpClient> OpenTransferAsync(string encoding, CancellationToken token)
     {
         TransferChannel channel;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, stop.Token);
-        deadline.CancelAfter(wait);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, stop.Token);
+        using var deadline = new SshRemoteDeadline(lifetime.Token, wait, transferDeadlines);
         bool ownsReopen = false;
         try
         {
@@ -27,19 +27,18 @@ internal sealed partial class SshSessionWire
                 Task previous;
                 lock (transferGate)
                 {
-                    if (stop.IsCancellationRequested || peerClosed) throw new SftpException(SftpFailure.Disconnected);
+                    if (!AcceptsTerminalWork) throw new SftpException(SftpFailure.Disconnected);
                     deadline.Token.ThrowIfCancellationRequested();
-                    if (transferReopenWaiting && !ownsReopen)
-                        throw new SftpException(SftpFailure.Capacity);
-                    if (transfer is null)
+                    uint id = mux.Reserve(transfer?.Closing == true, ownsReopen);
+                    if (id != 0)
                     {
-                        channel = new TransferChannel(this, checked(++nextTransferId));
+                        try { channel = new TransferChannel(this, id); }
+                        catch { mux.Release(id); throw; }
                         transfer = channel;
                         break;
                     }
-                    if (!transfer.Closing) throw new SftpException(SftpFailure.Capacity);
-                    transferReopenWaiting = ownsReopen = true;
-                    previous = transfer.ActualRelease;
+                    ownsReopen = true;
+                    previous = transfer!.ActualRelease;
                 }
                 await previous.WaitAsync(deadline.Token).ConfigureAwait(false);
             }
@@ -50,31 +49,40 @@ internal sealed partial class SshSessionWire
         }
         finally
         {
-            if (ownsReopen) lock (transferGate) transferReopenWaiting = false;
+            if (ownsReopen) lock (transferGate) mux.LeaveWait();
         }
         bool sent = false;
         try
         {
             var sftp = new SftpClient(channel, encoding, wait);
             channel.BindParser(sftp);
-            using var request = new SshWriter();
-            request.Byte(90);
-            request.Text("session");
-            request.Number(channel.Id);
-            request.Number(ReceiveWindow);
-            request.Number(MaxChunk);
-            await SendTransferPacketAsync(request.Memory, deadline.Token, committed: () => sent = true).ConfigureAwait(false);
-            await channel.Opened.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
-            using var subsystem = channel.Message(98);
-            subsystem.Text("subsystem");
-            subsystem.Byte(1);
-            subsystem.Text("sftp");
-            var requested = await channel.Requests.RequestAsync(commit => SendTransferPacketAsync(subsystem.Memory, deadline.Token,
-                () => channel.IsUsable, commit), deadline.Token).ConfigureAwait(false);
-            if (!requested.Success)
-                throw new SftpException(SftpFailure.SubsystemRefused);
-            await sftp.InitializeAsync(deadline.Token).ConfigureAwait(false);
+            var startup = new NativeSshChannelStartup();
+            await OpenAsync(startup.Open(channel.Id, ReceiveWindow, MaxChunk, sftp: true)).ConfigureAwait(false);
+            var request = startup.Confirm(channel.PeerId);
+            while (!request.IsEmpty)
+            {
+                await RequestAsync(request).ConfigureAwait(false);
+                request = startup.Accepted();
+            }
+            await sftp.InitializeAsync(deadline).ConfigureAwait(false);
             return sftp;
+
+            async Task OpenAsync(ReadOnlyMemory<byte> packet)
+            {
+                await SendTransferPacketAsync(packet, deadline.Token, () => channel.IsUsable, () =>
+                {
+                    channel.CommitOpen();
+                    sent = true;
+                }).ConfigureAwait(false);
+                await channel.Opened.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+
+            async Task RequestAsync(ReadOnlyMemory<byte> packet)
+            {
+                var requested = await channel.Requests.RequestAsync(commit => SendTransferPacketAsync(packet, deadline.Token,
+                    () => channel.IsUsable, commit), deadline.Token).ConfigureAwait(false);
+                if (!requested.Success) throw new SftpException(SftpFailure.SubsystemRefused);
+            }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && !stop.IsCancellationRequested)
         {
@@ -89,38 +97,34 @@ internal sealed partial class SshSessionWire
         SshSendProgress? progress = null, int count = 0)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, stop.Token);
-        await send.WaitAsync(linked.Token, payload).ConfigureAwait(false);
+        if (payload) await send.WaitForTransferAsync(linked.Token).ConfigureAwait(false);
+        else await send.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
-            if (canSend is not null && !canSend()) throw new SftpException(SftpFailure.Disconnected);
-            bool issued = false;
-            try
+            await SubmitPacketAsync(packet, linked.Token, () =>
             {
-                if (progress is null)
-                    await packets.SendAsync(packet, stop.Token, linked.Token, Commit).ConfigureAwait(false);
-                else
-                    await packets.SendChannelAsync(packet, stop.Token, linked.Token, Commit, progress, count).ConfigureAwait(false);
-
-                void Commit()
-                {
-                    committed?.Invoke();
-                    issued = true;
-                }
-            }
-            catch (OperationCanceledException) when (!issued && !stop.IsCancellationRequested) { throw; }
-            catch { Dispose(); throw; }
+                if (canSend is not null && !canSend()) throw new SftpException(SftpFailure.Disconnected);
+                committed?.Invoke();
+            }, progress, count).ConfigureAwait(false);
         }
         finally { send.Release(); }
     }
 
-    private async Task ProcessTransferAsync(uint id, byte type, ReadOnlyMemory<byte> body, CancellationToken token, bool defer)
+    private async Task ProcessTransferAsync(SshChannelFrame frame, byte[] packet, CancellationToken token, bool defer)
     {
         TransferChannel? channel;
-        lock (transferGate) channel = transfer;
-        if (channel?.Id != id) throw new InvalidDataException("Invalid SSH channel identifier.");
-        byte[]? response = channel.Process(type, body.Span);
+        lock (transferGate)
+        {
+            channel = transfer;
+            if (channel is null || channel.Id != frame.Recipient)
+            {
+                if (mux.Route(frame, null) == SshChannelFrame.Route.Ignore) return;
+                throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
+            }
+        }
+        byte[]? response = channel.Process(frame, packet, out int discardedCredit);
         if (response is not null) await RespondAsync(response, token, defer).ConfigureAwait(false);
-        if (type == 95) channel.ScheduleDiscardedCredit();
+        channel.ScheduleDiscardedCredit(discardedCredit);
         if (channel.Finished) ReleaseTransferChannel(channel);
     }
 
@@ -134,7 +138,11 @@ internal sealed partial class SshSessionWire
         await channel.ReleaseAsync().ConfigureAwait(false);
         lock (transferGate)
         {
-            if (transfer == channel) transfer = null;
+            if (transfer == channel)
+            {
+                mux.Release(channel.Id);
+                transfer = null;
+            }
         }
         channel.EndRelease();
     }
@@ -148,7 +156,48 @@ internal sealed partial class SshSessionWire
 
     internal sealed class TransferChannel(SshSessionWire owner, uint id)
     {
-        private readonly ResourceReservation memory = ReserveTransferStorage(2 * 1024 * 1024);
+        // The writer owns one frame (at most two paths plus protocol fields)
+        // and one SSH DATA packet. Each response, partial or complete, belongs
+        // to one occupied slot. VERSION precedes all other requests.
+        private const int Capacity = 2 * 1024 * 1024;
+        private const int FrameCapacity = 2 * 32768 + 64;
+        private const int ReplyCapacity = SftpClient.ControlSlots * 262144 +
+            SftpClient.FileSlots * (SftpClient.BlockSize + 9);
+        // Copies handed to a provider can outlive both their request and the
+        // channel. Charge a full block before each read, including short reads.
+        private const int ConsumerSlots = 3;
+        private const int Required = ReceiveWindow + MaxChunk + 5 + ReplyCapacity + FrameCapacity + MaxChunk + 32
+            + ConsumerSlots * SftpClient.BlockSize;
+        private readonly ResourceReservation memory = ReserveTransferStorage(
+            Required <= Capacity ? Capacity : throw new SftpException(SftpFailure.Capacity));
+        private byte[] outgoing = new byte[FrameCapacity];
+        // One reference for the channel plus one per admitted response. Closing
+        // can retire the channel while a continuation still owns its frame.
+        private int memoryOwners = 1, consumers;
+
+        internal void RetainResponse(bool consumer = false)
+        {
+            lock (gate)
+            {
+                if (memoryOwners == 0 || Closing || Finished)
+                    throw new SftpException(SftpFailure.Disconnected);
+                if (consumer)
+                {
+                    if (consumers >= ConsumerSlots) throw new SftpException(SftpFailure.Capacity);
+                    consumers++;
+                }
+                memoryOwners++;
+            }
+        }
+
+        internal void ReleaseStorage(bool consumer = false)
+        {
+            lock (gate)
+            {
+                if (consumer) consumers--;
+                if (--memoryOwners == 0) memory.Dispose();
+            }
+        }
         private byte[] input = new byte[ReceiveWindow];
         private int inputStart, inputCount;
         private TaskCompletionSource? inputChanged;
@@ -156,97 +205,92 @@ internal sealed partial class SshSessionWire
         private readonly object gate = new();
         private readonly SemaphoreSlim write = new(1);
         private TaskCompletionSource windowChanged = NewSignal();
-        private uint peerId;
-        private readonly SshChannelWindow window = new(ReceiveWindow, MaxChunk);
-        private int discardedGrant;
-        private bool confirmed;
+        private long inputReceived;
+        private uint peerId => owner.mux.Transfer(Id).Peer;
+        internal uint PeerId => peerId;
+        private readonly SshChannelWindow window = new SshChannelWindow(ReceiveWindow, MaxChunk);
+        private bool Confirmed => owner.mux.Transfer(Id).State == OpenState.Confirmed;
+        public void CommitOpen()
+        {
+            lock (gate) owner.mux.Open(Id);
+        }
         private readonly SshChannelClosure closure = new();
         public uint Id { get; } = id;
+        internal SshRemoteDeadline RequestDeadline(TimeSpan duration) =>
+            new(CancellationToken.None, duration, owner.transferDeadlines);
         public bool Finished => closure.ProtocolEnded.IsCompleted;
         public bool Closing => closure.CloseRequested;
-        public bool IsUsable { get { lock (gate) return !Closing && !closure.ReceiveEnded && !Finished; } }
+        public bool IsUsable { get { lock (gate) return owner.AcceptsTerminalWork && !Closing && !closure.ReceiveEnded && !Finished; } }
         public Task ActualRelease => closure.ActualRelease;
         public TaskCompletionSource Opened { get; } = NewSignal();
-        public SshChannelRequests Requests { get; } = new();
+        public SshChannelRequests Requests { get; } = new(owner.mux, id);
 
 
-        public SshWriter Message(byte type)
+        private SshWriter Message(ChannelCommand command) => SshChannelFrame.Message(command, peerId);
+
+        public byte[]? Process(SshChannelFrame frame, byte[] packet, out int discardedCredit)
         {
-            var packet = new SshWriter();
-            packet.Byte(type);
-            packet.Number(peerId);
-            return packet;
-        }
-
-        public byte[]? Process(byte type, ReadOnlySpan<byte> body)
-        {
-            var reader = new SshReader(body);
+            discardedCredit = 0;
             lock (gate)
             {
-                switch (type)
+                var route = owner.mux.Route(frame, closure);
+                switch (route)
                 {
-                    case 91 when !confirmed && !Opened.Task.IsCompleted:
-                        peerId = reader.Number();
-                        window.Open(reader.Number(), reader.Number());
-                        reader.End();
-                        confirmed = true;
+                    case SshChannelFrame.Route.Ignore:
+                        return null;
+                    case SshChannelFrame.Route.CloseLateOpen:
+                        window.Open(frame.Window, frame.Maximum);
+                        return CloseMessage();
+                    case SshChannelFrame.Route.Confirm:
+                        window.Open(frame.Window, frame.Maximum);
                         Opened.TrySetResult();
-                        return Closing ? CloseMessage() : null;
-                    case 92 when !confirmed && !Opened.Task.IsCompleted:
-                        reader.Number();
-                        reader.String();
-                        reader.String();
-                        reader.End();
+                        return null;
+                    case SshChannelFrame.Route.Refuse:
                         Opened.TrySetException(new SftpException(SftpFailure.ChannelRefused));
                         closure.EndProtocol();
                         return null;
-                    case 93 when confirmed:
-                        uint increase = reader.Number();
-                        reader.End();
-                        window.AddSend(increase);
+                    case SshChannelFrame.Route.Credit:
+                        window.AddSend(frame.Value);
                         Signal();
                         return null;
-                    case 94 or 95 when confirmed:
-                        if (type == 95) reader.Number();
-                        ReadOnlySpan<byte> bytes = reader.String();
-                        reader.End();
-                        if (closure.ReceiveEnded) throw new InvalidDataException("Invalid SFTP channel data after EOF.");
+                    case SshChannelFrame.Route.Payload:
+                    case SshChannelFrame.Route.Discard:
+                        ReadOnlySpan<byte> bytes = frame.Payload(packet);
                         window.AcceptReceive(bytes.Length);
                         if (Closing || bytes.IsEmpty) return null;
-                        if (type == 95)
+                        if (route == SshChannelFrame.Route.Discard)
                         {
-                            int grant = window.Consume(bytes.Length);
-                            if (grant != 0) discardedGrant = grant;
+                            discardedCredit = window.Consume(bytes.Length);
                             return null;
                         }
                         if (bytes.Length > input.Length - inputCount)
-                            throw new InvalidDataException("SFTP channel receive capacity exceeded.");
+                            throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelWindow);
                         int offset = (inputStart + inputCount) & (ReceiveWindow - 1);
                         int first = Math.Min(bytes.Length, input.Length - offset);
                         bytes[..first].CopyTo(input.AsSpan(offset));
                         bytes[first..].CopyTo(input);
                         inputCount += bytes.Length;
+                        inputReceived += bytes.Length;
+                        owner.transferDeadlines.SetDelivering(true);
                         SignalInput();
                         return null;
-                    case 96 when confirmed:
-                        reader.End();
+                    case SshChannelFrame.Route.Eof:
                         closure.ReceiveEof();
                         SignalInput();
                         return null;
-                    case 97 when confirmed:
-                        reader.End();
+                    case SshChannelFrame.Route.Close:
+                        closure.ReceiveClose();
                         closure.EndProtocol();
                         return CloseMessage();
-                    case 98 when confirmed:
-                        reader.String();
-                        if (!reader.Boolean() || Closing) return null;
-                        using (SshWriter failure = Message(100)) return failure.Memory.ToArray();
-                    case 99 or 100 when confirmed:
-                        reader.End();
-                        Requests.Complete(type == 99);
+                    case SshChannelFrame.Route.Request:
+                        if (frame.Response == ChannelCommand.None || Closing) return null;
+                        using (SshWriter failure = Message(frame.Response)) return failure.Memory.ToArray();
+                    case SshChannelFrame.Route.Success:
+                    case SshChannelFrame.Route.Failure:
+                        Requests.Complete(route == SshChannelFrame.Route.Success);
                         return null;
                     default:
-                        throw new InvalidDataException("Unexpected SFTP SSH channel message.");
+                        throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
                 }
             }
         }
@@ -279,7 +323,8 @@ internal sealed partial class SshSessionWire
             {
                 failure = new SftpException(SftpFailure.InvalidReply, error);
             }
-            parser.CompleteInput(failure);
+            try { parser.CompleteInput(failure); }
+            finally { owner.transferDeadlines.SetDelivering(false); }
         }
 
         private async ValueTask<int> ReadAsync(Memory<byte> output)
@@ -289,7 +334,8 @@ internal sealed partial class SshSessionWire
                 Task changed;
                 lock (gate)
                 {
-                    if (Closing) throw new SftpException(SftpFailure.Disconnected);
+                    // A complete reply already queued before CLOSE still belongs
+                    // to its request, even if the parser runs after shutdown.
                     if (inputCount != 0)
                     {
                         int count = Math.Min(output.Length, inputCount);
@@ -300,7 +346,7 @@ internal sealed partial class SshSessionWire
                         inputCount -= count;
                         return count;
                     }
-                    if (closure.ReceiveEnded || Finished) throw new SftpException(SftpFailure.Disconnected);
+                    if (Closing || closure.ReceiveEnded || Finished) throw new SftpException(SftpFailure.Disconnected);
                     changed = (inputChanged ??= NewSignal()).Task;
                 }
                 await changed.ConfigureAwait(false);
@@ -313,73 +359,94 @@ internal sealed partial class SshSessionWire
             inputChanged = null;
         }
 
-        public async Task WriteAsync(ReadOnlyMemory<byte> data, CancellationToken token, SshSendProgress? progress = null)
+        public async Task WriteAsync(NativeSftpRequest request, uint requestId, int length, CancellationToken token, SshSendProgress? progress = null,
+            Action<long>? committed = null, Action? advanced = null)
         {
-            progress ??= new(data.Length);
+            int size = checked(length + 4);
+            if ((uint)size > FrameCapacity) throw new SftpException(SftpFailure.Capacity);
+            progress ??= new(size);
             bool admitted = false;
-            bool partial = false;
             try
             {
                 await write.WaitAsync(token).ConfigureAwait(false);
                 admitted = true;
-                while (!data.IsEmpty)
+                if (!IsUsable) throw new SftpException(SftpFailure.Disconnected);
+                var data = outgoing.AsMemory(0, size);
+                request.EncodeFrame(requestId, data.Span);
+                while (!data.IsEmpty && progress.Result == SshSendProgress.Outcome.Resume)
                 {
                     token.ThrowIfCancellationRequested();
+                    int offset = progress.State.DefiniteBytes;
+                    Task? rekey;
+                    lock (owner.creditGate) rekey = owner.exchange.IsDue ? owner.rekeyCompleted.Task : null;
                     Task signal;
                     int count;
                     lock (gate)
                     {
-                        if (Closing || Finished) throw new SftpException(SftpFailure.Disconnected);
+                        count = progress.Reserve(window, gate, data.Length, () => IsUsable, rekey is not null, isTransfer: true);
                         signal = windowChanged.Task;
-                        count = window.ReserveSend(data.Length);
                     }
-                    if (count == 0) { await signal.WaitAsync(token).ConfigureAwait(false); continue; }
-                    using var packet = Message(94);
-                    packet.String(data.Span[..count]);
+                    if (count <= 0)
+                    {
+                        if (count == SshSendProgress.AwaitRekey) signal = Task.WhenAny(rekey!, signal);
+                        await signal.WaitAsync(token).ConfigureAwait(false);
+                        continue;
+                    }
+                    using var packet = SshChannelFrame.Message(ChannelCommand.Data, peerId, data.Span.Slice(offset, count));
                     try
                     {
-                        await owner.SendTransferPacketAsync(packet.Memory, token, () => IsUsable,
-                            () => { lock (gate) window.CommitSend(count); },
+                        await owner.SendTransferPacketAsync(packet.Memory, token, null,
+                            () =>
+                            {
+                                // The channel lock also protects the incoming byte position.
+                                if (progress.FinalPacket) committed?.Invoke(inputReceived);
+                            },
                             payload: true, progress: progress, count: count).ConfigureAwait(false);
                     }
-                    catch (Exception error) when (progress.State.Uncertain is not null && count == data.Length)
+                    catch (Exception error) when (progress.Result == SshSendProgress.Outcome.FinalUncertain)
                     {
                         throw new SshFrameSubmissionUncertainException(error);
                     }
-                    catch (Exception error) when (progress.State.Uncertain is null && !owner.stop.IsCancellationRequested &&
-                        error is OperationCanceledException or ResourceLimitException or SftpException)
+                    if (progress.Result == SshSendProgress.Outcome.Resume)
                     {
-                        lock (gate) window.CancelSend(count);
-                        throw;
+                        advanced?.Invoke();
+                        await Task.Yield();
                     }
-                    data = data[count..];
-                    partial = !data.IsEmpty;
-                    if (partial) await Task.Yield();
                 }
             }
             finally
             {
-                if (partial) Close();
-                if (admitted) write.Release();
-                progress.Settle();
+                try
+                {
+                    progress.Settle();
+                    if (progress.Result is SshSendProgress.Outcome.Interrupted or SshSendProgress.Outcome.Uncertain)
+                        Close();
+                }
+                finally
+                {
+                    if (admitted)
+                    {
+                        if (outgoing.Length != 0) outgoing.AsSpan(0, size).Clear();
+                        write.Release();
+                    }
+                }
             }
         }
 
         private void ReturnCredit(int count)
         {
             int grant;
-            lock (gate) grant = Closing ? 0 : window.Consume(count);
+            lock (gate)
+            {
+                // Only the matching request was refreshed by ConsumeAsync.
+                if (inputCount == 0) owner.transferDeadlines.SetDelivering(false);
+                grant = Closing ? 0 : window.Consume(count);
+            }
             if (grant != 0) _ = ReturnDiscardedAsync(grant);
         }
 
-        public void ScheduleDiscardedCredit()
+        public void ScheduleDiscardedCredit(int grant)
         {
-            int grant;
-            lock (gate)
-            {
-                grant = discardedGrant;
-                discardedGrant = 0;
-            }
             if (grant != 0) _ = ReturnDiscardedAsync(grant);
         }
 
@@ -393,7 +460,7 @@ internal sealed partial class SshSessionWire
         {
             try
             {
-                await SubmitReceiveGrantsAsync(count, window, gate, Message,
+                await SubmitReceiveGrantsAsync(count, window, gate, peerId,
                     (packet, commit) => owner.SendTransferPacketAsync(packet, owner.stop.Token,
                         () => !Closing && !Finished, commit), () => !Closing).ConfigureAwait(false);
             }
@@ -405,8 +472,8 @@ internal sealed partial class SshSessionWire
             closure.RequestClose();
             Signal();
             SignalInput();
-            if (!confirmed || !closure.ScheduleClosePacket()) return null;
-            using var packet = Message(97);
+            if (!Confirmed || !closure.ScheduleClosePacket()) return null;
+            using var packet = Message(ChannelCommand.Close);
             return packet.Memory.ToArray();
         }
 
@@ -440,6 +507,11 @@ internal sealed partial class SshSessionWire
             finally { write.Release(); }
         }
 
+        internal Task DrainAcceptedInputAsync()
+        {
+            lock (gate) return parserDelivery ?? Task.CompletedTask;
+        }
+
         public bool BeginRelease() => closure.BeginRelease();
         public void EndRelease() => closure.EndRelease();
 
@@ -466,7 +538,11 @@ internal sealed partial class SshSessionWire
             try
             {
                 await owner.send.WaitAsync().ConfigureAwait(false);
-                try { memory.Dispose(); }
+                try
+                {
+                    outgoing = [];
+                    ReleaseStorage();
+                }
                 finally { owner.send.Release(); }
             }
             finally { write.Release(); }

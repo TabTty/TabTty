@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Windows.Controls;
 using System.Windows.Threading;
 using TabTty.App;
@@ -10,16 +11,22 @@ using TabTty.Core;
 internal static partial class Program
 {
     private sealed record TabSwitchTiming(int Sample, double DelayBeforeSubmissionMs, double DispatchWaitMs,
-        double SelectionMs, double LayoutMs, double TotalMs, double GcPauseMs);
+        double SelectionMs, double LayoutMs, double TotalMs, double GcPauseMs,
+        DateTimeOffset SubmittedUtc, DateTimeOffset CallbackUtc, bool ForegroundAvailable);
+
+    private sealed record InteractionTiming(int Sample, string Operation, DateTimeOffset SubmittedUtc,
+        DateTimeOffset CallbackUtc, double TotalMs);
 
     private static async Task ArchitectureWorkload(App app, string directory, int port, int duration, string report)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(duration + 150));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(duration + 240));
         using var end = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
         var token = end.Token;
         var windows = new[] { new MainWindow(app), new MainWindow(app) };
         var tabs = new List<TerminalTab>();
         var disconnects = new List<string>();
+        var requestedDisconnects = new HashSet<TerminalTab>();
+        bool draining = false;
         var peers = new List<AiCollaboration.Counterpart>();
         var reads = new int[4];
         var observationErrors = new Dictionary<string, int>();
@@ -27,9 +34,23 @@ internal static partial class Program
         var latencies = new List<double>();
         var samplesByKind = new[] { new List<double>(), new List<double>(), new List<double>() };
         var tabSwitchTiming = new List<TabSwitchTiming>();
+        var interactionTiming = new List<InteractionTiming>();
+        string phase = "setup";
+        string? sessionBackend = null;
         var stopLatencies = new List<double>();
+        var pressureStops = new List<double>();
+        var disconnectLatencies = new List<double>();
+        long[] pressureSent = [], pressureReceived = [];
+        long transferStorageBefore = SshSessionWire.TransferBytesReserved;
+        long heldTransferBytes = 0;
+        bool pressureVerified = false;
+        var countsPath = Environment.GetEnvironmentVariable("TABTTY_ARCH_COUNTS")
+            ?? throw new InvalidOperationException("Missing producer count path.");
+        long[] expectedBytes = [];
+        DateTimeOffset? measurementStartUtc = null;
+        bool remoteDesktop = System.Windows.SystemParameters.IsRemoteSession;
         TimeSpan gcAtStart = default, gcDuringMeasurement = default;
-        long peakState = 0, peakAi = 0, peakLogs = 0, peakReceive = 0, peakPrivate = 0, peakWorkingSet = 0;
+        long peakPrivate = 0, peakWorkingSet = 0;
         TimeSpan cpuStart = default, cpuElapsed = default;
         using var process = Process.GetCurrentProcess();
         var transferTask = Task.CompletedTask;
@@ -47,9 +68,13 @@ internal static partial class Program
         long payloadBytes = 0;
         double actualSeconds = 0;
         bool measured = false;
-        long rawBefore = 0;
+        TerminalSession[] sessions = [];
+        long[] before = [];
+        long[] Received() => sessions.Select(session => session.ReceivedPayloadBytes).ToArray();
+        long[] measuredBytes = [];
+        int transferIndex = Environment.GetEnvironmentVariable("TABTTY_ARCH_DISTRIBUTION") == "one-busy" ? 10 : 18;
         string? failureMessage = null;
-        var rawLogs = new List<(string File, long Bytes, bool CycleMatches)>();
+        var rawLogs = new List<(string File, long Bytes, long Expected, bool CycleMatches)>();
         int textLogs = 0, terminalLogs = 0;
         long textBytes = 0, terminalBytes = 0, transferBytes = 0;
         bool menuCheckAvailable = true;
@@ -67,6 +92,13 @@ internal static partial class Program
                 string path = Path.Combine(directory, $"load-{i:D2}.ttty");
                 await ConnectionProfile.CreateSsh($"Load {i:D2}", "127.0.0.1", "tabtty-load-" + i, port,
                     recordRaw: true, recordText: true, recordTerminal: true).SaveNewAsync(path, token);
+                if (i == transferIndex)
+                {
+                    // Keep the deliberately unanswered WRITE alive across both sets of 20 samples.
+                    var profile = JsonNode.Parse(await File.ReadAllTextAsync(path, token))!;
+                    profile["connection"]!["waitSeconds"] = 180;
+                    await File.WriteAllTextAsync(path, profile.ToJsonString(), token);
+                }
                 var tab = new TerminalTab(path, interaction, (120, 40), highlights);
                 tabs.Add(tab);
                 windows[i / 10].AddTerminalTab(tab);
@@ -74,14 +106,17 @@ internal static partial class Program
                 tab.Connected += _ => ready.TrySetResult();
                 tab.Disconnected += () =>
                 {
-                    if (!token.IsCancellationRequested)
+                    if (!token.IsCancellationRequested && !requestedDisconnects.Contains(tab))
                         disconnects.Add($"{tab.TabCaption}: {tab.ConnectionStatus}");
                 };
                 tab.Start();
                 await ready.Task.WaitAsync(token);
+                string backend = tab.InputSession!.SessionBackend;
+                sessionBackend ??= backend;
+                if (sessionBackend != backend) throw new InvalidOperationException("Mixed workload session backends.");
             }
 
-            int transferIndex = Environment.GetEnvironmentVariable("TABTTY_ARCH_DISTRIBUTION") == "one-busy" ? 10 : 18;
+            var controller = tabs[19].InputSession!;
             var transferSession = tabs[transferIndex].InputSession!;
             using var sftp = await transferSession.OpenFileTransferAsync(token);
             var owner = new FileOperationOwnership();
@@ -99,7 +134,7 @@ internal static partial class Program
             var uploadItem = (await files.ListAsync(upload, token)).Single(item => item.Label == "payload.bin");
 
             // Start the fixture producers only once the windows and all streams are ready.
-            await tabs[19].InputSession!.DeliverInputAsync(new(TerminalInputKind.Text, "START"), token);
+            await SubmitAsync(controller, "START", token);
             await Task.Delay(TimeSpan.FromSeconds(35), token);
             peers.Add(app.Ai.Attach("synthetic history peer A", "history host", 1)!);
             peers.Add(app.Ai.Attach("synthetic history peer B", "history host", 1)!);
@@ -120,10 +155,13 @@ internal static partial class Program
             }).ToArray();
             // Finish configuring the fixture window before injecting its first input.
             await Dispatcher.Yield(DispatcherPriority.ContextIdle);
-            rawBefore = RecordedBytes();
+            sessions = tabs.Select(tab => tab.InputSession ?? throw new IOException("Disconnected before the baseline.")).ToArray();
+            before = Received();
 
             gcAtStart = GC.GetTotalPauseDuration();
             cpuStart = process.TotalProcessorTime;
+            phase = "baseline";
+            measurementStartUtc = DateTimeOffset.UtcNow;
             watch.Start();
             Task sampleInteractions = Task.Run(MeasureInteractionsAsync, token);
             transferTask = app.Dispatcher.InvokeAsync(TransferLoop, DispatcherPriority.Background, token).Task.Unwrap();
@@ -135,17 +173,128 @@ internal static partial class Program
             if (disconnects.Count != 0) throw new InvalidOperationException(disconnects[0]);
             if (transferTask.IsFaulted || broadcastTask.IsFaulted || observeTask.IsFaulted)
                 await (transferTask.IsFaulted ? transferTask : broadcastTask.IsFaulted ? broadcastTask : observeTask);
-            await Task.Delay(TimeSpan.FromSeconds(Math.Max(0, duration - watch.Elapsed.TotalSeconds)), token);
-            payloadBytes = RecordedBytes() - rawBefore;
+            while (watch.Elapsed.TotalSeconds < duration)
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, duration * 1000 - watch.Elapsed.TotalMilliseconds)), token);
+            measuredBytes = Received().Zip(before, (end, start) => end - start).ToArray();
+            payloadBytes = measuredBytes.Sum();
+            watch.Stop();
             actualSeconds = watch.Elapsed.TotalSeconds;
             gcDuringMeasurement = GC.GetTotalPauseDuration() - gcAtStart;
             process.Refresh();
             cpuElapsed = process.TotalProcessorTime - cpuStart;
-            end.Cancel();
+            // Let the last transfer finish without cancelling the shared SFTP channel.
+            phase = "drain";
+            draining = true;
             await Task.WhenAll(transferTask, broadcastTask, observeTask);
             if (transfers == 0 || pastes == 0 || stops == 0 || reads[0] == 0 || reads[1] == 0)
                 throw new InvalidOperationException("The three operation paths were not all exercised.");
+
+            // Freeze the producer totals before comparing the full streams, including the final fragment.
+            using var drain = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+            void BeginStep(string name)
+            {
+                phase = name;
+                drain.CancelAfter(TimeSpan.FromSeconds(30));
+            }
+            BeginStep("drain-receipts");
+            await SubmitAsync(controller, "DRAIN", drain.Token);
+            expectedBytes = await ReadReceiptAsync<long[]>(countsPath, drain.Token);
+            if (expectedBytes.Length != tabs.Count) throw new InvalidDataException("Missing producer counts.");
+            while (Received().Sum() < expectedBytes.Sum()) await Task.Delay(100, drain.Token);
+            if (!Received().SequenceEqual(expectedBytes)) throw new InvalidDataException("Incomplete baseline payload.");
+
+            // Keep recording on all tabs. The fixture continues the cycle at each drained offset.
+            BeginStep("overload-write");
+            var handle = await sftp.OpenAsync("/home/pressure.bin"u8.ToArray(), true, drain.Token);
+            await SubmitAsync(controller, "PRESSURE", drain.Token);
+            var heldWrite = sftp.WriteAsync(handle, 0, fixture.AsMemory(0, SftpClient.BlockSize), token);
+            heldTransferBytes = await ReadReceiptAsync<long>(countsPath + ".write", drain.Token);
+            if (heldTransferBytes != SftpClient.BlockSize) throw new InvalidDataException("Missing pressure WRITE.");
+            BeginStep("overload-receive");
+            pressureSent = await ReadReceiptAsync<long[]>(countsPath + ".pressure", drain.Token);
+            if (pressureSent.Length != tabs.Count || pressureSent.Any(count => count < 65536))
+                throw new InvalidDataException("The overload producers did not all start.");
+            do
+            {
+                await Task.Delay(50, drain.Token);
+                pressureReceived = Received().Zip(expectedBytes, (bytes, baseline) => bytes - baseline).ToArray();
+            } while (pressureReceived.Any(bytes => bytes < 65536));
+
+            void RequireOverlap(TerminalTab tab)
+            {
+                if (heldWrite.IsCompleted || !sftp.IsOpen || tab.InputSession is null ||
+                    tab.RecordingCloseStatus?.Disposition != RecordingDisposition.Active)
+                    throw new InvalidOperationException("The session, recording or held SFTP write ended before the sample.");
+            }
+            for (int i = 1; i <= 20; i++)
+            {
+                BeginStep($"overload-stop-{i}");
+                var paste = app.Broadcast.PasteAsync(windows[0], tabs[0], TerminalPaste.Create("*test"),
+                    (_, _) => throw new InvalidOperationException("Unexpected preview."), new(10000, 0, false));
+                string receipt = countsPath + ".paste-" + i;
+                pressureStops.Add(await Task.Run(async () =>
+                {
+                    if (!await ReadReceiptAsync<bool>(receipt, drain.Token).ConfigureAwait(false))
+                        throw new InvalidDataException("Missing paste acknowledgement.");
+                    return await MeasureAcceptanceAsync(app.Dispatcher, () =>
+                    {
+                        RequireOverlap(tabs[1]);
+                        if (paste.IsCompleted || !app.Broadcast.CanStopPaste(windows[0]))
+                            throw new InvalidOperationException("No active broadcast paste to stop.");
+                        app.Broadcast.StopPaste(windows[0]);
+                    }, drain.Token);
+                }, drain.Token));
+                if (await paste.WaitAsync(drain.Token) != BroadcastInput.PasteOutcome.Stopped)
+                    throw new InvalidOperationException("Overload paste did not stop.");
+            }
+            app.Broadcast.Stop(windows[0]);
+
+            // Disconnect the shared connection last, so every sample overlaps the SFTP request.
+            foreach (var tab in tabs.OrderBy(tab => tab == tabs[transferIndex]))
+            {
+                BeginStep($"overload-disconnect-{disconnectLatencies.Count + 1}");
+                var firstByte = new FirstPasteProgress();
+                using var stopPaste = CancellationTokenSource.CreateLinkedTokenSource(drain.Token);
+                var paste = tab.InputSession!.SendPasteAsync(TerminalPaste.Create("paced"), 10000, 0,
+                    stopPaste.Token, drain.Token, firstByte);
+                try
+                {
+                    disconnectLatencies.Add(await Task.Run(async () =>
+                    {
+                        await firstByte.Started.Task.WaitAsync(drain.Token).ConfigureAwait(false);
+                        return await MeasureAcceptanceAsync(app.Dispatcher, () =>
+                        {
+                            RequireOverlap(tab);
+                            if (paste.IsCompleted) throw new InvalidOperationException("No paste in flight.");
+                            requestedDisconnects.Add(tab);
+                            tab.Disconnect();
+                        }, drain.Token);
+                    }, drain.Token));
+                }
+                finally { stopPaste.Cancel(); }
+                try { await paste.WaitAsync(drain.Token); }
+                catch (IOException) when (requestedDisconnects.Contains(tab)) { }
+                catch (OperationCanceledException) when (!drain.IsCancellationRequested) { }
+            }
+            BeginStep("overload-release");
+            try
+            {
+                await heldWrite.WaitAsync(drain.Token);
+                throw new InvalidOperationException("The fixture acknowledged the held WRITE.");
+            }
+            catch (SftpException ex) when (ex.Failure is SftpFailure.Disconnected or SftpFailure.UnknownOutcome) { }
+            if (disconnects.Count != 0) throw new InvalidOperationException(disconnects[0]);
+            pressureVerified = true;
             measured = true;
+
+            static async Task SubmitAsync(TerminalSession session, string command, CancellationToken cancellation)
+            {
+                TransportSendResult? result = null;
+                await session.DeliverInputAsync(new(TerminalInputKind.Text, command + "|"),
+                    cancellation, value => result = value);
+                if (result is not { Status: TransportSubmission.Submitted })
+                    throw new InvalidOperationException("The workload input was not accepted.");
+            }
 
             async Task MeasureInteractionsAsync()
             {
@@ -156,6 +305,10 @@ internal static partial class Program
                     while ((remaining = due - watch.Elapsed.TotalMilliseconds) > 0)
                         await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, remaining)), token).ConfigureAwait(false);
                     double submittedAt = watch.Elapsed.TotalMilliseconds;
+                    var submittedUtc = DateTimeOffset.UtcNow;
+                    DateTimeOffset callbackUtc = default;
+                    bool foregroundAvailable = false;
+                    Task? submission = null;
                     double callbackAt = 0, selectionAt = 0, layoutAt = 0;
                     TerminalSurface? surface = null;
                     TerminalSnapshot? previousViewport = null;
@@ -166,9 +319,11 @@ internal static partial class Program
                     if (sample % 3 == 1 && !menuCheckAvailable) continue;
                     await app.Dispatcher.InvokeAsync(() =>
                     {
+                        callbackUtc = DateTimeOffset.UtcNow;
                         if (sample % 3 == 0)
                         {
                             callbackAt = watch.Elapsed.TotalMilliseconds;
+                            foregroundAvailable = VisualCheckForegroundWindow() != 0;
                             var strip = (TabControl)window.FindName("tabs");
                             int next = (strip.SelectedIndex + 1) % strip.Items.Count;
                             var tab = (TerminalTab)((TabItem)strip.Items[next]).Content;
@@ -188,8 +343,8 @@ internal static partial class Program
                         }
                         else
                         {
-                            _ = tabs[19].InputSession!.DeliverInputAsync(new(TerminalInputKind.Text, "sample"), token).ContinueWith(
-                                task => _ = task.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                            if (!sftp.IsOpen) throw new InvalidOperationException("The shared SFTP channel closed.");
+                            submission = SubmitAsync(transferSession, "sample", token);
                         }
                     }, DispatcherPriority.Input, token).Task.ConfigureAwait(false);
                     double? viewportAt = paint is null ? null : await paint.Task.WaitAsync(token).ConfigureAwait(false);
@@ -212,16 +367,16 @@ internal static partial class Program
                         }, DispatcherPriority.Input, token).Task.ConfigureAwait(false);
                     }
                     double latency = (viewportAt ?? watch.Elapsed.TotalMilliseconds) - due;
+                    interactionTiming.Add(new(sample, (sample % 3) switch { 0 => "switch", 1 => "menu", _ => "input" },
+                        submittedUtc, callbackUtc, latency));
+                    // Validate the outcome outside the local input latency interval.
+                    if (submission is not null) await submission.ConfigureAwait(false);
                     if (sample % 3 == 0)
                         tabSwitchTiming.Add(new(sample, submittedAt - due, callbackAt - submittedAt,
                             selectionAt - callbackAt, layoutAt - selectionAt, latency,
-                            (GC.GetTotalPauseDuration() - gcBefore).TotalMilliseconds));
+                            (GC.GetTotalPauseDuration() - gcBefore).TotalMilliseconds, submittedUtc, callbackUtc, foregroundAvailable));
                     latencies.Add(latency);
                     samplesByKind[sample % 3].Add(latency);
-                    peakState = Math.Max(peakState, ApplicationResources.TerminalState.Used);
-                    peakAi = Math.Max(peakAi, TerminalHistory.WorkQuota.Used);
-                    peakLogs = Math.Max(peakLogs, ApplicationResources.LogPayload.Used);
-                    peakReceive = Math.Max(peakReceive, ApplicationResources.Receive.Used);
                     process.Refresh();
                     peakPrivate = Math.Max(peakPrivate, process.PrivateMemorySize64);
                     peakWorkingSet = Math.Max(peakWorkingSet, process.WorkingSet64);
@@ -242,7 +397,7 @@ internal static partial class Program
             {
                 try
                 {
-                    while (!token.IsCancellationRequested)
+                    while (!draining && !token.IsCancellationRequested)
                     {
                         string up = await RequireAdmission(operations.Copy([uploadItem], remote, Approve));
                         if (token.IsCancellationRequested) return;
@@ -275,7 +430,7 @@ internal static partial class Program
 
             async Task BroadcastLoop()
             {
-                while (!token.IsCancellationRequested)
+                while (!draining && !token.IsCancellationRequested)
                 {
                     try
                     {
@@ -284,11 +439,11 @@ internal static partial class Program
                             new((pastes + stops) % 3 == 2 ? 10000 : 200, 0, false));
                         if ((pastes + stops) % 3 == 2)
                         {
-                            await Task.Delay(400, token);
-                            long timestamp = Stopwatch.GetTimestamp();
-                            await app.Dispatcher.InvokeAsync(() => app.Broadcast.StopPaste(windows[0]),
-                                DispatcherPriority.Input, token).Task;
-                            stopLatencies.Add(Stopwatch.GetElapsedTime(timestamp).TotalMilliseconds);
+                            stopLatencies.Add(await Task.Run(async () =>
+                            {
+                                await Task.Delay(400, token).ConfigureAwait(false);
+                                return await MeasureAcceptanceAsync(app.Dispatcher, () => app.Broadcast.StopPaste(windows[0]), token);
+                            }, token));
                             if (await paste != BroadcastInput.PasteOutcome.Stopped)
                                 throw new InvalidOperationException("Stop did not cancel the paced paste.");
                             stops++;
@@ -304,7 +459,7 @@ internal static partial class Program
                 var peer = peers[index];
                 try
                 {
-                    for (int iteration = 0; !token.IsCancellationRequested; iteration++)
+                    for (int iteration = 0; !draining && !token.IsCancellationRequested; iteration++)
                     {
                         var request = historyCommands[index][iteration % 2];
                         var lap = await app.Ai.CallAsync(peer, iteration % 2 == 0 ? "tabtty_read_history" : "tabtty_search_history", request, token);
@@ -329,7 +484,7 @@ internal static partial class Program
             if (watch.IsRunning)
             {
                 actualSeconds = watch.Elapsed.TotalSeconds;
-                payloadBytes = RecordedBytes() - rawBefore;
+                payloadBytes = Received().Sum() - before.Sum();
                 process.Refresh();
                 cpuElapsed = process.TotalProcessorTime - cpuStart;
             }
@@ -340,9 +495,21 @@ internal static partial class Program
             end.Cancel();
             app.Broadcast.Stop(windows[0]);
             foreach (var peer in peers) app.Ai.Detach(peer);
-            foreach (var tab in tabs) tab.Disconnect();
+            if (!measured) foreach (var tab in tabs) tab.Disconnect();
             try { await Task.WhenAll(tabs.Select(tab => tab.Completion)).WaitAsync(TimeSpan.FromSeconds(20)); }
             finally { foreach (var window in windows) if (!window.IsClosing) window.Close(); }
+            // Sample after the final receive tail, independently of files and
+            // the earlier pressure sample. A matching prefix may still be short.
+            long[] finalReceived = Received();
+            int savedRecordings = tabs.Count(tab => tab.RecordingCloseStatus is
+                { Disposition: RecordingDisposition.Saved, Failure: null, ReleasePending: false });
+            bool saveFailed = measured && savedRecordings != tabs.Count;
+            if (saveFailed)
+            {
+                measured = false;
+                phase = "recording-release";
+                failureMessage = $"Only {savedRecordings} of {tabs.Count} sessions finished saving recordings.";
+            }
             if (Directory.Exists(Path.Combine(directory, "Logs")) &&
                 Environment.GetEnvironmentVariable("TABTTY_ARCH_CYCLE") is { } cyclePath)
             {
@@ -354,19 +521,38 @@ internal static partial class Program
                 textBytes = textFiles.Sum(file => file.Length);
                 terminalBytes = terminalFiles.Sum(file => file.Length);
                 byte[] cycleData = await File.ReadAllBytesAsync(cyclePath);
-                foreach (var file in logs.GetFiles("*.raw.tttylog"))
-                    rawLogs.Add((file.Name, file.Length, await MatchesCycleAsync(file, cycleData)));
+                for (int index = 0; index < tabs.Count; index++)
+                {
+                    var file = logs.GetFiles($"load-{index:D2}_*.raw.tttylog").SingleOrDefault();
+                    if (file is null) continue;
+                    long expected = index < expectedBytes.Length ? expectedBytes[index] : -1;
+                    rawLogs.Add((file.Name, file.Length, expected, await MatchesCycleAsync(file, cycleData)));
+                }
             }
             {
                 latencies.Sort();
                 stopLatencies.Sort();
+                pressureStops.Sort();
+                disconnectLatencies.Sort();
                 foreach (var samples in samplesByKind) samples.Sort();
                 double p95 = Percentile(latencies), stopP95 = Percentile(stopLatencies);
                 string fixture = Environment.GetEnvironmentVariable("TABTTY_ARCH_FIXTURE") ?? "";
                 string cycle = Environment.GetEnvironmentVariable("TABTTY_ARCH_CYCLE") ?? "";
                 await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new
                 {
-                    sessions = tabs.Count, windows = 2, duration, completed = measured,
+                    sessions = tabs.Count, windows = 2, duration, completed = measured, sessionBackend, savedRecordings,
+                    failurePhase = measured ? null : phase, measurementStartUtc, remoteDesktop,
+                    pressureVerified, pressureSent, pressureReceived, heldTransferBytes,
+                    pressureStopSamples = pressureStops.Count, pressureStopP95Ms = Percentile(pressureStops),
+                    pressureStopMaxMs = pressureStops.LastOrDefault(),
+                    pressureStopTargetPassed = pressureStops.Count == 20 && Percentile(pressureStops) <= 250,
+                    transferStorageBefore, transferStoragePeak = SshSessionWire.PeakTransferBytesReserved,
+                    transferStorageAfter = SshSessionWire.TransferBytesReserved,
+                    transferStorageReleased = SshSessionWire.TransferBytesReserved == transferStorageBefore &&
+                        SshSessionWire.PeakTransferBytesReserved > transferStorageBefore,
+                    disconnectSamples = disconnectLatencies.Count,
+                    disconnectP95Ms = Percentile(disconnectLatencies), disconnectMaxMs = disconnectLatencies.LastOrDefault(),
+                    disconnectTargetPassed = disconnectLatencies.Count == 20 && Percentile(disconnectLatencies) <= 250,
                     distribution = Environment.GetEnvironmentVariable("TABTTY_ARCH_DISTRIBUTION"),
                     actualSeconds, throughputBytesPerSecond = actualSeconds > 0 ? payloadBytes / actualSeconds : 0,
                     interactions = latencies.Count, localP95Ms = p95, localMaxMs = latencies.LastOrDefault(),
@@ -375,18 +561,27 @@ internal static partial class Program
                     tabSwitchP95Ms = Percentile(samplesByKind[0]),
                     tabSwitchMaxMs = samplesByKind[0].LastOrDefault(),
                     tabSwitchOver100Ms = samplesByKind[0].Count(sample => sample > 100),
-                    tabSwitchTiming,
+                    tabSwitchTiming, interactionTiming, stopLatencies, pressureStops, disconnectLatencies,
                     menuCheckAvailable,
                     menuP95Ms = menuCheckAvailable ? Percentile(samplesByKind[1]) : (double?)null,
+                    transferIndex, inputSamples = samplesByKind[2].Count, measuredBytes,
                     inputP95Ms = Percentile(samplesByKind[2]),
                     localTargetPassed = menuCheckAvailable ? latencies.Count > 0 && p95 <= 100 : (bool?)null,
                     stopTargetPassed = stopLatencies.Count > 0 && stopP95 <= 250,
                     failureMessage, disconnects,
                     transfers, pastes, stops, acceptedReads = reads.Take(2), declinedReads = reads.Skip(2),
                     observationErrors,
-                    peakState, peakAi, peakLogs, peakReceive, peakPrivate, peakWorkingSet,
+                    peakState = ApplicationResources.TerminalState.Peak, peakAi = TerminalHistory.WorkQuota.Peak,
+                    peakLogs = ApplicationResources.LogPayload.Peak, peakReceive = ApplicationResources.Receive.Peak,
+                    peakPrivate, peakWorkingSet,
                     appCpuSeconds = cpuElapsed.TotalSeconds, transferBytes,
-                    rawLogs = rawLogs.Select(file => new { file.File, file.Bytes, file.CycleMatches }),
+                    finalReceived,
+                    rawComplete = pressureVerified && rawLogs.Count == 20 && finalReceived.Length == 20 &&
+                        pressureReceived.Length == 20 && rawLogs.Select((file, i) =>
+                            file.CycleMatches && file.Bytes == finalReceived[i] &&
+                            file.Bytes - file.Expected >= pressureReceived[i] && pressureReceived[i] >= 65536).All(ok => ok),
+                    rawLogs = rawLogs.Select(file => new { file.File, file.Bytes, baselineBytes = file.Expected,
+                        pressureRecorded = file.Bytes - file.Expected, file.CycleMatches }),
                     textLogs, terminalLogs, textBytes, terminalBytes,
                     os = System.Runtime.InteropServices.RuntimeInformation.OSDescription,
                     processors = Environment.ProcessorCount,
@@ -394,10 +589,9 @@ internal static partial class Program
                     fixtureSha256 = Hash(fixture), cycleSha256 = Hash(cycle)
                 }, new JsonSerializerOptions { WriteIndented = true }));
             }
+            if (saveFailed) throw new IOException(failureMessage);
         }
 
-        long RecordedBytes() => Directory.Exists(Path.Combine(directory, "Logs"))
-            ? Directory.GetFiles(Path.Combine(directory, "Logs"), "*.raw.tttylog").Sum(path => new FileInfo(path).Length) : 0;
         static async Task<bool> MatchesCycleAsync(FileInfo file, byte[] cycle)
         {
             using var input = file.OpenRead();
@@ -418,5 +612,41 @@ internal static partial class Program
         }
         static string? Hash(string path) => File.Exists(path) ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))) : null;
         static double Percentile(List<double> samples) => samples.Count == 0 ? 0 : samples[(int)Math.Ceiling(samples.Count * .95) - 1];
+    }
+
+    private sealed class FirstPasteProgress : IProgress<int>
+    {
+        internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void Report(int value) { if (value > 0) Started.TrySetResult(); }
+    }
+
+    private static async Task<T> ReadReceiptAsync<T>(string path, CancellationToken token)
+    {
+        // The peer publishes complete JSON by rename. A Windows reader can see
+        // the final name before the publishing handle has released its lock.
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                string json = await File.ReadAllTextAsync(path, token).ConfigureAwait(false);
+                return JsonSerializer.Deserialize<T>(json) ?? throw new InvalidDataException("Empty workload receipt.");
+            }
+            catch (FileNotFoundException) { }
+            catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33) { }
+            await Task.Delay(10, token).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<double> MeasureAcceptanceAsync(Dispatcher dispatcher, Action action, CancellationToken token)
+    {
+        if (dispatcher.CheckAccess()) throw new InvalidOperationException("Acceptance must include dispatcher delay.");
+        long requested = Stopwatch.GetTimestamp();
+        long accepted = await dispatcher.InvokeAsync(() =>
+        {
+            action();
+            return Stopwatch.GetTimestamp();
+        }, DispatcherPriority.Input, token).Task.ConfigureAwait(false);
+        return Stopwatch.GetElapsedTime(requested, accepted).TotalMilliseconds;
     }
 }

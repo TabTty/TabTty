@@ -6,10 +6,10 @@
 
 | 担当 | 実装する振る舞い | 現行コードの入口 |
 | --- | --- | --- |
-| C# のセッションと Raw | 受信元と到着順を保ち、記録区間に受け付けた端末ペイロードの元バイトを Raw に渡す。リモートエコーを含み、ローカルエコーを除く。全形式の区間開始・終了を同じセッションで順序付ける。 | [RecordingLifecycle.cs](../../src/TabTty.Core/RecordingLifecycle.cs)・[TerminalRecordings.cs](../../src/TabTty.Core/TerminalRecordings.cs) |
+| Rust セッションと Raw | 全形式の記録境界と受信を順序付ける。プロトコル処理後、文字デコード前に Raw の対象バイトを確定し、マネージドアダプター経由で元バイトを受信順に渡す。リモートエコーを含み、ローカルエコーを除く。 | [ネイティブ ABI](../../src/TabTty.Terminal/src/lib.rs)・[TerminalRecordings.cs](../../src/TabTty.Core/TerminalRecordings.cs)・[#299](https://github.com/TabTty/TabTty/issues/299) |
 | Rust の Text | Raw と同じ受信範囲から、受信文字と制御操作を順に UTF-8 化する。受信元ごとの復号・解析状態と、どのバイトが記録区間に属するかを追跡する。 | [ネイティブ ABI](../../src/TabTty.Terminal/src/lib.rs)・[Text 操作変換表](../specification/text-log-format-ja-jp.md) |
 | Rust の Terminal | 通常画面の書き込み・消去・移動・退役と、代替画面の切り替えを、実際に画面へ適用した時点で扱う。有効なローカルエコーを含める。 | [画面モデル](../../src/TabTty.Terminal/src/model.rs)・[履歴](../../src/TabTty.Terminal/src/history.rs)・[リフロー](../../src/TabTty.Terminal/src/reflow.rs) |
-| C# のプロファイルとファイル | 接続時の設定、形式の選択、記録パートの準備、BOM、書き込み・永続化・失敗・再試行を受け持つ。 | [RecordingSettings.cs](../../src/TabTty.Core/RecordingSettings.cs)・[SessionRecording.cs](../../src/TabTty.Core/SessionRecording.cs)・[セッションと記録](../specification/session-and-recording-ja-jp.md) |
+| C# のプロファイルとファイル | 接続時に設定と記録形式を確定し、記録パートを準備する。Rust の出力を対応するパートの書き込みキューに入れ、Terminal の BOM、書き込み・永続化・クローズ・失敗・再試行を受け持つ。 | [RecordingSettings.cs](../../src/TabTty.Core/RecordingSettings.cs)・[RecordingLifecycle.cs](../../src/TabTty.Core/RecordingLifecycle.cs)・[SessionRecording.cs](../../src/TabTty.Core/SessionRecording.cs)・[セッションと記録](../specification/session-and-recording-ja-jp.md) |
 
 既存の編集済み行の比較と VT 操作列は旧形式の実装である。テストを移行するときは、受信順序・資源上限・ファイルの所有権など引き続き必要な検査を残し、出力の期待値は各形式の正式仕様から求める。以下は推奨する着手順であり、内部のデータ構造は固定しない。[責務分担の ADR](../adr/0007-complete-terminal-processing-in-rust.md)
 

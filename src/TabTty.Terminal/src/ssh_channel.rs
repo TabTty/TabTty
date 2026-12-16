@@ -1,0 +1,1099 @@
+//! Independent peer credit and outstanding reservations for one SSH channel.
+
+use super::ssh_transport::put_string;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const PTY_SENT: u32 = 3;
+const PTY_ACCEPTED: u32 = 6;
+const SHELL_GRANTED: u32 = 7;
+const SHELL_SENT: u32 = 8;
+const SHELL_ACCEPTED: u32 = 9;
+const SHELL_READY: u32 = 10;
+const STARTUP_REFUSED: u32 = 11;
+const STARTUP_STOPPED: u32 = 12;
+const SHELL_ACCEPTED_EOF: u32 = 13;
+const FLUSH_PENDING: u32 = 14;
+const DRAINING: u32 = 15;
+const DRAINED: u32 = 16;
+
+// Each terminal channel binds to one attempt before its OPEN. SFTP uses
+// the subsystem path without any terminal delivery fence.
+#[repr(C)]
+#[derive(Default)]
+pub struct Startup {
+    phase: u32,
+    peer: u32,
+    generation: u64,
+    fence: u64,
+}
+
+#[no_mangle]
+pub extern "C" fn tc_ssh_shell_begin(state: &mut Startup) -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if state.phase != 0 || state.generation != 0 { return 0; }
+    state.generation = NEXT.fetch_add(1, Ordering::Relaxed);
+    state.generation
+}
+
+#[no_mangle]
+pub extern "C" fn tc_ssh_shell_limit(state: &Startup, delivered: u64, available: u32) -> u32 {
+    state.fence.saturating_sub(delivered).min(available as u64) as u32
+}
+
+// The reply freezes the admitted prefix. Progress counts only completed
+// consumer callbacks, including recording admission, never a ring read.
+#[no_mangle]
+pub extern "C" fn tc_ssh_shell_event(
+    state: &mut Startup, generation: u64, event: u32, position: u64, lifetime: u32,
+) -> i32 {
+    if generation == 0 || generation != state.generation { return -1; }
+    match (state.phase, event) {
+        (PTY_SENT | SHELL_SENT, 1) if position >= state.fence => {
+            state.fence = position;
+            state.phase = if state.phase == PTY_SENT {
+                PTY_ACCEPTED
+            } else if lifetime & RECEIVE_EOF != 0 {
+                SHELL_ACCEPTED_EOF
+            } else {
+                SHELL_ACCEPTED
+            };
+            0
+        }
+        (PTY_SENT | SHELL_SENT, 2) if position >= state.fence => {
+            state.phase = STARTUP_REFUSED;
+            state.fence = position;
+            3
+        }
+        (STARTUP_REFUSED, 3) => 3,
+        // EOF alone ends only receive. CLOSE or local stop retires the
+        // attempt even if the last consumer callback has just completed.
+        (PTY_ACCEPTED | SHELL_ACCEPTED | SHELL_ACCEPTED_EOF, 3) | (FLUSH_PENDING, 5)
+            if lifetime & (REQUEST_CLOSE | PEER_CLOSED) != 0 => {
+            state.phase = STARTUP_STOPPED;
+            5
+        }
+        (STARTUP_STOPPED, 3) => 5,
+        // Only once the packet pump is joined is the final safe prefix known.
+        (phase, 4) if phase < DRAINING && position >= state.fence => {
+            state.phase = DRAINING;
+            state.fence = position;
+            0
+        }
+        (PTY_ACCEPTED | SHELL_ACCEPTED | SHELL_ACCEPTED_EOF | DRAINING, 3) if position < state.fence => 0,
+        (DRAINING, 3) if position == state.fence => {
+            state.phase = DRAINED;
+            4
+        }
+        (PTY_ACCEPTED, 3) if position == state.fence => {
+            state.phase = SHELL_GRANTED;
+            1
+        }
+        // EOF is a distinct, ordered consumer event. A split final character
+        // must reach the terminal and recordings before enabling reverse input.
+        (SHELL_ACCEPTED_EOF, 3) if position == state.fence => {
+            state.phase = FLUSH_PENDING;
+            6
+        }
+        (SHELL_ACCEPTED, 3) | (FLUSH_PENDING, 5) if position == state.fence => {
+            state.phase = SHELL_READY;
+            2
+        }
+        _ => -1,
+    }
+}
+
+impl Startup {
+    fn advance(
+        &mut self,
+        event: u32,
+        channel: u32,
+        window: u32,
+        max_packet: u32,
+        term: &[u8],
+        columns: u32,
+        rows: u32,
+        utf8: bool,
+    ) -> Option<Vec<u8>> {
+        let mut packet = Vec::with_capacity(128);
+        match (self.phase, event) {
+            (0, 0 | 1) if (event == 0) == (self.generation != 0) => {
+                packet.push(90);
+                put_string(&mut packet, b"session");
+                for n in [channel, window, max_packet] {
+                    packet.extend_from_slice(&n.to_be_bytes());
+                }
+                self.phase = if event == 0 { 1 } else { 2 };
+            }
+            (1 | 2, 2) => {
+                self.peer = channel;
+                packet.push(98);
+                packet.extend_from_slice(&channel.to_be_bytes());
+                if self.phase == 1 {
+                    put_string(&mut packet, b"pty-req");
+                    packet.push(1);
+                    put_string(&mut packet, term);
+                    for n in [columns, rows, 0, 0] {
+                        packet.extend_from_slice(&n.to_be_bytes());
+                    }
+                    put_string(&mut packet, if utf8 { &[42, 0, 0, 0, 1, 0] } else { &[0] });
+                    self.phase = PTY_SENT;
+                } else {
+                    put_string(&mut packet, b"subsystem");
+                    packet.push(1);
+                    put_string(&mut packet, b"sftp");
+                    self.phase = 4;
+                }
+            }
+            (SHELL_GRANTED, 3) => {
+                packet.push(98);
+                packet.extend_from_slice(&self.peer.to_be_bytes());
+                put_string(&mut packet, b"shell");
+                packet.push(1);
+                self.phase = SHELL_SENT;
+            }
+            (4, 3) => self.phase = 5,
+            _ => return None,
+        }
+        Some(packet)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_ssh_channel_startup(
+    state: &mut Startup,
+    event: u32,
+    channel: u32,
+    window: u32,
+    max_packet: u32,
+    term: *const u8,
+    term_len: u32,
+    columns: u32,
+    rows: u32,
+    utf8: u32,
+    output: *mut u8,
+    capacity: u32,
+) -> i32 {
+    if term_len > 64 || (term_len != 0 && term.is_null()) || output.is_null() || capacity < 128 {
+        return -1;
+    }
+    let term = if term_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(term, term_len as usize)
+    };
+    match state.advance(
+        event,
+        channel,
+        window,
+        max_packet,
+        term,
+        columns,
+        rows,
+        utf8 != 0,
+    ) {
+        Some(packet) => {
+            std::ptr::copy_nonoverlapping(packet.as_ptr(), output, packet.len());
+            packet.len() as i32
+        }
+        None => -1,
+    }
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct Window {
+    capacity: u32,
+    maximum_packet: u32,
+    peer_receive: u32,
+    consumed: u32,
+    pending: u32,
+    remaining_send: u32,
+    reserved_send: u32,
+    peer_maximum: u32,
+    generation: u64,
+    grant_issued: u32,
+}
+
+impl Window {
+    fn next_grant(&mut self) -> i32 {
+        if self.pending != 0
+            || self.consumed == 0
+            || (self.consumed < self.capacity / 2 && self.peer_receive > self.maximum_packet)
+        {
+            return 0;
+        }
+        self.pending = self.consumed;
+        self.consumed = 0;
+        self.pending as i32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tc_ssh_channel_window(
+    s: &mut Window,
+    operation: u32,
+    amount: u32,
+    packet: u32,
+) -> i32 {
+    match operation {
+        0 if packet != 0 && s.generation == 0 => {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            s.generation = NEXT.fetch_add(1, Ordering::Relaxed);
+            s.remaining_send = amount;
+            s.peer_maximum = packet;
+        }
+        1 => {
+            let credit = s.remaining_send - s.reserved_send;
+            let count = amount.min(s.maximum_packet).min(s.peer_maximum).min(credit);
+            s.reserved_send += count;
+            return count as i32;
+        }
+        2 | 3 if amount <= s.reserved_send => {
+            s.reserved_send -= amount;
+            if operation == 2 {
+                s.remaining_send -= amount;
+            }
+        }
+        4 if amount <= u32::MAX - s.remaining_send => s.remaining_send += amount,
+        5 if amount <= s.maximum_packet && amount <= s.peer_receive => s.peer_receive -= amount,
+        6 => {
+            // A queued grant still owns the consumed bytes. After its
+            // commitment those bytes are already included in peer_receive.
+            let queued = if s.grant_issued == 0 { s.pending } else { 0 };
+            let accounted = u64::from(s.peer_receive) + u64::from(s.consumed) + u64::from(queued);
+            if accounted + u64::from(amount) > u64::from(s.capacity) {
+                return -1;
+            }
+            s.consumed += amount;
+            return s.next_grant();
+        }
+        7 if s.grant_issued == 0 && amount != 0 && amount == s.pending
+            && amount <= s.capacity - s.peer_receive => {
+            s.grant_issued = 1;
+            s.peer_receive += amount;
+        }
+        8 if s.grant_issued != 0 => {
+            s.grant_issued = 0;
+            s.pending = 0;
+            return s.next_grant();
+        }
+        _ => return -1,
+    }
+    0
+}
+
+use super::session_order::{tc_packet_progress, PacketProgress};
+
+#[repr(C)]
+#[derive(Default)]
+pub struct ChannelSend {
+    progress: PacketProgress,
+    generation: u64,
+    reserved: i32,
+    outcome: i32,
+    final_packet: i32,
+}
+
+// Matches SshChannelWindow.SendFlags.
+const SEND_REKEY: u32 = 1;
+const SEND_CLOSED: u32 = 2;
+
+// Reserve up to an absolute payload boundary. Only a packet admitted by
+// the writer consumes credit. Abandoning an unissued packet releases it.
+#[no_mangle]
+pub extern "C" fn tc_ssh_channel_send(
+    window: &mut Window,
+    send: &mut ChannelSend,
+    total: i32,
+    event: i32,
+    value: i32,
+    flags: u32,
+) -> i32 {
+    // Channel numbers can be reused. A send remains bound to the exact
+    // window that made its first reservation, even after yielding.
+    if window.generation == 0 || (send.generation != 0 && send.generation != window.generation) {
+        return -1;
+    }
+    let progress = &mut send.progress;
+    if matches!(event, 0 | 1) && flags & SEND_CLOSED != 0 {
+        if send.reserved > 0 {
+            send.final_packet = 0;
+            let count = std::mem::take(&mut send.reserved);
+            if tc_ssh_channel_window(window, 3, count as u32, 0) != 0 { return -1; }
+        }
+        return -3;
+    }
+    if event == 0 {
+        if send.reserved != 0 || progress.pending != 0 || progress.settled != 0
+            || progress.uncertain != 0 || value <= progress.confirmed || value > total
+        {
+            return -1;
+        }
+        if flags & SEND_REKEY != 0 { return -2; }
+        let remaining = (value - progress.confirmed) as u32;
+        send.generation = window.generation;
+        send.reserved = tc_ssh_channel_window(window, 1, remaining, 0);
+        send.final_packet = (send.reserved > 0 && send.reserved == total - progress.confirmed) as i32;
+        return send.reserved;
+    }
+    if send.reserved as u32 > window.reserved_send
+        || (event == 1 && (send.reserved == 0 || value != send.reserved))
+    {
+        return -1;
+    }
+    if tc_packet_progress(progress, total, event, value) != 0 {
+        return -1;
+    }
+    // Mirrors SshSendProgress.Outcome. A stopped partial subsystem frame
+    // cannot be followed by a new frame on the same byte stream.
+    send.outcome = if progress.uncertain != 0 {
+        if progress.confirmed + progress.uncertain == total { 3 } else { 2 }
+    } else if progress.confirmed == total {
+        1
+    } else if progress.settled != 0 && progress.confirmed > 0 {
+        4
+    } else {
+        0
+    };
+    if send.reserved != 0 {
+        send.final_packet = 0;
+        let operation = if event == 1 { 2 } else { 3 };
+        let count = std::mem::take(&mut send.reserved);
+        return tc_ssh_channel_window(window, operation, count as u32, 0);
+    }
+    0
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_sftp_fragment_can_arm_a_reply() {
+        let mut window = open(5);
+        let mut send = ChannelSend::default();
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, 0, 5, 0), 3);
+        assert_eq!(send.final_packet, 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, 1, 3, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, 2, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, 0, 5, 0), 2);
+        assert_eq!(send.final_packet, 1);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, 3, 0, 0), 0);
+        assert_eq!(send.final_packet, 0);
+    }
+
+    fn open(credit: u32) -> Window {
+        let mut window = Window {
+            capacity: 8,
+            maximum_packet: 4,
+            peer_receive: 8,
+            ..Window::default()
+        };
+        assert_eq!(tc_ssh_channel_window(&mut window, 0, credit, 3), 0);
+        window
+    }
+
+    #[test]
+    fn a_partial_send_can_resume_until_settled_or_complete() {
+        for (total, outcome) in [(3, 1), (5, 4)] {
+            let mut window = open(5);
+            let mut send = ChannelSend::default();
+            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 0, total, 0), 3);
+            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 1, 3, 0), 0);
+            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 2, 0, 0), 0);
+            if total > 3 {
+                assert_eq!(send.outcome, 0);
+                assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 0, total, 0), 2);
+            }
+            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 4, 0, 0), 0);
+            assert_eq!(send.outcome, outcome);
+            assert_eq!(window.reserved_send, 0);
+            assert_eq!(window.remaining_send, 2);
+        }
+    }
+
+    #[test]
+    fn a_failed_issued_packet_keeps_its_credit_and_stops_at_the_confirmed_prefix() {
+        for (total, outcome) in [(5, 3), (6, 2)] {
+            let mut window = open(5);
+            let mut send = ChannelSend::default();
+            let mut step = |event, value| tc_ssh_channel_send(&mut window, &mut send, total, event, value, 0);
+            assert_eq!(step(0, total), 3);
+            assert_eq!(step(1, 3), 0);
+            assert_eq!(step(2, 0), 0);
+            assert_eq!(step(0, total), 2);
+            assert_eq!(step(1, 2), 0);
+            assert_eq!(step(3, 0), 0);
+            assert_eq!(step(0, total), -1);
+            assert_eq!(step(4, 0), 0);
+            assert_eq!((send.progress.confirmed, send.progress.uncertain), (3, 2));
+            assert_eq!(send.outcome, outcome);
+            assert_eq!(window.remaining_send, 0);
+        }
+    }
+
+    #[test]
+    fn rekey_waits_without_holding_credit_and_close_wins_before_commit() {
+        let mut window = open(3);
+        let mut send = ChannelSend::default();
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 0, 4, 1), -2);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 0, 4, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 1, 3, 2), -3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 0, 4, 3), -3);
+        assert_eq!(window.reserved_send, 0);
+        assert_eq!(window.remaining_send, 3);
+        assert_eq!(send.progress.pending, 0);
+    }
+
+    #[test]
+    fn consumption_cannot_grant_the_same_received_bytes_twice() {
+        let mut window = open(3);
+        let mut apply = |event, bytes| tc_ssh_channel_window(&mut window, event, bytes, 0);
+        assert_eq!(apply(5, 4), 0);
+        assert_eq!(apply(6, 4), 4);
+        assert_eq!(apply(6, 1), -1);
+        assert_eq!(apply(7, 4), 0);
+        assert_eq!(apply(6, 1), -1);
+        assert_eq!(apply(5, 4), 0);
+        assert_eq!(apply(6, 4), 0);
+        assert_eq!(apply(8, 0), 4);
+    }
+
+    #[test]
+    fn window_adjust_is_committed_once_and_only_completed_after_issuance() {
+        let mut window = open(3);
+        let mut apply = |event, bytes| tc_ssh_channel_window(&mut window, event, bytes, 0);
+        assert_eq!(apply(5, 4), 0);
+        assert_eq!(apply(5, 4), 0);
+        assert_eq!(apply(6, 4), 4);
+        assert_eq!(apply(8, 0), -1);
+        assert_eq!(apply(7, 4), 0);
+        assert_eq!(apply(7, 4), -1);
+        assert_eq!(apply(5, 4), 0);
+        assert_eq!(apply(5, 1), -1);
+        assert_eq!(apply(8, 0), 0);
+        assert_eq!(apply(8, 0), -1);
+    }
+
+    #[test]
+    fn an_old_channel_cannot_spend_or_return_a_reopened_channel_reservation() {
+        let mut old = open(3);
+        let mut current = open(3);
+        let mut a = ChannelSend::default();
+        let mut b = ChannelSend::default();
+        assert_eq!(tc_ssh_channel_send(&mut old, &mut a, 6, 0, 6, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, 0, 6, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut a, 6, 3, 0, 0), -1);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut a, 6, 1, 3, 0), -1);
+        assert_eq!(tc_ssh_channel_send(&mut old, &mut a, 6, 3, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut a, 6, 0, 6, 0), -1);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, 1, 3, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, 1, 3, 0), -1);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, 2, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, 0, 6, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut old, &mut a, 6, 0, 6, 0), 3);
+    }
+
+    #[test]
+    fn cancelled_reservations_return_credit_and_confirmed_bytes_are_not_replayed() {
+        let mut window = open(4);
+        let mut send = ChannelSend::default();
+        let mut step = |event, value| tc_ssh_channel_send(&mut window, &mut send, 6, event, value, 0);
+        assert_eq!(step(0, 6), 3);
+        assert_eq!(step(3, 0), 0);
+        assert_eq!(step(0, 6), 3);
+        assert_eq!(step(1, 3), 0);
+        assert_eq!(step(2, 0), 0);
+        assert_eq!(step(0, 6), 1);
+        assert_eq!(step(1, 1), 0);
+        assert_eq!(step(2, 0), 0);
+        assert_eq!(step(0, 6), 0);
+        assert_eq!(send.progress.confirmed, 4);
+        assert_eq!(tc_ssh_channel_window(&mut window, 4, 5, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 6, 0, 6, 0), 2);
+    }
+}
+
+// One channel can receive EOF without closing the reverse stream. Closing,
+// emitting CLOSE, and releasing resources each have a separate one-shot grant.
+const RECEIVE_EOF: u32 = 1;
+pub(super) const REQUEST_CLOSE: u32 = 2;
+const SEND_CLOSE: u32 = 4;
+const RELEASE: u32 = 8;
+const PEER_CLOSED: u32 = 16;
+
+#[no_mangle]
+pub extern "C" fn tc_ssh_channel_lifetime(state: &mut u32, event: u32) -> i32 {
+    if !matches!(event, RECEIVE_EOF | REQUEST_CLOSE | SEND_CLOSE | RELEASE | PEER_CLOSED) {
+        return -1;
+    }
+    let first = *state & event == 0;
+    *state |= event;
+    if event == PEER_CLOSED {
+        *state |= RECEIVE_EOF;
+    }
+    first as i32
+}
+
+// An exit request is metadata at a position in the terminal stream. It
+// neither consumes receive credit nor ends either direction of the channel.
+#[repr(C)]
+pub struct ExitFacts {
+    status_at: u64,
+    signal_at: u64,
+    status: u32,
+    has_status: u32,
+    signal_len: u32,
+    signal: [u8; 64],
+}
+
+impl Default for ExitFacts {
+    fn default() -> Self {
+        Self {
+            status_at: 0, signal_at: 0, status: 0, has_status: 0, signal_len: 0, signal: [0; 64],
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_ssh_exit_record(
+    facts: &mut ExitFacts, frame: &ChannelFrame, packet: *const u8, size: usize, admitted: u64,
+) -> i32 {
+    if frame.kind != 98 || frame.recipient != 0 { return 0; }
+    if frame.exit == EXIT_STATUS && facts.has_status == 0 {
+        facts.status = frame.value;
+        facts.status_at = admitted;
+        facts.has_status = 1;
+        return 1;
+    }
+    if frame.exit != EXIT_SIGNAL || facts.signal_len != 0 || packet.is_null()
+        || !(1..=64).contains(&frame.length) || size > 262144
+    {
+        return 0;
+    }
+    let offset = frame.offset as usize;
+    let n = frame.length as usize;
+    if offset > size || n > size - offset { return 0; }
+    let name = std::slice::from_raw_parts(packet.add(offset), n);
+    if !name.iter().all(u8::is_ascii_graphic) { return 0; }
+    facts.signal[..n].copy_from_slice(name);
+    facts.signal_len = frame.length;
+    facts.signal_at = admitted;
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn tc_ssh_exit_read(
+    facts: &ExitFacts, delivered: u64, status: &mut i64, signal: &mut [u8; 64],
+) -> u32 {
+    *status = if facts.has_status != 0 && delivered >= facts.status_at {
+        facts.status as i64
+    } else {
+        -1
+    };
+    if delivered < facts.signal_at || facts.signal_len > 64 { return 0; }
+    let n = facts.signal_len as usize;
+    signal[..n].copy_from_slice(&facts.signal[..n]);
+    facts.signal_len
+}
+
+pub(super) const CONFIRM: i32 = 1;
+pub(super) const REFUSE: i32 = 2;
+const CREDIT: i32 = 3;
+const PAYLOAD: i32 = 4;
+const DISCARD: i32 = 5;
+const EOF: i32 = 6;
+const CLOSE: i32 = 7;
+const REQUEST: i32 = 8;
+const SUCCESS: i32 = 9;
+const FAILURE: i32 = 10;
+const STDERR: i32 = 11;
+pub(super) const IGNORE: i32 = 12;
+
+#[no_mangle]
+pub extern "C" fn tc_ssh_route_received(
+    kind: u32, recipient: u32, value: u32, phase: u32, local: u32, terminal_peer: u32,
+    lifetime: u32,
+) -> i32 {
+    if recipient != local { return -1; }
+    // The reply to a peer CLOSE may still be queued during key exchange.
+    if lifetime & PEER_CLOSED != 0 { return IGNORE; }
+    if lifetime & RECEIVE_EOF != 0 && matches!(kind, 94 | 95) { return -1; }
+    match (phase, kind) {
+        (1, 91) if local == 0 || value != terminal_peer => CONFIRM,
+        (1, 92) => REFUSE,
+        (2, 93) => CREDIT,
+        (2, 94) => PAYLOAD,
+        (2, 95) if local == 0 && value == 1 => STDERR,
+        (2, 95) => DISCARD,
+        (2, 96) => EOF,
+        (2, 97) => CLOSE,
+        (2, 98) => REQUEST,
+        (2, 99) => SUCCESS,
+        (2, 100) => FAILURE,
+        _ => -1,
+    }
+}
+
+// The ABI describes intent. Only this module maps it to SSH wire numbers.
+const DATA: u32 = 1;
+const ADJUST: u32 = 2;
+const END: u32 = 3;
+const ACCEPT: u32 = 4;
+const REJECT: u32 = 5;
+const KEEPALIVE: u32 = 6;
+
+fn message(command: u32, peer: u32, grant: u32, data: &[u8], buffer: &mut [u8]) -> i32 {
+    let has_payload = !data.is_empty();
+    if buffer.len() < 32 || (command == DATA) != has_payload || (command == ADJUST) != (grant > 0) {
+        return -1;
+    }
+    if command == KEEPALIVE {
+        let probe = b"\x50\x00\x00\x00\x15keepalive@openssh.com\x01";
+        buffer[..probe.len()].copy_from_slice(probe);
+        return probe.len() as i32;
+    }
+    buffer[0] = match command {
+        DATA if data.len() <= buffer.len() - 9 => 94,
+        ADJUST => 93,
+        END => 97,
+        ACCEPT => 99,
+        REJECT => 100,
+        _ => return -1,
+    };
+    buffer[1..5].copy_from_slice(&peer.to_be_bytes());
+    match command {
+        DATA => {
+            buffer[5..9].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            buffer[9..9 + data.len()].copy_from_slice(data);
+            (9 + data.len()) as i32
+        }
+        ADJUST => {
+            buffer[5..9].copy_from_slice(&grant.to_be_bytes());
+            9
+        }
+        _ => 5,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_ssh_channel_message(
+    command: u32,
+    peer: u32,
+    grant: u32,
+    input: *const u8,
+    length: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    if output.is_null()
+        || capacity > i32::MAX as usize
+        || length > capacity
+        || (length > 0 && input.is_null())
+    {
+        return -1;
+    }
+    let data = if length == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(input, length)
+    };
+    message(
+        command,
+        peer,
+        grant,
+        data,
+        std::slice::from_raw_parts_mut(output, capacity),
+    )
+}
+
+// RFC 4254 section 6.7. A notification never takes a want-reply slot.
+#[no_mangle]
+pub extern "C" fn tc_ssh_resize(peer: u32, columns: u32, rows: u32, packet: &mut [u8; 39]) -> i32 {
+    if columns == 0 || rows == 0 { return 0; }
+    packet[0] = 98;
+    packet[1..5].copy_from_slice(&peer.to_be_bytes());
+    packet[5..9].copy_from_slice(&13u32.to_be_bytes());
+    packet[9..23].copy_from_slice(b"window-change\0");
+    packet[23..27].copy_from_slice(&columns.to_be_bytes());
+    packet[27..31].copy_from_slice(&rows.to_be_bytes());
+    packet[31..].fill(0);
+    1
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn receive_rejects_oversize_without_consuming_credit() {
+        let mut window = Window {
+            capacity: 65536, maximum_packet: 32768, peer_receive: 65536,
+            ..Window::default()
+        };
+        assert_eq!(tc_ssh_channel_window(&mut window, 5, 32769, 0), -1);
+        assert_eq!(window.peer_receive, 65536);
+        assert_eq!(tc_ssh_channel_window(&mut window, 5, 32768, 0), 0);
+        assert_eq!(window.peer_receive, 32768);
+    }
+
+    #[test]
+    fn resize_targets_peer_without_requesting_a_reply() {
+        let mut packet = [0xff; 39];
+        assert_eq!(tc_ssh_resize(0x12345678, 132, 50, &mut packet), 1);
+        assert_eq!(&packet[..10], &[98,0x12,0x34,0x56,0x78,0,0,0,13,b'w']);
+        assert_eq!(&packet[9..23], b"window-change\0");
+        assert_eq!(&packet[23..], &[0,0,0,132,0,0,0,50,0,0,0,0,0,0,0,0]);
+    }
+
+    #[test]
+    fn closing_is_idempotent_and_eof_is_directional() {
+        let mut state = 0;
+        assert_eq!(tc_ssh_channel_lifetime(&mut state, RECEIVE_EOF), 1);
+        assert_eq!(state, RECEIVE_EOF);
+        assert_eq!(tc_ssh_channel_lifetime(&mut state, REQUEST_CLOSE), 1);
+        assert_eq!(tc_ssh_channel_lifetime(&mut state, SEND_CLOSE), 1);
+        assert_eq!(tc_ssh_channel_lifetime(&mut state, SEND_CLOSE), 0);
+        assert_eq!(tc_ssh_channel_lifetime(&mut state, RELEASE), 1);
+        assert_eq!(tc_ssh_channel_lifetime(&mut state, RELEASE), 0);
+    }
+
+    #[test]
+    fn eof_rejects_payload_but_allows_control_on_both_channels() {
+        for local in [0, 1] {
+            let route = |kind| tc_ssh_route_received(kind, local, 1, 2, local, 7, RECEIVE_EOF);
+            assert_eq!(route(94), -1);
+            assert_eq!(route(95), -1);
+            assert_eq!(route(93), CREDIT);
+            assert_eq!(route(97), CLOSE);
+        }
+    }
+
+    #[test]
+    fn peer_close_seals_both_channels_even_without_eof() {
+        for local in [0, 1] {
+            let mut state = REQUEST_CLOSE;
+            assert_eq!(tc_ssh_route_received(94, local, 1, 2, local, 7, state), PAYLOAD);
+            assert_eq!(tc_ssh_channel_lifetime(&mut state, PEER_CLOSED), 1);
+            assert_ne!(state & RECEIVE_EOF, 0);
+            for kind in 93..=100 {
+                assert_eq!(tc_ssh_route_received(kind, local, 1, 2, local, 7, state), IGNORE);
+            }
+            assert_eq!(tc_ssh_route_received(94, local + 1, 1, 2, local, 7, state), -1);
+        }
+    }
+
+    #[test]
+    fn only_pending_opens_accept_confirmation_and_peer_ids_cannot_collide() {
+        assert_eq!(tc_ssh_route_received(91, 1, 3, 0, 1, 7, 0), -1);
+        assert_eq!(tc_ssh_route_received(91, 1, 7, 1, 1, 7, 0), -1);
+        assert_eq!(tc_ssh_route_received(91, 1, 3, 1, 1, 7, 0), CONFIRM);
+        assert_eq!(tc_ssh_route_received(94, 0, 0, 2, 1, 7, 0), -1);
+        assert_eq!(tc_ssh_route_received(94, 1, 0, 2, 1, 7, 0), PAYLOAD);
+        assert_eq!(tc_ssh_route_received(95, 1, 1, 2, 1, 7, 0), DISCARD);
+        assert_eq!(tc_ssh_route_received(95, 0, 1, 2, 0, 7, 0), STDERR);
+        assert_eq!(tc_ssh_route_received(95, 0, 2, 2, 0, 7, 0), DISCARD);
+    }
+
+    #[test]
+    fn data_and_credit_are_complete_messages() {
+        let mut out = [0; 32];
+        assert_eq!(message(DATA, 42, 0, b"AB", &mut out), 11);
+        assert_eq!(&out[..11], &[94, 0, 0, 0, 42, 0, 0, 0, 2, 65, 66]);
+        assert_eq!(message(ADJUST, 7, 1024, &[], &mut out), 9);
+        assert_eq!(&out[..9], &[93, 0, 0, 0, 7, 0, 0, 4, 0]);
+        assert_eq!(message(DATA, 0, 0, &[9; 24], &mut out), -1);
+        assert_eq!(message(ADJUST, 0, 0, &[], &mut out), -1);
+    }
+
+    #[test]
+    fn channel_reply_routes_and_headers_agree() {
+        let mut bytes = [0; 32];
+        for (command, expected) in [(ACCEPT, SUCCESS), (REJECT, FAILURE), (END, CLOSE)] {
+            assert_eq!(message(command, 42, 0, &[], &mut bytes), 5);
+            let mut frame = ChannelFrame::default();
+            assert_eq!(decode(&bytes[..5], &mut frame), Some(1));
+            assert_eq!(tc_ssh_route_received(frame.kind, frame.recipient, frame.value, 2, 42, 7, 0), expected);
+        }
+        assert_eq!(message(KEEPALIVE, 0, 0, &[], &mut bytes), 27);
+        assert_eq!(&bytes[..5], &[80, 0, 0, 0, 21]);
+        assert_eq!(&bytes[5..26], b"keepalive@openssh.com");
+        assert_eq!(bytes[26], 1);
+    }
+}
+
+// The adapter keeps the payload alive until the terminal or SFTP consumer
+// takes ownership. The frame contains no pointers and no copied channel data.
+#[repr(C)]
+#[derive(Default)]
+pub struct ChannelFrame {
+    recipient: u32,
+    value: u32,
+    window: u32,
+    maximum: u32,
+    offset: u32,
+    length: u32,
+    response: u32,
+    exit: u32,
+    kind: u32,
+}
+
+const EXIT_STATUS: u32 = 1;
+const EXIT_SIGNAL: u32 = 2;
+
+pub(super) fn number(bytes: &mut &[u8]) -> Option<u32> {
+    let value = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
+    *bytes = &bytes[4..];
+    Some(value)
+}
+
+pub(super) fn targets_terminal(packet: &[u8]) -> Option<bool> {
+    let mut frame = ChannelFrame::default();
+    decode(packet, &mut frame).map(|target| target == TERMINAL)
+}
+
+const TERMINAL: i32 = 0;
+const TRANSFER: i32 = 1;
+
+fn decode(packet: &[u8], frame: &mut ChannelFrame) -> Option<i32> {
+    use super::ssh_transport::field;
+    let (&kind, mut rest) = packet.split_first()?;
+    frame.kind = kind.into();
+    frame.recipient = number(&mut rest)?;
+    let terminal = frame.recipient == 0;
+    match kind {
+        91 => {
+            frame.value = number(&mut rest)?;
+            frame.window = number(&mut rest)?;
+            frame.maximum = number(&mut rest)?;
+        }
+        92 => {
+            number(&mut rest)?;
+            field(&mut rest)?;
+            field(&mut rest)?;
+        }
+        93 => frame.value = number(&mut rest)?,
+        94 | 95 => {
+            if kind == 95 {
+                frame.value = number(&mut rest)?;
+            }
+            let payload = field(&mut rest)?;
+            frame.offset = (payload.as_ptr() as usize - packet.as_ptr() as usize) as u32;
+            frame.length = payload.len() as u32;
+        }
+        96 | 97 | 99 | 100 => (),
+        98 => {
+            let name = field(&mut rest)?;
+            let reply = *rest.first()? != 0;
+            rest = &rest[1..];
+            let supported = match (terminal, name) {
+                (true, b"exit-status") => {
+                    frame.exit = EXIT_STATUS;
+                    frame.value = number(&mut rest)?;
+                    true
+                }
+                (true, b"exit-signal") => {
+                    let signal = field(&mut rest)?;
+                    frame.exit = EXIT_SIGNAL;
+                    frame.offset = (signal.as_ptr() as usize - packet.as_ptr() as usize) as u32;
+                    frame.length = signal.len() as u32;
+                    rest = rest.get(1..)?;
+                    field(&mut rest)?;
+                    field(&mut rest)?;
+                    true
+                }
+                _ => {
+                    rest = &[];
+                    false
+                } // Unknown requests may have arbitrary fields.
+            };
+            if reply {
+                frame.response = if supported { ACCEPT } else { REJECT };
+            }
+        }
+        _ => return None,
+    }
+    rest.is_empty().then_some(if terminal { TERMINAL } else { TRANSFER })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_ssh_channel_decode(
+    data: *const u8,
+    length: usize,
+    frame: &mut ChannelFrame,
+) -> i32 {
+    if data.is_null() || length > 262144 {
+        return -1;
+    }
+    *frame = ChannelFrame::default();
+    decode(std::slice::from_raw_parts(data, length), frame).unwrap_or(-1)
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn eof_before_shell_success_requires_decoder_flush_before_reverse_input() {
+        for stop in [0, 16] {
+            let (mut state, attempt) = pty();
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 1, 0, 0), 0);
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 0, 0), 1);
+            assert!(packet(&mut state, 3, 0).is_some());
+            // "early " on stdout, "stderr" and an unfinished byte on stderr, then EOF.
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 1, 13, 1), 0);
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 6, 1), 0);
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 13, 1), 6);
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 5, 13, 1 | stop),
+                if stop == 0 { 2 } else { 5 });
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 5, 13, 1), -1);
+        }
+    }
+
+    #[test]
+    fn late_completion_never_enables_a_stopped_or_replacement_shell() {
+        for stopped in [2, 16] {
+            let (mut old, retired) = pty();
+            assert_eq!(tc_ssh_shell_event(&mut old, retired, 1, 0, 0), 0);
+            assert_eq!(tc_ssh_shell_event(&mut old, retired, 3, 0, 0), 1);
+            assert!(packet(&mut old, 3, 0).is_some());
+            assert_eq!(tc_ssh_shell_event(&mut old, retired, 1, 5, 0), 0);
+            assert_eq!(tc_ssh_shell_event(&mut old, retired, 3, 5, stopped), 5);
+            assert_eq!(tc_ssh_shell_event(&mut old, retired, 3, 5, 0), 5);
+            assert_eq!(tc_ssh_shell_event(&mut old, retired, 4, 7, stopped), 0);
+            assert_eq!(tc_ssh_shell_event(&mut old, retired, 3, 7, stopped), 4);
+            let (mut next, current) = pty();
+            assert_ne!(retired, current);
+            assert_eq!(tc_ssh_shell_event(&mut next, current, 1, 3, 0), 0);
+            assert_eq!(tc_ssh_shell_event(&mut next, retired, 3, 3, 0), -1);
+            assert_eq!(tc_ssh_shell_event(&mut next, current, 3, 3, 0), 1);
+            assert!(packet(&mut next, 3, 0).is_some());
+            assert_eq!(tc_ssh_shell_event(&mut next, current, 1, 8, 0), 0);
+            assert_eq!(tc_ssh_shell_event(&mut next, retired, 3, 8, 0), -1);
+            // Directional EOF preserves reverse input after successful prior delivery.
+            assert_eq!(tc_ssh_shell_event(&mut next, current, 3, 5, 1), 0);
+            assert_eq!(tc_ssh_shell_event(&mut next, current, 3, 8, 1), 2);
+        }
+    }
+
+    #[test]
+    fn refusal_at_either_request_retains_prior_output_without_enabling_input() {
+        for shell in [false, true] {
+            let (mut state, attempt) = pty();
+            if shell {
+                assert_eq!(tc_ssh_shell_event(&mut state, attempt, 1, 0, 0), 0);
+                assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 0, 0), 1);
+                assert!(packet(&mut state, 3, 0).is_some());
+            }
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 2, 6, 0), 3);
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 4, 16), 3);
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 4, 6, 16), 0);
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 4, 16), 0);
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 6, 16), 4);
+            assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 6, 16), -1);
+            assert!(packet(&mut state, 3, 0).is_none());
+        }
+    }
+
+    fn packet(state: &mut Startup, event: u32, peer: u32) -> Option<Vec<u8>> {
+        let mut bytes = [0; 128];
+        let size = unsafe {
+            tc_ssh_channel_startup(state, event, peer, 65536, 32768, b"xterm".as_ptr(),
+                5, 80, 24, 1, bytes.as_mut_ptr(), 128)
+        };
+        (size >= 0).then(|| bytes[..size as usize].to_vec())
+    }
+
+    fn pty() -> (Startup, u64) {
+        let mut state = Startup::default();
+        let attempt = tc_ssh_shell_begin(&mut state);
+        assert_ne!(attempt, 0);
+        assert_eq!(packet(&mut state, 0, 0).unwrap()[0], 90);
+        assert_eq!(&packet(&mut state, 2, 7).unwrap()[9..17], b"pty-req\x01");
+        (state, attempt)
+    }
+
+    #[test]
+    fn each_reply_waits_for_prior_payload_only_before_shell_and_readiness() {
+        let (mut state, attempt) = pty();
+        // stdout "open" and stderr "!" precede PTY success.
+        assert_eq!(tc_ssh_shell_event(&mut state, attempt, 1, 5, 0), 0);
+        assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 4, 0), 0);
+        assert_eq!(packet(&mut state, 3, 0), None);
+        assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 5, 0), 1);
+        assert_eq!(packet(&mut state, 3, 0).unwrap(), b"\x62\0\0\0\x07\0\0\0\x05shell\x01");
+        assert_eq!(tc_ssh_shell_event(&mut state, attempt, 1, 10, 0), 0);
+        // Bytes after the reply wait for the regular receive consumer.
+        assert_eq!(tc_ssh_shell_limit(&state, 7, 8192), 3);
+        assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 7, 0), 0);
+        assert_eq!(tc_ssh_shell_limit(&state, 10, 8192), 0);
+        assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 10, 0), 2);
+        assert_eq!(tc_ssh_shell_event(&mut state, attempt, 3, 10, 0), -1);
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    #[test]
+    fn only_first_safe_signal_survives_packet_reuse_and_waits_for_its_own_prefix() {
+        let signal = |name: &[u8]| {
+            let mut packet = b"\x62\0\0\0\0\0\0\0\x0bexit-signal\x01".to_vec();
+            packet.extend_from_slice(&(name.len() as u32).to_be_bytes());
+            packet.extend_from_slice(name);
+            packet.extend_from_slice(&[0; 9]); // No core dump, error message or language tag.
+            packet
+        };
+        let mut facts = ExitFacts::default();
+        let status = b"\x62\0\0\0\0\0\0\0\x0bexit-status\0\0\0\0\x07";
+        assert_eq!(record(&mut facts, status, 4), 1);
+        for name in [&b""[..], b"\x1b[2J", b"BAD NAME", b"BAD\x7f", &[b'A'; 65]] {
+            assert_eq!(record(&mut facts, &signal(name), 5), 0);
+        }
+        let mut packet = signal(b"TERM");
+        assert_eq!(record(&mut facts, &packet, 8), 1);
+        packet.fill(0);
+        assert_eq!(record(&mut facts, &signal(b"KILL"), 9), 0);
+        assert_eq!(visible(&facts, 7), (7, vec![]));
+        assert_eq!(visible(&facts, 8), (7, b"TERM".to_vec()));
+        assert_eq!(visible(&facts, 12), (7, b"TERM".to_vec()));
+        let mut replacement = ExitFacts::default();
+        assert_eq!(record(&mut replacement, &signal(&[b'X'; 64]), 0), 1);
+        assert_eq!(visible(&replacement, 0), (-1, vec![b'X'; 64]));
+    }
+
+    fn record(state: &mut ExitFacts, packet: &[u8], admitted: u64) -> i32 {
+        let mut frame = ChannelFrame::default();
+        unsafe {
+            assert!(tc_ssh_channel_decode(packet.as_ptr(), packet.len(), &mut frame) >= 0);
+            tc_ssh_exit_record(state, &frame, packet.as_ptr(), packet.len(), admitted)
+        }
+    }
+
+    fn visible(state: &ExitFacts, delivered: u64) -> (i64, Vec<u8>) {
+        let mut status = 0;
+        let mut signal = [0u8; 64];
+        let n = tc_ssh_exit_read(state, delivered, &mut status, &mut signal);
+        (status, signal[..n as usize].to_vec())
+    }
+
+    #[test]
+    fn first_terminal_status_waits_for_its_prefix_without_ending_payload_delivery() {
+        let mut facts = ExitFacts::default();
+        let mut packet = b"\x62\0\0\0\0\0\0\0\x0bexit-status\x01\xff\xff\xff\xff".to_vec();
+        assert_eq!(visible(&facts, 0), (-1, vec![]));
+        assert_eq!(record(&mut facts, &packet, 7), 1);
+        packet[21..].fill(0);
+        assert_eq!(record(&mut facts, &packet, 9), 0);
+        assert_eq!(visible(&facts, 6), (-1, vec![]));
+        assert_eq!(visible(&facts, 7), (4294967295, vec![]));
+        assert_eq!(visible(&facts, 12), (4294967295, vec![]));
+        let mut replacement = ExitFacts::default();
+        packet[4] = 1;
+        assert_eq!(record(&mut replacement, &packet, 0), 0);
+        assert_eq!(visible(&replacement, 0), (-1, vec![]));
+        packet[4] = 0;
+        assert_eq!(record(&mut replacement, &packet, 0), 1);
+        assert_eq!(visible(&replacement, 0), (0, vec![]));
+    }
+}

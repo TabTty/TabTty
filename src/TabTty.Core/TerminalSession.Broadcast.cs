@@ -16,33 +16,89 @@ public sealed partial class TerminalSession
         internal Func<bool>? CheckCommit { get; set; }
     }
 
+    internal enum PasteRange { Body, FramingOnly, OpeningOnly, Prefix, NotSent, Uncertain }
+
+    internal sealed class PasteDelivery
+    {
+        internal long DefinitePayloadBytes { get; private set; }
+        internal TransportSubmission Submission { get; private set; } = TransportSubmission.NotIssued;
+        internal bool Opened { get; private set; }
+        internal bool Closed { get; private set; }
+        private bool BodyComplete { get; set; }
+        internal bool InputComplete => BodyComplete && (!Opened || Closed);
+        private bool RemainderNotIssued { get; set; }
+        internal PasteRange Range => this switch
+        {
+            { InputComplete: true } or { BodyComplete: true, CloseFailure: not null } => PasteRange.Body,
+            { Closed: true, DefinitePayloadBytes: 0 } => PasteRange.FramingOnly,
+            { OpeningOnly: true } => PasteRange.OpeningOnly,
+            { RemainderNotIssued: true } => PasteRange.Prefix,
+            { Submission: TransportSubmission.NotIssued or TransportSubmission.ZeroByteCompletion } => PasteRange.NotSent,
+            _ => PasteRange.Uncertain
+        };
+        internal PasteCompletionException? CloseFailure { get; private set; }
+        private bool OpeningOnly => Opened && !Closed && DefinitePayloadBytes == 0 &&
+            (Submission == TransportSubmission.ZeroByteCompletion ||
+                SessionTransport.RejectedBeforeWrite(CloseFailure?.InnerException) ||
+                CloseFailure?.InnerException is SerialWriteException { CompletedBytes: 0 });
+
+        internal void MarkWriteStarted()
+        {
+            RemainderNotIssued = false;
+            Submission = TransportSubmission.Uncertain;
+        }
+        internal void MarkOpened() => Opened = true;
+        internal void MarkClosed() => Closed = true;
+        internal void AddPayload(int bytes) => DefinitePayloadBytes += bytes;
+        internal void FinishBody(bool complete)
+        {
+            BodyComplete = complete;
+            RemainderNotIssued = !complete && DefinitePayloadBytes > 0;
+        }
+        internal void RecordCloseFailure(PasteCompletionException error) => CloseFailure = error;
+        internal void RecordWriteFailure(PasteWriteException failure)
+        {
+            RemainderNotIssued = DefinitePayloadBytes > 0 &&
+                !failure.IncompleteFrame && failure.Submission != TransportSubmission.Uncertain &&
+                failure.LastWrite is TransportSubmission.NotIssued or TransportSubmission.ZeroByteCompletion or TransportSubmission.Partial;
+            if (DefinitePayloadBytes == 0 && (!Opened || failure.Submission == TransportSubmission.ZeroByteCompletion))
+                Submission = failure.Submission;
+        }
+    }
+
     internal sealed class PreparedInput(ResourceReservation unit, IDisposable memory,
-        Func<CancellationToken, Task<bool>> send, Task<bool>? pasteReady = null,
-        Func<bool>? canCommit = null) : IDisposable
+        Func<CancellationToken, CancellationToken?, Task<bool>> send, Task<bool>? pasteReady = null,
+        Func<bool>? canCommit = null, PasteDelivery? paste = null) : IDisposable
     {
         private readonly object gate = new();
         private bool sending, disposeRequested;
         internal TerminalMouseInput? MouseReport { get; private set; }
+        internal TerminalMouseMode ReportMode { get; set; }
         internal void SetMouseReport(TerminalMouseInput report) => MouseReport = report;
-        internal long DefinitePayloadBytes { get; private set; }
-        internal void AddDefinitePayloadBytes(int bytes) => DefinitePayloadBytes += bytes;
-        internal TransportSubmission? Submission { get; private set; }
+        private TransportSubmission ordinarySubmission = TransportSubmission.NotIssued;
+        private int ordinaryBytes;
+        internal bool KnownUnsentRemainder { get; private set; }
+        internal PasteDelivery? Paste => paste;
+        internal long DefinitePayloadBytes => paste?.DefinitePayloadBytes ?? ordinaryBytes;
+        internal TransportSubmission? Submission => paste?.Submission ?? ordinarySubmission;
+        internal void MarkWriteStarted() => ordinarySubmission = TransportSubmission.Uncertain;
         internal void RecordOrdinarySubmission(TransportSendResult result)
         {
-            Submission = result.Status;
-            AddDefinitePayloadBytes(result.DefiniteBytes);
+            ordinarySubmission = result.Status;
+            ordinaryBytes = result.DefiniteBytes;
+            // The transport distinguishes a known prefix from a pending write
+            // whose completion was lost, independently of the failure reason.
+            KnownUnsentRemainder = ordinaryBytes > 0 && !result.IncompleteFrame &&
+                result.Status == TransportSubmission.Partial;
         }
-        internal void RecordPasteFailure(PasteWriteException failure)
-        {
-            if (!PasteFrameSubmitted && DefinitePayloadBytes == 0) Submission = failure.Submission;
-        }
-        internal bool PasteFrameSubmitted { get; private set; }
-        internal void MarkPasteFrameSubmitted() => PasteFrameSubmitted = true;
+        internal bool PasteFrameSubmitted => paste?.Opened == true;
         public bool Started { get; private set; }
         internal Task<bool>? PasteReady => pasteReady;
         internal bool CanCommitPaste => canCommit?.Invoke() == true;
 
-        public Task<bool> SendAsync(CancellationToken token)
+        public Task<bool> SendAsync(CancellationToken token) => SendAsync(token, null);
+
+        internal Task<bool> SendAsync(CancellationToken token, CancellationToken? completion)
         {
             token.ThrowIfCancellationRequested();
             lock (gate)
@@ -51,12 +107,12 @@ public sealed partial class TerminalSession
                 if (Started) throw new InvalidOperationException("This terminal input has already been submitted.");
                 Started = sending = true;
             }
-            return SendOwnedAsync(token);
+            return SendOwnedAsync(token, completion);
         }
 
-        private async Task<bool> SendOwnedAsync(CancellationToken token)
+        private async Task<bool> SendOwnedAsync(CancellationToken token, CancellationToken? completion)
         {
-            try { return await send(token).ConfigureAwait(false); }
+            try { return await send(token, completion).ConfigureAwait(false); }
             finally
             {
                 lock (gate)
@@ -130,7 +186,7 @@ public sealed partial class TerminalSession
                 };
                 memory.Resize(prepared.echo.LongLength + bound * (!IsTelnet ? 1 : 3));
                 PreparedInput? request = null;
-                request = new PreparedInput(unit, memory, async cancellation =>
+                request = new PreparedInput(unit, memory, async (cancellation, completion) =>
                 {
                     var result = await SubmitOrderedManualInputAsync(() =>
                     {
@@ -142,6 +198,7 @@ public sealed partial class TerminalSession
                             if (payload.Length == 0)
                                 return ValueTask.FromResult<(byte[], byte[])?>(null);
                             request!.SetMouseReport(report.Effective);
+                            request.ReportMode = terminal.MouseMode;
                         }
                         else if (input.Kind == TerminalInputKind.Key)
                         {
@@ -150,11 +207,14 @@ public sealed partial class TerminalSession
                         memory.Resize(echo.LongLength + payload.LongLength * (!IsTelnet ? 1 : 3));
                         return ValueTask.FromResult<(byte[], byte[])?>(new(payload, echo));
                     }, cancellation, text: input.Kind == TerminalInputKind.Text ? input.Text : null, altPrefix: input.Alt,
-                        admit: mouseGeneration is not null ? null : () =>
+                        admit: () =>
                         {
-                            if (!AcceptsInput || pasteActive)
+                            if (!AcceptsInput)
                                 throw new TransportAdmissionRejectedException("The terminal is no longer eligible for broadcast input.");
-                        }, recordSubmission: request!.RecordOrdinarySubmission).ConfigureAwait(false);
+                            request!.MarkWriteStarted();
+                        }, recordSubmission: request!.RecordOrdinarySubmission, completion: completion,
+                        matchingMouseRelease: mouseGeneration.HasValue && input.Mouse.Release && previous.HasValue,
+                        mouseRequest: mouseGeneration.HasValue ? request : null).ConfigureAwait(false);
                     return result;
                 });
                 return request;
@@ -174,21 +234,10 @@ public sealed partial class TerminalSession
         if (input.Kind == TerminalInputKind.Text)
         {
             byte[] payload = encodedLength is { } length ? transmitter.Encode(input.Text, profile.TransmitSevenBitKana, length) : EncodeText(input.Text);
-            if (input.Alt) payload = [0x1b, .. payload];
-            return (payload, StrictUtf8.GetBytes(input.Text));
+            return NativeTerminalCore.InputText(input.Text, payload, input.Alt, transmitter.IsUtf8);
         }
-        var kind = input.Kind == TerminalInputKind.Key && input.Key == TerminalKey.KeypadEnter && !terminal.ApplicationKeypad
-            ? TerminalInputKind.Enter : input.Kind;
-        return kind switch
-        {
-            TerminalInputKind.Enter => (profile.Enter switch { "cr" => [13], "lf" => [10], _ => [13, 10] }, [13, 10]),
-            TerminalInputKind.Backspace => ([profile.Backspace == "bs" ? (byte)8 : (byte)127], [8]),
-            TerminalInputKind.Tab => ([9], [9]),
-            TerminalInputKind.Control when input.Text is [>= 'A' and <= 'Z'] => ([(byte)(input.Text[0] - 'A' + 1)], []),
-            TerminalInputKind.Key => (TerminalKeys.Encode(input.Key, input.Modifiers, terminal.ApplicationCursorKeys,
-                terminal.ApplicationKeypad), []),
-            _ => throw new ArgumentOutOfRangeException(nameof(input)),
-        };
+        return NativeTerminalCore.InputKey(input, profile.Enter, profile.Backspace,
+            terminal.ApplicationCursorKeys, terminal.ApplicationKeypad);
     }
 
     internal async Task<PreparedInput> PreparePasteAsync(TerminalPaste paste, int characterDelay, int lineDelay,
@@ -209,24 +258,21 @@ public sealed partial class TerminalSession
             finally { state.Release(); }
             await Task.Run(() => PreflightPasteText(paste, characterDelay, lineDelay, token), token).ConfigureAwait(false);
             var admission = new PasteAdmission(commit);
-            PreparedInput? request = null;
-            request = new PreparedInput(unit, memory, async stop =>
+            var delivery = new PasteDelivery();
+            return new PreparedInput(unit, memory, async (stop, _) =>
             {
                 try
                 {
                     return await SendReservedPasteAsync(paste, characterDelay, lineDelay, stop, lifetime, progress,
-                        preflightComplete: true, admission: admission,
-                        recordPayloadProgress: request!.AddDefinitePayloadBytes,
-                        recordFrameSubmission: request!.MarkPasteFrameSubmitted).ConfigureAwait(false);
+                        preflightComplete: true, admission: admission, delivery: delivery).ConfigureAwait(false);
                 }
                 catch (PasteWriteException failure)
                 {
-                    request!.RecordPasteFailure(failure);
+                    delivery.RecordWriteFailure(failure);
                     throw;
                 }
                 finally { admission.Ready.TrySetResult(false); }
-            }, pasteReady: admission.Ready.Task, canCommit: () => admission.CheckCommit?.Invoke() == true);
-            return request;
+            }, pasteReady: admission.Ready.Task, canCommit: () => admission.CheckCommit?.Invoke() == true, paste: delivery);
         }
         catch
         {

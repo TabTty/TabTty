@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace TabTty.Core;
 
 internal readonly record struct SshSendRange(int Offset, int Length);
@@ -36,34 +38,89 @@ internal sealed class SshSendProgress(int length)
         return signal.WaitAsync(token);
     }
 
-    internal void Commit(int count)
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Counts { public int Confirmed, Pending, Uncertain, Settled; }
+    internal enum PacketEvent { Reserve, Commit, Submitted, Failed, Settle }
+    internal enum Outcome { Resume, Complete, Uncertain, FinalUncertain, Interrupted }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Cursor
     {
+        public Counts Counts;
+        public ulong Generation;
+        public int Reserved;
+        public Outcome Result;
+        public int FinalPacket;
+    }
+    private Cursor cursor;
+    private SshChannelWindow? channel;
+    private object? channelGate;
+    private Func<bool>? accepts;
+    private bool transfer;
+
+    internal Outcome Result { get { lock (gate) return cursor.Result; } }
+    internal bool FinalPacket { get { lock (gate) return cursor.FinalPacket != 0; } }
+    internal const int AwaitRekey = -2;
+
+    // The packet writer owns the cursor. Take the same channel lock used by
+    // CLOSE, WINDOW_ADJUST and the final admission callback, then the observer lock.
+    internal int Reserve(SshChannelWindow window, object sync, int end, Func<bool> canSend,
+        bool rekey, bool isTransfer = false)
+    {
+        lock (sync)
         lock (gate)
-            Publish(state with { Pending = new(state.DefiniteBytes, count) });
+        {
+            int count = window.Send(ref cursor, state.TotalBytes, PacketEvent.Reserve, end, !canSend(), rekey);
+            if (count == -3) throw Closed(isTransfer);
+            if (count == AwaitRekey) return count;
+            if (count < 0) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelWindow);
+            channel = window;
+            channelGate = sync;
+            accepts = canSend;
+            transfer = isTransfer;
+            return count;
+        }
     }
 
-    internal void Submitted()
-    {
-        lock (gate)
-            Publish(state with { DefiniteBytes = state.DefiniteBytes + state.Pending!.Value.Length, Pending = null });
-    }
+    private static Exception Closed(bool transfer) => transfer
+        ? new SftpException(SftpFailure.Disconnected)
+        : SessionProtocolErrors.Connection(SessionProtocolError.SshChannelClosed);
 
-    internal void Failed()
-    {
-        lock (gate)
-            if (state.Pending is { } range) Publish(state with { Pending = null, Uncertain = range });
-    }
+    [DllImport("tabtty_terminal", EntryPoint = "tc_packet_progress")]
+    private static extern int Update(ref Counts counts, int total, PacketEvent action, int count);
 
-    internal void Settle()
-    {
-        lock (gate)
-            if (!state.Settled) Publish(state with { Settled = true });
-    }
+    internal void Commit(int count, Action commitCredit) => Report(PacketEvent.Commit, count, commitCredit);
+    internal void Submitted() => Report(PacketEvent.Submitted);
+    internal void Failed() => Report(PacketEvent.Failed);
+    internal void Settle() => Report(PacketEvent.Settle);
 
-    private void Publish(SshSendState next)
+    private void Report(PacketEvent action, int count = 0, Action? commitCredit = null)
     {
-        state = next;
-        changed?.TrySetResult();
-        changed = null;
+        lock (channelGate ?? gate)
+        lock (gate)
+        {
+            bool closed = action == PacketEvent.Commit && accepts?.Invoke() == false;
+            if (!closed) commitCredit?.Invoke();
+            int result = channel is null
+                ? Update(ref cursor.Counts, state.TotalBytes, action, count)
+                : channel.Send(ref cursor, state.TotalBytes, action, count, closed);
+            if (result == -3) throw Closed(transfer);
+            if (result != 0)
+                throw new InvalidOperationException("Invalid SSH packet submission transition.");
+            if (action == PacketEvent.Settle)
+            {
+                channel = null;
+                channelGate = null;
+                accepts = null;
+            }
+            Counts counts = cursor.Counts;
+            var next = new SshSendState(state.TotalBytes, counts.Confirmed,
+                counts.Pending == 0 ? null : new(counts.Confirmed, counts.Pending),
+                counts.Uncertain == 0 ? null : new(counts.Confirmed, counts.Uncertain),
+                counts.Settled != 0);
+            if (state == next) return;
+            state = next;
+            changed?.TrySetResult();
+            changed = null;
+        }
     }
 }

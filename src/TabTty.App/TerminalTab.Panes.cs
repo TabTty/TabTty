@@ -100,16 +100,10 @@ internal sealed partial class TerminalTab
         pane.RemoteCaptureFailed += () => Broadcast.CaptureFailed(Window.GetWindow(this) as MainWindow);
         pane.MouseInput += input =>
         {
-            if (InputSession is null || pasteStop is not null) return;
+            if (InputSession is null || (pasteStop is not null && !input.Release)) return;
             var route = Broadcast.RouteMouseAsync(Window.GetWindow(this) as MainWindow, pane, pane.ActiveMouseCapture, input);
             if (!route.IsCompletedSuccessfully || route.Result) { _ = route; return; }
-            Interlocked.Increment(ref pendingMouse);
-            if (!mouseInput.Writer.TryWrite(input))
-            {
-                Interlocked.Decrement(ref pendingMouse);
-                SetStatus("Failed", Text("InputQueueFull"));
-                Disconnect();
-            }
+            EnqueueMouse(input);
         };
         pane.ViewportChanged += _ =>
         {

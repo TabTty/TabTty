@@ -8,6 +8,7 @@ internal sealed class TerminalRecordings
     private TerminalOutput? receiveOnly;
     private readonly bool raw, recordTerminal;
     private readonly Action refuse;
+    private int fileInterval;
 
     public TerminalRecordings(TerminalOutput terminal, ConnectionProfile profile, int retainedRows,
         (int Columns, int Rows) grid, Action refuse)
@@ -27,11 +28,18 @@ internal sealed class TerminalRecordings
 
     public void Start(SessionRecording recording, int interval)
     {
+        if (fileInterval != 0) throw new InvalidDataException("A recording interval is already active.");
         try
         {
-            if (recordTerminal)
-                terminal.BeginRecording(false, interval, value => recording.Enqueue(RecordingFormat.Terminal, value), MarkRefused);
-            receiveOnly?.BeginRecording(true, interval, value => recording.Enqueue(RecordingFormat.Text, value), MarkRefused);
+            terminal.BeginPart(receiveOnly, interval, raw,
+                recordTerminal ? value => recording.Enqueue(RecordingFormat.Terminal, value) : null,
+                value => recording.Enqueue(RecordingFormat.Text, value), MarkRefused);
+            fileInterval = interval;
+            if (raw) terminal.RawSink = (owner, bytes) =>
+            {
+                if (owner != fileInterval) throw new InvalidOperationException("The Raw recording part is unavailable.");
+                recording.Enqueue(RecordingFormat.Raw, bytes);
+            };
         }
         catch
         {
@@ -39,13 +47,12 @@ internal sealed class TerminalRecordings
             throw;
         }
 
-        void MarkRefused() => recording.MarkIncomplete(new ResourceLimitException().Message);
+        void MarkRefused() => recording.MarkIncomplete(RecordingFailure.ResourceLimit);
     }
 
-    public void Receive(TerminalReceiveSource source, byte[] payload, SessionRecording? recording, CancellationToken token)
+    public void Receive(TerminalReceiveSource source, byte[] payload, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (raw) recording?.Enqueue(RecordingFormat.Raw, payload);
         for (int offset = 0; offset < payload.Length; offset += TerminalOutput.ReceiveBatchBytes)
         {
             var batch = payload.AsSpan(offset, Math.Min(TerminalOutput.ReceiveBatchBytes, payload.Length - offset));
@@ -79,8 +86,10 @@ internal sealed class TerminalRecordings
 
     public void End(int interval, bool abort)
     {
-        try { receiveOnly?.EndRecording(interval, abort); }
-        finally { terminal.EndRecording(interval, abort); }
+        if (fileInterval == 0) return;
+        terminal.EndPart(receiveOnly, fileInterval, interval, abort);
+        fileInterval = 0;
+        terminal.RawSink = null;
     }
 
     public void ReleaseReceiveOnlyState()

@@ -47,8 +47,17 @@ internal static partial class Program
         byte[] hidden = Rows("minimized", 12000);
         byte[] tail = "retained final line\r\n"u8.ToArray();
         using var expected = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (byte[] bytes in new[] { seed, background, hidden, tail }) expected.AppendData(bytes);
+        var chunks = new[] { seed, background, hidden, tail };
+        foreach (byte[] bytes in chunks) expected.AppendData(bytes);
         string digest = Convert.ToHexString(expected.GetHashAndReset());
+        // These ASCII rows fit the viewport and use CRLF. Only Terminal adds
+        // a preamble and encodes the same rows as UTF-16LE.
+        expected.AppendData(Encoding.Unicode.Preamble);
+        foreach (byte[] bytes in chunks)
+            for (int offset = 0; offset < bytes.Length; offset += 4096)
+                expected.AppendData(Encoding.Convert(Encoding.ASCII, Encoding.Unicode, bytes, offset,
+                    Math.Min(4096, bytes.Length - offset)));
+        string terminalDigest = Convert.ToHexString(expected.GetHashAndReset());
         string? failure = null;
         try
         {
@@ -102,8 +111,9 @@ internal static partial class Program
                 {
                     string file = Directory.EnumerateFiles(fixture.Directory, pattern, SearchOption.AllDirectories).Single();
                     await using var stream = File.OpenRead(file);
-                    if (Convert.ToHexString(await SHA256.HashDataAsync(stream, token)) != digest)
-                        throw new InvalidDataException("A recording differed from the fixture payload.");
+                    string expectedDigest = pattern == "*.term.tttylog" ? terminalDigest : digest;
+                    if (Convert.ToHexString(await SHA256.HashDataAsync(stream, token)) != expectedDigest)
+                        throw new InvalidDataException($"The {pattern} recording differed from the expected bytes.");
                 }
             }
             completed = true;
@@ -119,7 +129,7 @@ internal static partial class Program
             await monitor;
             await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new
             {
-                receivers, completed, failure, digest,
+                receivers, completed, failure, digest, terminalDigest,
                 bytesPerReceiver = seed.Length + background.Length + hidden.Length + tail.Length,
                 peakPrivate = peaks.Max(peak => peak.Private),
                 peakWorkingSet = peaks.Max(peak => peak.WorkingSet),

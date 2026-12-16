@@ -832,7 +832,9 @@ internal sealed class TransferFiles(SftpClient initialClient, TimeSpan wait, Fil
         Func<long, byte[], Task> consume, TransferReadEvidence size, Action<long, long?>? progress, CancellationToken token)
     {
         long offset = 0;
-        while (await client.ReadAsync(handle, offset, SftpClient.BlockSize, token) is { } block)
+        while (await client.ReadAndConsumeAsync(handle, offset, SftpClient.BlockSize, ConsumeAsync, token)) { }
+
+        async Task ConsumeAsync(byte[] block)
         {
             long next = NextOffset(offset, block.Length, size.ReadLimit, path);
             await consume(offset, block);

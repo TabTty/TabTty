@@ -1,5 +1,3 @@
-using System.Net.Sockets;
-
 namespace TabTty.Core;
 
 internal interface ISessionWire : IDisposable
@@ -20,20 +18,4 @@ internal interface ISessionWire : IDisposable
         return buffer.Length;
     }
     ValueTask CloseAsync() { Dispose(); return ValueTask.CompletedTask; }
-}
-
-internal sealed class TcpSessionWire(TcpClient client) : ISessionWire
-{
-    private readonly NetworkStream stream = client.GetStream();
-
-    public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) =>
-        stream.ReadAsync(buffer, cancellationToken);
-
-    public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken) =>
-        stream.WriteAsync(buffer, cancellationToken);
-
-    public ValueTask<int> WriteSomeAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken) =>
-        client.Client.SendAsync(buffer, SocketFlags.None, cancellationToken);
-
-    public void Dispose() => client.Dispose();
 }

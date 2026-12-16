@@ -5,21 +5,23 @@ namespace TabTty.App;
 
 internal static class NativeKeyState
 {
-    public static bool KeypadEnter { get; private set; }
+    [ThreadStatic] private static bool keypadEnter;
+    public static bool KeypadEnter => keypadEnter;
 
     public static void Attach(Window window)
     {
         window.SourceInitialized += (_, _) =>
         {
-            if (HwndSource.FromHwnd(new WindowInteropHelper(window).Handle) is not { } source) return;
-            source.AddHook(Observe);
+            // WPF may dispatch KeyDown during preprocessing, before the HWND hook.
+            nint handle = new WindowInteropHelper(window).Handle;
+            void Observe(ref MSG message, ref bool handled)
+            {
+                if (message.hwnd == handle && message.message is 0x0100 or 0x0104)
+                    keypadEnter = message.wParam == 13 && ((long)message.lParam & 0x01000000) != 0;
+            }
+            ComponentDispatcher.ThreadFilterMessage += Observe;
+            window.Closed += (_, _) => ComponentDispatcher.ThreadFilterMessage -= Observe;
         };
     }
 
-    private static nint Observe(nint hwnd, int message, nint key, nint flags, ref bool handled)
-    {
-        if (message is 0x0100 or 0x0104)
-            KeypadEnter = key == 13 && ((long)flags & 0x01000000) != 0;
-        return 0;
-    }
 }

@@ -33,6 +33,9 @@ internal static partial class Program
         host.AddTerminalTab(tab);
         try
         {
+            host.UpdateLayout();
+            await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+            var surface = FindControls<TerminalSurface>(tab).Single();
             tab.Start();
             using var peer = await listener.AcceptTcpClientAsync(token);
             await ready.Task.WaitAsync(token);
@@ -51,7 +54,9 @@ internal static partial class Program
                 mixed.GetProperty("lines")[0].GetProperty("highlights").GetArrayLength() == 1,
                 "The mixed region lost a completed highlight or did not report an unevaluated row.");
 
-            await Exchange("\u001b[2;1H ");
+            // Make the zero-match row a distinct text revision even when the
+            // renderer coalesces a space with the existing blank cells.
+            await Exchange("\u001b[2;1HOTHER");
             await WaitForRow(2, 0);
             var evaluated = await Read(1, 2);
             Check(evaluated.GetProperty("highlight_status").GetString() == "current" &&
@@ -72,7 +77,28 @@ internal static partial class Program
 
             async Task WaitForRow(int row, int matches)
             {
-                while (tab.CaptureAiHighlightRow(row)?.Spans.Length != matches) await Task.Delay(15, token);
+                try
+                {
+                    // Match the visible frame before sampling its asynchronous highlights.
+                    while (true)
+                    {
+                        await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+                        token.ThrowIfCancellationRequested();
+                        if (surface.Snapshot is { } view && !tab.HasPendingFrame &&
+                            view.ScreenStartRow + row <= view.Count &&
+                            tab.CaptureAiHighlightRow(row) is { } result &&
+                            view.DisplayIdentity(view.ScreenStartRow + row - 1) == (result.Id, result.Revision) &&
+                            result.Spans.Length == matches) return;
+                        await Task.Delay(25, token);
+                    }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"AI highlight row {row} expected {matches} matches. " +
+                        $"Visible {surface.VisibleRows()}, active {surface.IsPresentationActive}, " +
+                        $"pending frame {tab.HasPendingFrame}, rows {surface.Snapshot?.Count}, " +
+                        $"matches {tab.CaptureAiHighlightRow(row)?.Spans.Length}.");
+                }
             }
 
             Task<JsonElement> Read(int row, int rows) => CommitAiToolAsync(ai, observer, "tabtty_read_state",
@@ -85,6 +111,68 @@ internal static partial class Program
             tab.Disconnect();
             await tab.Completion.WaitAsync(TimeSpan.FromSeconds(5));
             host.Close();
+        }
+    }
+
+    private static async Task CheckAiMouseReleaseAsync(App app, string directory)
+    {
+        foreach (ReleaseFault? fault in new ReleaseFault?[] { ReleaseFault.Uncertain, ReleaseFault.Partial, ReleaseFault.Zero, null })
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var token = timeout.Token;
+            var wire = new MouseReleasePeer(fault);
+            await using var terminal = new TerminalSession(wire, ConnectionProfile.CreateSerial("Mouse", new("COM254")), null, 100);
+            await terminal.ProcessPayloadAsync(TerminalReceiveSource.Data, "\u001b[?1000h\u001b[?1006h"u8.ToArray(), token);
+            var host = new MainWindow(app, () => true);
+            var tab = new TerminalTab(Path.Combine(directory, "ai-release.ttty"));
+            typeof(TerminalTab).GetField("session", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .SetValue(tab, terminal);
+            host.AddTerminalTab(tab);
+            host.Show();
+            host.SelectNotificationTab(tab);
+            var ai = app.Ai;
+            var peer = ai.Attach("mouse fixture", @"C:\Fixtures\Mouse.exe", 302)!;
+            try
+            {
+                Check(ai.Share(tab, peer) is null && ai.Grant(tab) is null, "Could not grant mouse control.");
+                string session = tab.AiSharing!.Id, control = tab.AiSharing.Control!.Id;
+                async Task<string> Send(string action, int action_seq)
+                {
+                    while (true)
+                    {
+                        var state = await CommitAiToolAsync(ai, peer, "tabtty_read_state", new { session }, token);
+                        var reply = await CommitAiToolAsync(ai, peer, "tabtty_send_input", new
+                        {
+                            session, control, action_seq, observation = state.GetProperty("observation").GetString(),
+                            input = new { kind = "mouse", action, button = "left", row = 2, column = 2 }
+                        }, token);
+                        if (!reply.TryGetProperty("error", out var error) || error.GetProperty("code").GetString() != "stale_observation")
+                            return reply.GetProperty("delivery").GetString()!;
+                        await Task.Delay(15, token);
+                    }
+                }
+                Equal(await Send("press", 1), "submitted");
+                if (fault is not null)
+                    Equal(await Send("release", 2), fault switch
+                    {
+                        ReleaseFault.Zero => "not_sent", ReleaseFault.Partial => "possibly_partial", _ => "unknown"
+                    });
+                ai.EndSharing(tab);
+                while (tab.IsAiTakingControl) await Task.Delay(5, token);
+                // A confirmed zero left the original button held. Handoff can
+                // release it once. Partial and uncertain writes cannot be replayed.
+                string suffix = fault == ReleaseFault.Partial ? "\u001b[<" : "\u001b[<0;2;2m";
+                Equal(Encoding.ASCII.GetString(wire.Bytes.ToArray()), "\u001b[<0;2;2M" + suffix);
+            }
+            finally
+            {
+                ai.EndSharing(tab);
+                ai.Detach(peer);
+                typeof(TerminalTab).GetProperty(nameof(TerminalTab.IsRunning))!.SetValue(tab, false);
+                host.Close();
+                await terminal.DisposeAsync();
+                await terminal.ReleaseRetainedOutputAsync();
+            }
         }
     }
 
@@ -102,7 +190,7 @@ internal static partial class Program
             var token = deadline.Token;
             var host = new MainWindow(app, () => true);
             var tab = new TerminalTab(Path.Combine(directory, "ai-paste-disposition.ttty"));
-            using var wire = new IncompleteBroadcastWire(serial, refuseRemainder);
+            using var wire = new IncompleteBroadcastWire(serial ? WriteFailure.ZeroSerial : WriteFailure.HalfIac, refuseRemainder);
             var profile = serial ? ConnectionProfile.CreateSerial("Serial paste", new("COM254")) :
                 ConnectionProfile.CreateTelnet("Telnet paste", "127.0.0.1", transmitEncoding: "iso-8859-1");
             await using var terminal = new TerminalSession(wire, profile, null, 100);
@@ -223,10 +311,11 @@ internal static partial class Program
     private static async Task CheckAiPasteTakeoverDeliveryAsync(App app, string directory)
     {
         const string input = "ABC";
-        foreach (int accepted in new[] { 1, input.Length })
+        foreach (var (accepted, cancelRequest) in new[] { (1, true), (input.Length, true), (1, false), (input.Length, false) })
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             var token = deadline.Token;
+            using var request = new CancellationTokenSource();
             var host = new MainWindow(app, () => true);
             var tab = new TerminalTab(Path.Combine(directory, "ai-paste-takeover-delivery.ttty"));
             using var wire = new TakeoverPasteWire(accepted);
@@ -248,7 +337,8 @@ internal static partial class Program
                     string observation = (await CommitAiToolAsync(ai, peer, "tabtty_read_state", new { session }, token))
                         .GetProperty("observation").GetString()!;
                     sending = CommitAiToolAsync(ai, peer, "tabtty_send_input",
-                        new { session, control, action_seq = 1, observation, input = new { kind = "paste", text = input } }, token);
+                        new { session, control, action_seq = 1, observation, input = new { kind = "paste", text = input } },
+                        token, request.Token);
                     if (await Task.WhenAny(sending, wire.Accepted.Task).WaitAsync(token) == wire.Accepted.Task) break;
                     var previous = await sending;
                     Check(previous.GetProperty("error").GetProperty("code").GetString() == "stale_observation",
@@ -258,17 +348,23 @@ internal static partial class Program
                 using var releaseCancellation = new ManualResetEventSlim();
                 var cancellationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 // Register after the writer starts so this callback runs before the linked paste token is cancelled.
-                using var registration = tab.AiSharing.Control!.Lease.Token.Register(() =>
+                var source = cancelRequest ? request.Token : tab.AiSharing.Control!.Lease.Token;
+                using var registration = source.Register(() =>
                 {
                     cancellationStarted.TrySetResult();
                     releaseCancellation.Wait(token);
                 });
                 try
                 {
-                    ai.EndControl(tab);
+                    if (cancelRequest) _ = request.CancelAsync();
+                    else ai.EndControl(tab);
                     await cancellationStarted.Task.WaitAsync(token);
+                    if (cancelRequest)
+                        Check(tab.AiSharing.Control!.Attempt!.Cancellation.IsCancellationRequested,
+                            "The AI send cannot see the original request cancellation before linked callbacks.");
                     wire.ReleaseWrite.TrySetResult();
                     var reply = await sending.WaitAsync(token);
+                    Check(tab.AiSharing.Control is null, "A cancelled admitted send retained control.");
                     bool complete = accepted == input.Length;
                     Check(reply.GetProperty("delivery").GetString() == (complete ? "submitted" : "possibly_partial") &&
                         reply.GetProperty("sequence_consumed").GetBoolean() && wire.Calls == 1 && wire.Content == input[..accepted],
@@ -353,9 +449,9 @@ internal static partial class Program
     }
 
     private static async Task<JsonElement> CommitAiToolAsync(AiCollaboration ai, AiCollaboration.Counterpart peer,
-        string tool, object arguments, CancellationToken token)
+        string tool, object arguments, CancellationToken token, CancellationToken? request = null)
     {
-        var reply = await ai.CallAsync(peer, tool, JsonSerializer.SerializeToElement(arguments), token);
+        var reply = await ai.CallAsync(peer, tool, JsonSerializer.SerializeToElement(arguments), request ?? token);
         JsonElement result = default;
         await ai.CommitReplyAsync(peer, reply, (body, _) => result = JsonSerializer.SerializeToElement(body), token);
         return result;
@@ -583,8 +679,18 @@ internal static partial class Program
                 input = new { kind = "text", text = "A" } });
             Check(textSent.GetProperty("delivery").GetString() == "submitted", "Ordinary AI text was not submitted.");
             await Bytes("A");
+            foreach (var (sequence, mode, expected) in new[] { (3, "=", "\u001bOM"), (4, ">", "\r\n") })
+            {
+                await wire.WriteAsync(Encoding.ASCII.GetBytes("\u001b" + mode + "\u001b[5n"), token);
+                await Bytes("\u001b[0n");
+                observation = await Observe();
+                var keypad = await Call(owner, "send_input", new { session, control, action_seq = sequence, observation,
+                    input = new { kind = "key", key = "NumpadEnter" } });
+                Check(keypad.GetProperty("delivery").GetString() == "submitted", "AI keypad Enter was not submitted.");
+                await Bytes(expected);
+            }
             observation = await Observe();
-            Task<JsonElement> paste = Call(owner, "send_input", new { session, control, action_seq = 3, observation,
+            Task<JsonElement> paste = Call(owner, "send_input", new { session, control, action_seq = 5, observation,
                 input = new { kind = "paste", text = "AB\nC", character_delay_ms = 10000 } });
             await Bytes("\u001b[200~A");
             var backgroundItem = group.Items.OfType<TabItem>().Single(item => item.Content == form);

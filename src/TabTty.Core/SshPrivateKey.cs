@@ -17,20 +17,12 @@ internal sealed class SshPrivateKey : IDisposable
         native = key;
         Algorithm = algorithm;
         OpenSsl.CheckPrivateKey(native, algorithm);
-        using var blob = new SshWriter();
-        blob.Text(Algorithm);
-        if (algorithm == "ssh-ed25519") blob.String(OpenSsl.CheckedEd25519Public(native));
-        else if (algorithm == "ssh-rsa")
+        PublicBlob = algorithm switch
         {
-            blob.PositiveMpint(OpenSsl.RsaNumber(native, "e"));
-            blob.PositiveMpint(OpenSsl.RsaNumber(native, "n"));
-        }
-        else
-        {
-            blob.Text(algorithm["ecdsa-sha2-".Length..]);
-            blob.String(OpenSsl.GroupPublic(native));
-        }
-        PublicBlob = blob.Span.ToArray();
+            "ssh-ed25519" => NativeSshKey.PublicBlob(algorithm, OpenSsl.CheckedEd25519Public(native)),
+            "ssh-rsa" => NativeSshKey.PublicBlob(algorithm, OpenSsl.RsaNumber(native, "e"), OpenSsl.RsaNumber(native, "n")),
+            _ => NativeSshKey.PublicBlob(algorithm, OpenSsl.GroupPublic(native)),
+        };
         Span<byte> digest = stackalloc byte[32];
         OpenSsl.Sha256(PublicBlob, digest);
         Fingerprint = "SHA256:" + Convert.ToBase64String(digest).TrimEnd('=');
@@ -378,12 +370,11 @@ internal sealed class SshPrivateKey : IDisposable
             Algorithm.EndsWith("384", StringComparison.Ordinal) ? "SHA384" : "SHA512", input, rsa: false);
         var reader = new AsnReader(der, AsnEncodingRules.DER);
         var sequence = reader.ReadSequence();
-        using var signature = new SshWriter();
-        signature.PositiveMpint(sequence.ReadIntegerBytes().Span);
-        signature.PositiveMpint(sequence.ReadIntegerBytes().Span);
+        var r = sequence.ReadIntegerBytes();
+        var s = sequence.ReadIntegerBytes();
         sequence.ThrowIfNotEmpty();
         reader.ThrowIfNotEmpty();
-        return signature.Span.ToArray();
+        return NativeSshKey.EcSignature(Algorithm, r.Span, s.Span);
     }
     public void Dispose() => native.Dispose();
 

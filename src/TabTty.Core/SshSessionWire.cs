@@ -36,8 +36,11 @@ internal sealed partial class SshSessionWire : ISessionWire
 {
     private const int ReceiveWindow = 1024 * 1024;
     private const int MaxChunk = 32768;
-    private readonly TcpClient client;
-    private readonly ResourceReservation receiveMemory = ApplicationResources.Receive.Reserve(2 * 1024 * 1024 - 64 * 1024);
+    private readonly IDisposable client;
+    // Includes the 64 KiB held-reply queue bounded by the Rust pump. The
+    // current packet is already covered by the packet reader's workspace.
+    private readonly ResourceReservation receiveMemory =
+        ApplicationResources.Receive.Reserve(2 * 1024 * 1024 - SessionTransport.ReceiveWorkspace);
     private readonly SshPackets packets;
     private readonly SshKeyExchange exchange;
     private readonly SshInteraction interaction;
@@ -45,15 +48,12 @@ internal sealed partial class SshSessionWire : ISessionWire
     private readonly TimeSpan wait;
     private readonly bool livenessEnabled;
     private readonly long livenessInterval;
-    private readonly Queue<byte[]> deferredControls = new();
+    private readonly Queue<(long Ticket, byte[] Packet)> deferredControls = new();
     private TaskCompletionSource rekeyCompleted = NewSignal();
-    private int deferredBytes;
-    private int pendingKeepalives;
-    private int unansweredWindows;
-    private long lastLiveness;
-    private string[]? serverSignatureAlgorithms;
+    // Replies from earlier idle intervals can still arrive after ordinary output.
+    private NativeSshControl.Extensions extensions;
     private readonly CancellationTokenSource stop = new();
-    private readonly SshPacketWriterOrder send = new();
+    private readonly SshPacketWriterOrder send;
     private readonly SemaphoreSlim receive = new(1);
     private readonly TaskCompletionSource packetKeysCleared = NewSignal();
     private readonly object creditGate = new();
@@ -64,31 +64,50 @@ internal sealed partial class SshSessionWire : ISessionWire
     private readonly Channel<bool> incomingReady = Channel.CreateBounded<bool>(1);
     private int incomingStart, incomingCount;
     private TaskCompletionSource creditChanged = NewSignal();
-    private readonly SshChannelWindow channelWindow = new(ReceiveWindow, MaxChunk);
-    private uint peerChannel;
+    private readonly SshChannelWindow channelWindow;
+    private uint peerChannel => mux.TerminalPeer;
     private int columns = 80;
     private int rows = 24;
     private int closed;
-    private volatile bool peerClosed;
-    private readonly SshChannelClosure channelClosure = new();
-    private readonly SshChannelRequests terminalRequests = new();
-    private long enqueuedTerminalBytes, deliveredStartupBytes;
+    private readonly SshChannelClosure channelClosure;
+    private readonly NativeSshMux mux;
+    private readonly SshChannelRequests terminalRequests;
+    private long enqueuedTerminalBytes, deliveredTerminalBytes;
     private TaskCompletionSource startupProgress = NewSignal();
+    private readonly NativeSshChannelStartup terminalStartup = new();
+    private ulong startupAttempt;
+    internal bool StartupEofPending { get; private set; }
+    private TaskCompletionSource? resumeDelivery;
     private readonly object shutdownGate = new();
     private Task? shutdown;
-    private bool initialExtensionWindow = true;
-    private bool finalExtensionsSeen;
     private Task? pump;
-    private string? approvedFingerprint;
+    private readonly object startupGate = new();
+    private SshRemoteDeadline? channelStartup;
+    private readonly SshRemoteDeadline.Group transferDeadlines = new();
+    private readonly NativeSshTrust trust = new();
     private int messages;
     private int messageBytes;
 
     public SshNegotiatedAlgorithms? Algorithms => exchange.Algorithms;
+    // Record each exit request at its position in the terminal stream.
+    // The packet pump must be free to answer it before the UI catches up.
+    internal SshRemoteExit RemoteExit
+    {
+        get
+        {
+            lock (creditGate) return channelClosure.ExitAt(deliveredTerminalBytes);
+        }
+    }
 
-    internal SshSessionWire(TcpClient client, Stream packetStream, SshDestination destination,
+    internal SshSessionWire(IDisposable client, Stream packetStream, SshDestination destination,
         ConnectionProfile profile, SshInteraction interaction)
     {
         this.client = client;
+        send = new();
+        mux = new();
+        terminalRequests = new(mux);
+        channelClosure = new();
+        channelWindow = new SshChannelWindow(ReceiveWindow, MaxChunk);
         this.destination = destination;
         this.interaction = interaction;
         wait = TimeSpan.FromSeconds(profile.WaitSeconds);
@@ -104,16 +123,17 @@ internal sealed partial class SshSessionWire : ISessionWire
         CancellationToken connectToken, CancellationToken sessionToken, Func<Stream, Stream>? wrapPacketStream = null)
     {
         var destination = SshDestination.Parse(profile.Host, profile.Port);
-        var client = new TcpClient { NoDelay = true };
+        IDisposable? client = null;
         SshSessionWire? wire = null;
         try
         {
-            await client.ConnectAsync(destination.NetworkHost, destination.Port, connectToken).ConfigureAwait(false);
-            Stream stream = client.GetStream();
+            var tcp = await NativeTcpSessionWire.OpenAsync(destination.NetworkHost, destination.Port, connectToken).ConfigureAwait(false);
+            client = tcp;
+            var stream = new SessionWireStream(tcp);
             wire = new SshSessionWire(client, wrapPacketStream?.Invoke(stream) ?? stream, destination, profile, interaction);
             await wire.exchange.IdentifyAsync(stream, connectToken).ConfigureAwait(false);
             SshHostKey host = await wire.exchange.ExchangeAsync(connectToken).ConfigureAwait(false);
-            await wire.ApproveAsync(host, sessionToken).ConfigureAwait(false);
+            await wire.ApproveAsync(new(host, wire.trust.Register(host)), sessionToken).ConfigureAwait(false);
             await wire.AuthenticateAsync(profile, sessionToken).ConfigureAwait(false);
             using var startup = new SshRemoteDeadline(sessionToken, wire.wait);
             await wire.OpenChannelAsync(profile, startup, getGrid, consumeStartup).ConfigureAwait(false);
@@ -121,8 +141,8 @@ internal sealed partial class SshSessionWire : ISessionWire
         }
         catch
         {
-            client.Dispose();
-            if (wire is not null)
+            if (wire is null) client?.Dispose();
+            else
             {
                 wire.Dispose();
                 await wire.packetKeysCleared.Task.ConfigureAwait(false);
@@ -133,18 +153,67 @@ internal sealed partial class SshSessionWire : ISessionWire
         }
     }
 
-    private async Task ApproveAsync(SshHostKey host, CancellationToken token)
+    private readonly record struct HostDecision(SshHostKey Key, long Generation);
+    private readonly TaskCompletionSource terminalOpen = NewSignal();
+    internal enum OpenState : uint { NotRequested, Pending, Confirmed, Refused }
+    private OpenState terminalState => mux.TerminalState;
+    internal void CommitTerminalOpen() => mux.Open(0);
+
+    private async Task ApproveAsync(HostDecision host, CancellationToken token)
     {
-        if (approvedFingerprint == host.Fingerprint) return;
-        if (!await interaction.ApproveHost(host, token).ConfigureAwait(false))
-            throw new SshInteractionCancelledException();
-        token.ThrowIfCancellationRequested();
-        approvedFingerprint = host.Fingerprint;
+        var decisions = new Queue<HostDecision>();
+        decisions.Enqueue(host);
+        await ApprovePendingAsync(decisions, token).ConfigureAwait(false);
+    }
+
+    // A rekey may finish during any prompt. Only present its decision once
+    // the current prompt has succeeded, before any credentials can be sent.
+    private async Task ApprovePendingAsync(Queue<HostDecision> decisions, CancellationToken token)
+    {
+        while (decisions.TryDequeue(out var presented))
+        {
+            token.ThrowIfCancellationRequested();
+            if (trust.Present(presented.Generation))
+            {
+                try
+                {
+                    await AwaitPromptAsync(ct => interaction.ApproveHost(presented.Key, ct), token,
+                        approvals: decisions, presented: presented).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    trust.Approve(presented.Generation);
+                }
+                catch
+                {
+                    trust.Reject(presented.Generation);
+                    throw;
+                }
+            }
+            if (!trust.Allowed(presented.Generation)) throw new SshInteractionCancelledException();
+            await PublishApprovedAsync(token).ConfigureAwait(false);
+        }
+    }
+
+    // Only the channel reader can dispatch held frames. During rekey it
+    // owns the writer, so responses must wait for the new traffic keys.
+    private async ValueTask PublishApprovedAsync(CancellationToken token)
+    {
+        if (terminalState == OpenState.NotRequested) return;
+        while (heldReplies.TryPeek(out var held) && trust.Allowed(held.Generation))
+            await DispatchApprovedAsync(DequeueReply()).ConfigureAwait(false);
+        // The packet which filled the queue is also already received. Keep
+        // the writer until its CLOSE (if any) has stopped new admissions.
+        if (promptBackpressure != 0 && trust.Allowed(promptBackpressure))
+            await DispatchApprovedAsync(await TakePromptRead()!.ConfigureAwait(false)).ConfigureAwait(false);
+
+        async ValueTask DispatchApprovedAsync(byte[] packet)
+        {
+            CountOpenControl();
+            await ProcessAsync(packet, token, duringExchange: true).ConfigureAwait(false);
+        }
     }
 
     private async Task AuthenticateAsync(ConnectionProfile profile, CancellationToken token)
     {
-        string username = profile.SshUsername;
         IReadOnlyList<string> preferred = profile.SshMethods;
         if (profile.SshAllowsKeyboardInteractive) preferred = [.. preferred, "keyboardInteractive"];
         var unavailable = new HashSet<string>(StringComparer.Ordinal);
@@ -154,7 +223,8 @@ internal sealed partial class SshSessionWire : ISessionWire
             preferred.Contains("publicKey") ? profile.SshPrivateKey : null);
         if ((saved.Password is not null || saved.PrivateKey is not null) && interaction.CheckSavedCredentials is { } check)
         {
-            foreach (var (methodName, reason) in (await check(saved, token).ConfigureAwait(false)).Unavailable)
+            var availability = await AwaitPromptAsync(ct => check(saved, ct), token).ConfigureAwait(false);
+            foreach (var (methodName, reason) in availability.Unavailable)
             {
                 unavailable.Add(methodName);
                 ReportUnavailable(reason);
@@ -162,185 +232,12 @@ internal sealed partial class SshSessionWire : ISessionWire
         }
         if (preferred.All(unavailable.Contains)) throw new SshCredentialFailureException(unavailableReason!);
 
-        using var serviceDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        serviceDeadline.CancelAfter(wait);
-        using (var service = new SshWriter())
-        {
-            service.Byte(5);
-            service.Text("ssh-userauth");
-            await SendAuthenticationAsync(service.Memory, serviceDeadline.Token).ConfigureAwait(false);
-        }
-        var accepted = new SshReader(await ReadProtocolAsync(serviceDeadline.Token, authenticate: false).ConfigureAwait(false));
-        accepted.Expect(6);
-        if (!accepted.String().SequenceEqual("ssh-userauth"u8)) throw new InvalidDataException("Unexpected SSH service.");
-        accepted.End();
-        using (var probe = AuthenticationRequest(username, "none"))
-            await SendAuthenticationAsync(probe.Memory, token).ConfigureAwait(false);
-
-        string[] allowed = [];
-        var skipped = new HashSet<string>(StringComparer.Ordinal);
-        string method = "none";
-        int passwords = 0, conversations = 0, rounds = 0, stages = 0;
-        bool usedPassword = false, needsChange = false;
-        bool signedKey = false, usedKey = false;
-        int keyProbes = 0;
-        string[]? signatureAlgorithms = null;
-        string? userSignature = null;
-        SshPrivateKey? privateKey = null;
-        try
-        {
-            while (true)
-            {
-                byte[] response = await ReadProtocolAsync(token, authenticate: true).ConfigureAwait(false);
-                var result = new SshReader(response);
-                byte type = result.Byte();
-                if (type == 52)
-                {
-                    result.End();
-                    return;
-                }
-                if (type == 60)
-                {
-                    if (method == "publicKey")
-                    {
-                        if (privateKey is null || signedKey ||
-                            !result.String().SequenceEqual(Encoding.ASCII.GetBytes(userSignature!)) ||
-                            !result.String().SequenceEqual(privateKey.PublicBlob))
-                            throw new InvalidDataException("Unexpected SSH public-key approval.");
-                        result.End();
-                        using var request = AuthenticationRequest(username, "publickey");
-                        request.Byte(1);
-                        request.Text(userSignature!);
-                        request.String(privateKey.PublicBlob);
-                        using var proof = new SshWriter(request.Span.Length + 64);
-                        proof.String(exchange.SessionId.Span);
-                        proof.Raw(request.Span);
-                        byte[] signature = privateKey.Sign(userSignature!, proof.Span);
-                        using var signatureBlob = new SshWriter();
-                        signatureBlob.Text(userSignature!);
-                        signatureBlob.String(signature);
-                        request.String(signatureBlob.Span);
-                        signedKey = true;
-                        await SendAuthenticationAsync(request.Memory, token).ConfigureAwait(false);
-                        continue;
-                    }
-                    if (method == "keyboardInteractive")
-                    {
-                        if (++rounds > 32) throw new IOException("SSH keyboard-interactive exceeded its round limit.");
-                        await RespondToChallengeAsync(ParseChallenge(ref result), token).ConfigureAwait(false);
-                        continue;
-                    }
-                    if (method != "password") throw new InvalidDataException("Unexpected SSH authentication challenge.");
-                    Message(result.String());
-                    result.String();
-                    result.End();
-                    needsChange = true;
-                    passwords = 3;
-                }
-                else if (type == 51)
-                {
-                    allowed = SshKeyExchange.ReadNames(ref result);
-                    bool partial = result.Boolean();
-                    result.End();
-                    if (partial)
-                    {
-                        if (method == "none" || ++stages >= 8)
-                            throw new InvalidDataException("Invalid SSH partial authentication progression.");
-                        usedPassword |= method == "password";
-                        if (method == "publicKey")
-                        {
-                            usedKey = true;
-                            privateKey?.Dispose();
-                            privateKey = null;
-                        }
-                        passwords = conversations = 0;
-                        skipped.Clear();
-                    }
-                }
-                else throw new InvalidDataException("Unexpected SSH authentication response.");
-
-                while (true)
-                {
-                    string[] candidates = preferred.Where(candidate => !unavailable.Contains(candidate) &&
-                        !skipped.Contains(candidate) && (candidate switch
-                        {
-                            "password" => !usedPassword && passwords < 3 && allowed.Contains("password"),
-                            "keyboardInteractive" => conversations < 3 && interaction.RequestChallenge is not null &&
-                                allowed.Contains("keyboard-interactive"),
-                            "publicKey" => !usedKey && keyProbes < 8 && (signatureAlgorithms is null ||
-                                keyProbes < signatureAlgorithms.Length) && interaction.RequestPrivateKey is not null &&
-                                allowed.Contains("publickey"),
-                            _ => false,
-                        })).ToArray();
-                    if (candidates.Length == 0)
-                    {
-                        if (unavailableReason is not null) throw new SshCredentialFailureException(unavailableReason);
-                        throw new IOException(needsChange ? "The SSH server requires a password change." :
-                            "SSH authentication failed or requires an unavailable method.");
-                    }
-                    method = candidates[0];
-
-                    try
-                    {
-                        if (method == "publicKey")
-                        {
-                            if (privateKey is null)
-                            {
-                                using VaultSecret material = await interaction.RequestPrivateKey!(
-                                    new SshPrivateKeyRequest(destination, username, profile.SshPrivateKey, candidates.Length > 1), token)
-                                    .ConfigureAwait(false) ?? throw new SshInteractionCancelledException();
-                                privateKey = SshPrivateKey.FromPkcs8(material.Bytes.Span);
-                                signatureAlgorithms = privateKey.Algorithm == "ssh-rsa"
-                                    ? new[] { "rsa-sha2-512", "rsa-sha2-256" }
-                                        .Where(name => serverSignatureAlgorithms is null || serverSignatureAlgorithms.Contains(name)).ToArray()
-                                    : serverSignatureAlgorithms is null || serverSignatureAlgorithms.Contains(privateKey.Algorithm)
-                                        ? [privateKey.Algorithm] : [];
-                            }
-                            if (signatureAlgorithms!.Length == 0)
-                            {
-                                allowed = allowed.Where(name => name != "publickey").ToArray();
-                                continue;
-                            }
-                            userSignature = signatureAlgorithms[keyProbes++];
-                            signedKey = false;
-                            using var probe = AuthenticationRequest(username, "publickey");
-                            probe.Byte(0);
-                            probe.Text(userSignature);
-                            probe.String(privateKey.PublicBlob);
-                            await SendAuthenticationAsync(probe.Memory, token).ConfigureAwait(false);
-                        }
-                        else if (method == "password")
-                        {
-                            var request = new SshPasswordRequest(destination, username, profile.SshPassword, ++passwords);
-                            using VaultSecret secret = await interaction.RequestPassword(request, token).ConfigureAwait(false)
-                                ?? throw new SshInteractionCancelledException();
-                            if (secret.Bytes.Length > 16 * 1024) throw new InvalidDataException("The SSH password exceeds its size limit.");
-                            _ = VaultContainer.StrictUtf8.GetCharCount(secret.Bytes.Span);
-                            using var password = AuthenticationRequest(username, "password", secret.Bytes.Length);
-                            password.Byte(0);
-                            password.String(secret.Bytes.Span);
-                            await SendAuthenticationAsync(password.Memory, token, padCredentials: true).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            conversations++;
-                            rounds = 0;
-                            using var interactive = AuthenticationRequest(username, "keyboard-interactive");
-                            interactive.String([]);
-                            interactive.String([]);
-                            await SendAuthenticationAsync(interactive.Memory, token).ConfigureAwait(false);
-                        }
-                        break;
-                    }
-                    catch (SshMethodUnavailableException exception)
-                    {
-                        (exception.ForAttempt ? unavailable : skipped).Add(method);
-                        if (exception.Reason is { } reason) ReportUnavailable(reason);
-                    }
-                }
-            }
-        }
-        finally { privateKey?.Dispose(); }
+        var order = preferred.Where(name => !unavailable.Contains(name) &&
+            (name != "publicKey" || interaction.RequestPrivateKey is not null) &&
+            (name != "keyboardInteractive" || interaction.RequestChallenge is not null))
+            .Select(SshAuthProgress.Method).ToArray();
+        if (order.Length == 0) throw SessionProtocolErrors.Connection(SessionProtocolError.SshAuthenticationFailed);
+        await AuthenticateNativeAsync(profile, order, unavailableReason, token).ConfigureAwait(false);
 
         void ReportUnavailable(string reason)
         {
@@ -350,49 +247,20 @@ internal sealed partial class SshSessionWire : ISessionWire
         }
     }
 
-    private SshChallenge ParseChallenge(ref SshReader reader)
+    private async Task RespondToChallengeAsync(AuthDriver state, SshChallenge challenge, CancellationToken token)
     {
-        int total = 0;
-        string name = ReadPrompt(ref reader, ref total);
-        string instruction = ReadPrompt(ref reader, ref total);
-        _ = ReadPrompt(ref reader, ref total);
-        uint count = reader.Number();
-        if (count > 32) throw new InvalidDataException("Too many SSH keyboard-interactive prompts.");
-        var prompts = new SshPrompt[count];
-        for (int i = 0; i < prompts.Length; i++)
-            prompts[i] = new SshPrompt(ReadPrompt(ref reader, ref total), reader.Boolean());
-        reader.End();
-        return new SshChallenge(destination, name, instruction, prompts);
-    }
-
-    private static string ReadPrompt(ref SshReader reader, ref int total)
-    {
-        var bytes = reader.String();
-        if (bytes.Length > 8192 || (total += bytes.Length) > 65536)
-            throw new InvalidDataException("SSH keyboard-interactive prompt exceeds its size limit.");
-        return InertText(VaultContainer.StrictUtf8.GetString(bytes));
-    }
-
-    private async Task RespondToChallengeAsync(SshChallenge challenge, CancellationToken token)
-    {
-        VaultSecret[] answers = await interaction.RequestChallenge!(challenge, token).ConfigureAwait(false)
-            ?? throw new SshInteractionCancelledException();
+        VaultSecret[] answers = await AwaitCredentialAsync<VaultSecret[]>(ct => interaction.RequestChallenge!(challenge, ct),
+            static values => { foreach (var value in values) value.Dispose(); }, token).ConfigureAwait(false);
         try
         {
-            if (answers.Length != challenge.Prompts.Length)
-                throw new InvalidDataException("Incorrect SSH keyboard-interactive response count.");
-            int length = 0;
-            foreach (VaultSecret answer in answers)
-            {
-                if (answer.Bytes.Length > 8192 || (length += answer.Bytes.Length) > 65536)
-                    throw new InvalidDataException("SSH keyboard-interactive response exceeds its size limit.");
-                _ = VaultContainer.StrictUtf8.GetCharCount(answer.Bytes.Span);
-            }
-            using var response = new SshWriter(length + 5 + answers.Length * 4);
-            response.Byte(61);
-            response.Number((uint)answers.Length);
+            int size = CheckCredentialSize(in state, answers.Select(a => a.Bytes.Length).ToArray());
+            using var response = new SshWriter(size + 5);
             foreach (VaultSecret answer in answers) response.String(answer.Bytes.Span);
-            await SendAuthenticationAsync(response.Memory, token, padCredentials: true).ConfigureAwait(false);
+            foreach (VaultSecret answer in answers) answer.Dispose();
+            using var packet = EncodeAuth(AuthMessage.Answers, response);
+            // Only the complete packet is needed across the asynchronous send.
+            response.Clear();
+            await SendAuthenticationAsync(packet.Memory, state, token).ConfigureAwait(false);
         }
         finally
         {
@@ -400,60 +268,190 @@ internal sealed partial class SshSessionWire : ISessionWire
         }
     }
 
-    private static SshWriter AuthenticationRequest(string username, string method, int extra = 0)
+    // A read may already own part of an encrypted packet when the dialog
+    // finishes. Pass that same read to the protocol loop, never restart it.
+    private Task<byte[]>? promptRead;
+    private readonly Queue<(long Generation, byte[] Packet)> heldReplies = new();
+    private long promptBackpressure;
+
+    // Retain at most the unused 64 KiB of the receive budget plus the
+    // current packet. Never start a second read on the encrypted stream.
+    private bool HoldReply(byte[] packet)
     {
-        var request = new SshWriter(Encoding.UTF8.GetByteCount(username) + extra + 128);
-        request.Byte(50);
-        request.Text(username);
-        request.Text("ssh-connection");
-        request.Text(method);
-        return request;
+        if (mux.Advance(NativeSshMux.Event.Hold, packet.Length) == NativeSshMux.Decision.Backpressure)
+        {
+            promptRead = Task.FromResult(packet);
+            promptBackpressure = trust.Hold();
+            return false;
+        }
+        heldReplies.Enqueue((trust.Hold(), packet));
+        return true;
+    }
+
+    private byte[] DequeueReply()
+    {
+        trust.Drain(heldReplies.Peek().Generation);
+        var packet = heldReplies.Dequeue().Packet;
+        mux.Advance(NativeSshMux.Event.Drain, packet.Length);
+        return packet;
+    }
+
+    private Task<byte[]>? TakePromptRead()
+    {
+        if (heldReplies.Count != 0) return Task.FromResult(DequeueReply());
+        if (promptBackpressure != 0) trust.Drain(promptBackpressure);
+        promptBackpressure = 0;
+        var pending = promptRead;
+        promptRead = null;
+        return pending;
+    }
+
+    private async Task<T> AwaitCredentialAsync<T>(Func<CancellationToken, Task<T?>> request, Action<T> clear,
+        CancellationToken token) where T : class =>
+        await AwaitPromptAsync(request, token, value =>
+        {
+            if (value is not null) clear(value);
+        }, authenticate: true).ConfigureAwait(false) ?? throw new SshInteractionCancelledException();
+
+    private async Task<T> AwaitPromptAsync<T>(Func<CancellationToken, Task<T>> request, CancellationToken token,
+        Action<T>? clear = null, bool authenticate = false, Queue<HostDecision>? approvals = null, HostDecision? presented = null)
+    {
+        token.ThrowIfCancellationRequested();
+        using var dialog = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var pendingKeys = approvals ?? new Queue<HostDecision>();
+        var prompt = request(dialog.Token);
+        T answer;
+        try
+        {
+            var budget = new NativeSshControl.ReplyBudget();
+            while (!prompt.IsCompleted || promptRead?.IsCompleted == true)
+            {
+                token.ThrowIfCancellationRequested();
+                if (promptBackpressure != 0) break;
+                var read = promptRead ??= packets.ReadAsync(stop.Token).AsTask();
+                await Task.WhenAny(read, prompt).WaitAsync(token).ConfigureAwait(false);
+                if (!read.IsCompleted) break;
+                promptRead = null;
+                var packet = await read.ConfigureAwait(false);
+                read = null;
+                var phase = authenticate ? ControlPhase.Authentication : ControlPhase.Transport;
+                if (approvals is not null && trust.HasApproval)
+                {
+                    lock (startupGate)
+                        phase = channelStartup is null ? ControlPhase.Approval : ControlPhase.StartupApproval;
+                }
+                var decoded = extensions.Read(packet, ref budget, ExtensionPhase.Prompt, phase, pendingKeys.Count);
+                if (decoded.Action == ControlAction.Extension) continue;
+                if (decoded.Action == ControlAction.StartupClosed)
+                    throw SessionProtocolErrors.Connection(SessionProtocolError.SshChannelClosed);
+                if (decoded.Action == ControlAction.Hold)
+                {
+                    if (!HoldReply(packet)) break;
+                    continue;
+                }
+                if (decoded.Action == ControlAction.ApprovalLimit)
+                    throw SessionProtocolErrors.Limit(SessionProtocolError.SshApprovalLimit);
+                if (decoded.Action == ControlAction.PromptLimit) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshAuthenticationReply);
+                long? trustGeneration = presented?.Generation;
+                var control = HandleControlAsync(packet, decoded, dialog.Token, null, pendingKeys);
+                packet = [];
+                if (!await WaitForPromptControlAsync(control, prompt, dialog, trustGeneration).ConfigureAwait(false))
+                    throw SessionProtocolErrors.Invalid(SessionProtocolError.SshAuthenticationReply);
+            }
+            try { answer = await prompt.WaitAsync(token).ConfigureAwait(false); }
+            catch (SshMethodUnavailableException)
+            {
+                // The next method can still send a credential on this connection.
+                await ApprovePendingAsync(pendingKeys, token).ConfigureAwait(false);
+                throw;
+            }
+            if (PromptRejected(answer)) throw new SshInteractionCancelledException();
+            if (approvals is null) await ApprovePendingAsync(pendingKeys, token).ConfigureAwait(false);
+        }
+        catch
+        {
+            dialog.Cancel();
+            _ = ClearLateAnswerAsync();
+            throw;
+        }
+        if (token.IsCancellationRequested)
+        {
+            clear?.Invoke(answer);
+            token.ThrowIfCancellationRequested();
+        }
+        return answer;
+
+        async Task ClearLateAnswerAsync()
+        {
+            T late;
+            try { late = await prompt.ConfigureAwait(false); }
+            catch { return; } // The abandoned prompt owns no submitted credential.
+            clear?.Invoke(late);
+        }
+    }
+
+    private static bool PromptRejected<T>(T answer) => answer is null or false;
+
+    private async ValueTask<bool> WaitForPromptControlAsync<T>(ValueTask<bool> control, Task<T> prompt,
+        CancellationTokenSource dialog, long? trustGeneration)
+    {
+        if (control.IsCompletedSuccessfully) return control.Result;
+        var work = control.AsTask();
+        await Task.WhenAny(work, prompt).ConfigureAwait(false);
+        if (!prompt.IsCompleted || prompt.Exception?.InnerException is SshMethodUnavailableException)
+            return await work.ConfigureAwait(false);
+
+        // A positive answer still requires a completed exchange. On rejection
+        // or cancellation, end and join the packet read before releasing keys.
+        if (prompt.IsCompletedSuccessfully && !PromptRejected(await prompt.ConfigureAwait(false)))
+        {
+            // The next exchange may stall or fail. Its result cannot revoke
+            // bytes already authenticated under the key just approved.
+            if (trustGeneration is long generation)
+            {
+                try
+                {
+                    dialog.Token.ThrowIfCancellationRequested();
+                    if (trust.Approve(generation))
+                        await PublishApprovedAsync(dialog.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    dialog.Cancel();
+                    await ((Task)work).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    throw;
+                }
+            }
+            return await work.ConfigureAwait(false);
+        }
+        dialog.Cancel();
+        await ((Task)work).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await prompt.ConfigureAwait(false);
+        throw new SshInteractionCancelledException();
     }
 
     private async Task OpenChannelAsync(ConnectionProfile profile, SshRemoteDeadline deadline,
         Func<CancellationToken, Task<(int Columns, int Rows)>> getGrid, TerminalPayloadConsumer consumeStartup)
     {
         CancellationToken token = deadline.Token;
-        using (var channel = new SshWriter())
-        {
-            channel.Byte(90);
-            channel.Text("session");
-            channel.Number(0);
-            channel.Number(ReceiveWindow);
-            channel.Number(MaxChunk);
-            await packets.SendAsync(channel.Memory, token).ConfigureAwait(false);
-        }
-        var reply = new SshReader(await ReadProtocolAsync(token, authenticate: false, deadline).ConfigureAwait(false));
-        reply.Expect(91);
-        RequireChannel(ref reply);
-        peerChannel = reply.Number();
-        channelWindow.Open(reply.Number(), reply.Number());
-        reply.End();
-        var grid = await getGrid(token).ConfigureAwait(false);
-        (columns, rows) = grid;
+        ulong attempt = startupAttempt = terminalStartup.BindTerminal();
+        await packets.SendAsync(terminalStartup.Open(0, ReceiveWindow, MaxChunk, sftp: false), token).ConfigureAwait(false);
         using var stopDelivery = new CancellationTokenSource();
-        Task delivery = DeliverStartupAsync(consumeStartup, stopDelivery.Token);
+        Task? delivery = null;
+        lock (startupGate) channelStartup = deadline;
+        CommitTerminalOpen();
         pump = Task.Run(ReceiveAsync);
         try
         {
-            using (var pty = ChannelMessage(98))
-            {
-                pty.Text("pty-req");
-                pty.Byte(1);
-                pty.Text(profile.AdvertisedType);
-                pty.Number((uint)grid.Columns);
-                pty.Number((uint)grid.Rows);
-                pty.Number(0);
-                pty.Number(0);
-                pty.String(profile.TransmitEncoding == "utf-8" ? new byte[] { 42, 0, 0, 0, 1, 0 } : new byte[] { 0 });
-                await RequestStartupAsync(pty.Memory, delivery, token).ConfigureAwait(false);
-            }
-            using (var shell = ChannelMessage(98))
-            {
-                shell.Text("shell");
-                shell.Byte(1);
-                await RequestStartupAsync(shell.Memory, delivery, token).ConfigureAwait(false);
-            }
+            await terminalOpen.Task.WaitAsync(token).ConfigureAwait(false);
+            var grid = await getGrid(token).ConfigureAwait(false);
+            (columns, rows) = grid;
+            // The pump can buffer early output, but terminal delivery must follow the initial resize.
+            delivery = DeliverStartupAsync(consumeStartup, stopDelivery.Token);
+            var request = terminalStartup.Confirm(peerChannel, profile.AdvertisedType, grid.Columns, grid.Rows,
+                profile.TransmitEncoding == "utf-8");
+            while (!request.IsEmpty)
+                request = await RequestStartupAsync(attempt, request, delivery, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
         }
         catch
@@ -462,43 +460,92 @@ internal sealed partial class SshSessionWire : ISessionWire
             // still belongs to this startup generation and must settle there.
             Dispose();
             await pump.ConfigureAwait(false);
-            long admitted;
-            lock (creditGate) admitted = enqueuedTerminalBytes;
+            ResumeStartupDelivery();
+            lock (creditGate) terminalStartup.Drain(attempt, enqueuedTerminalBytes);
+            delivery ??= DeliverStartupAsync(consumeStartup, stopDelivery.Token);
             if (!delivery.IsFaulted)
-                await WaitForStartupDeliveryAsync(admitted, delivery, CancellationToken.None).ConfigureAwait(false);
+                await WaitForStartupDeliveryAsync(attempt, delivery, CancellationToken.None).ConfigureAwait(false);
             throw;
         }
         finally
         {
+            lock (startupGate) channelStartup = null;
             stopDelivery.Cancel();
-            await delivery.ConfigureAwait(false);
+            if (delivery is not null) await delivery.ConfigureAwait(false);
+            ResumeStartupDelivery();
         }
     }
 
-    private async Task RequestStartupAsync(ReadOnlyMemory<byte> payload, Task delivery, CancellationToken token)
+    private async Task<ReadOnlyMemory<byte>> RequestStartupAsync(ulong attempt, ReadOnlyMemory<byte> payload,
+        Task delivery, CancellationToken token)
     {
-        var reply = await terminalRequests.RequestAsync(
-            commit => SendTransferPacketAsync(payload, token, committed: commit), token).ConfigureAwait(false);
-        await WaitForStartupDeliveryAsync(reply.ReceiveFence, delivery, token).ConfigureAwait(false);
-        if (!reply.Success) throw new IOException("The SSH server refused terminal startup.");
+        ResumeStartupDelivery();
+        await terminalRequests.RequestAsync(
+            commit => SendControlAsync(payload, token, commit, requireTerminal: true), token).ConfigureAwait(false);
+        lock (startupGate) channelStartup!.Pause();
+        try { return await WaitForStartupDeliveryAsync(attempt, delivery, token).ConfigureAwait(false); }
+        finally { lock (startupGate) channelStartup!.Resume(); }
     }
 
-    private async Task WaitForStartupDeliveryAsync(long fence, Task delivery, CancellationToken token)
+    private void ResumeStartupDelivery()
     {
+        lock (creditGate)
+        {
+            resumeDelivery?.TrySetResult();
+            resumeDelivery = null;
+        }
+    }
+
+    private async Task<ReadOnlyMemory<byte>> WaitForStartupDeliveryAsync(ulong attempt, Task delivery, CancellationToken token)
+    {
+        bool ended = false;
         while (true)
         {
             Task changed;
             lock (creditGate)
             {
-                if (deliveredStartupBytes >= fence) return;
+                switch (terminalStartup.Delivered(attempt, deliveredTerminalBytes, channelClosure.State,
+                    stop.IsCancellationRequested || token.IsCancellationRequested))
+                {
+                    case NativeSshChannelStartup.Decision.RequestShell:
+                        return terminalStartup.Accepted();
+                    case NativeSshChannelStartup.Decision.FlushEof:
+                        StartupEofPending = true;
+                        return default;
+                    case NativeSshChannelStartup.Decision.Ready:
+                    case NativeSshChannelStartup.Decision.Drained:
+                        return default;
+                    case NativeSshChannelStartup.Decision.Refused:
+                        throw SessionProtocolErrors.Connection(SessionProtocolError.SshStartupRefused);
+                    case NativeSshChannelStartup.Decision.Stopped:
+                        token.ThrowIfCancellationRequested();
+                        throw SessionProtocolErrors.Connection(SessionProtocolError.SshChannelClosed);
+                    case NativeSshChannelStartup.Decision.Wait:
+                        if (ended) throw SessionProtocolErrors.Connection(SessionProtocolError.SshChannelClosed);
+                        break;
+                    default:
+                        throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
+                }
                 changed = startupProgress.Task;
             }
             if (await Task.WhenAny(changed, delivery).WaitAsync(token).ConfigureAwait(false) == delivery)
             {
                 await delivery.ConfigureAwait(false);
-                lock (creditGate) if (deliveredStartupBytes >= fence) return;
-                throw new IOException("The SSH channel closed before completing startup delivery.");
+                ended = true;
             }
+        }
+    }
+
+    internal void StartupEofDelivered(CancellationToken token)
+    {
+        lock (creditGate)
+        {
+            var decision = terminalStartup.Delivered(startupAttempt, deliveredTerminalBytes, channelClosure.State,
+                stop.IsCancellationRequested || token.IsCancellationRequested, eof: true);
+            token.ThrowIfCancellationRequested();
+            if (decision != NativeSshChannelStartup.Decision.Ready)
+                throw SessionProtocolErrors.Connection(SessionProtocolError.SshChannelClosed);
+            StartupEofPending = false;
         }
     }
 
@@ -513,7 +560,6 @@ internal sealed partial class SshSessionWire : ISessionWire
                 if (count == 0) return;
                 lock (creditGate)
                 {
-                    deliveredStartupBytes += count;
                     startupProgress.TrySetResult();
                     startupProgress = NewSignal();
                 }
@@ -528,47 +574,51 @@ internal sealed partial class SshSessionWire : ISessionWire
         }
     }
 
+    private async ValueTask<byte[]> ReadReplyAsync(CancellationToken token, bool authenticate)
+    {
+        if (TakePromptRead() is not { } pending)
+            return await (authenticate ? packets.ReadAsync(token) : ReadRemoteAsync(token)).ConfigureAwait(false);
+        try { return await pending.WaitAsync(token).ConfigureAwait(false); }
+        catch
+        {
+            // The read itself uses the session lifetime. Join it before clearing keys.
+            promptRead = pending;
+            throw;
+        }
+    }
+
     private async Task<byte[]> ReadProtocolAsync(CancellationToken token, bool authenticate, SshRemoteDeadline? stage = null)
     {
-        for (int messages = 0; messages < 128; messages++)
+        var budget = new NativeSshControl.ReplyBudget();
+        while (budget.CanRead)
         {
-            byte[] packet = await ReadRemoteAsync(token).ConfigureAwait(false);
-            bool initialExtension = initialExtensionWindow;
-            initialExtensionWindow = false;
-            if (packet[0] == 7)
-            {
-                if (!initialExtension && (!authenticate || finalExtensionsSeen))
-                    throw new InvalidDataException("SSH extensions arrived outside their negotiated position.");
-                ReadExtensions(packet);
-                if (initialExtension) continue;
-                finalExtensionsSeen = true;
-                packet = await ReadRemoteAsync(token).ConfigureAwait(false);
-                if (packet[0] != 52) throw new InvalidDataException("Final SSH extensions must precede authentication success.");
-                return packet;
-            }
-            if (packet[0] == 20)
-            {
-                using var rekeyDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                rekeyDeadline.CancelAfter(wait);
-                SshHostKey host = await exchange.ExchangeAsync(rekeyDeadline.Token, packet).ConfigureAwait(false);
-                stage?.Pause();
-                try { await ApproveAsync(host, stage?.Parent ?? token).ConfigureAwait(false); }
-                finally { stage?.Resume(); }
-                continue;
-            }
-            if (HandleTransport(packet, authenticate)) continue;
-            if (packet[0] == 80)
-            {
-                var reader = new SshReader(packet);
-                reader.Byte();
-                reader.String();
-                if (reader.Boolean())
-                    await packets.SendAsync(new byte[] { 82 }, token).ConfigureAwait(false);
-                continue;
-            }
-            return packet;
+            // External approvals can outlive the connection deadline. The
+            // caller still owns cancellation of the authentication exchange.
+            byte[] packet = await ReadReplyAsync(token, authenticate).ConfigureAwait(false);
+            var decoded = extensions.Read(packet, ref budget,
+                authenticate ? ExtensionPhase.AuthenticationReply : ExtensionPhase.ServiceReply,
+                authenticate ? ControlPhase.Authentication : ControlPhase.Transport);
+            if (decoded.Action == ControlAction.Extension) continue;
+            var control = HandleControlAsync(packet, decoded, token, stage);
+            if (decoded.Action == ControlAction.Rekey) packet = [];
+            if (!await control.ConfigureAwait(false)) return packet;
         }
-        throw new InvalidDataException("Too many SSH control messages while awaiting a protocol response.");
+        throw SessionProtocolErrors.Invalid(SessionProtocolError.SshControlMessage);
+    }
+
+    private async ValueTask<bool> HandleControlAsync(byte[] packet, NativeSshControl.Decoded decoded, CancellationToken token,
+        SshRemoteDeadline? stage, Queue<HostDecision>? approvals = null)
+    {
+        if (decoded.Action == ControlAction.Rekey)
+        {
+            var rekey = ExchangeAndApproveAsync(packet, token, stage, approvals);
+            packet = [];
+            await rekey.ConfigureAwait(false);
+            return true;
+        }
+        if (!HandleTransport(packet, decoded, out var response)) return false;
+        if (response is not null) await packets.SendAsync(response, token).ConfigureAwait(false);
+        return true;
     }
 
     private async ValueTask<byte[]> ReadRemoteAsync(CancellationToken token)
@@ -578,69 +628,42 @@ internal sealed partial class SshSessionWire : ISessionWire
         return await packets.ReadAsync(deadline.Token).ConfigureAwait(false);
     }
 
-    private async ValueTask SendAuthenticationAsync(ReadOnlyMemory<byte> packet, CancellationToken token,
-        bool padCredentials = false)
+    private async ValueTask SendAuthenticationAsync(ReadOnlyMemory<byte> packet, AuthDriver state, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(wait);
-        await packets.SendAsync(packet, deadline.Token, padCredentials: padCredentials).ConfigureAwait(false);
+        await packets.SendAsync(packet, deadline.Token, admission: deadline.Token,
+            padCredentials: state.PadCredentials != 0).ConfigureAwait(false);
     }
 
-    private bool HandleTransport(byte[] packet, bool authenticate)
+    private bool HandleTransport(byte[] packet, NativeSshControl.Decoded decoded, out byte[]? response)
     {
-        var reader = new SshReader(packet);
-        switch (reader.Byte())
+        response = null;
+        var (action, result) = decoded;
+        switch (action)
         {
-            case 1:
-                reader.Number();
-                Message(reader.String());
-                reader.String();
-                reader.End();
-                throw new IOException("The SSH server disconnected.");
-            case 2:
-                reader.String();
-                reader.End();
-                return true;
-            case 4:
-                reader.Boolean();
-                Message(reader.String());
-                reader.String();
-                reader.End();
-                return true;
-            case 7:
-                throw new InvalidDataException("SSH extensions arrived outside their negotiated position.");
-            case 53 when authenticate:
-                Message(reader.String());
-                reader.String();
-                reader.End();
-                return true;
-            default:
+            case ControlAction.Pass:
                 return false;
+            case ControlAction.Ignore:
+                break;
+            case ControlAction.Message:
+                Message(result.Body(packet));
+                break;
+            case ControlAction.Disconnect:
+                Message(result.Body(packet));
+                throw SessionProtocolErrors.Connection(SessionProtocolError.SshRemoteDisconnect);
+            case ControlAction.Respond:
+                response = result.CopyReply();
+                break;
+            case ControlAction.GlobalReply:
+                mux.Advance(NativeSshMux.Event.Reply);
+                break;
+            case ControlAction.InvalidChannel:
+                throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
+            default:
+                throw SessionProtocolErrors.Invalid(SessionProtocolError.SshControlMessage);
         }
-    }
-
-    private void ReadExtensions(byte[] packet)
-    {
-        var reader = new SshReader(packet);
-        reader.Expect(7);
-        uint count = reader.Number();
-        if (count > reader.Length / 8) throw new InvalidDataException("Invalid SSH extensions.");
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        for (uint i = 0; i < count; i++)
-        {
-            var name = reader.String();
-            var value = reader.String();
-            if (name.IsEmpty || name.ContainsAnyExceptInRange((byte)33, (byte)126) ||
-                !seen.Add(Encoding.ASCII.GetString(name))) throw new InvalidDataException("Invalid SSH extension name.");
-            if (name.SequenceEqual("server-sig-algs"u8))
-            {
-                using var list = new SshWriter(value.Length + 4);
-                list.String(value);
-                var names = new SshReader(list.Span);
-                serverSignatureAlgorithms = SshKeyExchange.ReadNames(ref names);
-            }
-        }
-        reader.End();
+        return true;
     }
 
     private void Message(ReadOnlySpan<byte> body)
@@ -648,7 +671,7 @@ internal sealed partial class SshSessionWire : ISessionWire
         if (messages >= 64 || messageBytes >= 256 * 1024 || interaction.Message is null) return;
         int length = Math.Min(body.Length, Math.Min(16 * 1024, 256 * 1024 - messageBytes));
         string safe = InertText(Encoding.UTF8.GetString(body[..length]));
-        if (length < body.Length) safe += " [窶ｦ]";
+        if (length < body.Length) safe += " [\u2026]";
         messages++;
         messageBytes += length;
         interaction.Message(safe);
@@ -668,6 +691,9 @@ internal sealed partial class SshSessionWire : ISessionWire
         return safe.ToString();
     }
 
+    // Receiving CLOSE stops admission immediately. ProtocolEnded also waits
+    // for our response and is used by the receive drain.
+    internal bool AcceptsTerminalWork => !channelClosure.PeerClosed && !channelClosure.CloseRequested && !stop.IsCancellationRequested;
     internal Task PeerClosed => channelClosure.ProtocolEnded;
     internal Exception? PeerCloseFailure => channelClosure.Failure;
 
@@ -679,6 +705,7 @@ internal sealed partial class SshSessionWire : ISessionWire
             var (count, source) = await ReadTerminalPayloadAsync(buffer, token).ConfigureAwait(false);
             if (count == 0) return 0;
             await consume(source, buffer[..count].ToArray(), CancellationToken.None).ConfigureAwait(false);
+            lock (creditGate) deliveredTerminalBytes += count;
             Acknowledge(count);
             return count;
         }
@@ -690,15 +717,24 @@ internal sealed partial class SshSessionWire : ISessionWire
     {
         while (true)
         {
+            Task? paused = null;
             lock (creditGate)
             {
-                if (incomingCount != 0) return ReadBuffered(buffer.Span);
-                if (channelClosure.ReceiveEnded) return default;
+                int limit = resumeDelivery is null ? buffer.Length : terminalStartup.Limit(deliveredTerminalBytes, buffer.Length);
+                if (limit == 0 && resumeDelivery is not null) paused = resumeDelivery.Task;
+                else if (incomingCount != 0) return ReadBuffered(buffer.Span[..limit]);
+                else if (channelClosure.ReceiveEnded) return default;
+            }
+            if (paused is not null)
+            {
+                await paused.WaitAsync(token).ConfigureAwait(false);
+                continue;
             }
             if (!await incomingReady.Reader.WaitToReadAsync(token).ConfigureAwait(false))
             {
                 // Closing may race with the final buffer notification.
-                lock (creditGate) return incomingCount == 0 ? default : ReadBuffered(buffer.Span);
+                lock (creditGate) if (incomingCount == 0) return default;
+                continue;
             }
             incomingReady.Reader.TryRead(out _);
         }
@@ -726,7 +762,7 @@ internal sealed partial class SshSessionWire : ISessionWire
         lock (creditGate)
         {
             if (bytes.Length > incoming.Length - incomingCount)
-                throw new InvalidDataException("SSH receive window exceeded.");
+                throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelWindow);
             int start = (incomingStart + incomingCount) & (ReceiveWindow - 1);
             int first = Math.Min(bytes.Length, incoming.Length - start);
             bytes[..first].CopyTo(incoming.AsSpan(start));
@@ -780,21 +816,20 @@ internal sealed partial class SshSessionWire : ISessionWire
             linked.Token.ThrowIfCancellationRequested();
             if (cutoff?.IsStopped() == true)
             {
-                stopAt ??= cutoff.BoundaryAtOrAfter(submitted);
+                stopAt ??= SessionTransport.WriteLimit(submitted, buffer.Length, cutoff.BoundaryAtOrAfter(submitted),
+                    true, progress.State.Uncertain is not null);
                 if (stopAt == submitted) return submitted;
             }
             bool finishing = stopAt.HasValue;
             bool boundary = cutoff is not null ? !finishing : beforeUnit is null || IsCompleteBoundary(submitted);
-            if (cutoff is null && boundary && InputStopped()) return submitted;
+            int unitEnd = submitted;
+            if (cutoff is null && beforeUnit is not null && !boundary)
+                do { unitEnd++; } while (!IsCompleteBoundary(unitEnd));
+            int end = stopAt ?? SessionTransport.WriteLimit(submitted, buffer.Length, unitEnd,
+                cutoff is null && InputStopped());
+            if (end == submitted) return submitted;
             CancellationToken admission = submitted == 0 && beforeFirst is not null ? beforeFirst.Token :
                 boundary && beforeUnit is not null ? beforeUnit.Token : linked.Token;
-            int requested = (stopAt ?? buffer.Length) - submitted;
-            if (cutoff is null && beforeUnit is not null && !boundary)
-            {
-                requested = 1;
-                while (!IsCompleteBoundary(submitted + requested)) requested++;
-            }
-
             try
             {
                 await send.WaitAsync(admission, payload: true).ConfigureAwait(false);
@@ -804,14 +839,15 @@ internal sealed partial class SshSessionWire : ISessionWire
                     int count;
                     lock (creditGate)
                     {
-                        if (peerClosed || channelClosure.CloseRequested) throw new IOException("The SSH channel is closed.");
-                        count = exchange.IsDue ? 0 : channelWindow.ReserveSend(requested);
-                        if (count == 0) waitForCredit = exchange.IsDue ? rekeyCompleted.Task : creditChanged.Task;
+                        count = progress.Reserve(channelWindow, creditGate, end, () => AcceptsTerminalWork, exchange.IsDue);
+                        if (count == SshSendProgress.AwaitRekey)
+                            waitForCredit = Task.WhenAny(rekeyCompleted.Task, creditChanged.Task);
+                        else if (count == 0) waitForCredit = creditChanged.Task;
                     }
-                    if (count != 0)
+                    if (count > 0)
                     {
-                        using var data = ChannelMessage(94, count + 32);
-                        data.String(buffer.Span.Slice(submitted, count));
+                        using var data = SshChannelFrame.Message(ChannelCommand.Data, peerChannel,
+                            buffer.Span.Slice(submitted, count));
                         try
                         {
                             await packets.SendChannelAsync(data.Memory, stop.Token, admission, () =>
@@ -819,20 +855,16 @@ internal sealed partial class SshSessionWire : ISessionWire
                                 if (!finishing && cutoff?.IsStopped() == true) throw new OperationCanceledException(cutoff.Token);
                                 if (cutoff is null && boundary && InputStopped()) throw new OperationCanceledException(stopInput);
                                 if (submitted == 0) onFirstSubmission?.Invoke();
-                                lock (creditGate) channelWindow.CommitSend(count);
                             }, progress, count).ConfigureAwait(false);
                         }
                         catch (Exception error) when (error is TransportAdmissionRejectedException ||
+                            SessionProtocolErrors.Code(error) == SessionProtocolError.SshChannelClosed ||
                             error is OperationCanceledException && progress.State.Uncertain is null && !stop.IsCancellationRequested)
                         {
-                            lock (creditGate)
-                            {
-                                channelWindow.CancelSend(count);
-                                SignalCredit();
-                            }
+                            lock (creditGate) SignalCredit();
                             throw;
                         }
-                        submitted += count;
+                        submitted = progress.State.DefiniteBytes;
                     }
                 }
                 catch (Exception error) when (error is TransportAdmissionRejectedException ||
@@ -843,9 +875,15 @@ internal sealed partial class SshSessionWire : ISessionWire
                 {
                     throw;
                 }
-                catch
+                catch (IOException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshChannelClosed)
                 {
-                    Dispose();
+                    // Admission stopped before committing credit. The peer's CLOSE
+                    // reply still needs this writer and the live packet stream.
+                    throw;
+                }
+                catch (Exception error)
+                {
+                    FailPacketWrite(error);
                     throw;
                 }
                 finally { send.Release(); }
@@ -875,7 +913,7 @@ internal sealed partial class SshSessionWire : ISessionWire
 
     private void Acknowledge(int count)
     {
-        if (stop.IsCancellationRequested || peerClosed) return;
+        if (stop.IsCancellationRequested || channelClosure.PeerClosed) return;
         int adjust = CollectCredit(count);
         if (adjust != 0) _ = ReturnCreditAsync(adjust);
     }
@@ -888,14 +926,8 @@ internal sealed partial class SshSessionWire : ISessionWire
     public async Task ResizeAsync(int width, int height, CancellationToken token)
     {
         if (width == columns && height == rows) return;
-        using var change = ChannelMessage(98);
-        change.Text("window-change");
-        change.Byte(0);
-        change.Number((uint)width);
-        change.Number((uint)height);
-        change.Number(0);
-        change.Number(0);
-        await SendControlAsync(change.Memory, token).ConfigureAwait(false);
+        var packet = NativeSshChannelStartup.Resize(peerChannel, width, height);
+        await SendControlAsync(packet, token, requireTerminal: true).ConfigureAwait(false);
         columns = width;
         rows = height;
     }
@@ -904,13 +936,13 @@ internal sealed partial class SshSessionWire : ISessionWire
     {
         try
         {
-            await SubmitReceiveGrantsAsync(count, channelWindow, creditGate, type => ChannelMessage(type),
-                (packet, commit) => SendControlAsync(packet, stop.Token, commit)).ConfigureAwait(false);
+            await SubmitReceiveGrantsAsync(count, channelWindow, creditGate, peerChannel,
+                (packet, commit) => SendControlAsync(packet, stop.Token, commit, requireTerminal: true)).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is IOException or SocketException or CryptographicException
             or OperationCanceledException or ObjectDisposedException)
         {
-            if (!stop.IsCancellationRequested)
+            if (!stop.IsCancellationRequested && AcceptsTerminalWork)
             {
                 channelClosure.RecordFailure(exception);
                 incomingReady.Writer.TryComplete(exception);
@@ -920,13 +952,12 @@ internal sealed partial class SshSessionWire : ISessionWire
     }
 
     private static async Task SubmitReceiveGrantsAsync(int count, SshChannelWindow window, object gate,
-        Func<byte, SshWriter> channelMessage, Func<ReadOnlyMemory<byte>, Action, Task> submit,
+        uint peer, Func<ReadOnlyMemory<byte>, Action, Task> submit,
         Func<bool>? canContinue = null)
     {
         while (count != 0)
         {
-            using var adjust = channelMessage(93);
-            adjust.Number((uint)count);
+            using var adjust = SshChannelFrame.Message(ChannelCommand.Adjust, peer, grant: (uint)count);
             int grant = count;
             await submit(adjust.Memory, () =>
             {
@@ -936,37 +967,63 @@ internal sealed partial class SshSessionWire : ISessionWire
         }
     }
 
+    private void CountOpenControl()
+    {
+        if (terminalState != OpenState.Pending) return;
+        mux.Advance(NativeSshMux.Event.OpenControl);
+    }
+
+    private void NoteLiveness()
+    {
+        mux.Advance(NativeSshMux.Event.Received, Environment.TickCount64);
+    }
+
     private async Task ReceiveAsync()
     {
         Task<byte[]>? read = null;
+        Task? transferredRead = null;
         try
         {
-            lastLiveness = Environment.TickCount64;
-            read = packets.ReadAsync(stop.Token).AsTask();
+            NoteLiveness();
+            read = TakePromptRead() ?? packets.ReadAsync(stop.Token).AsTask();
             Task timer = Task.Delay(TimeSpan.FromSeconds(1), stop.Token);
-            while (!peerClosed && !stop.IsCancellationRequested)
+            while (!channelClosure.PeerClosed && !stop.IsCancellationRequested)
             {
-                Task ready = await Task.WhenAny(read, timer).ConfigureAwait(false);
-                if (ready == timer)
+                if (await Task.WhenAny(read, timer).ConfigureAwait(false) == timer)
                 {
                     timer = Task.Delay(TimeSpan.FromSeconds(1), stop.Token);
-                    if (!exchange.IsDue)
-                    {
-                        await CheckLivenessAsync().ConfigureAwait(false);
-                        continue;
-                    }
-                    await RekeyAsync(null, read).ConfigureAwait(false);
+                    bool starting;
+                    lock (startupGate) starting = channelStartup is not null;
+                    var decision = mux.Advance(NativeSshMux.Event.Timer, Environment.TickCount64,
+                        livenessEnabled ? livenessInterval : 0, starting, exchange.IsDue, channelClosure.PeerClosed);
+                    if (decision == NativeSshMux.Decision.Probe) await SendProbeAsync().ConfigureAwait(false);
+                    if (decision != NativeSshMux.Decision.Rekey) continue;
+                    // Join the I/O if rekey times out, without retaining the
+                    // completed task's payload through the following reads.
+                    transferredRead = ObserveReadAsync(read);
+                    var rekey = RekeyAsync(null, read);
+                    read = null;
+                    await rekey.ConfigureAwait(false);
+                    transferredRead = null;
                 }
                 else
                 {
                     byte[] packet = await read.ConfigureAwait(false);
-                    if (packet[0] == 20) await RekeyAsync(packet, null).ConfigureAwait(false);
-                    else await ProcessAsync(packet, stop.Token).ConfigureAwait(false);
-                    if (!peerClosed && exchange.IsDue) await RekeyAsync(null, null).ConfigureAwait(false);
+                    read = null;
+                    CountOpenControl();
+                    var processing = ProcessAsync(packet, stop.Token);
+                    packet = [];
+                    await processing.ConfigureAwait(false);
+                    bool initiate =
+                        mux.Advance(NativeSshMux.Event.Ready, due: exchange.IsDue, closed: channelClosure.PeerClosed) == NativeSshMux.Decision.Rekey;
+                    if (initiate) await RekeyAsync(null, null).ConfigureAwait(false);
                 }
-                lastLiveness = Environment.TickCount64;
-                unansweredWindows = 0;
-                if (!peerClosed) read = packets.ReadAsync(stop.Token).AsTask();
+                // A confirmation can arrive under a held key. Do not issue
+                // PTY until every intervening exchange and decision succeeds.
+                if (terminalState == OpenState.Confirmed) terminalOpen.TrySetResult();
+                NoteLiveness();
+                if (channelClosure.PeerClosed) break;
+                read = TakePromptRead() ?? packets.ReadAsync(stop.Token).AsTask();
             }
             incomingReady.Writer.TryComplete();
         }
@@ -978,19 +1035,64 @@ internal sealed partial class SshSessionWire : ISessionWire
         }
         finally
         {
-            terminalRequests.End(new IOException("The SSH terminal channel ended."));
+            var failure = channelClosure.Failure ?? SessionProtocolErrors.Connection(SessionProtocolError.SshChannelClosed);
+            if (terminalOpen.TrySetException(failure)) _ = terminalOpen.Task.Exception;
+            terminalRequests.End(failure);
             // A timed-out exchange may still own its original stream read.
             EndTransferChannel();
             // End that read before the packet keys can be released.
-            if (read is { IsCompleted: false })
+            if ((read ?? transferredRead) is { IsCompleted: false } pending)
             {
                 stop.Cancel();
                 client.Dispose();
-                try { await read.ConfigureAwait(false); }
+                try { await pending.ConfigureAwait(false); }
                 catch (Exception exception) when (exception is IOException or SocketException or
                     OperationCanceledException or ObjectDisposedException or CryptographicException) { }
             }
             channelClosure.EndProtocol();
+        }
+
+        static async Task ObserveReadAsync(Task pending) =>
+            await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+    }
+
+    private async Task ExchangeAndApproveAsync(byte[]? init, CancellationToken token,
+        SshRemoteDeadline? stage = null, Queue<HostDecision>? approvals = null,
+        Func<byte[], CancellationToken, ValueTask>? inFlight = null, Task<byte[]>? pendingRead = null)
+    {
+        SshHostKey host;
+        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            deadline.CancelAfter(wait);
+            var exchanging = exchange.ExchangeAsync(deadline.Token, init, inFlight, pendingRead);
+            init = null;
+            pendingRead = null;
+            host = await exchanging.ConfigureAwait(false);
+        }
+        var decision = new HostDecision(host, trust.Register(host));
+        if (approvals is not null)
+        {
+            NativeSshControl.CheckApprovalCapacity(approvals.Count);
+            approvals.Enqueue(decision);
+            return;
+        }
+        if (trust.Allowed(decision.Generation)) return;
+
+        // PTY and shell replies are handled by the pump. Startup may finish
+        // independently, so detach its deadline before the caller disposes it.
+        SshRemoteDeadline? active;
+        lock (startupGate)
+        {
+            active = stage ?? channelStartup;
+            active?.Pause();
+        }
+        transferDeadlines.SetPaused(true);
+        try { await ApproveAsync(decision, stage?.Parent ?? token).ConfigureAwait(false); }
+        finally
+        {
+            transferDeadlines.SetPaused(false);
+            lock (startupGate)
+                if (stage is not null || active == channelStartup) active?.Resume();
         }
     }
 
@@ -999,15 +1101,18 @@ internal sealed partial class SshSessionWire : ISessionWire
         await send.WaitAsync(stop.Token).ConfigureAwait(false);
         try
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-            deadline.CancelAfter(wait);
-            SshHostKey host = await exchange.ExchangeAsync(deadline.Token, init,
-                (packet, token) => ProcessAsync(packet, token, duringExchange: true), pendingRead).ConfigureAwait(false);
-            await ApproveAsync(host, stop.Token).ConfigureAwait(false);
-            while (deferredControls.TryDequeue(out byte[]? response))
+            var exchanging = ExchangeAndApproveAsync(init, stop.Token,
+                inFlight: (packet, token) => ProcessAsync(packet, token, duringExchange: true),
+                pendingRead: pendingRead);
+            init = null;
+            pendingRead = null;
+            await exchanging.ConfigureAwait(false);
+            while (deferredControls.TryPeek(out var reply))
             {
-                deferredBytes -= response.Length;
-                await packets.SendAsync(response, stop.Token).ConfigureAwait(false);
+                trust.Flush(reply.Ticket);
+                deferredControls.Dequeue();
+                mux.Advance(NativeSshMux.Event.Flush, reply.Packet.Length);
+                await packets.SendAsync(reply.Packet, stop.Token).ConfigureAwait(false);
             }
             lock (creditGate)
             {
@@ -1028,115 +1133,103 @@ internal sealed partial class SshSessionWire : ISessionWire
 
     internal async ValueTask ProcessAsync(byte[] packet, CancellationToken token, bool duringExchange = false)
     {
-        if (HandleTransport(packet, authenticate: false)) return;
-        var reader = new SshReader(packet);
-        byte type = reader.Byte();
-        if (type == 80)
+        var phase = terminalState == OpenState.Pending ? ControlPhase.Opening : ControlPhase.Connected;
+        var decoded = NativeSshControl.Read(packet, phase);
+        if (decoded.Action == ControlAction.Rekey)
         {
-            reader.String();
-            if (reader.Boolean())
-                await RespondAsync(new byte[] { 82 }, token, duringExchange).ConfigureAwait(false);
+            if (duringExchange) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshControlMessage);
+            mux.Advance(NativeSshMux.Event.PeerInit);
+            var rekey = RekeyAsync(packet, null);
+            packet = [];
+            await rekey.ConfigureAwait(false);
             return;
         }
-        if (type is 81 or 82)
+        if (HandleTransport(packet, decoded, out var controlReply))
         {
-            reader.End();
-            if (pendingKeepalives == 0) throw new InvalidDataException("Unexpected SSH global request reply.");
-            pendingKeepalives--;
+            if (controlReply is not null)
+                await RespondAsync(controlReply, token, duringExchange).ConfigureAwait(false);
             return;
         }
-        if (type == 90)
+        var frame = SshChannelFrame.Read(packet, out var target);
+        if (terminalState == OpenState.Pending)
         {
-            reader.String();
-            uint other = reader.Number();
-            reader.Number();
-            reader.Number();
-            using var rejection = new SshWriter();
-            rejection.Byte(92);
-            rejection.Number(other);
-            rejection.Number(1);
-            rejection.String([]);
-            rejection.String([]);
-            await RespondAsync(rejection.Memory, token, duringExchange).ConfigureAwait(false);
+            var decision = mux.Route(frame, channelClosure);
+            if (decision == SshChannelFrame.Route.Refuse)
+                throw SessionProtocolErrors.Connection(SessionProtocolError.SshStartupRefused);
+            if (decision != SshChannelFrame.Route.Confirm)
+                throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
+            channelWindow.Open(frame.Window, frame.Maximum);
             return;
         }
-        uint channel = reader.Number();
-        if (channel != 0)
+        if (target == SshChannelFrame.Target.Transfer)
         {
-            await ProcessTransferAsync(channel, type, packet.AsMemory(5), token, duringExchange).ConfigureAwait(false);
+            await ProcessTransferAsync(frame, packet, token, duringExchange).ConfigureAwait(false);
             return;
         }
-        switch (type)
+        var route = mux.Route(frame, channelClosure);
+        switch (route)
         {
-            case 93:
-                uint amount = reader.Number();
-                reader.End();
+            case SshChannelFrame.Route.Ignore:
+                return;
+            case SshChannelFrame.Route.Credit:
+                uint amount = frame.Value;
                 lock (creditGate)
                 {
                     channelWindow.AddSend(amount);
                     SignalCredit();
                 }
                 break;
-            case 94:
-            case 95:
-                uint dataType = type == 95 ? reader.Number() : 0;
-                byte[] bytes = reader.String().ToArray();
-                reader.End();
-                if (channelClosure.ReceiveEnded || bytes.Length > MaxChunk) throw new InvalidDataException("Unexpected SSH channel data.");
+            case SshChannelFrame.Route.StandardError:
+            case SshChannelFrame.Route.Payload:
+            case SshChannelFrame.Route.Discard:
+                byte[] bytes = frame.Payload(packet).ToArray();
                 lock (creditGate) channelWindow.AcceptReceive(bytes.Length);
                 if (bytes.Length != 0)
                 {
-                    bool terminalPayload = type == 94 || dataType == 1;
-                    if (terminalPayload) EnqueueTerminalPayload(bytes, type == 95);
+                    if (route != SshChannelFrame.Route.Discard) EnqueueTerminalPayload(bytes, route == SshChannelFrame.Route.StandardError);
                     else Acknowledge(bytes.Length);
                 }
                 break;
-            case 96:
-                reader.End();
+            case SshChannelFrame.Route.Eof:
                 channelClosure.ReceiveEof();
                 incomingReady.Writer.TryWrite(true);
                 break;
-            case 97:
-                reader.End();
-                using (var close = ChannelMessage(97))
-                    await RespondCloseAsync(close.Memory, token, duringExchange).ConfigureAwait(false);
+            case SshChannelFrame.Route.Close:
                 lock (creditGate)
                 {
-                    peerClosed = true;
+                    channelClosure.ReceiveClose();
                     SignalCredit();
                 }
-                channelClosure.EndProtocol();
+                incomingReady.Writer.TryWrite(true);
+                using (var close = ChannelMessage(ChannelCommand.Close))
+                    await RespondCloseAsync(close.Memory, token, duringExchange).ConfigureAwait(false);
+                // The pump completes ProtocolEnded after the exchange has
+                // flushed any deferred CLOSE or recorded the write failure.
                 break;
-            case 98:
-                ReadOnlySpan<byte> request = reader.String();
-                bool wantsReply = reader.Boolean();
-                bool exitStatus = request.SequenceEqual("exit-status"u8);
-                bool exitSignal = request.SequenceEqual("exit-signal"u8);
-                if (exitStatus)
+            case SshChannelFrame.Route.Request:
+                // Keep metadata separate from the receive stream. EOF and close
+                // still own the lifetime of later data and recording.
+                lock (creditGate) channelClosure.RecordExit(in frame, packet, enqueuedTerminalBytes);
+                if (frame.Response != ChannelCommand.None)
                 {
-                    reader.Number();
-                    reader.End();
-                }
-                else if (exitSignal)
-                {
-                    reader.String();
-                    reader.Boolean();
-                    reader.String();
-                    reader.String();
-                    reader.End();
-                }
-                if (wantsReply)
-                {
-                    using var response = ChannelMessage(exitStatus || exitSignal ? (byte)99 : (byte)100);
+                    using var response = ChannelMessage(frame.Response);
                     await RespondAsync(response.Memory, token, duringExchange).ConfigureAwait(false);
                 }
                 break;
-            case 99 or 100:
-                reader.End();
-                lock (creditGate) terminalRequests.Complete(type == 99, enqueuedTerminalBytes);
+            case SshChannelFrame.Route.Success:
+            case SshChannelFrame.Route.Failure:
+                bool accepted = route == SshChannelFrame.Route.Success;
+                lock (creditGate)
+                {
+                    terminalRequests.Complete(accepted);
+                    terminalStartup.Reply(startupAttempt, accepted, enqueuedTerminalBytes, channelClosure.State);
+                    // Do not start the next output callback until startup advances.
+                    // This also separates adjacent DATA packets in the same ring.
+                    resumeDelivery = NewSignal();
+                }
                 break;
             default:
-                throw new InvalidDataException($"Unexpected SSH channel message ({type}).");
+                throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
         }
     }
 
@@ -1152,7 +1245,12 @@ internal sealed partial class SshSessionWire : ISessionWire
         try
         {
             if (Volatile.Read(ref closed) != 0 || !channelClosure.ScheduleClosePacket()) return;
-            await packets.SendAsync(close, token).ConfigureAwait(false);
+            try { await packets.SendAsync(close, token).ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                FailPacketWrite(error);
+                throw;
+            }
         }
         finally { send.Release(); }
     }
@@ -1163,10 +1261,15 @@ internal sealed partial class SshSessionWire : ISessionWire
         finally { await ReleaseReceiveAsync().ConfigureAwait(false); }
     }
 
+    internal void StopInput()
+    {
+        lock (creditGate)
+            if (channelClosure.RequestClose()) SignalCredit();
+    }
+
     internal Task DisconnectForDeliveryAsync()
     {
-        if (channelClosure.RequestClose())
-            lock (creditGate) SignalCredit();
+        StopInput();
         lock (shutdownGate) return shutdown ??= CloseChannelAsync();
     }
 
@@ -1177,7 +1280,7 @@ internal sealed partial class SshSessionWire : ISessionWire
         {
             if (Volatile.Read(ref closed) == 0)
             {
-                using var close = ChannelMessage(97);
+                using var close = ChannelMessage(ChannelCommand.Close);
                 await RespondCloseAsync(close.Memory, deadline.Token, defer: false).ConfigureAwait(false);
                 await channelClosure.ProtocolEnded.WaitAsync(deadline.Token).ConfigureAwait(false);
             }
@@ -1214,64 +1317,84 @@ internal sealed partial class SshSessionWire : ISessionWire
         }
     }
 
-    private async Task CheckLivenessAsync()
+    private async Task SendProbeAsync()
     {
-        if (!livenessEnabled || peerClosed || Environment.TickCount64 - lastLiveness < livenessInterval) return;
-        lastLiveness = Environment.TickCount64;
-        if (pendingKeepalives > 0 && ++unansweredWindows >= 3)
-            throw new IOException("The SSH server did not respond to liveness checks.");
-        if (pendingKeepalives >= 3) return;
-        using var request = new SshWriter();
-        request.Byte(80);
-        request.Text("keepalive@openssh.com");
-        request.Byte(1);
-        pendingKeepalives++;
+        using var request = ChannelMessage(ChannelCommand.KeepAlive);
         await SendControlAsync(request.Memory, stop.Token).ConfigureAwait(false);
     }
 
     private Task RespondAsync(ReadOnlyMemory<byte> response, CancellationToken token, bool defer)
     {
         if (!defer) return SendControlAsync(response, token);
-        if (deferredControls.Count == 128 || response.Length > 256 * 1024 - deferredBytes)
-            throw new IOException("The SSH deferred control queue reached its limit.");
+        mux.Advance(NativeSshMux.Event.Defer, response.Length);
         byte[] saved = response.ToArray();
-        deferredBytes += saved.Length;
-        deferredControls.Enqueue(saved);
+        deferredControls.Enqueue((trust.Defer(), saved));
         return Task.CompletedTask;
     }
 
-    private SshWriter ChannelMessage(byte type, int capacity = 256)
-    {
-        var packet = new SshWriter(capacity);
-        packet.Byte(type);
-        packet.Number(peerChannel);
-        return packet;
-    }
+    private SshWriter ChannelMessage(ChannelCommand command) =>
+        SshChannelFrame.Message(command, peerChannel);
 
-    private async Task SendControlAsync(ReadOnlyMemory<byte> packet, CancellationToken token, Action? committed = null)
+    private async Task SendControlAsync(ReadOnlyMemory<byte> packet, CancellationToken token,
+        Action? committed = null, bool requireTerminal = false)
     {
-        await send.WaitAsync(token).ConfigureAwait(false);
-        bool issued = false;
+        using var admission = CancellationTokenSource.CreateLinkedTokenSource(token, stop.Token);
+        await send.WaitAsync(admission.Token).ConfigureAwait(false);
         try
         {
-            await packets.SendAsync(packet, stop.Token, token, () =>
+            await SubmitPacketAsync(packet, admission.Token, requireTerminal ? CommitTerminal : committed).ConfigureAwait(false);
+
+            void CommitTerminal()
             {
-                issued = true;
-                committed?.Invoke();
-            }).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!issued && !stop.IsCancellationRequested) { throw; }
-        catch
-        {
-            Dispose();
-            throw;
+                lock (creditGate)
+                {
+                    if (!AcceptsTerminalWork)
+                        throw SessionProtocolErrors.Connection(SessionProtocolError.SshChannelClosed);
+                    committed?.Invoke();
+                }
+            }
         }
         finally { send.Release(); }
     }
 
-    private static void RequireChannel(ref SshReader reader)
+    // Control and transfer packets share one admission boundary. A refusal
+    // before commitment leaves the transport available for the CLOSE reply.
+    private async Task SubmitPacketAsync(ReadOnlyMemory<byte> packet, CancellationToken token, Action? committed,
+        SshSendProgress? progress = null, int count = 0)
     {
-        if (reader.Number() != 0) throw new InvalidDataException("Invalid SSH channel identifier.");
+        bool issued = false;
+        void Commit()
+        {
+            committed?.Invoke();
+            issued = true;
+        }
+
+        try
+        {
+            if (progress is null)
+                await packets.SendAsync(packet, stop.Token, token, Commit).ConfigureAwait(false);
+            else
+                await packets.SendChannelAsync(packet, stop.Token, token, Commit, progress, count).ConfigureAwait(false);
+        }
+        catch (Exception error) when (!issued && (error is OperationCanceledException or SftpException ||
+            SessionProtocolErrors.Code(error) == SessionProtocolError.SshChannelClosed)) { throw; }
+        catch (Exception error)
+        {
+            FailPacketWrite(error);
+            throw;
+        }
+    }
+
+    private void FailPacketWrite(Exception error)
+    {
+        // Dispose cancels the reader. Publish the write failure first so
+        // the receive loop cannot report a clean end of stream instead.
+        if (!stop.IsCancellationRequested)
+        {
+            channelClosure.RecordFailure(error);
+            incomingReady.Writer.TryComplete(error);
+        }
+        Dispose();
     }
 
     private void SignalCredit()
@@ -1285,6 +1408,7 @@ internal sealed partial class SshSessionWire : ISessionWire
     public void Dispose()
     {
         if (Interlocked.Exchange(ref closed, 1) != 0) return;
+        trust.Cancel();
         stop.Cancel();
         client.Dispose();
         _ = ClearAsync();
@@ -1295,6 +1419,10 @@ internal sealed partial class SshSessionWire : ISessionWire
         try
         {
             if (pump is not null) await pump.ConfigureAwait(false);
+            if (promptRead is { } pending)
+                await ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            promptRead = null;
+            heldReplies.Clear();
             await send.WaitAsync().ConfigureAwait(false);
             try { packets.Dispose(); }
             finally { send.Release(); }

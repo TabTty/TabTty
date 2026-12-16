@@ -238,7 +238,7 @@ internal sealed partial class AiCollaboration(App app, TimeProvider? clock = nul
                 catch (Exception exception) when (exception is IOException or SocketException or
                     OperationCanceledException or InvalidOperationException or CryptographicException)
                 {
-                    control.ReportUncertain(share, definitePayloadBytes: 0);
+                    control.ReportUncertain(share, control.Lease.ConfirmedReleaseBytes);
                 }
             }
         }
@@ -294,15 +294,19 @@ internal sealed partial class AiCollaboration(App app, TimeProvider? clock = nul
             string id = args.String("session");
             if (!shares.TryGetValue(id, out var candidate) || candidate.Peer != peer) throw new ToolException("not_shared");
             share = candidate;
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, share.Lifetime.Token, peer.Lifetime.Token);
-            var work = linked.Token;
+            // A send observes the original request token and the control lease independently.
+            // EndSharing and Detach revoke that lease. Linking the request here would hide
+            // CancelAsync until its callbacks run, even at the native write gate.
+            using var linked = name == "tabtty_send_input" ? null :
+                CancellationTokenSource.CreateLinkedTokenSource(token, share.Lifetime.Token, peer.Lifetime.Token);
+            var work = linked?.Token ?? token;
             object result = name switch
             {
                 "tabtty_read_state" => await ReadStateAsync(share, args, work),
                 "tabtty_read_history" => await ReadHistoryAsync(share, args, work),
                 "tabtty_search_history" => await SearchHistoryAsync(share, args, work),
                 "tabtty_wait" => await WaitAsync(share, args, work),
-                "tabtty_send_input" => await SendAsync(share, args, work),
+                "tabtty_send_input" => await SendAsync(share, args, token),
                 "tabtty_return_control" => Return(share, args),
                 _ => throw new ToolException("invalid_request"),
             };
@@ -510,6 +514,8 @@ internal sealed partial class AiCollaboration(App app, TimeProvider? clock = nul
             if (DeliveryUncertain(result)) control.ReportUncertain(share, attempt.DefinitePayloadBytes);
             if (share.Control == control) EndControl(share.Tab);
         }
+        if (attempt.ReplyFailure is { } reply)
+            share.Tab.ReportDeliveryPrefix(TerminalTab.FailureDetail(reply), reply.ConfirmedPayloadBytes);
         if (attempt.Admitted) share.Tab.RefreshInputOutput();
         return result;
 
@@ -540,7 +546,7 @@ internal sealed partial class AiCollaboration(App app, TimeProvider? clock = nul
             { code = "busy"; }
             if (code is not null)
             {
-                delivery = !attempt.Admitted || attempt.Submission == TransportSubmission.NotIssued ? "not_sent" :
+                delivery = !attempt.Admitted || attempt.Submission is TransportSubmission.NotIssued or TransportSubmission.ZeroByteCompletion ? "not_sent" :
                     attempt.CompletedWrites > 0 || attempt.Submission == TransportSubmission.Partial ? "possibly_partial" : "unknown";
                 return DeliveryError(delivery == "not_sent" ? code : "send_uncertain", delivery, sequence, attempt.Admitted, control);
             }

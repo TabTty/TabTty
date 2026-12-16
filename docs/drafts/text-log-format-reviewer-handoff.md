@@ -291,8 +291,10 @@ They are specification examples, not already-executed conformance tests.
 ## Readiness and evidence limits
 
 The two new contracts are settled and ready for separately requested
-implementation. ADR 0007's Rust semantics / C# session and file-lifecycle
-allocation is unchanged. Current source, candidate DLL hashes and previous
+implementation. Under [ADR 0007](../adr/0007-complete-terminal-processing-in-rust.md),
+Rust orders recording boundaries and supplies the content of Raw, Text and
+Terminal. C# manages the recording group and saves that output to the matching
+files. Current source, candidate DLL hashes and previous
 ABI/test totals concern earlier contracts and are not proof of these formats.
 
 This work reorganizes documentation only. Documentation checks cover bilingual

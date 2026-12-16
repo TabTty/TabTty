@@ -1,0 +1,353 @@
+//! SFTP v3 reply bodies. Name bytes are opaque and belong to the original frame.
+use super::{ssh_channel::number, ssh_transport::field};
+
+fn single_string(mut body: &[u8]) -> Option<&[u8]> {
+    let bytes = field(&mut body)?;
+    body.is_empty().then_some(bytes)
+}
+
+fn attributes(fields: &mut &[u8]) -> Option<Reply> {
+    let mut reply = Reply {
+        size: -1,
+        accessed: -1,
+        modified: -1,
+        ..Reply::default()
+    };
+    let flags = number(fields)?;
+    if flags & !0x8000000f != 0 {
+        return None;
+    }
+    if flags & 1 != 0 {
+        let length = ((number(fields)? as u64) << 32) | number(fields)? as u64;
+        reply.size = i64::try_from(length).ok()?;
+    }
+    if flags & 2 != 0 {
+        number(fields)?;
+        number(fields)?;
+    }
+    if flags & 4 != 0 {
+        reply.kind = match number(fields)? & 0xf000 {
+            0 => 0,
+            0x8000 => 1,
+            0x4000 => 2,
+            0xa000 => 3,
+            _ => 4,
+        };
+    }
+    if flags & 8 != 0 {
+        reply.accessed = number(fields)? as i64;
+        reply.modified = number(fields)? as i64;
+    }
+    if flags & 0x80000000 != 0 {
+        let count = number(fields)? as usize;
+        if count > fields.len() / 8 {
+            return None;
+        }
+        for _ in 0..count {
+            field(fields)?;
+            field(fields)?;
+        }
+    }
+    Some(reply)
+}
+
+fn name_count(fields: &mut &[u8]) -> Option<u32> {
+    let count = number(fields)?;
+    ((1..=50000).contains(&count) && count as usize <= fields.len() / 12).then_some(count)
+}
+
+fn name<'a>(fields: &mut &'a [u8]) -> Option<(&'a [u8], Reply)> {
+    let value = field(fields)?;
+    if value.is_empty() || value.len() > 32768 || value.contains(&0) {
+        return None;
+    }
+    field(fields)?; // Ignore the server's display-only long name.
+    Some((value, attributes(fields)?))
+}
+
+fn names(mut fields: &[u8], resolve: bool) -> Option<()> {
+    let count = name_count(&mut fields)?;
+    if resolve && count != 1 {
+        return None;
+    }
+    for _ in 0..count {
+        let (bytes, _) = name(&mut fields)?;
+        if !resolve && bytes.contains(&b'/') {
+            return None;
+        }
+    }
+    fields.is_empty().then_some(())
+}
+
+pub(super) fn valid_reply(operation: u16, read_limit: u16, mut body: &[u8]) -> bool {
+    match operation {
+        3 | 11 => single_string(body).map_or(false, |handle| handle.len() <= 256),
+        5 => single_string(body).map_or(false, |data| {
+            (1..=read_limit as usize).contains(&data.len())
+        }),
+        7 | 8 => attributes(&mut body).is_some() && body.is_empty(),
+        12 | 16 => names(body, operation == 16).is_some(),
+        _ => false,
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Reply {
+    offset: u32,
+    length: u32,
+    size: i64,
+    accessed: i64,
+    modified: i64,
+    kind: u32,
+    next: u32,
+}
+
+// A view borrows only offsets. The caller retains the same validated frame
+// until it has copied the requested handle, data or original name bytes.
+#[no_mangle]
+pub unsafe extern "C" fn tc_sftp_reply_view(
+    bytes: *const u8,
+    size: usize,
+    cursor: u32,
+    output: &mut Reply,
+) -> i32 {
+    if bytes.is_null() || !(5..=262144).contains(&size) {
+        return -1;
+    }
+    let frame = std::slice::from_raw_parts(bytes, size);
+    let mut body = &frame[5..];
+    match frame[0] {
+        102 | 103 if cursor == 0 => {
+            let op = if frame[0] == 102 { 3 } else { 5 };
+            if !valid_reply(op, 32768, body) {
+                return -1;
+            }
+            *output = Reply {
+                offset: 9,
+                length: (size - 9) as u32,
+                ..Reply::default()
+            };
+            1
+        }
+        104 => {
+            let count = match name_count(&mut body) {
+                Some(count) => count,
+                None => return -1,
+            };
+            if cursor != 0 {
+                if cursor < 9 || cursor as usize >= size {
+                    return -1;
+                }
+                body = &frame[cursor as usize..];
+            }
+            match name(&mut body) {
+                Some((value, mut row)) => {
+                    row.offset = (value.as_ptr() as usize - frame.as_ptr() as usize) as u32;
+                    row.length = value.len() as u32;
+                    row.next = (size - body.len()) as u32;
+                    *output = row;
+                    count as i32
+                }
+                None => -1,
+            }
+        }
+        105 if cursor == 0 => match attributes(&mut body) {
+            Some(attrs) if body.is_empty() => {
+                *output = attrs;
+                1
+            }
+            _ => -1,
+        },
+        _ => -1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::sftp::*;
+
+    #[test]
+    fn fragmented_listing_preserves_non_utf8_names_and_skips_display_only_long_names() {
+        let mut session = ready();
+        assert_eq!(request(&mut session, 12, 0), 1);
+        let mut frame =
+            b"\x68\0\0\0\x01\0\0\0\x02\0\0\0\x02\xff\x80\0\0\0\x03tmp\0\0\0\x04\0\0\x40\0".to_vec();
+        frame.extend_from_slice(b"\0\0\0\x01z\0\0\0\0\0\0\0\0");
+        let mut step = Step::default();
+        for b in (frame.len() as u32).to_be_bytes().iter().chain(&frame) {
+            assert_eq!(unsafe { tc_sftp_feed(&mut session, b, 1, &mut step) }, 1);
+        }
+        assert_eq!(complete(&mut session, &frame), 6);
+        let view = |cursor| {
+            let mut row = super::Reply::default();
+            let count =
+                unsafe { super::tc_sftp_reply_view(frame.as_ptr(), frame.len(), cursor, &mut row) };
+            (count, row)
+        };
+        let (count, first) = view(0);
+        assert_eq!(count, 2);
+        assert_eq!((first.offset, first.length, first.kind), (13, 2, 2));
+        let (_, second) = view(first.next);
+        assert_eq!((second.offset, second.length, second.kind), (34, 1, 0));
+        assert_eq!(view(second.next).0, -1);
+        assert_eq!(view(u32::MAX).0, -1);
+    }
+
+    #[test]
+    fn directory_entries_and_resolved_paths_apply_different_name_rules() {
+        let mut session = ready();
+        let mut names = |op, count: u32, entries: &[&[u8]], tail: &[u8]| {
+            let mut frame = vec![104, 0, 0, 0, request(&mut session, op, 0) as u8];
+            frame.extend_from_slice(&count.to_be_bytes());
+            for name in entries {
+                frame.extend_from_slice(&(name.len() as u32).to_be_bytes());
+                frame.extend_from_slice(name);
+                frame.extend_from_slice(&[0; 8]);
+            }
+            frame.extend_from_slice(tail);
+            complete(&mut session, &frame)
+        };
+        assert_eq!(names(12, 1, &[b"bad/path"], &[]), -1);
+        assert_eq!(names(16, 1, &[b"/dir/file"], &[]), 6);
+        assert_eq!(names(16, 2, &[b"one", b"two"], &[]), -1);
+        assert_eq!(names(12, 2, &[b".", b".."], &[]), 6);
+        for op in [12, 16] {
+            assert_eq!(names(op, 0, &[b"a"], &[]), -1);
+            assert_eq!(names(op, u32::MAX, &[b"a"], &[]), -1);
+            assert_eq!(names(op, 1, &[b""], &[]), -1);
+            assert_eq!(names(op, 1, &[b"a\0b"], &[]), -1);
+            assert_eq!(names(op, 1, &[&[b'a'; 32769]], &[]), -1);
+            assert_eq!(names(op, 1, &[b"file"], &[0]), -1);
+        }
+    }
+
+    #[test]
+    fn file_attributes_keep_absent_values_distinct_from_zero_and_unsigned_times() {
+        let mut session = ready();
+        let attrs = |session: &mut Session, body: &[u8]| {
+            let id = request(session, 8, 0);
+            let mut frame = vec![105, 0, 0, 0, id as u8];
+            frame.extend_from_slice(body);
+            assert_eq!(complete(session, &frame), 6);
+            let mut view = super::Reply::default();
+            assert_eq!(
+                unsafe { super::tc_sftp_reply_view(frame.as_ptr(), frame.len(), 0, &mut view) },
+                1
+            );
+            (view.kind, view.size, view.accessed, view.modified)
+        };
+        assert_eq!(attrs(&mut session, &[0; 4]), (0, -1, -1, -1));
+        assert_eq!(
+            attrs(
+                &mut session,
+                &[
+                    0, 0, 0, 15, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 129, 128, 0,
+                    0, 0, 0, 255, 255, 255, 255
+                ]
+            ),
+            (1, 4294967299, 0, 4294967295)
+        );
+        for (mode, kind) in [(0, 0), (64, 2), (160, 3), (16, 4)] {
+            assert_eq!(
+                attrs(&mut session, &[0, 0, 0, 4, 0, 0, mode, 0]),
+                (kind, -1, -1, -1)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_attribute_flags_sizes_extensions_and_trailing_bytes_are_rejected() {
+        let mut session = ready();
+        let mut attrs = |body: &[u8]| {
+            let id = request(&mut session, 7, 0);
+            let mut packet = vec![105, 0, 0, 0, id as u8];
+            packet.extend_from_slice(body);
+            complete(&mut session, &packet)
+        };
+        assert_eq!(attrs(&[0, 0, 0, 16]), -1);
+        assert_eq!(attrs(&[0, 0, 0, 1, 128, 0, 0, 0, 0, 0, 0, 1]), -1);
+        assert_eq!(attrs(&[0, 0, 0, 8, 0, 0, 0, 2]), -1);
+        assert_eq!(attrs(&[0, 0, 0, 0, 0, 0, 0, 0]), -1);
+        assert_eq!(attrs(&[128, 0, 0, 0, 255, 255, 255, 255]), -1);
+        assert_eq!(
+            attrs(&[128, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]),
+            -1
+        );
+        assert_eq!(attrs(&[0, 0, 0, 0]), 6);
+        assert_eq!(
+            attrs(&[128, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2]),
+            6
+        );
+    }
+
+    #[test]
+    fn read_data_obeys_the_matching_limit_and_returns_only_the_original_bytes() {
+        let mut session = ready();
+        let short = request(&mut session, 5, 1);
+        let long = request(&mut session, 5, 8);
+        let mut data = [103, 0, 0, 0, long as u8, 0, 0, 0, 2, 0, 255];
+        assert_eq!(complete(&mut session, &data), 6);
+        let mut view = super::Reply::default();
+        let read = |frame: &[u8], view: &mut super::Reply| unsafe {
+            super::tc_sftp_reply_view(frame.as_ptr(), frame.len(), 0, view)
+        };
+        assert_eq!(read(&data, &mut view), 1);
+        assert_eq!((view.offset, view.length), (9, 2));
+        data[4] = short as u8;
+        assert_eq!(complete(&mut session, &data), -1);
+        let third = request(&mut session, 5, 8);
+        data[4] = third as u8;
+        data[8] = 1;
+        assert_eq!(complete(&mut session, &data), -1);
+        assert_eq!(read(&data, &mut view), -1);
+        let fourth = request(&mut session, 5, 8);
+        data[4] = fourth as u8;
+        data[8] = 3;
+        assert_eq!(complete(&mut session, &data), -1);
+        assert_eq!(read(&[102, 0, 0, 0, 1, 0, 0, 0, 0], &mut view), 1);
+        assert_eq!((view.offset, view.length), (9, 0));
+        assert_eq!(read(&[103, 0, 0, 0, 1, 0, 0, 0, 0], &mut view), -1);
+    }
+
+    fn ready() -> Session {
+        let mut session = Session::default();
+        assert_eq!(tc_sftp_commit(&mut session, 0, 0), 1);
+        assert_eq!(complete(&mut session, &[2, 0, 0, 0, 3]), 1);
+        session
+    }
+
+    fn request(session: &mut Session, operation: u16, limit: u16) -> u32 {
+        let id = tc_sftp_begin(session, operation, limit);
+        assert_ne!(id, 0);
+        assert_eq!(tc_sftp_commit(session, id, 0), 1);
+        id
+    }
+
+    fn complete(session: &mut Session, frame: &[u8]) -> i32 {
+        unsafe { tc_sftp_finish(session, frame.as_ptr(), frame.len()) }
+    }
+
+    #[test]
+    fn malformed_handle_cannot_claim_another_open_even_with_reordered_replies() {
+        let mut session = ready();
+        let open = request(&mut session, 3, 0);
+        let directory = request(&mut session, 11, 0);
+        assert_eq!((open, directory), (1, 2));
+        let malformed = [102, 0, 0, 0, 2, 0, 0, 0, 1, 9, 8];
+        let mut step = Step::default();
+        for b in (malformed.len() as u32)
+            .to_be_bytes()
+            .iter()
+            .chain(&malformed)
+        {
+            assert_eq!(unsafe { tc_sftp_feed(&mut session, b, 1, &mut step) }, 1);
+        }
+        assert_eq!(complete(&mut session, &malformed), -1);
+        assert_eq!(complete(&mut session, &[102, 0, 0, 0, 1, 0, 0, 0, 1, 7]), 5);
+        assert_eq!(
+            complete(&mut session, &[102, 0, 0, 0, 1, 0, 0, 0, 1, 7]),
+            -1
+        );
+    }
+}

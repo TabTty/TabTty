@@ -9,10 +9,11 @@ internal sealed class AiInputLease : IDisposable
 {
     private readonly object gate = new();
     private readonly CancellationTokenSource revoked = new();
-    internal Dictionary<int, TerminalMouseInput> Presses { get; } = [];
+    internal ReportedMouse Presses { get; } = new();
     internal CancellationToken Token { get; }
     private Task? cancellation;
     internal bool IsRevoked { get; private set; }
+    internal long ConfirmedReleaseBytes { get; set; }
 
     internal AiInputLease() => Token = revoked.Token;
 
@@ -27,16 +28,6 @@ internal sealed class AiInputLease : IDisposable
     }
 
     internal ValueTask StartWrite(AiInputAttempt attempt, Func<ValueTask> write)
-    {
-        lock (gate)
-        {
-            if (IsRevoked) throw new AiInputRejectedException("control_required");
-            attempt.MarkAdmitted();
-            return write();
-        }
-    }
-
-    internal ValueTask<T> StartWrite<T>(AiInputAttempt attempt, Func<ValueTask<T>> write)
     {
         lock (gate)
         {
@@ -75,10 +66,11 @@ internal sealed class AiInputAttempt(AiInputLease lease, long layoutEpoch, Cance
     internal long LayoutEpoch { get; } = layoutEpoch;
     internal CancellationToken Cancellation { get; } = cancellation;
     internal bool Admitted => Volatile.Read(ref admitted) != 0;
-    internal bool IsStopped() => Lease.Token.IsCancellationRequested || Cancellation.IsCancellationRequested;
+    internal InputStop StopSignals(CancellationToken linked) => new(linked, Lease.Token, Cancellation);
     internal int CompletedWrites { get; private set; }
     internal TransportSubmission? Submission { get; private set; }
     internal long DefinitePayloadBytes { get; private set; }
+    internal PasteReplyException? ReplyFailure { get; set; }
     internal void MarkAdmitted()
     {
         Cancellation.ThrowIfCancellationRequested();
@@ -99,6 +91,11 @@ internal sealed class AiInputAttempt(AiInputLease lease, long layoutEpoch, Cance
     internal void RecordPasteFailure(PasteWriteException failure)
     {
         if (CompletedWrites == 0) Submission = failure.Submission;
+    }
+    internal void RecordPasteStop()
+    {
+        // A successful opening marker also counts as a completed write.
+        if (CompletedWrites == 0) Submission = TransportSubmission.NotIssued;
     }
 }
 
@@ -147,9 +144,11 @@ public sealed partial class TerminalSession
             throw new AiInputRejectedException("stale_observation");
     }
 
-    private void AdmitAiWrite(AiInputAttempt attempt)
+    private void AdmitAiWrite(AiInputAttempt attempt, int? mouseGeneration = null)
     {
         CheckAiInput(attempt);
+        if (mouseGeneration is { } expected && terminal.MouseMode.Generation != expected)
+            throw new AiInputRejectedException("stale_observation");
         attempt.Lease.AdmitWrite(attempt);
     }
 
@@ -159,10 +158,25 @@ public sealed partial class TerminalSession
         using var unit = inputUnits.Reserve(1);
         using var memory = ReservePasteWork(paste);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(attempt.Lease.Token, attempt.Cancellation);
+        var delivery = new PasteDelivery();
         try
         {
-            return await SendReservedPasteAsync(paste, characterDelay, lineDelay, stop.Token, lifetime, null,
-                ai: attempt, framePaste: framePaste).ConfigureAwait(false);
+            bool complete = await SendReservedPasteAsync(paste, characterDelay, lineDelay, stop.Token, lifetime, null,
+                ai: attempt, framePaste: framePaste, delivery: delivery).ConfigureAwait(false);
+            if (!complete) attempt.RecordPasteStop();
+            return complete;
+        }
+        catch (PasteReplyException error) when (delivery.InputComplete)
+        {
+            // The reply belongs to the terminal. Replaying this input would duplicate it.
+            attempt.ReplyFailure = error;
+            return true;
+        }
+        catch (IOException) when (delivery.InputComplete && !SendDirectionAvailable)
+        {
+            // Disconnect can win the handoff to queued replies after the
+            // final write was confirmed. The input itself is already complete.
+            return true;
         }
         catch (PasteWriteException failure)
         {
@@ -177,23 +191,33 @@ public sealed partial class TerminalSession
         using var unit = inputUnits.Reserve(1);
         using var memory = inputBytes.Reserve(0);
         using var pending = CancellationTokenSource.CreateLinkedTokenSource(attempt.Lease.Token, attempt.Cancellation, lifetime);
+        if (!await EnterOrderedInputAsync(pending.Token, DuringPaste.Ignore).ConfigureAwait(false))
+            throw new AiInputRejectedException("busy");
+        try { return await SendOrderedAiInputAsync(input, mouse, attempt, pending.Token, lifetime, memory).ConfigureAwait(false); }
+        finally { manualInputOrder.Release(); }
+    }
+
+    private async Task<(int Row, int Column)?> SendOrderedAiInputAsync(TerminalInput input, AiMouseAction? mouse,
+        AiInputAttempt attempt, CancellationToken pending, CancellationToken lifetime, ResourceReservation memory)
+    {
         TerminalMouseInput report = default;
         TerminalMouseMode mode = default;
         byte[] echo, payload;
-        bool localEcho;
         InputCutoff? cutoff = null;
         ValueTask<TransportSendResult> submission;
-        await state.WaitAsync(pending.Token).ConfigureAwait(false);
+        await state.WaitAsync(pending).ConfigureAwait(false);
         using var deadline = PasteWriteDeadline(lifetime);
         try
         {
             CheckAiInput(attempt);
-            if (pasteActive) throw new AiInputRejectedException("busy");
             if (mouse is { } mouseAction)
             {
                 mode = terminal.MouseMode;
-                report = GetAiMouseReport(attempt.Lease, mouseAction);
-                var plan = terminal.PlanMouse(report, attempt.Lease.Presses.TryGetValue(report.Button, out var previous) ? previous : null);
+                if (mouseAction.Row < 1 || mouseAction.Row > terminal.AiRows ||
+                    mouseAction.Column < 1 || mouseAction.Column > terminal.AiColumns)
+                    throw new AiInputRejectedException("unsupported_action");
+                report = attempt.Lease.Presses.Select(mouseAction, mode);
+                var plan = terminal.PlanMouse(report, attempt.Lease.Presses.Find(report.Button));
                 if (plan.Payload.Length == 0) throw new AiInputRejectedException("unsupported_action");
                 report = plan.Effective;
                 payload = plan.Payload;
@@ -206,95 +230,72 @@ public sealed partial class TerminalSession
                 int closure = transmitter.CanClosePrefix ? NativeTerminalCore.MaxTransmitClosureBytes : 0;
                 memory.Resize(StrictUtf8.GetByteCount(input.Text) + (length + alt + closure) * (IsTelnet ? 3L : 1L) + alt * length);
                 (payload, echo) = EncodeOperation(input, length);
-                cutoff = CreateAiTextCutoff(input.Text, payload, alt, attempt, pending.Token);
+                cutoff = CreateTextCutoff(input.Text, payload, alt, attempt.StopSignals(pending));
             }
             else (payload, echo) = EncodeOperation(input);
-            if (cutoff is null) memory.Resize(echo.LongLength + payload.LongLength * (IsTelnet ? 3L : 1L));
-            localEcho = echo.Length != 0 && LocalEcho;
-            submission = mouse.HasValue
-                ? attempt.Lease.StartWrite(attempt, () => SubmitInputAsync(payload, deadline.Token))
-                : transport.SubmitPayloadAsync(payload, deadline.Token, () => AdmitAiWrite(attempt), cutoff);
+            if (cutoff is null)
+            {
+                memory.Resize(echo.LongLength + payload.LongLength * (IsTelnet ? 3L : 1L));
+                if (IsTelnet || IsSerial)
+                    cutoff = new(attempt.StopSignals(pending), offset => offset == 0 ? 0 : payload.Length, null);
+            }
+            submission = SubmitOrderedPayloadAsync(payload, echo, input.Kind == TerminalInputKind.Text ? input.Text : null,
+                input.Alt, deadline.Token, () => AdmitAiWrite(attempt, mouse is null ? null : mode.Generation),
+                cutoff, null, attempt.RecordOrdinarySubmission);
         }
         finally { state.Release(); }
         var result = await submission.ConfigureAwait(false);
-        int echoLength = ConfirmedInputEchoLength(result, payload, echo,
-            input.Kind == TerminalInputKind.Text ? input.Text : null, input.Alt);
-        attempt.RecordOrdinarySubmission(result);
         await state.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (localEcho) await EchoSubmittedInputAsync(echo, echoLength).ConfigureAwait(false);
+            if (mouse.HasValue) attempt.Lease.Presses.Complete(report, mode, result.Status);
             if (result.Error is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
-            if (mouse is not { } action) return null;
-            var effective = (report.Row + 1, report.Column + 1);
-            if (terminalReleased || terminal.MouseMode.Generation != mode.Generation) return effective;
-            var presses = attempt.Lease.Presses;
-            if (action.Action == "press" && mode.Tracking != 9) presses.Add(report.Button, report);
-            if (action.Action == "release") presses.Remove(report.Button);
-            if (action.Action == "move")
-                foreach (int button in presses.Keys.ToArray())
-                    presses[button] = presses[button] with { Row = report.Row, Column = report.Column };
-            return effective;
+            return mouse.HasValue ? (report.Row + 1, report.Column + 1) : null;
         }
         finally { state.Release(); }
-    }
-
-    private InputCutoff CreateAiTextCutoff(string text, byte[] payload, int alt, AiInputAttempt attempt, CancellationToken pending)
-    {
-        bool sevenBitKana = profile.TransmitSevenBitKana;
-        return new(pending, attempt.IsStopped,
-            offset =>
-            {
-                if (offset == 0 || offset == payload.Length) return offset;
-                // An Alt prefix belongs to the first encoded text unit.
-                return alt + NativeTerminalCore.TransmitCutoff(transmitter.NativePage, text, payload.AsSpan(alt),
-                    Math.Max(1, offset - alt), sevenBitKana);
-            }, transmitter.CanClosePrefix ? count =>
-            {
-                var confirmed = payload.AsSpan(alt, count - alt);
-                int length = transmitter.ConfirmedSourcePrefix(text, payload.AsSpan(alt), count - alt, sevenBitKana);
-                return transmitter.ClosePrefix(text.AsSpan(0, length), confirmed, sevenBitKana);
-            } : null);
-    }
-
-    private TerminalMouseInput GetAiMouseReport(AiInputLease lease, AiMouseAction action)
-    {
-        TerminalMouseMode mode = terminal.MouseMode;
-        foreach (int button in lease.Presses.Keys.ToArray())
-            if (lease.Presses[button].Generation != mode.Generation) lease.Presses.Remove(button);
-        if (action.Row < 1 || action.Row > terminal.AiRows || action.Column < 1 || action.Column > terminal.AiColumns ||
-            action.Action == "release" && !lease.Presses.ContainsKey(action.Button) ||
-            action.Action == "press" && lease.Presses.ContainsKey(action.Button))
-            throw new AiInputRejectedException("unsupported_action");
-        int selected = action.Action == "move" ? lease.Presses.Keys.LastOrDefault(3) : action.Button;
-        return new TerminalMouseInput(selected, action.Column - 1, action.Row - 1, action.Action == "release",
-            action.Action == "move", action.Modifiers, mode.Generation);
     }
 
     internal async Task ReleaseAiInputAsync(AiInputLease lease)
     {
+        bool ordered = false;
         try
         {
-            if (lease.Presses.Count == 0) return;
+            var held = lease.Presses.Held();
+            if (held.Length == 0) return;
             using var deadline = PasteWriteDeadline(CancellationToken.None);
-            Task submission;
-            await state.WaitAsync(deadline.Token).ConfigureAwait(false);
-            try
+            await manualInputOrder.WaitAsync(deadline.Token).ConfigureAwait(false);
+            ordered = true;
+            using var control = IsSerial ? await transport.EnterSerialControlAsync(deadline.Token).ConfigureAwait(false) : default;
+            Exception? unissued = null;
+            foreach (TerminalMouseInput press in held)
             {
-                if (disconnected || ended) return;
-                var releases = new List<byte[]>();
-                foreach (TerminalMouseInput press in lease.Presses.Values)
+                ValueTask<TransportSendResult> submission;
+                await state.WaitAsync(deadline.Token).ConfigureAwait(false);
+                try
                 {
-                    byte[] release = terminal.PlanMouse(press with { Release = true, Motion = false }, press).Payload;
-                    if (release.Length != 0) releases.Add(EncodeInput(release));
+                    if (!SendDirectionAvailable) return;
+                    var report = terminal.PlanMouse(press with { Release = true, Motion = false }, press);
+                    if (report.Payload.Length == 0) continue;
+                    submission = SubmitMouseReportAsync(report, deadline.Token);
                 }
-                submission = transport.WriteBatchAsync(releases, deadline.Token);
+                finally { state.Release(); }
+                var result = await submission.ConfigureAwait(false);
+                lease.ConfirmedReleaseBytes += result.DefiniteBytes;
+                if (result.Error is not { } error) continue;
+                if (!result.DefinitelyUnsent) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
+                // A rejected release did not corrupt the stream. Still try
+                // other held buttons before returning control to the user.
+                unissued ??= error;
             }
-            finally { state.Release(); }
-            await submission.ConfigureAwait(false);
+            if (unissued is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(unissued);
+        }
+        catch (TransportAdmissionRejectedException)
+        {
+            // The peer retired this tracking generation while release was queued.
         }
         finally
         {
+            if (ordered) manualInputOrder.Release();
             Interlocked.CompareExchange(ref aiInputOwner, null, lease);
             lease.Dispose();
         }
@@ -339,7 +340,7 @@ public sealed partial class TerminalSession
         CancellationToken token, out string? error)
     {
         error = null;
-        if (!state.Wait(0, token)) return false;
+        if (!state.TryWait(token)) return false;
         try
         {
             if (terminalReleased)

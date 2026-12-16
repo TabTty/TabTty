@@ -1,9 +1,29 @@
 //! Native terminal engine and its Windows ABI.
 mod input;
+pub use input::{tc_input_key, tc_input_progress, tc_input_text};
 mod legacy_encode;
 #[cfg(windows)]
 mod legacy_receive;
 mod model;
+#[cfg(windows)]
+mod serial_session;
+mod session_order;
+mod sftp;
+mod sftp_outcome;
+mod sftp_reply;
+mod sftp_request;
+mod ssh_auth;
+mod ssh_channel;
+mod ssh_control;
+mod ssh_key;
+mod ssh_mux;
+mod ssh_negotiation;
+mod ssh_packet;
+mod ssh_transport;
+mod ssh_trust;
+mod telnet;
+#[cfg(windows)]
+mod tcp_session;
 mod unicode;
 #[cfg(windows)]
 mod windows_icu;
@@ -216,7 +236,7 @@ fn run<F: FnOnce() -> Result<(), i32>>(f: F) -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn tc_abi_version() -> u32 {
-    16
+    49
 }
 
 #[no_mangle]
@@ -715,6 +735,43 @@ pub unsafe extern "C" fn tc_preflight(
         Ok(())
     })
 }
+#[repr(C)]
+#[derive(Default)]
+pub struct ReceivePlan {
+    pub display_bytes: u64,
+    pub text_bytes: u64,
+    pub raw_interval: u32,
+}
+
+// Raw is an output of accepting the payload, even if decoding, reply
+// capacity or model admission subsequently prevents display.
+#[no_mangle]
+pub unsafe extern "C" fn tc_receive_plan(
+    handle: *mut c_void, receive_only: *mut c_void, receive_flags: u32,
+    source: u32, data: *const u8, length: u32, flags: u32,
+    raw: *mut u8, workspace: u32, plan: &mut ReceivePlan,
+) -> i32 {
+    *plan = ReceivePlan::default();
+    if source > 1 || handle == receive_only || length > 1024 * 1024 || length == 0 || !valid(data) {
+        return 1;
+    }
+    run(|| {
+        let display = model(handle)?;
+        if display.raw_interval != 0 {
+            if !valid(raw) { return Err(1); }
+            ptr::copy(data, raw, length as usize);
+            plan.raw_interval = display.raw_interval;
+        }
+        if workspace == 0 { return Err(2); }
+        let bytes = slice::from_raw_parts(data, length as usize);
+        plan.display_bytes = display.preflight(0, source as usize, bytes, flags)?;
+        if !receive_only.is_null() {
+            plan.text_bytes = model(receive_only)?.preflight(0, source as usize, bytes, receive_flags)?;
+        }
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tc_feed(
     handle: *mut c_void,
@@ -809,8 +866,74 @@ pub unsafe extern "C" fn tc_flush_text(handle: *mut c_void, flags: u32, out: *mu
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn tc_part_begin(
+    handle: *mut c_void, receive_only: *mut c_void, flags: u32, interval: u32,
+) -> i32 {
+    if handle == receive_only || interval == 0 || flags & !9 != 0 || flags == 0 && receive_only.is_null() {
+        return 1;
+    }
+    run(|| {
+        let display = model(handle)?;
+        let text = if receive_only.is_null() { None } else { Some(model(receive_only)?) };
+        if flags != 0 { display.check_recording_start(flags, interval)?; }
+        if let Some(t) = text.as_ref() { t.check_recording_start(2, interval)?; }
+        if flags != 0 { display.begin_recording(flags, interval)?; }
+        if let Some(t) = text { t.begin_recording(2, interval)?; }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_part_end(
+    handle: *mut c_void, receive_only: *mut c_void, flags: u32,
+    owner: u32, cutoff: u32, abort: u32, out: *mut Effects, text_out: *mut Effects,
+) -> i32 {
+    if !valid(out) || !valid(text_out) || handle == receive_only || owner == 0
+        || abort > 1 || flags & !9 != 0 || flags == 0 && receive_only.is_null() {
+        return 1;
+    }
+    ptr::write_bytes(out, 0, 1);
+    ptr::write_bytes(text_out, 0, 1);
+    run(|| {
+        let display = model(handle)?;
+        let mut text = if receive_only.is_null() { None } else { Some(model(receive_only)?) };
+        let abort = abort != 0;
+        if flags != 0 { display.check_cutoff(flags, owner, abort)?; }
+        if let Some(t) = text.as_deref_mut() { t.check_cutoff(2, owner, abort)?; }
+        if let Some(t) = text {
+            t.cutoff_recording(2, cutoff, abort)?;
+            text_out.write(t.effects());
+        }
+        if flags != 0 {
+            display.cutoff_recording(flags, cutoff, abort)?;
+            out.write(display.effects());
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn tc_begin_recording(handle: *mut c_void, flags: u32, interval: u32) -> i32 {
     run(|| model(handle)?.begin_recording(flags, interval))
+}
+
+// Deliver the accepted pre-decoding payload into caller-owned storage.
+// No pointers survive the call and neither previews nor local echoes enter here.
+#[no_mangle]
+pub unsafe extern "C" fn tc_record_raw(
+    handle: *mut c_void, input: *const u8, length: u32, output: *mut u8, interval: *mut u32,
+) -> i32 {
+    if !valid(interval) || length > 1024 * 1024 || (length != 0 && (!valid(input) || !valid(output))) {
+        return 1;
+    }
+    run(|| {
+        let owner = model(handle)?.raw_interval;
+        if owner != 0 && length != 0 {
+            std::ptr::copy(input, output, length as usize);
+        }
+        interval.write(owner);
+        Ok(())
+    })
 }
 
 #[no_mangle]

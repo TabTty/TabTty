@@ -2,6 +2,17 @@ using System.Text;
 
 namespace TabTty.Core;
 
+internal enum TerminalEngineFailure { Unavailable, AbiMismatch }
+
+internal sealed class TerminalEngineException : InvalidOperationException
+{
+    internal const string Unavailable = "The native terminal engine is missing or incompatible with this application.";
+    internal const string AbiMismatch = "The native terminal ABI does not match this application.";
+    internal TerminalEngineFailure Kind { get; }
+    internal TerminalEngineException() : base(AbiMismatch) => Kind = TerminalEngineFailure.AbiMismatch;
+    internal TerminalEngineException(Exception cause) : base(Unavailable, cause) => Kind = TerminalEngineFailure.Unavailable;
+}
+
 internal enum TerminalReceiveEventKind { Character, AlternateScreen, Batch, Eof }
 internal readonly record struct TerminalReceiveEvent(TerminalReceiveEventKind Kind,
     TerminalReceiveSource Source = default, Rune Character = default, bool Literal = false);
@@ -12,8 +23,13 @@ public sealed class TerminalOutput
     private readonly NativeTerminalCore native;
     private readonly int retainedRowLimit;
     private int columns, rows;
-    private readonly Queue<byte[]> replies = new();
+    internal TerminalReplyQueue Replies { get; } = new();
+    private int PendingReplies => Replies.Count;
+    private void QueueReply(byte[] reply) => Replies.Enqueue(reply);
     private uint recordingFlags;
+    private const uint RawRecording = 8;
+    private uint intervalFlags;
+    internal Action<int, byte[]>? RawSink { set => native.RawSink = value; }
     private Action<byte[]>? textRecord, terminalRecord;
     private bool released;
 
@@ -61,7 +77,7 @@ public sealed class TerminalOutput
         }
         catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
-            throw new InvalidOperationException("The native terminal engine is missing or incompatible with this application.", error);
+            throw new TerminalEngineException(error);
         }
     }
 
@@ -85,7 +101,7 @@ public sealed class TerminalOutput
             throw new ArgumentOutOfRangeException(nameof(source));
         token.ThrowIfCancellationRequested();
         return native.TryFeed((uint)source, payload, recordingFlags, textRecord, terminalRecord,
-            token, replies.Enqueue, replies.Count, Bell, projection: receiveOnly?.RecordingProjection ?? default);
+            token, QueueReply, PendingReplies, Bell, projection: receiveOnly?.RecordingProjection ?? default);
     }
 
     internal void EchoUtf8(ReadOnlySpan<byte> payload, ResourceReservation? prepaid = null)
@@ -94,10 +110,10 @@ public sealed class TerminalOutput
     }
 
     internal bool TryEcho(ReadOnlySpan<byte> payload, ResourceReservation? prepaid = null) =>
-        native.TryFeed(2, payload, recordingFlags, textRecord, terminalRecord, replySink: replies.Enqueue,
-            pendingReplies: replies.Count, bell: Bell, prepaid: prepaid);
+        native.TryFeed(2, payload, recordingFlags, textRecord, terminalRecord, replySink: QueueReply,
+            pendingReplies: PendingReplies, bell: Bell, prepaid: prepaid);
 
-    internal ResourceReservation ReserveEcho(ReadOnlySpan<byte> payload) => native.ReserveEcho(payload, recordingFlags, replies.Count);
+    internal ResourceReservation ReserveEcho(ReadOnlySpan<byte> payload) => native.ReserveEcho(payload, recordingFlags, PendingReplies);
 
     public void CompleteReceive()
     {
@@ -155,27 +171,46 @@ public sealed class TerminalOutput
     internal TerminalMouseReport PlanMouse(TerminalMouseInput input, TerminalMouseInput? previous = null) =>
         NativeTerminalCore.EncodeMouse(input, MouseMode, columns, rows, previous);
 
-    internal byte[][] TakeReplies()
+    internal byte[][] TakeReplies() => Replies.Drain();
+
+    internal void BeginPart(TerminalOutput? text, int interval, bool raw,
+        Action<byte[]>? publishTerminal, Action<byte[]> publishText, Action rejected)
     {
-        byte[][] result = replies.ToArray();
-        replies.Clear();
-        return result;
+        uint flags = (publishTerminal is null ? 0U : 1U) | (raw ? RawRecording : 0U);
+        native.BeginPart(text?.native, flags, interval);
+        intervalFlags = flags;
+        recordingFlags = flags & 3;
+        terminalRecord = publishTerminal;
+        native.RecordingRefused = rejected;
+        if (text is not null)
+        {
+            text.intervalFlags = text.recordingFlags = 2;
+            text.textRecord = publishText;
+            text.native.RecordingRefused = rejected;
+        }
     }
 
-    internal void BeginRecording(bool text, int interval, Action<byte[]> publish, Action? rejected = null)
+    internal void BeginRecording(bool text, int interval, Action<byte[]>? publish, Action? rejected = null, bool raw = false)
     {
-        uint flags = text ? 2U : 1U;
+        uint flags = (publish is null ? 0U : text ? 2U : 1U) | (raw ? RawRecording : 0U);
         native.BeginRecording(flags, interval);
-        recordingFlags = flags;
+        intervalFlags = flags;
+        recordingFlags = flags & 3;
         native.RecordingRefused = rejected;
         if (text) textRecord = publish;
         else terminalRecord = publish;
     }
 
-    internal void EndRecording(int interval, bool abort)
+    internal void EndPart(TerminalOutput? text, int owner, int interval, bool abort)
     {
-        if (recordingFlags == 0) return;
-        native.EndRecording(recordingFlags, interval, abort, abort ? null : textRecord, abort ? null : terminalRecord);
+        native.EndPart(intervalFlags, owner, interval, abort, text?.RecordingProjection ?? default, terminalRecord);
+        text?.DetachPart();
+        DetachPart();
+    }
+
+    private void DetachPart()
+    {
+        intervalFlags = 0;
         recordingFlags = 0;
         native.RecordingRefused = null;
         textRecord = terminalRecord = null;
@@ -191,7 +226,7 @@ public sealed class TerminalOutput
     {
         released = true;
         native.Dispose();
-        replies.Clear();
+        Replies.Clear();
         native.ReceiveObserver = null;
         native.RecordingRefused = null;
         textRecord = terminalRecord = null;

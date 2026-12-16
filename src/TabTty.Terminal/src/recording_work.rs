@@ -38,7 +38,7 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
-fn measure(name: &str, operation: impl FnOnce()) {
+pub(crate) fn measure(name: &str, operation: impl FnOnce()) -> usize {
     for counter in [&ALLOCATIONS, &BYTES, &ACCOUNTED, &CAPTURE, &REFLOW, &LAYOUT] { counter.store(0, Relaxed); }
     let start = Instant::now();
     MEASURING.store(true, Relaxed);
@@ -47,6 +47,7 @@ fn measure(name: &str, operation: impl FnOnce()) {
     println!("{name}: {:?}, {} allocation/reallocation requests ({} bytes), {} row counts, {} capture rows, {} reflow source rows",
         start.elapsed(), ALLOCATIONS.load(Relaxed), BYTES.load(Relaxed),
         ACCOUNTED.load(Relaxed), CAPTURE.load(Relaxed), REFLOW.load(Relaxed));
+    BYTES.load(Relaxed)
 }
 
 fn check_empty_column_shifts(model: &mut Model) {

@@ -32,7 +32,8 @@ public sealed partial class TerminalSession
         MacroRun owner, CancellationToken token, CancellationToken preparation)
     {
         if (!ReferenceEquals(macro, owner)) throw new MacroError(MacroErrorCode.OperationUnavailable);
-        string ending = !appendEnter ? "" : profile.Enter switch { "cr" => "\r", "lf" => "\n", _ => "\r\n" };
+        string ending = !appendEnter ? "" : Encoding.ASCII.GetString(
+            NativeTerminalCore.InputKey(new(TerminalInputKind.Enter), profile.Enter, profile.Backspace, false, false).Payload);
         using var transient = owner.ReserveTransient((text.Length + ending.Length) * 2L + 64);
         char[] characters = new char[text.Length + ending.Length];
         text.Span.CopyTo(characters); ending.AsSpan().CopyTo(characters.AsSpan(text.Length));
@@ -62,52 +63,52 @@ public sealed partial class TerminalSession
                     characters[offset + count] == '\n') count--;
                 using var deadline = PasteWriteDeadline(CancellationToken.None);
                 byte[]? chunk = null;
+                bool ordered = false;
                 try
                 {
                     ValueTask<int> submission;
                     TerminalEncoding.PasteBoundaries boundaries;
-                    bool localEcho;
+                    EncodedEchoProgress? echo;
+                    Func<int, byte[]>? closeCodec;
                     bool first = offset == 0;
                     CancellationToken admission = first && preparation.CanBeCanceled ? preparation : token;
                     using var waiting = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, admission);
+                    Task turn = manualInputOrder.WaitAsync(waiting.Token);
+                    if (!turn.IsCompleted) InputSendQueued?.Invoke();
+                    await turn.ConfigureAwait(false);
+                    ordered = true;
                     await state.WaitAsync(waiting.Token).ConfigureAwait(false);
                     try
                     {
                         token.ThrowIfCancellationRequested();
-                        if (disconnected) throw new IOException("The terminal session has ended.");
-                        var source = characters.AsSpan(offset, count);
-                        chunk = transmitter.Encode(source, profile.TransmitSevenBitKana);
-                        boundaries = transmitter.MapPasteBoundaries(source, chunk, profile.TransmitSevenBitKana);
-                        Func<int, byte[]>? closeCodec = transmitter.CanClosePrefix ? bytes =>
-                            transmitter.ClosePrefix(characters.AsSpan(offset, boundaries.SourcePrefix(bytes)),
-                                chunk.AsSpan(0, bytes), profile.TransmitSevenBitKana) : null;
-                        localEcho = !secret && LocalEcho;
-                        submission = transport.WriteBoundedPayloadAsync(chunk, boundaries.Bytes, deadline.Token, token,
+                        if (disconnected) throw new TransportClosedException();
+                        var source = characters.AsMemory(offset, count);
+                        chunk = transmitter.Encode(source.Span, profile.TransmitSevenBitKana);
+                        (boundaries, closeCodec, echo) = MapEncodedChunk(source, chunk, !secret && LocalEcho);
+                        submission = transport.WriteBoundedPayloadAsync(chunk, boundaries.Bytes, deadline.Token, new(token),
                             closeCodec, onFirstSubmission: () =>
                         {
                             var cutoff = owner.CommitSend(preparation, markReceiveBoundary, first);
                             if (first) receiveBoundary = cutoff;
-                        }, secret: secret, beforeFirstSubmission: admission, onQueued: InputSendQueued);
+                        }, secret: secret, beforeFirstSubmission: admission, onQueued: InputSendQueued,
+                            onConfirmed: echo is null ? null : echo.AdvanceAsync);
                     }
                     finally { state.Release(); }
 
                     PasteWriteException? failure = null;
                     int submitted;
                     try { submitted = await submission.ConfigureAwait(false); }
-                    catch (PasteWriteException error) when (error.Submission != TransportSubmission.NotIssued)
+                    catch (PasteWriteException error) when (error.Submission is TransportSubmission.Uncertain or TransportSubmission.Partial)
                     { failure = error; submitted = error.DefiniteBytes; }
                     mayHaveSent |= submitted > 0 || failure is not null;
-                    int echoedUnits = localEcho ? boundaries.SourcePrefix(submitted) : 0;
-                    if (echoedUnits != 0)
+                    if (failure is not null)
                     {
-                        byte[] echo = StrictUtf8.GetBytes(new string(characters, offset, echoedUnits));
-                        await state.WaitAsync().ConfigureAwait(false);
-                        try
-                        {
-                            await EchoSubmittedInputAsync(echo, echo.Length).ConfigureAwait(false);
-                        }
-                        finally { state.Release(); }
+                        // Hold the input turn through recovery, even when Stop has cancelled the macro.
+                        var result = new TransportSendResult(failure.Submission, submitted, failure.InnerException,
+                            PendingBytes: failure.PendingBytes);
+                        await RestoreInputPrefixAsync(result, chunk, characters.AsMemory(offset, count)).ConfigureAwait(false);
                     }
+                    if (echo is not null) await echo.AdvanceAsync(submitted).ConfigureAwait(false);
                     if (failure is not null) throw new MacroTermination("UncertainDelivery");
                     if (submitted != chunk.Length)
                     {
@@ -117,6 +118,7 @@ public sealed partial class TerminalSession
                 }
                 finally
                 {
+                    if (ordered) manualInputOrder.Release();
                     if (chunk is not null) CryptographicOperations.ZeroMemory(chunk);
                 }
                 offset += count;

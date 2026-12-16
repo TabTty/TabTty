@@ -135,6 +135,16 @@
   <data name="PasteStopped" xml:space="preserve"><value>貼り付けを停止しました。</value></data>
   <data name="NewSerial" xml:space="preserve"><value>COMプロファイルを作成…</value></data>
   <data name="ComPort" xml:space="preserve"><value>COMポート</value></data>
+  <data name="SerialOpenFailed" xml:space="preserve"><value>指定した設定で {0} を開けませんでした。</value></data>
+  <data name="SerialPortMissing" xml:space="preserve"><value>ポート {0} が見つかりません。</value></data>
+  <data name="SerialPortBusy" xml:space="preserve"><value>ポート {0} は使用中か、アクセスが拒否されました。</value></data>
+  <data name="SerialSettingsRejected" xml:space="preserve"><value>{0} に指定した設定をドライバーに適用または確認できませんでした。</value></data>
+  <data name="SerialReceiveOverrun" xml:space="preserve"><value>COM ポートで受信オーバーランが発生し、一部のデータが失われました。</value></data>
+  <data name="SerialReceiveParityOrFraming" xml:space="preserve"><value>COM ポートでパリティエラーまたはフレーミングエラーが発生しました。</value></data>
+  <data name="SerialReceiveStatusFailed" xml:space="preserve"><value>COM ポートの受信状態をドライバーから取得できませんでした。 {0}</value></data>
+  <data name="SerialReadFailed" xml:space="preserve"><value>COM ポートの読み取りに失敗しました。 {0}</value></data>
+  <data name="SerialWriteFailed" xml:space="preserve"><value>COM ポートへの書き込みに失敗しました。 {0}</value></data>
+  <data name="SerialWriteTimedOut" xml:space="preserve"><value>すべてのバイトを送信する前に COM ポートへの書き込みがタイムアウトしました。</value></data>
   <data name="RefreshPorts" xml:space="preserve"><value>ポート一覧を更新</value></data>
   <data name="BaudRate" xml:space="preserve"><value>ボーレート</value></data>
   <data name="DataBits" xml:space="preserve"><value>データビット</value></data>
@@ -362,6 +372,7 @@
   <data name="DefaultRetainedRows" xml:space="preserve"><value>既定の保持行数</value></data>
   <data name="InvalidTerminalDefaults" xml:space="preserve"><value>フォントと6～72ポイントのサイズ、100～100000行の保持行数を指定してください。</value></data>
   <data name="SourceKeyPassphrase" xml:space="preserve"><value>取り込み元の鍵のパスフレーズ</value></data>
+  <data name="MouseTrackingChanged" xml:space="preserve"><value>送信前にマウス追跡モードが変更されました。</value></data>
   <data name="InputQueueFull" xml:space="preserve"><value>端末入力の待ち行列が上限に達しました。</value></data>
   <data name="ClosingConnection" xml:space="preserve"><value>接続を終了しています</value></data>
   <data name="RecordingCleanupCapacity" xml:space="preserve"><value>以前の録画ファイルの解放が続いています。この録画の完了を引き続きお待ちください。</value></data>
@@ -585,11 +596,35 @@
   <data name="BroadcastNone" xml:space="preserve"><value>送信先が選択されていません</value></data>
   <data name="BroadcastUnready" xml:space="preserve"><value>選択した送信先に送信できません</value></data>
   <data name="BroadcastGestureCancelled" xml:space="preserve"><value>接続先へのマウス操作を中止しました</value></data>
+  <data name="MouseButtonLeft" xml:space="preserve"><value>左ボタン</value></data>
+  <data name="MouseButtonMiddle" xml:space="preserve"><value>中央ボタン</value></data>
+  <data name="MouseButtonRight" xml:space="preserve"><value>右ボタン</value></data>
+  <data name="BroadcastPressNumber" xml:space="preserve"><value>{0}（{1}回目）</value></data>
+  <data name="BroadcastPressCount" xml:space="preserve"><value>{0}（{1}回）</value></data>
+  <data name="BroadcastRepeatedPress" xml:space="preserve"><value>{0}（再押下）</value></data>
+  <data name="BroadcastDragFailed" xml:space="preserve"><value>マウスのドラッグを送信できませんでした。{0}</value></data>
+  <data name="BroadcastReleaseRecovered" xml:space="preserve"><value>後処理でマウスボタンの解放を送信しました。</value></data>
+  <data name="BroadcastReleaseFailed" xml:space="preserve"><value>マウスボタンの解放を送信できませんでした。{0}</value></data>
+  <data name="BroadcastSendTimedOut" xml:space="preserve"><value>同時送信の待機中にタイムアウトしました。</value></data>
+  <data name="BroadcastInputInterrupted" xml:space="preserve"><value>同時送信が途中で停止しました</value></data>
   <data name="BroadcastFailed" xml:space="preserve"><value>入力エラーのため同時送信を終了しました</value></data>
   <data name="BroadcastFailedTarget" xml:space="preserve"><value>失敗</value></data>
   <data name="BroadcastSubmitted" xml:space="preserve"><value>送信済み、または到達未確認</value></data>
   <data name="BroadcastNotSent" xml:space="preserve"><value>未送信</value></data>
   <data name="BroadcastPasteFramingOnly" xml:space="preserve"><value>ブラケットペーストの開始・終了マーカーを送信して停止しました。本文の送信は 0 バイトです。</value></data>
+  <data name="BroadcastPasteOpeningOnly" xml:space="preserve"><value>ブラケットペーストの開始マーカーのみを送信しました。本文の送信は 0 バイトです。</value></data>
+  <data name="PasteOpeningTimedOut" xml:space="preserve"><value>貼り付け開始前にタイムアウトしました。本文は未送信です。</value></data>
+  <data name="PasteRemainderNotSent" xml:space="preserve"><value>残りの文字は未送信です。</value></data>
+  <data name="PasteBodyTimedOut" xml:space="preserve"><value>貼り付けがタイムアウトしました。残りの文字は未送信です。</value></data>
+  <data name="PasteReplyTimedOut" xml:space="preserve"><value>貼り付け後の端末応答の送信がタイムアウトしました。</value></data>
+  <data name="PasteReplyFailed" xml:space="preserve"><value>貼り付け後の端末応答を送信できませんでした。{0}</value></data>
+  <data name="PasteCloseFailed" xml:space="preserve"><value>貼り付けの終了マーカーを送信できませんでした。{0}</value></data>
+  <data name="PasteEncodingResetFailed" xml:space="preserve"><value>貼り付け後に ASCII に戻せませんでした。{0}</value></data>
+  <data name="PasteEncodingResetTimedOut" xml:space="preserve"><value>貼り付け後に ASCII に戻す処理がタイムアウトしました。</value></data>
+  <data name="BroadcastPasteBodySent" xml:space="preserve"><value>貼り付け本文の全 {0:N0} バイトを送信済みです。</value></data>
+  <data name="InputEncodingResetFailed" xml:space="preserve"><value>入力後に ASCII に戻せませんでした。{0}</value></data>
+  <data name="InputEncodingResetTimedOut" xml:space="preserve"><value>入力後に ASCII に戻す処理がタイムアウトしました。</value></data>
+  <data name="PasteCloseTimedOut" xml:space="preserve"><value>終了マーカーの送信待ちがタイムアウトしました。</value></data>
   <data name="PasteTargetChanged" xml:space="preserve"><value>貼り付けの準備中に対象端末の状態が変わりました。</value></data>
   <data name="BroadcastMoveBusy" xml:space="preserve"><value>別ウィンドウへ移動するには、進行中の同時送信操作の完了を待つか、操作を停止してください。</value></data>
   <data name="TabGroups" xml:space="preserve"><value>タブグループ</value></data>
@@ -896,4 +931,63 @@ AI アプリは個別の確認なしでキーや複数行のコマンドを入�
   <data name="ArchiveRestoreItems" xml:space="preserve"><value>復旧する項目</value></data>
   <data name="RecordingPreparationTimedOut" xml:space="preserve"><value>ログの記録準備がタイムアウトしました。</value></data>
   <data name="RecordingWriteTimedOut" xml:space="preserve"><value>ログの書き込みがタイムアウトしました。</value></data>
+  <data name="RecordingOperationPending" xml:space="preserve"><value>記録の操作を処理中です。完了後にもう一度お試しください。</value></data>
+  <data name="TerminalExecutionFailed" xml:space="preserve"><value>端末操作の実行中にエラーが発生しました。</value></data>
+  <data name="RecordingResourceLimit" xml:space="preserve"><value>セッションのリソース使用量が上限に達しました。記録が一部欠けている可能性があります。</value></data>
+  <data name="RecordingQueueLimit" xml:space="preserve"><value>記録キューが上限に達しました。</value></data>
+  <data name="RecordingApplicationLimit" xml:space="preserve"><value>アプリ全体の記録用メモリが上限に達しました。</value></data>
+  <data name="TerminalEngineUnavailable" xml:space="preserve"><value>端末エンジンが見つからないか、このアプリに対応していません。</value></data>
+  <data name="TerminalEngineAbiMismatch" xml:space="preserve"><value>端末エンジンのバージョンがこのアプリに対応していません。</value></data>
+  <data name="RecordingFilesInUse" xml:space="preserve"><value>前のパートの記録ファイルを閉じています。完了後にもう一度お試しください。</value></data>
+  <data name="RecordingFlushTimedOut" xml:space="preserve"><value>ログファイルへの書き出しがタイムアウトしました。</value></data>
+  <data name="RecordingCloseTimedOut" xml:space="preserve"><value>ログファイルを閉じる処理がタイムアウトしました。</value></data>
+  <data name="SerialDtrFailed" xml:space="preserve"><value>DTR を変更できませんでした。 {0}</value></data>
+  <data name="SerialRtsFailed" xml:space="preserve"><value>RTS を変更できませんでした。 {0}</value></data>
+  <data name="SerialBreakStartFailed" xml:space="preserve"><value>BREAK を開始できませんでした。 {0}</value></data>
+  <data name="SerialBreakClearFailed" xml:space="preserve"><value>BREAK を解除できませんでした。 {0}</value></data>
+  <data name="SerialBreakInProgress" xml:space="preserve"><value>COM ポートの BREAK が有効です。</value></data>
+  <data name="PasteDeliveryUncertain" xml:space="preserve"><value>貼り付けた内容の一部が接続先に届いた可能性があります。</value></data>
+  <data name="InputDeliveryUncertain" xml:space="preserve"><value>入力の一部が接続先に届いた可能性があります。再送信する前に接続先の状態を確認してください。</value></data>
+  <data name="SshAuthenticationReply" xml:space="preserve"><value>SSH の認証応答が正しくありません。</value></data>
+  <data name="SshPasswordLimit" xml:space="preserve"><value>SSH パスワードが UTF-8 で 16,384 バイトの上限を超えました。</value></data>
+  <data name="SshInteractiveAnswerLimit" xml:space="preserve"><value>SSH 対話認証の回答が UTF-8 で 1 件あたり 8,192 バイトまたは合計 65,536 バイトの上限を超えました。</value></data>
+  <data name="SshInteractiveRoundLimit" xml:space="preserve"><value>SSH の対話認証の応答回数が上限を超えました。</value></data>
+  <data name="SshPartialProgression" xml:space="preserve"><value>SSH の多段認証の進行が正しくありません。</value></data>
+  <data name="SshRemoteDisconnect" xml:space="preserve"><value>SSH サーバーが接続を切断しました。</value></data>
+  <data name="TerminalReplyTimeout" xml:space="preserve"><value>端末応答の送信がタイムアウトしました。</value></data>
+  <data name="TerminalReplyLimit" xml:space="preserve"><value>端末の応答キューが上限を超えました。</value></data>
+  <data name="SshChannelFrame" xml:space="preserve"><value>SSH チャネルの受信データが正しくありません。</value></data>
+  <data name="TelnetMetadataLimit" xml:space="preserve"><value>Telnet の受信情報が上限を超えました。</value></data>
+  <data name="TelnetControlLimit" xml:space="preserve"><value>Telnet の制御応答が上限を超えました。</value></data>
+  <data name="TelnetCommand" xml:space="preserve"><value>Telnet コマンドの形式が正しくありません。</value></data>
+  <data name="TelnetIncomplete" xml:space="preserve"><value>Telnet コマンドが途中で終了しました。</value></data>
+  <data name="TelnetSubnegotiation" xml:space="preserve"><value>Telnet のサブネゴシエーションの形式が正しくありません。</value></data>
+  <data name="TelnetTooLong" xml:space="preserve"><value>Telnet のサブネゴシエーションが上限を超えました。</value></data>
+  <data name="SshPasswordChange" xml:space="preserve"><value>SSH サーバーがパスワードの変更を要求しています。</value></data>
+  <data name="SshAuthenticationFailed" xml:space="preserve"><value>SSH 認証に失敗したか、利用できない認証方式が必要です。</value></data>
+  <data name="SshControlLimit" xml:space="preserve"><value>SSH 制御メッセージが上限に達しました。</value></data>
+  <data name="SshApprovalLimit" xml:space="preserve"><value>承認待ちの SSH ホスト鍵が上限を超えました。</value></data>
+  <data name="SshExchangeProof" xml:space="preserve"><value>SSH の鍵交換応答またはホスト鍵の署名が正しくありません。</value></data>
+  <data name="SshInvalidIdentification" xml:space="preserve"><value>SSH サーバーの識別情報に対応していません。</value></data>
+  <data name="SshPacketProtection" xml:space="preserve"><value>SSH パケットの暗号処理または検証に失敗しました。</value></data>
+  <data name="SshPacketFraming" xml:space="preserve"><value>SSH パケットの形式が正しくありません。</value></data>
+  <data name="SshNoKeyExchange" xml:space="preserve"><value>SSH の鍵交換方式が接続先と一致しません。</value></data>
+  <data name="SshNoHostSignature" xml:space="preserve"><value>SSH のホスト署名方式が接続先と一致しません。</value></data>
+  <data name="SshNoOutgoingCipher" xml:space="preserve"><value>SSH の送信暗号方式が接続先と一致しません。</value></data>
+  <data name="SshNoIncomingCipher" xml:space="preserve"><value>SSH の受信暗号方式が接続先と一致しません。</value></data>
+  <data name="SshNoOutgoingMac" xml:space="preserve"><value>SSH の送信 MAC方式が接続先と一致しません。</value></data>
+  <data name="SshNoIncomingMac" xml:space="preserve"><value>SSH の受信 MAC方式が接続先と一致しません。</value></data>
+  <data name="SshNoOutgoingCompression" xml:space="preserve"><value>SSH の送信圧縮方式が接続先と一致しません。</value></data>
+  <data name="SshNoIncomingCompression" xml:space="preserve"><value>SSH の受信圧縮方式が接続先と一致しません。</value></data>
+  <data name="SshNegotiation" xml:space="preserve"><value>SSH のアルゴリズム交渉が正しくありません。</value></data>
+  <data name="SshChannelWindow" xml:space="preserve"><value>SSH チャネルのウィンドウサイズまたはパケットの上限が正しくありません。</value></data>
+  <data name="SshChannelClosed" xml:space="preserve"><value>SSH チャネルが閉じています。</value></data>
+  <data name="RecordingReceiveEnded" xml:space="preserve"><value>受信が終了したため、記録を再開できません。</value></data>
+  <data name="TerminalSessionEnded" xml:space="preserve"><value>端末セッションは終了しました。</value></data>
+  <data name="SshControlMessage" xml:space="preserve"><value>SSH の制御メッセージが正しくありません。</value></data>
+  <data name="SshStartupRefused" xml:space="preserve"><value>SSH サーバーが端末の起動を拒否しました。</value></data>
+  <data name="SshLivenessFailed" xml:space="preserve"><value>SSH サーバーが接続確認に応答しませんでした。</value></data>
+  <data name="SshExitStatus" xml:space="preserve"><value>リモート終了コード</value></data>
+  <data name="SshExitSignal" xml:space="preserve"><value>リモート終了シグナル</value></data>
+  <data name="SshExitUnknown" xml:space="preserve"><value>不明</value></data>
 </root>

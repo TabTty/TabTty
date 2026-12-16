@@ -29,13 +29,30 @@ internal sealed class SessionRecording
     private int pendingItems;
     private bool stopped, protectClose, receiveFlushQueued, settled;
     private readonly record struct Work(RecordingFormat Format, byte[]? Payload, bool Flush = false);
-    private string? failure;
+    private RecordingFailure? failure;
     private readonly TaskCompletionSource<string> startFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ResourceReservation payloadReservation = ApplicationResources.LogPayload.Reserve(0);
     private readonly CancellationTokenSource abandon = new();
     private readonly TaskCompletionSource incomplete = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TimeProvider clock;
-    private readonly Func<int, CancellationToken, Dictionary<RecordingFormat, IRecordingFile>> preparePart;
+    private readonly Func<SessionRecording, CancellationToken, Dictionary<RecordingFormat, IRecordingFile>> preparePart;
+    private readonly PartActivation? pending;
+
+    // Resume opens handles during preparation. Only the ordered handoff can
+    // authorize the file writer to truncate or write a terminal preamble.
+    private sealed class PartActivation(Action<RecordingFailure> onCloseFailure, Func<bool> closeProtected)
+    {
+        internal bool CloseProtected => closeProtected();
+        internal Action<RecordingFailure>? CloseFailure = onCloseFailure;
+        internal void ReportCloseFailure(RecordingFailure failure) =>
+            Interlocked.Exchange(ref CloseFailure, null)?.Invoke(failure);
+        internal readonly TaskCompletionSource<bool> Decision = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Func<Action<CancellationToken>?, CancellationToken, Task>? Commit;
+        internal Action<CancellationToken>? Initialize;
+        internal RecordingOverwrite? Overwrite;
+        internal Action? Rejected;
+    }
     private readonly RecordingDestination? destination;
 
     internal SessionRecording(RecordingFormat[] formats, TimeProvider clock, Func<RecordingFormat, IRecordingFile> open)
@@ -46,18 +63,23 @@ internal sealed class SessionRecording
 
     private SessionRecording(int part, RecordingFormat[] formats, TimeProvider clock,
         Func<int, RecordingFormat, IRecordingFile> open)
-        : this(part, clock, (number, _) => AcquireFiles(formats, format => open(number, format)), default) { }
+        : this(part, clock, (owner, token) => owner.AcquireFiles(formats, format =>
+        {
+            token.ThrowIfCancellationRequested();
+            return open(owner.PartNumber, format);
+        }), default) { }
 
     private SessionRecording(int part, TimeProvider clock,
-        Func<int, CancellationToken, Dictionary<RecordingFormat, IRecordingFile>> preparePart,
-        CancellationToken activation, RecordingDestination? destination = null)
+        Func<SessionRecording, CancellationToken, Dictionary<RecordingFormat, IRecordingFile>> preparePart,
+        CancellationToken activation, RecordingDestination? destination = null, PartActivation? pending = null)
     {
         this.clock = clock;
         this.preparePart = preparePart;
         this.destination = destination;
         PartNumber = part;
         Dictionary<RecordingFormat, IRecordingFile> streams;
-        try { streams = preparePart(part, activation); }
+        this.pending = pending;
+        try { streams = preparePart(this, activation); }
         catch
         {
             payloadReservation.Dispose();
@@ -67,7 +89,7 @@ internal sealed class SessionRecording
         writer = Task.Run(() => WriteAsync(streams));
     }
 
-    private static Dictionary<RecordingFormat, IRecordingFile> AcquireFiles(
+    private Dictionary<RecordingFormat, IRecordingFile> AcquireFiles(
         RecordingFormat[] formats, Func<RecordingFormat, IRecordingFile> open, Action? finishPreparation = null)
     {
         var streams = new Dictionary<RecordingFormat, IRecordingFile>();
@@ -79,11 +101,8 @@ internal sealed class SessionRecording
         }
         catch
         {
-            foreach (IRecordingFile stream in streams.Values)
-            {
-                try { stream.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
-                catch (Exception error) when (IsFileFailure(error)) { }
-            }
+            // The preparation worker owns the handles until every close finishes.
+            CloseFilesAsync(streams.Values).GetAwaiter().GetResult();
             throw;
         }
     }
@@ -104,7 +123,8 @@ internal sealed class SessionRecording
         lock (gate) protectClose = true;
     }
 
-    public string? Failure => Volatile.Read(ref failure);
+    internal RecordingFailure? FailureDetail => Volatile.Read(ref failure);
+    public string? Failure => FailureDetail?.Message;
     internal bool StartFailure => startFailure.Task.IsCompletedSuccessfully;
     internal Task<string> StartFailureReported => startFailure.Task;
     public static SessionRecording Open(string profilePath, ConnectionProfile profile, string? macroName = null,
@@ -124,7 +144,7 @@ internal sealed class SessionRecording
         TimeProvider clock = timeProvider ?? TimeProvider.System;
         return new SessionRecording(part, clock, PreparePartAtDestination, token, destination);
 
-        Dictionary<RecordingFormat, IRecordingFile> PreparePartAtDestination(int number, CancellationToken activation)
+        Dictionary<RecordingFormat, IRecordingFile> PreparePartAtDestination(SessionRecording owner, CancellationToken activation)
         {
             activation.ThrowIfCancellationRequested();
             destination?.Verify();
@@ -133,9 +153,10 @@ internal sealed class SessionRecording
 
             DateTime localTime = DateTime.SpecifyKind(clock.GetLocalNow().DateTime, DateTimeKind.Local);
             var expanded = recording.Template.Expand(profile.DisplayName, macroName, localTime);
+            activation.ThrowIfCancellationRequested();
             Directory.CreateDirectory(path);
             if (expanded.Width == 0)
-                return OpenFiles(Path.Combine(path, expanded.FileBase(0)), recording.Collision, activation);
+                return OpenFiles(Path.Combine(path, expanded.FileBase(0)), recording.Collision, activation, owner);
 
             BigInteger sequence = BigInteger.Max(expanded.Start,
                 ExistingSequences(path, expanded, "*", activation, enumerate).DefaultIfEmpty(expanded.Start - 1).Max() + 1);
@@ -150,13 +171,14 @@ internal sealed class SessionRecording
                 // A competing opener may have finished after the directory scan.
                 if (reservation is null || ExistingSequences(path, expanded, digits, activation, enumerate, exact: true).Contains(sequence)) continue;
                 activation.ThrowIfCancellationRequested();
-                return OpenFiles(stem, LogCollisionPolicy.Error, activation);
+                return OpenFiles(stem, LogCollisionPolicy.Error, activation, owner);
             }
         }
 
         Dictionary<RecordingFormat, IRecordingFile> OpenFiles(
-            string stem, LogCollisionPolicy collision, CancellationToken activation)
+            string stem, LogCollisionPolicy collision, CancellationToken activation, SessionRecording owner)
         {
+            var pending = owner.pending;
             var mode = collision switch
             {
                 LogCollisionPolicy.Error => FileMode.CreateNew,
@@ -166,12 +188,13 @@ internal sealed class SessionRecording
             };
             List<FileStream>? toTruncate = collision == LogCollisionPolicy.Overwrite ? [] : null;
             RecordingFile? terminalFile = null;
-            return AcquireFiles(selected, format =>
+            return owner.AcquireFiles(selected, format =>
             {
                 activation.ThrowIfCancellationRequested();
                 destination?.Verify();
                 activation.ThrowIfCancellationRequested();
-                var stream = new FileStream(stem + FileExtension(format), mode, FileAccess.Write, FileShare.Read,
+                var access = pending is not null && toTruncate is not null ? FileAccess.ReadWrite : FileAccess.Write;
+                var stream = new FileStream(stem + FileExtension(format), mode, access, FileShare.Read,
                     bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
                 toTruncate?.Add(stream);
                 RecordingFile file;
@@ -185,16 +208,26 @@ internal sealed class SessionRecording
             {
                 // Acquire all selected files before replacing any recorded content.
                 destination?.Verify();
-                if (toTruncate is not null)
-                {
-                    foreach (FileStream stream in toTruncate)
-                    {
-                        activation.ThrowIfCancellationRequested();
-                        stream.SetLength(0);
-                    }
-                }
                 activation.ThrowIfCancellationRequested();
-                terminalFile?.PrepareTerminal();
+                if (pending is null) Initialize(activation);
+                else
+                {
+                    if (toTruncate is not null) pending.Overwrite = new(toTruncate.ToArray());
+                    pending.Initialize = Initialize;
+                }
+            }
+
+            void Initialize(CancellationToken stop)
+            {
+                if (toTruncate is not null)
+                    for (int i = 0; i < toTruncate.Count; i++)
+                    {
+                        pending?.Overwrite?.Preserve(i, stop);
+                        stop.ThrowIfCancellationRequested();
+                        toTruncate[i].SetLength(0);
+                    }
+                stop.ThrowIfCancellationRequested();
+                terminalFile?.PrepareTerminal(stop);
             }
         }
     }
@@ -253,6 +286,18 @@ internal sealed class SessionRecording
     public SessionRecording OpenPart(int part, CancellationToken token = default) =>
         new(part, clock, preparePart, token, destination);
 
+    internal SessionRecording PrepareNextPart(int part, CancellationToken token, Action<RecordingFailure> onCloseFailure,
+        Func<bool> closeProtected) =>
+        new(part, clock, preparePart, token, destination, new PartActivation(onCloseFailure, closeProtected));
+
+    internal Task InitializeAsync(Func<Action<CancellationToken>?, CancellationToken, Task> commit, Action rejected)
+    {
+        pending!.Commit = commit;
+        pending.Rejected = rejected;
+        pending.Decision.SetResult(true);
+        return pending.Ready.Task;
+    }
+
     public void Enqueue(RecordingFormat format, byte[] payload)
     {
         if (payload.Length == 0) return;
@@ -261,7 +306,7 @@ internal sealed class SessionRecording
             if (stopped) return;
             if (payload.Length > ByteLimit - pendingBytes || pendingItems == ItemLimit)
             {
-                Fail("The recording queue reached its limit.");
+                Fail(RecordingFailure.QueueLimit);
                 return;
             }
 
@@ -270,7 +315,7 @@ internal sealed class SessionRecording
             catch (ResourceLimitException)
             {
                 pendingBytes -= payload.Length;
-                Fail("The application recording budget reached its limit.");
+                Fail(RecordingFailure.ApplicationLimit);
                 return;
             }
             pendingItems++;
@@ -290,6 +335,7 @@ internal sealed class SessionRecording
 
     public Task FinishAsync()
     {
+        pending?.Decision.TrySetResult(false);
         lock (gate)
         {
             stopped = true;
@@ -300,6 +346,8 @@ internal sealed class SessionRecording
     }
 
     public void MarkIncomplete(string message) => Fail(message);
+    internal void MarkIncomplete(RecordingFailure failure) => Fail(failure);
+    internal void MarkReceiveIncomplete(Exception error) => Fail(RecordingFailure.FromReceive(error));
 
     public bool Abandon()
     {
@@ -312,29 +360,30 @@ internal sealed class SessionRecording
         return true;
     }
 
-    private void Fail(string message, bool duringStart = false)
+    private void Fail(string message, bool duringStart = false) => Fail(new RecordingFailure(message), duringStart);
+
+    private void Fail(RecordingFailure detail, bool duringStart = false)
     {
         lock (gate)
         {
-            if (duringStart) startFailure.TrySetResult(message);
-            if (failure is null)
-            {
-                Volatile.Write(ref failure, message);
-            }
+            if (duringStart) startFailure.TrySetResult(detail.Message);
+            if (failure is null) Volatile.Write(ref failure, detail);
             stopped = true;
             queue.Writer.TryComplete();
             incomplete.TrySetResult();
         }
     }
 
-    private ITimer WatchProgress(string message, CancellationTokenSource? deadline = null) =>
+    private ITimer WatchProgress(RecordingFailure detail, CancellationTokenSource? deadline = null, PartActivation? closing = null) =>
         clock.CreateTimer(_ =>
         {
             lock (gate)
             {
-                if (protectClose) return;
-                Fail(message);
+                // A partial open can be unwinding before the lifecycle has a writer to protect.
+                if (protectClose || closing?.CloseProtected == true) return;
+                Fail(detail);
             }
+            closing?.ReportCloseFailure(detail);
             try { deadline?.Cancel(); }
             catch (ObjectDisposedException) { }
         }, null, TimeSpan.FromSeconds(10), Timeout.InfiniteTimeSpan);
@@ -349,6 +398,36 @@ internal sealed class SessionRecording
         bool duringStart = false;
         try
         {
+            if (pending is not null)
+            {
+                if (!await pending.Decision.Task.ConfigureAwait(false)) return;
+                duringStart = true;
+                destination?.Verify();
+                abandon.Token.ThrowIfCancellationRequested();
+                try
+                {
+                    using var overwrite = pending.Overwrite;
+                    await pending.Commit!(pending.Initialize, abandon.Token).ConfigureAwait(false);
+                    pending.CloseFailure = null; // The active writer now owns failure reporting.
+                    overwrite?.Commit();
+                }
+                catch (TransportClosedException closed)
+                {
+                    // Any provisional replacement has been rolled back before rejection.
+                    pending.Rejected!();
+                    pending.Ready.TrySetException(closed);
+                    return;
+                }
+                finally
+                {
+                    pending.Overwrite = null;
+                    pending.Commit = null;
+                    pending.Rejected = null;
+                    pending.Initialize = null;
+                }
+                pending.Ready.SetResult();
+                duringStart = false;
+            }
             while (await queue.Reader.WaitToReadAsync(abandon.Token).ConfigureAwait(false))
             {
                 bool flush = await StageBatchAsync(batches).ConfigureAwait(false);
@@ -382,24 +461,36 @@ internal sealed class SessionRecording
 
             await FlushAsync(streams, batches).ConfigureAwait(false);
         }
-        catch (Exception exception) when (IsFileFailure(exception))
+        catch (Exception exception) when (IsFileFailure(exception) || pending is { Ready.Task.IsCompleted: false })
         {
-            Fail(exception.Message, duringStart);
+            Fail(exception.Message, duringStart && !abandon.IsCancellationRequested);
+            pending?.Ready.TrySetException(exception);
             while (queue.Reader.TryRead(out _)) { }
         }
         finally
         {
-            foreach (IRecordingFile stream in streams.Values)
-            {
-                await using var timeout = WatchProgress("Recording file close timed out.");
-                try { await stream.DisposeAsync().ConfigureAwait(false); }
-                catch (Exception exception) when (IsFileFailure(exception)) { Fail(exception.Message); }
-            }
+            await CloseFilesAsync(streams.Values).ConfigureAwait(false);
             payloadReservation.Dispose();
             lock (gate) settled = true;
         }
     }
 
+    private async Task CloseFilesAsync(IEnumerable<IRecordingFile> files)
+    {
+        foreach (var file in files)
+        {
+            await using var timeout = WatchProgress(RecordingFailure.CloseTimeout, closing: pending);
+            try { await file.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) when (IsFileFailure(error))
+            {
+                var detail = new RecordingFailure(error.Message);
+                Fail(detail);
+                pending?.ReportCloseFailure(detail);
+            }
+        }
+    }
+
+    internal const string CloseTimedOut = "Recording file close timed out.";
     internal const string WriteTimedOut = "Recording write timed out.";
 
     private async Task WritePayloadAsync(IRecordingFile file, ReadOnlyMemory<byte> payload, long offset)
@@ -421,7 +512,7 @@ internal sealed class SessionRecording
                 if (!discard && state == RecordingWriteState.Completed) return;
                 stopping = true;
                 stoppedBeforeIssue = state == RecordingWriteState.Unissued;
-                if (!discard) Fail(WriteTimedOut, first && state == RecordingWriteState.Pending);
+                if (!discard) Fail(RecordingFailure.WriteTimeout, first && state == RecordingWriteState.Pending);
             }
             try { withdraw?.Invoke(); }
             finally { writeStop.Cancel(); }
@@ -439,7 +530,10 @@ internal sealed class SessionRecording
             {
                 abandon.Token.ThrowIfCancellationRequested();
                 if (!protectClose && clock.GetElapsedTime(start) >= TimeSpan.FromSeconds(10))
+                {
+                    Fail(RecordingFailure.WriteTimeout);
                     throw new IOException(WriteTimedOut);
+                }
                 admission.Token.ThrowIfCancellationRequested();
             }
             try
@@ -482,7 +576,7 @@ internal sealed class SessionRecording
             if (!batch.Dirty) continue;
             abandon.Token.ThrowIfCancellationRequested();
             using var flushDeadline = CancellationTokenSource.CreateLinkedTokenSource(abandon.Token);
-            await using var flushTimeout = WatchProgress("Recording flush timed out.", flushDeadline);
+            await using var flushTimeout = WatchProgress(RecordingFailure.FlushTimeout, flushDeadline);
             await ApplicationResources.LogIo.WaitAsync(flushDeadline.Token).ConfigureAwait(false);
             try
             {
@@ -533,9 +627,10 @@ internal sealed class SessionRecording
         private readonly SafeFileHandle handle = stream.SafeFileHandle;
         private readonly WindowsRecordingIo? windows = io ?? (OperatingSystem.IsWindows() ? new() : null);
 
-        public void PrepareTerminal()
+        public void PrepareTerminal(CancellationToken stop)
         {
             if (stream.Length != 0) return;
+            stop.ThrowIfCancellationRequested();
             stream.Write([0xff, 0xfe]);
             partStart = stream.Position;
         }

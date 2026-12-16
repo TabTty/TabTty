@@ -443,9 +443,12 @@ internal static partial class Program
             localList.SelectedItems.Add(localList.Items.Cast<object>().Single(row => RowName(row) == "other.txt"));
             transfer.UpdateLayout();
             var selectedRow = (ListViewItem)localList.ItemContainerGenerator.ContainerFromItem(localList.SelectedItem);
-            if (!await OpenFileMenuAsync(localList, selectedRow) || localList.SelectedItems.Count != 2 ||
-                MenuCommand(localList, "TransferRename").IsEnabled || !MenuCommand(localList, "TransferDelete").IsEnabled)
-                throw new InvalidOperationException("A row menu did not retain a multiple selection and restrict Rename.");
+            if (!await OpenFileMenuAsync(localList, selectedRow))
+                throw new InvalidOperationException("The selected row's menu did not open or closed before inspection.");
+            if (localList.SelectedItems.Count != 2)
+                throw new InvalidOperationException($"Expected two selected rows, found {localList.SelectedItems.Count}.");
+            if (MenuCommand(localList, "TransferRename").IsEnabled || !MenuCommand(localList, "TransferDelete").IsEnabled)
+                throw new InvalidOperationException("A multi-selection must disable Rename and allow Delete.");
             _ = transfer.Dispatcher.BeginInvoke(() => InvokeMenu(localList, "TransferDelete"));
             var delete = await WaitForTransferDialogAsync("TransferDelete");
             try
@@ -843,10 +846,33 @@ internal static partial class Program
                 var opening = CreateContextMenuEvent(origin, true, 1, 1);
                 origin.RaiseEvent(opening);
                 if (opening.Handled) return false;
-                list.ContextMenu.PlacementTarget = list;
-                list.ContextMenu.IsOpen = true;
-                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                return list.ContextMenu.IsOpen;
+                // The pane sets command targets in Opened. Inspect that opening before
+                // unrelated desktop input can dismiss the popup during an idle wait.
+                var menu = list.ContextMenu;
+                var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                void Opened(object sender, RoutedEventArgs args) => ready.TrySetResult(true);
+                void Closed(object sender, RoutedEventArgs args) => ready.TrySetResult(false);
+                menu.PlacementTarget = list;
+                menu.Opened += Opened;
+                menu.Closed += Closed;
+                try
+                {
+                    menu.IsOpen = true;
+                    if (!await ready.Task.WaitAsync(deadline.Token)) return false;
+                    if (origin == list)
+                    {
+                        // Background menus also exercise routed Undo/Redo. Their
+                        // CanExecute updates run after the Opened handlers.
+                        CommandManager.InvalidateRequerySuggested();
+                        await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+                    }
+                    return menu.IsOpen;
+                }
+                finally
+                {
+                    menu.Opened -= Opened;
+                    menu.Closed -= Closed;
+                }
             }
 
             static MenuItem MenuCommand(ListView list, string key) => list.ContextMenu.Items.OfType<MenuItem>()

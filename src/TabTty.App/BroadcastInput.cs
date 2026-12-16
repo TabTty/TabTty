@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Windows.Threading;
 using TabTty.Core;
+using PasteRange = TabTty.Core.TerminalSession.PasteRange;
 using static TabTty.App.App;
 
 namespace TabTty.App;
@@ -54,18 +55,94 @@ internal sealed class BroadcastInput(App app)
     private sealed record MouseRoute(Mode? Mode, TerminalTab Source, CancellationToken Lifetime, long Capture);
     private readonly Dictionary<TerminalSurface, MouseRoute> mouseRoutes = [];
 
-    private sealed class Gesture(TerminalSurface source, TerminalTab sourceTab, long capture, Target[] targets)
+    private sealed record MouseFailure(Exception Error, TransportSubmission Submission, long ConfirmedBytes, bool CancelledByStop)
+    {
+        internal static MouseFailure From(Exception error, TerminalSession.PreparedInput? request, CancellationToken stop = default) =>
+            new(error, request?.Submission ?? TransportSubmission.NotIssued, request?.DefinitePayloadBytes ?? 0,
+                error is OperationCanceledException && stop.IsCancellationRequested);
+    }
+
+    private enum MouseAction { Press, Drag, Release }
+    private readonly record struct MouseOperation(Target Target, int Button, MouseAction Kind);
+    private readonly record struct MouseOutcome(int Attempts = 0, int Submitted = 0, ulong SentMask = 0,
+        int FailureNumber = 0, MouseFailure? Failure = null, Exception? InitialRefusal = null);
+
+    private sealed class Gesture(TerminalSurface source, TerminalTab sourceTab, long capture, Target[] targets) : IDisposable
     {
         public TerminalSurface Source { get; } = source;
-        public long Capture { get; } = capture;
+        public long Capture { get; private set; } = capture;
         public TerminalTab SourceTab { get; } = sourceTab;
         public Target[] Targets { get; } = targets;
-        public Dictionary<int, Dictionary<Target, (int Generation, TerminalMouseInput Last)>> Presses { get; } = [];
-        public HashSet<Target> Submitted { get; } = [];
-        public Target? Sending;
+        public Dictionary<Target, ReportedMouse> Presses { get; } = targets.ToDictionary(t => t, _ => new ReportedMouse());
+        public Dictionary<MouseOperation, MouseOutcome> Outcomes { get; } = [];
+        public object ReportKey { get; } = new();
+        public bool ReportedPending;
+        public MouseOperation? Sending;
+        public int SendingNumber;
         public HashSet<int> Held { get; } = [];
-        public int PendingReleases;
-        public bool Cancelled;
+        public List<TerminalMouseInput> PendingReleases { get; } = [];
+        public CancellationTokenSource Cancellation { get; } = new();
+        public bool Cancelled => Cancellation.IsCancellationRequested;
+        public CancellationTokenRegistration SourceEnded;
+
+        public void Dispose()
+        {
+            SourceEnded.Dispose();
+            Cancellation.Dispose();
+        }
+
+        private readonly Dictionary<int, int> attempts = [];
+
+        public bool TryPress(TerminalSurface pane, TerminalTab tab, long nextCapture, int button)
+        {
+            if (Cancelled || Source != pane || SourceTab != tab) return false;
+            // The pane can start another click while the previous button-up
+            // is still in the send queue. Keep its place behind that release.
+            if (nextCapture != Capture)
+            {
+                if (nextCapture < Capture || Held.Count != 0 || PendingReleases.Count == 0) return false;
+                Capture = nextCapture;
+            }
+            return Held.Add(button);
+        }
+
+        // Assign identity before filtering targets by their individual grids.
+        public int BeginPress(int button)
+        {
+            int number = attempts[button] = attempts.GetValueOrDefault(button) + 1;
+            foreach (var target in Targets)
+            {
+                var press = new MouseOperation(target, button, MouseAction.Press);
+                var outcome = Outcomes.GetValueOrDefault(press);
+                Outcomes[press] = outcome with { Attempts = number };
+            }
+            return number;
+        }
+
+        public void Delivered(Target target, TerminalMouseInput actual, MouseAction action, int number)
+        {
+            if (action == MouseAction.Press)
+            {
+                var press = new MouseOperation(target, actual.Button, action);
+                var outcome = Outcomes[press];
+                Outcomes[press] = outcome with
+                {
+                    Submitted = outcome.Submitted + 1,
+                    SentMask = number <= 64 ? outcome.SentMask | (1UL << (number - 1)) : outcome.SentMask
+                };
+            }
+        }
+
+        public void Failed(MouseOperation operation, MouseFailure failure)
+        {
+            bool refused = failure.Submission == TransportSubmission.NotIssued;
+            Outcomes[operation] = Outcomes.GetValueOrDefault(operation) with
+            {
+                Failure = failure,
+                FailureNumber = SendingNumber,
+                InitialRefusal = refused && operation.Kind == MouseAction.Release ? failure.Error : null
+            };
+        }
     }
 
     public void Register(MainWindow window)
@@ -131,7 +208,7 @@ internal sealed class BroadcastInput(App app)
         if (mode.Mouse is { } gesture)
         {
             if (reportGesture && !gesture.Cancelled) ReportGestureCancellation(mode, gesture);
-            gesture.Cancelled = true;
+            gesture.Cancellation.Cancel();
             gesture.Source.CancelRemoteGesture();
             _ = FinishStoppedModeAsync(mode, Task.WhenAll(paste, CancelGestureAsync(mode, gesture)));
         }
@@ -373,7 +450,7 @@ internal sealed class BroadcastInput(App app)
     private Task MouseAsync(Mode mode, TerminalSurface source, TerminalTab? sourceTab, long capture, TerminalMouseInput input)
     {
         if (mode.Paste is not null) return Task.CompletedTask;
-        if (input.Button is >= 3)
+        if (input.Button > TerminalMouseButtons.Right)
         {
             var targets = mode.Mouse is { } active ? active.Targets.Where(target => target.Ready).ToArray() : Recipients(mode);
             return DispatchAsync(mode, targets, (target, token) =>
@@ -383,38 +460,47 @@ internal sealed class BroadcastInput(App app)
         if (!input.Motion && !input.Release)
         {
             if (sourceTab is null) return Task.CompletedTask;
-            mode.Mouse ??= new Gesture(source, sourceTab, capture, Recipients(mode));
-            if (mode.Mouse.Source != source || mode.Mouse.Capture != capture || !mode.Mouse.Held.Add(input.Button)) return Task.CompletedTask;
+            if (mode.Mouse is null)
+            {
+                var started = mode.Mouse = new Gesture(source, sourceTab, capture, Recipients(mode));
+                // Button-up may retire the pane route before the tab finishes
+                // disconnecting. The gesture owns its own lifetime notification.
+                started.SourceEnded = sourceTab.InputLifetime.Register(() =>
+                    source.Dispatcher.InvokeAsync(() => CancelGesture(mode, started)));
+            }
+            if (!mode.Mouse.TryPress(source, sourceTab, capture, input.Button)) return Task.CompletedTask;
             Refresh();
         }
         if (mode.Mouse is not { Cancelled: false } gesture || gesture.Source != source || gesture.Capture != capture) return Task.CompletedTask;
         if (input.Release)
         {
             if (!gesture.Held.Remove(input.Button)) return Task.CompletedTask;
-            gesture.PendingReleases++;
+            gesture.PendingReleases.Add(input);
         }
+        var action = input.Release ? MouseAction.Release : input.Motion ? MouseAction.Drag : MouseAction.Press;
+        // Stop can cancel this operation before it enters either queue.
+        int number = action == MouseAction.Press ? gesture.BeginPress(input.Button) : 0;
         return DispatchAsync(mode, gesture.Targets, (target, token) =>
         {
             if (!input.Motion && !input.Release)
                 return target.Session.PrepareInputAsync(new(TerminalInputKind.Mouse, Mouse: input), null, token);
-            if (gesture.Presses.TryGetValue(input.Button, out var recipients) && recipients.TryGetValue(target, out var prior))
-                return target.Session.PrepareInputAsync(new(TerminalInputKind.Mouse, Mouse: input), prior.Generation, token, prior.Last);
+            if (gesture.Presses[target].Find(input.Button) is { } prior)
+                return target.Session.PrepareInputAsync(new(TerminalInputKind.Mouse, Mouse: input), prior.Generation, token, prior);
             return Task.FromResult<TerminalSession.PreparedInput?>(null);
         }, (target, report) =>
         {
-            if (report is not { } actual) return;
-            gesture.Submitted.Add(target);
-            if (!gesture.Presses.TryGetValue(input.Button, out var recipients))
-                gesture.Presses.Add(input.Button, recipients = []);
-            if (input.Release) recipients.Remove(target);
-            else recipients[target] = (actual.Generation, actual);
-        }, gesture: gesture, skip: () => gesture.Cancelled, include: input.Motion || input.Release ? target => target.Ready &&
-            gesture.Presses.TryGetValue(input.Button, out var recipients) && recipients.ContainsKey(target) : null, after: () =>
+            if (report is { } actual) gesture.Delivered(target, actual, action, number);
+        }, softStop: gesture.Cancellation.Token, gesture: gesture, mouse: (input.Button, action, number),
+        skip: () => gesture.Cancelled, include: input.Motion || input.Release ? target => (input.Release || target.Ready) &&
+            gesture.Presses[target].Find(input.Button).HasValue : null, after: () =>
         {
             if (!input.Release || mode.Stop.IsCancellationRequested || gesture.Cancelled) return;
-            gesture.PendingReleases--;
-            gesture.Presses.Remove(input.Button);
-            if (gesture.Held.Count == 0 && gesture.PendingReleases == 0 && mode.Mouse == gesture) mode.Mouse = null;
+            gesture.PendingReleases.Remove(input);
+            if (gesture.Held.Count == 0 && gesture.PendingReleases.Count == 0 && mode.Mouse == gesture)
+            {
+                mode.Mouse = null;
+                gesture.Dispose();
+            }
             Refresh();
         });
     }
@@ -429,10 +515,21 @@ internal sealed class BroadcastInput(App app)
 
     public void CaptureLost(TerminalSurface source, long capture)
     {
-        if (!mouseRoutes.TryGetValue(source, out var route) || route.Capture != capture ||
-            route.Mode is not { } mode || mode.Mouse is not { Cancelled: false } gesture ||
+        if (!mouseRoutes.TryGetValue(source, out var route) || route.Capture != capture) return;
+        if (route.Mode is not { } mode)
+        {
+            if (!route.Lifetime.IsCancellationRequested) route.Source.EnqueueMouse(null);
+            return;
+        }
+        if (mode.Mouse is not { Cancelled: false } gesture ||
             gesture.Source != source || gesture.Capture != capture) return;
-        gesture.Cancelled = true;
+        CancelGesture(mode, gesture);
+    }
+
+    private void CancelGesture(Mode mode, Gesture gesture)
+    {
+        if (mode.Mouse != gesture || gesture.Cancelled) return;
+        gesture.Cancellation.Cancel();
         ReportGestureCancellation(mode, gesture);
         Refresh();
         _ = CancelGestureAsync(mode, gesture);
@@ -440,14 +537,128 @@ internal sealed class BroadcastInput(App app)
 
     private void ReportGestureCancellation(Mode mode, Gesture? gesture)
     {
+        if (gesture?.Sending is { Kind: MouseAction.Press }) gesture.ReportedPending = true;
         var targets = gesture?.Targets ?? Recipients(mode);
         string details = string.Join("\n", targets.Select(target =>
+            $"{TerminalTab.DialogTargetLabel(target.Session)} — {MouseDeliveryDetail(gesture, target)}"));
+        ReportResult(mode, "BroadcastGestureCancelled", details, reportKey: gesture?.ReportKey);
+    }
+
+    private static string MouseDeliveryDetail(Gesture? gesture, Target target)
+    {
+        if (gesture is null) return Text("BroadcastNotSent");
+        var presses = new List<(string Label, string Result)>();
+        var errors = new List<string>();
+        bool allSubmitted = true;
+        for (int button = TerminalMouseButtons.Left; button <= TerminalMouseButtons.Right; button++)
         {
-            string outcome = gesture?.Submitted.Contains(target) == true ? "BroadcastSubmitted" :
-                gesture?.Sending == target ? "NoticeBroadcastUncertain" : "BroadcastNotSent";
-            return $"{TerminalTab.DialogTargetLabel(target.Session)} — {Text(outcome)}";
-        }));
-        ReportResult(mode, "BroadcastGestureCancelled", details);
+            var press = new MouseOperation(target, button, MouseAction.Press);
+            if (!gesture.Outcomes.TryGetValue(press, out var outcome)) continue;
+            string label = TerminalMouseButtons.Label(button);
+            allSubmitted &= outcome.Attempts == 1 && outcome.Submitted == 1;
+            string Attempt(int index) => index == 1 ? label : outcome.Attempts == 2
+                ? string.Format(Text("BroadcastRepeatedPress"), label)
+                : string.Format(Text("BroadcastPressNumber"), label, index);
+            static string Counted(string detail, int count) => count == 1 ? detail :
+                string.Format(Text("BroadcastPressCount"), detail, count);
+            int pending = gesture.Sending == press && outcome.Failure is null ? gesture.SendingNumber : 0;
+            string Failure(MouseFailure error) => Text("BroadcastFailedTarget") + " · " + MouseFailureDetail(error, target);
+            if (outcome.Attempts <= 64)
+            {
+                bool Sent(int n) => (outcome.SentMask & (1UL << (n - 1))) != 0;
+                for (int n = 1; n <= outcome.Attempts; n++)
+                {
+                    if (n == outcome.FailureNumber && outcome.Failure is { } input)
+                        presses.Add((Attempt(n), Failure(input)));
+                    else if (n == pending)
+                        presses.Add((Attempt(n), Text("NoticeBroadcastUncertain")));
+                    else
+                    {
+                        int first = n;
+                        while (n < outcome.Attempts && n + 1 != pending && n + 1 != outcome.FailureNumber &&
+                            Sent(n + 1) == Sent(first)) n++;
+                        presses.Add((Attempt(first), Counted(Text(Sent(first) ? "BroadcastSubmitted" : "BroadcastNotSent"), n - first + 1)));
+                    }
+                }
+            }
+            else
+            {
+                // Keep long captures bounded. Counts carry no inferred ordinal.
+                if (outcome.Submitted > 0) presses.Add((label, Counted(Text("BroadcastSubmitted"), outcome.Submitted)));
+                if (outcome.Failure is { } input) presses.Add((Attempt(outcome.FailureNumber), Failure(input)));
+                if (pending != 0) presses.Add((Attempt(pending), Text("NoticeBroadcastUncertain")));
+                int unsent = outcome.Attempts - outcome.Submitted - (outcome.Failure is null && pending == 0 ? 0 : 1);
+                if (unsent > 0) presses.Add((label, Counted(Text("BroadcastNotSent"), unsent)));
+            }
+            if (gesture.Outcomes.TryGetValue(press with { Kind = MouseAction.Drag }, out var drag) && drag.Failure is { } motion)
+                errors.Add(label + " — " + string.Format(Text("BroadcastDragFailed"), MouseFailureDetail(motion, target)));
+            if (!gesture.Outcomes.TryGetValue(press with { Kind = MouseAction.Release }, out var release)) continue;
+            string result = release.Failure is { } failure
+                ? string.Format(Text("BroadcastReleaseFailed"), MouseFailureDetail(failure, target))
+                : Text("BroadcastReleaseRecovered");
+            if (release.InitialRefusal is { } initial &&
+                !(initial is SerialBreakInProgressException && release.Failure?.Error is SerialBreakInProgressException))
+                result = FailureDetail(initial, target) + "  " + result;
+            errors.Add(label + " — " + result);
+        }
+        if (presses.Count == 0) return Text("BroadcastNotSent");
+        string summary = presses.Count == 1 || allSubmitted
+            ? presses[0].Result
+            : string.Join(" · ", presses.Select(p => p.Label + " — " + p.Result));
+        return string.Join(" · ", errors.Prepend(summary));
+    }
+
+    private static string MouseFailureDetail(MouseFailure failure, Target target)
+    {
+        string result = failure.Submission switch
+        {
+            TransportSubmission.Partial or TransportSubmission.Uncertain =>
+                Text("NoticeBroadcastUncertain") + "  " + string.Format(Text("ConfirmedInputPrefix"), failure.ConfirmedBytes),
+            TransportSubmission.ZeroByteCompletion => Text("BroadcastNotSent"),
+            TransportSubmission.NotIssued when failure.Error is TransportClosedException =>
+                Text("BroadcastNotSent") + "  " + FailureDetail(failure.Error, target),
+            _ => FailureDetail(failure.Error, target)
+        };
+        if (failure.Submission != TransportSubmission.NotIssued && !failure.CancelledByStop)
+            result += "  " + FailureDetail(failure.Error, target);
+        return result;
+    }
+
+    private static async Task ReleaseButtonAsync(Gesture gesture, Target target, ReportedMouse presses,
+        int button, TerminalMouseInput? physical = null)
+    {
+        // A previous release may have changed the effective position for this
+        // recipient, or already retired this button on the normal send path.
+        if (presses.Find(button) is not { } press) return;
+        var operation = new MouseOperation(target, button, MouseAction.Release);
+        var refusal = gesture.Outcomes.GetValueOrDefault(operation).InitialRefusal;
+        if (!target.Ready)
+        {
+            gesture.Outcomes[operation] = new(Failure: MouseFailure.From(new TransportClosedException(), null),
+                InitialRefusal: refusal);
+            return;
+        }
+        TerminalSession.PreparedInput? release = null;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(target.Lifetime);
+            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+            var input = physical ?? press with { Release = true, Motion = false };
+            release = await target.Session.PrepareInputAsync(new(TerminalInputKind.Mouse, Mouse: input),
+                press.Generation, timeout.Token, press);
+            if (release is null || !await release.SendAsync(timeout.Token)) return;
+            if (release.MouseReport is { } report)
+                presses.CompleteBroadcast(report, release.ReportMode, TransportSubmission.Submitted);
+            if (refusal is not null) gesture.Outcomes[operation] = new(InitialRefusal: refusal);
+        }
+        catch (Exception exception) when (IsInputError(exception))
+        {
+            var failure = MouseFailure.From(exception, release);
+            if (release?.MouseReport is { } report)
+                presses.CompleteBroadcast(report, release.ReportMode, failure.Submission);
+            gesture.Outcomes[operation] = new(Failure: failure, InitialRefusal: refusal);
+        }
+        finally { release?.Dispose(); }
     }
 
     private async Task CancelGestureAsync(Mode mode, Gesture gesture)
@@ -456,24 +667,31 @@ internal sealed class BroadcastInput(App app)
         try
         {
             if (mode.Mouse != gesture) return;
-            foreach (var presses in gesture.Presses.Values)
-            foreach (var (target, press) in presses)
+            foreach (var (target, presses) in gesture.Presses)
             {
-                if (!target.Ready) continue;
-                try
-                {
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(target.Lifetime);
-                    timeout.CancelAfter(TimeSpan.FromSeconds(2));
-                    using var release = await target.Session.PrepareInputAsync(new(TerminalInputKind.Mouse,
-                        Mouse: press.Last with { Release = true, Motion = false }), press.Generation, timeout.Token);
-                    if (release is not null) await release.SendAsync(timeout.Token);
-                }
-                catch (Exception exception) when (IsInputError(exception)) { }
+                // Settle physical releases in event order before synthesizing
+                // any others. A refused cleanup attempt must not run twice.
+                HashSet<int> attempted = [];
+                foreach (var input in gesture.PendingReleases)
+                    if (attempted.Add(input.Button))
+                        await ReleaseButtonAsync(gesture, target, presses, input.Button, input);
+                foreach (var press in presses.Held())
+                    if (!attempted.Contains(press.Button))
+                        await ReleaseButtonAsync(gesture, target, presses, press.Button);
             }
+            if (gesture.Outcomes.Values.Any(value => value.Failure is not null || value.InitialRefusal is not null))
+            {
+                // Detach the completed gesture before stopping, while queued keys are still blocked.
+                mode.Mouse = null;
+                Stop(mode);
+                ReportGestureCancellation(mode, gesture);
+            }
+            else if (gesture.ReportedPending) ReportGestureCancellation(mode, gesture);
         }
         finally
         {
             if (mode.Mouse == gesture) mode.Mouse = null;
+            gesture.Dispose();
             mode.Queue.Release();
             Refresh();
         }
@@ -483,7 +701,8 @@ internal sealed class BroadcastInput(App app)
         Func<Target, CancellationToken, Task<TerminalSession.PreparedInput?>> prepare,
         Action<Target, TerminalMouseInput?>? delivered = null, CancellationToken softStop = default, CancellationToken origin = default,
         Func<bool>? skip = null, Func<Target, bool>? include = null,
-        Action? after = null, TaskCompletionSource<bool>? commitPaste = null, Gesture? gesture = null)
+        Action? after = null, TaskCompletionSource<bool>? commitPaste = null, Gesture? gesture = null,
+        (int Button, MouseAction Kind, int Number)? mouse = null)
     {
         if (mode.Waiting >= 256)
         {
@@ -496,7 +715,7 @@ internal sealed class BroadcastInput(App app)
         var attempted = new HashSet<Target>();
         var stopped = new HashSet<Target>();
         Target? failed = null;
-        Target? failedPasteSend = null;
+        Dictionary<Target, Exception>? pasteFailures = null;
         bool entered = false;
         try
         {
@@ -541,12 +760,12 @@ internal sealed class BroadcastInput(App app)
                     }
                     catch (Exception exception) when (IsInputError(exception))
                     {
-                        if (!admission.IsCancellationRequested)
-                        {
-                            failedPasteSend = pair.Key;
-                            admission.Cancel();
-                            throw;
-                        }
+                        // Stop cancels admission, not the result of an outstanding write.
+                        if (admission.IsCancellationRequested && pair.Value.Paste?.CloseFailure is null &&
+                            IsUnissuedCancellation(exception) && !pair.Key.Lifetime.IsCancellationRequested) return;
+                        (pasteFailures ??= []).Add(pair.Key, exception);
+                        admission.Cancel();
+                        throw;
                     }
                 }));
                 try
@@ -575,6 +794,14 @@ internal sealed class BroadcastInput(App app)
                     commitPaste.TrySetResult(false);
                     await sending;
                 }
+                // The source can also be a recipient. Its lifetime cancels
+                // pacing for everyone, but its own interrupted send still failed.
+                foreach (var target in stopped)
+                {
+                    if (!target.Lifetime.IsCancellationRequested) continue;
+                    failed = target;
+                    throw new IOException(Text("Disconnected"));
+                }
             }
             else
             {
@@ -582,12 +809,33 @@ internal sealed class BroadcastInput(App app)
                 {
                     if (skip?.Invoke() == true) return false;
                     failed = target;
-                    using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(admission.Token, target.Lifetime);
-                    lifetime.CancelAfter(TimeSpan.FromSeconds(30));
+                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(target.Lifetime);
+                    deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                    using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(admission.Token, deadline.Token);
                     attempted.Add(target);
-                    if (gesture is not null) gesture.Sending = target;
-                    if (await request.SendAsync(lifetime.Token))
+                    if (gesture is not null && mouse is { } action)
                     {
+                        gesture.Sending = new(target, action.Button, action.Kind);
+                        gesture.SendingNumber = action.Number;
+                    }
+                    bool sent;
+                    try { sent = await request.SendAsync(lifetime.Token, deadline.Token); }
+                    catch (Exception error) when (IsInputError(error) && gesture?.Sending is { } operation &&
+                        request.MouseReport is not null)
+                    {
+                        var failure = MouseFailure.From(error, request, admission.Token);
+                        gesture.Presses[target].CompleteBroadcast(request.MouseReport.Value, request.ReportMode, failure.Submission);
+                        if (failure.Submission == TransportSubmission.NotIssued && failure.CancelledByStop) return false;
+                        gesture.Failed(operation, failure);
+                        // Cleanup reports all buttons together under the gesture's existing incident.
+                        Stop(mode, reportGesture: false);
+                        return false;
+                    }
+                    if (gesture is not null) gesture.Sending = null;
+                    if (sent)
+                    {
+                        if (gesture is not null && request.MouseReport is { } report)
+                            gesture.Presses[target].CompleteBroadcast(report, request.ReportMode, TransportSubmission.Submitted);
                         submitted.Add(target);
                         delivered?.Invoke(target, request.MouseReport);
                         target.Tab.RefreshInputOutput();
@@ -597,29 +845,61 @@ internal sealed class BroadcastInput(App app)
             }
             return submitted.Count > 0 && !admission.IsCancellationRequested;
         }
-        catch (OperationCanceledException) when (mode.Stop.IsCancellationRequested || softStop.IsCancellationRequested || origin.IsCancellationRequested)
-        { return false; }
         catch (Exception exception) when (IsInputError(exception))
         {
-            failed = failedPasteSend ?? failed;
+            if (mouse is { Kind: MouseAction.Release } && failed is { Ready: false } &&
+                gesture is { Cancelled: false })
+            {
+                // Settle the original presses together. Cleanup releases surviving
+                // recipients and records an unsent release for each lost session.
+                Stop(mode, reportGesture: false);
+                return false;
+            }
+            bool interrupted = pasteFailures is null && exception is OperationCanceledException &&
+                (mode.Stop.IsCancellationRequested || softStop.IsCancellationRequested || origin.IsCancellationRequested);
+            if (interrupted)
+            {
+                // Paste and captured gestures settle their own cleanup. Ordinary input may
+                // have reached earlier targets or the wire before Stop was observed.
+                if (commitPaste is not null || gesture is not null) return false;
+                if (submitted.Count == 0 && !prepared.Values.Any(request =>
+                    request.Submission is TransportSubmission.Partial or TransportSubmission.Uncertain)) return false;
+                if (failed is not null && prepared.GetValueOrDefault(failed)?.Submission == TransportSubmission.NotIssued)
+                    failed = null;
+            }
+            Exception reason = exception;
+            if (pasteFailures is not null) (failed, reason) = pasteFailures.First();
             if (commitPaste is null && failed is not null && exception is TransportAdmissionRejectedException)
                 attempted.Remove(failed);
             string details = string.Join("\n", targets.Select(target =>
             {
                 var request = prepared.GetValueOrDefault(target);
                 long confirmed = request?.DefinitePayloadBytes ?? 0;
-                bool framingOnly = stopped.Contains(target) && confirmed == 0 && request is { PasteFrameSubmitted: true };
-                string disposition = submitted.Contains(target) ? Text("BroadcastSubmitted") :
-                    framingOnly ? Text("BroadcastPasteFramingOnly") :
-                    request?.Submission == TransportSubmission.NotIssued ? Text("BroadcastNotSent") :
-                    attempted.Contains(target) || confirmed != 0 ?
+                var paste = request?.Paste;
+                string disposition = paste?.Range switch
+                {
+                    PasteRange.Body => string.Format(Text("BroadcastPasteBodySent"), confirmed),
+                    PasteRange.FramingOnly => Text("BroadcastPasteFramingOnly"),
+                    PasteRange.OpeningOnly => Text("BroadcastPasteOpeningOnly"),
+                    _ when paste?.Range == PasteRange.Prefix || request?.KnownUnsentRemainder == true =>
+                        string.Format(Text("ConfirmedInputPrefix"), confirmed) + "  " + Text("PasteRemainderNotSent"),
+                    PasteRange.NotSent => Text("BroadcastNotSent"),
+                    null when submitted.Contains(target) => Text("BroadcastSubmitted"),
+                    null when request?.Submission is TransportSubmission.NotIssued or TransportSubmission.ZeroByteCompletion =>
+                        Text("BroadcastNotSent"),
+                    _ when attempted.Contains(target) || confirmed != 0 =>
                         Text(stopped.Contains(target) ? "PasteStopped" : "NoticeBroadcastUncertain") + "  " +
-                        string.Format(Text("ConfirmedInputPrefix"), confirmed) :
-                    Text("BroadcastNotSent");
-                string failure = target == failed ? Text("BroadcastFailedTarget") + " · " : "";
+                        string.Format(Text("ConfirmedInputPrefix"), confirmed),
+                    _ => Text("BroadcastNotSent"),
+                };
+                if (paste?.CloseFailure is { } close)
+                    disposition += " · " + TerminalTab.FailureDetail(close);
+                bool inputSent = paste is { InputComplete: true, CloseFailure: null };
+                string failure = !inputSent && (target == failed || pasteFailures?.ContainsKey(target) == true)
+                    ? Text("BroadcastFailedTarget") + " · " : "";
                 return $"{TerminalTab.DialogTargetLabel(target.Session)} — {failure}{disposition}";
             }));
-            ReportFailure(mode, exception.Message, details);
+            ReportFailure(mode, interrupted ? null : FailureDetail(reason, failed), details);
             return false;
         }
         finally
@@ -632,24 +912,34 @@ internal sealed class BroadcastInput(App app)
         }
     }
 
+    private static bool IsUnissuedCancellation(Exception error) => error is OperationCanceledException or
+        PasteWriteException { Submission: TransportSubmission.NotIssued, InnerException: OperationCanceledException };
+
+    private static string FailureDetail(Exception error, Target? target)
+    {
+        if (IsUnissuedCancellation(error))
+            return Text(target?.Lifetime.IsCancellationRequested == true ? "Disconnected" : "BroadcastSendTimedOut");
+        return TerminalTab.FailureDetail(error);
+    }
+
     private void ReportQueueFull(Mode mode, IEnumerable<Target> targets) => ReportFailure(mode,
         Text("InputQueueFull"), string.Join("\n", targets.Select(target =>
             $"{TerminalTab.DialogTargetLabel(target.Session)} — {Text("BroadcastNotSent")}")));
 
-    private void ReportFailure(Mode mode, string reason, string details)
+    private void ReportFailure(Mode mode, string? reason, string details)
     {
-        ReportResult(mode, "BroadcastFailed", details, reason);
+        ReportResult(mode, reason is null ? "BroadcastInputInterrupted" : "BroadcastFailed", details, reason);
         Stop(mode, reportGesture: false);
         Refresh();
     }
 
-    private void ReportResult(Mode mode, string key, string details, string? reason = null)
+    private void ReportResult(Mode mode, string key, string details, string? reason = null, object? reportKey = null)
     {
         string summary = $"{Text(key)} ({Text(mode.Window is null ? "BroadcastGlobal" : "BroadcastLocal")})";
         var fields = new List<ReportField>();
         if (!string.IsNullOrEmpty(reason)) fields.Add(new(Text("OperationReportReason"), reason));
         if (details.Length > 0) fields.Add(new(Text("BroadcastTargetOutcomes"), details, Framed: true));
-        app.StatusReports.Report(new object(), mode.Window, new(summary, fields.ToArray()));
+        app.StatusReports.Report(reportKey ?? new object(), mode.Window, new(summary, fields.ToArray()));
     }
 
     private static bool IsInputError(Exception exception) => exception is IOException or SocketException or

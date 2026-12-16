@@ -1,5 +1,7 @@
 # Terminal architecture deepening interview
 
+> [ADR 0007](../adr/0007-complete-terminal-processing-in-rust.md) supersedes the C# session ordering and Raw admission assignments below. Rust selects and delivers the original Raw bytes. C# owns writer admission and file I/O.
+
 > The recording representation and projection examples in this November interview describe the earlier implementation. For current recording operations and their acceptance outputs use the [Text receive contract](../specification/text-log-format.md) and [Terminal display contract](../specification/terminal-log-format.md).
 
 Status: all three candidates confirmed and ready for separately requested

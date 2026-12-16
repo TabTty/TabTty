@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace TabTty.Core;
@@ -84,7 +85,7 @@ internal static unsafe partial class OpenSsl
 
     public static void AgreeDh(Key privateKey, string group, ReadOnlySpan<byte> peer, Span<byte> output)
     {
-        peer = PositiveInteger(peer, output.Length);
+        Require(!peer.IsEmpty && peer.Length <= output.Length);
         nint number;
         fixed (byte* bytes = peer) number = BN_bin2bn(bytes, peer.Length, 0);
         Require(number != 0);
@@ -198,6 +199,51 @@ internal static unsafe partial class OpenSsl
         }
         finally { EVP_PKEY_CTX_free(operation); }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct HashPart
+    {
+        internal byte* Data;
+        internal nuint Length;
+    }
+
+    // Borrow the ordered fields only for this synchronous callback.
+    internal static void HashParts(string name, ReadOnlySpan<HashPart> parts, Span<byte> output)
+    {
+        nint digest = EVP_MD_fetch(Context.Value, name, "provider=default");
+        Require(digest != 0);
+        nint context = 0;
+        try
+        {
+            context = EVP_MD_CTX_new();
+            Require(context != 0 && EVP_DigestInit_ex2(context, digest, 0) == 1);
+            foreach (var part in parts)
+                Require(EVP_DigestUpdate(context, part.Data, part.Length) == 1);
+            Span<byte> result = stackalloc byte[64];
+            try
+            {
+                fixed (byte* destination = result)
+                    Require(EVP_DigestFinal_ex(context, destination, out uint length) == 1 && length == output.Length);
+                result[..output.Length].CopyTo(output);
+            }
+            finally { CryptographicOperations.ZeroMemory(result); }
+        }
+        finally
+        {
+            EVP_MD_CTX_free(context);
+            EVP_MD_free(digest);
+        }
+    }
+
+    [DefaultDllImportSearchPaths(SearchPath)]
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EVP_DigestInit_ex2(nint context, nint digest, nint parameters);
+    [DefaultDllImportSearchPaths(SearchPath)]
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EVP_DigestUpdate(nint context, byte* input, nuint size);
+    [DefaultDllImportSearchPaths(SearchPath)]
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int EVP_DigestFinal_ex(nint context, byte* output, out uint length);
 
     public static byte[] Hash(string name, ReadOnlySpan<byte> input, int size)
     {

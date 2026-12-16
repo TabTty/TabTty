@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <TerminalBundleAbiVersion>16</TerminalBundleAbiVersion>
+    <TerminalBundleAbiVersion>49</TerminalBundleAbiVersion>
   </PropertyGroup>
   <ItemGroup>
     <TerminalBundleFile Include="tabtty_terminal.dll" />

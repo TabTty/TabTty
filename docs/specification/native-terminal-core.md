@@ -40,6 +40,12 @@ not implementation or runtime verification of those amendments.
 
 ## Scope and ownership
 
+The table gives the target allocation for the
+[connection migration](https://github.com/TabTty/TabTty/issues/294).
+Descriptions below of C# submitting terminal events in session order document
+the earlier terminal-only integration. In the target design the Rust session
+orders those events, including the cutoff for each recording interval.
+
 The [codec decision record](../drafts/terminal-codec-consultation.md) records
 47 supported encodings. Use Win32 strict conversion and Windows ICU for the
 designated identities. Windows ICU supplies the Japanese JIS shift sequences
@@ -79,16 +85,17 @@ extension. The SSH allocation in ADR 0001 and the tab identity in ADR 0002 remai
 | All 47 receive/transmit encodings, independent source state, exact-send and malformed-unit behavior | Rust terminal module calling the approved converters |
 | VT parsing, charset/rendition/modes, normal/alternate screens, Unicode clusters/width, retained rows, reflow and anchor/revision metadata | Rust terminal module |
 | Terminal-dependent key/mouse encoding, replies, strict input preflight, codec closure and local-echo effects | Rust terminal module |
+| Raw byte selection and ordered delivery of the original terminal payload for each recording interval | Rust session |
 | Receive-only Text conversion, combined display and Terminal capture, bounded output bytes and interval/fragment state | Rust terminal module |
 | Bounded screen/history capture, literal history search, checkpoints and content/retention validation | Rust terminal module |
-| Connection/profile snapshots, session generations/order, input permissions/queue, paste pacing, broadcast recipients, transport writes and acknowledgements | Existing C# session/application modules |
-| Recording format/projection selection, Raw admission, file names/parts, file preparation, disk writes and actual I/O cleanup | Existing C# recording modules |
+| Saved profile, input permissions, broadcast recipients and cross-tab coordination | C# application |
+| Per-attempt transport, generation isolation, ordered input and replies, receive, geometry, recording boundaries, EOF and disconnect | Rust session |
+| Selected formats, recording groups and parts, file preparation, bounded writer admission for all formats, disk writes, flush and actual file release | C# recording modules |
 | AI counterpart permissions, external handles/expiry, JSON/frame sizing, ordered publication | Existing C# AI collaboration module |
 | WPF windows/panes, fonts/rendering, IME and native mouse capture, UIA presentation, visual highlighting and view navigation | Existing C# presentation modules |
 
-The session remains the lifetime and ordering owner. It serializes terminal
-events through a managed adapter, while Rust owns their terminal meaning and
-authoritative state. C# may hold owned immutable snapshots and presentation
+The Rust session orders terminal events and owns the authoritative state for
+the lifetime of the terminal. C# may hold owned immutable snapshots and presentation
 caches; it does not maintain a mutable C# terminal replica or call managed
 codecs/parsers to complete a Rust terminal operation.
 
@@ -96,7 +103,7 @@ When Text is selected, Rust converts eligible received bytes in arrival order.
 Terminal captures eligible retained display content, including enabled local
 echo. Both use the same source decoding and VT interpretation rules.
 
-C# submits each receive, resize and receive-EOF event once in session order.
+The Rust session applies each receive, resize and receive-EOF event once.
 Rust updates the display and delivers eligible recording output under the
 selected format contracts. Only the display generates replies. Apply these three
 operations together when moving coordination into Rust. Verify that a cursor
@@ -189,8 +196,10 @@ source independence, or observation features to meet this design.
 ## Ordering, effects, and the interface
 
 Keep one ordered mutation stream per session, including receive, accepted
-input/echo, resize, recording transitions, EOF, and close. Raw admission occurs
-after protocol filtering and before decoding. SSH/SFTP protocol bytes remain
+input/echo, resize, recording transitions, EOF, and close. The Rust session
+selects Raw bytes after protocol filtering and before decoding, as specified
+in the [receive contract](session-and-recording.md#receive-and-display-operations).
+SSH/SFTP protocol bytes remain
 outside terminal parsing and session logs. File writers, network waits, WPF
 dispatch, and JSON serialization stay outside terminal mutation work.
 
@@ -224,8 +233,8 @@ consume these results without reconstructing mutable terminal state.
 Use one Rust rule authority for joining, cell width, drawing-aid eligibility and
 scalar/grapheme/UTF-16/UTF-8 measures under the
 [pinned terminal policy](terminal-and-encodings.md#pinned-emoji-recognition).
-C# retains session order, authority, pacing, broadcast coordination, transport
-and file I/O; WPF retains shaping and presentation. Neither runtime Unicode
+C# retains authority, broadcast coordination and recording-file I/O.
+Rust orders each target's authorized submissions. WPF retains shaping and presentation. Neither runtime Unicode
 categories in C# nor font shaping decide terminal semantics. No managed fallback,
 swappable Unicode provider or new third-party crate is introduced.
 
@@ -375,9 +384,9 @@ original authoritative source state and Execute. Never begin execution from
 the preview's ending state. Both consumers use the same interpretation rules;
 neither reparses CSI or maintains an independent support list.
 
-The managed adapter owns this complete operation, including hidden native
-preflight/reservation/execution calls where needed. C# retains session ordering
-and global quota ownership. No parser-state/preparation handle, command tape,
+The Rust session orders each complete operation, including the terminal's
+preflight, reservation and execution. C# retains global quota ownership.
+No parser-state/preparation handle, command tape,
 or effect-draining obligation is exposed to the ordinary caller.
 
 Estimate emits no native effects and does not change live source, projection,
@@ -403,7 +412,8 @@ Charge source snapshots, input ownership, preview workspace, expansion, effects,
 and overlapping native/managed copies before allocation or growth. Compact
 input or REP is not permission for unbounded output. Do not shorten retention,
 evict history early, or publish a prefix of a rejected operation to fit.
-Earlier accepted operations and C# Raw admission keep their separate ownership.
+Earlier accepted operations and Raw bytes already delivered to the writer
+retain their original ownership. Repeating a preview never emits Raw bytes.
 
 Before authoritative execution, cancellation releases private preparation
 without native prefix effects. Once execution starts, cancelling a wait does
@@ -425,9 +435,10 @@ neither implementation nor prototyping is authorized.
 ## Recording and observation continuity
 
 Keep the recording group's selection, start/stop requests, part ownership and
-file failures in C#, under session ordering. Rust handles source decoding,
-Text byte eligibility and partial units, and Terminal written state and
-screen captures. During pause, reception and display continue. On resume,
+file failures in C#, under session ordering. Rust determines byte eligibility
+for Raw and Text, delivers the original Raw bytes, and handles source decoding,
+partial Text units, Terminal written state and screen captures.
+During pause, reception and display continue. On resume,
 each mode applies its eligibility and capture rules. Orderly cutoff, receive
 EOF and fatal abort retain their distinct outcomes.
 
@@ -455,19 +466,23 @@ adapter. The names specify terminal meanings, not a new native ABI.
 | `CutoffRecording()` | Submit eligible tails once and end recording eligibility using the orderly cutoff rules | Pause/finalization, followed by actual writer completion, flush, and close |
 | `AbortRecording()` | End recording eligibility and discard unissued recording-only pending state without normal tail submission | Recording admission or writer failure |
 
-Projection selection comes from the fixed connection snapshot. C# owns the
-recording group state, part numbers, Raw admission, and retry policy; Rust does
-not duplicate Opening/Pausing/Paused/Failed or distinguish resume from retry.
+The fixed connection snapshot selects the formats. Begin, Cutoff and Abort
+apply to all selected formats, including Raw when it is the only selection.
+C# owns the recording group state, part numbers, writer admission and retry
+policy. Rust tracks interval eligibility and leaves the Opening, Pausing,
+Paused and Failed states to C#. Resume and retry use the same interval rules.
 Source decoding and VT interpretation continue while recording is inactive.
 Neither cutoff nor abort destroys terminal state.
 Receive EOF finalizes its source; it does not end the retained terminal's
 lifetime or replace recording cutoff. Subsequent cutoff must not resubmit
 content already finalized at EOF.
 
-The adapter owns bounded immutable native results, their ordered Text/Terminal
-delivery, release, and recording-failure cleanup. The recording caller receives
-an outcome, not a result-draining recipe, callback repair task, or public
-interval handle. A stable internal output seam supplies production writer
+The adapter owns bounded immutable native results, their ordered delivery for
+Raw, Text and Terminal, release, and recording-failure cleanup. For Raw, Rust
+supplies the actual bytes. An interval ID alone leaves C# to select bytes
+from the receive buffer and cannot satisfy this contract. The adapter manages
+result draining, callback cleanup and interval identity internally and returns
+the outcome to its caller. A stable internal output seam supplies production writer
 admission or a controlled test capture/rejection adapter. Synchronous admission
 failure ends group admission and terminal eligibility before the ordered
 operation returns; asynchronous writer failure closes group admission at once
@@ -482,8 +497,8 @@ Accepted Q5 completes this interface contract:
 
 - Outcomes distinguish applied, already inactive/no change, and rejected
   operations, and report resulting terminal-side recording activity, terminal
-  usability, and any failure reason. The C# module owns the corresponding
-  all-formats group result; native activity does not describe Raw admission.
+  usability, and any failure reason. Native activity covers every selected
+  format, including Raw. C# reports the group outcome and actual file completion.
 - Begin while already active is rejected before mutation, preserving the
   existing interval and pending recording state. Q3 applies to preparation
   failure for a valid new interval. C# handles an already-recording public

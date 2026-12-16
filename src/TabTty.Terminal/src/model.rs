@@ -5114,6 +5114,7 @@ pub struct Model {
     sources: [Source; 3],
     logging: Option<u32>,
     recording_interval: u32,
+    pub(crate) raw_interval: u32,
     record_unit: bool,
     finished: bool,
     failed: bool,
@@ -5232,6 +5233,7 @@ impl Model {
             ],
             logging: None,
             recording_interval: 0,
+            raw_interval: 0,
             record_unit: true,
             finished: false,
             failed: false,
@@ -5506,14 +5508,26 @@ impl Model {
         Ok(())
     }
 
+    const RECORD_RAW: u32 = 8;
+
+    pub fn check_recording_start(&self, flags: u32, interval: u32) -> Result<(), i32> {
+        if self.finished || self.failed || flags == 0 || flags & !(3 | Self::RECORD_RAW) != 0 || self.raw_interval != 0 {
+            return Err(1);
+        }
+        if self.logging.map_or(false, |active| active != 0) || flags & Self::RECORD_RAW != 0 && interval == 0 {
+            return Err(1);
+        }
+        Ok(())
+    }
+
     pub fn begin_recording(&mut self, flags: u32, interval: u32) -> Result<(), i32> {
+        self.check_recording_start(flags, interval)?;
         self.reflowed_gap = None;
-        if self.finished || self.failed || flags == 0 || flags & !3 != 0 {
-            return Err(1);
+        if flags & Self::RECORD_RAW != 0 {
+            self.raw_interval = interval;
         }
-        if self.logging.map_or(false, |active| active != 0) {
-            return Err(1);
-        }
+        let flags = flags & 3;
+        if flags == 0 { return Ok(()); }
         self.logging = Some(flags);
         self.terminal_last_line = None;
         self.terminal_previous_cr = false;
@@ -5553,7 +5567,24 @@ impl Model {
         Ok(())
     }
 
+    pub fn check_cutoff(&mut self, flags: u32, owner: u32, abort: bool) -> Result<(), i32> {
+        let projection = flags & 3;
+        let raw = if flags & Self::RECORD_RAW != 0 { owner } else { 0 };
+        if self.raw_interval != raw || self.logging.unwrap_or(0) != projection
+            || projection != 0 && self.recording_interval != owner {
+            return Err(1);
+        }
+        if !abort && projection != 0 { self.admit(2, 0, &[], projection)?; }
+        Ok(())
+    }
+
     pub fn cutoff_recording(&mut self, flags: u32, interval: u32, abort: bool) -> Result<(), i32> {
+        if flags == Self::RECORD_RAW {
+            self.raw_interval = 0;
+            self.clear_effects();
+            return Ok(());
+        }
+        let flags = flags & !Self::RECORD_RAW;
         self.reflowed_gap = None;
         if abort {
             self.clear_effects();
@@ -5569,6 +5600,7 @@ impl Model {
             self.capture_terminal(!abort);
         }
         self.logging = Some(0);
+        self.raw_interval = 0;
         self.drop_redraw_prefix();
         self.retiring_prefix = RetiringPrefix::default();
         self.recording_interval = interval;
@@ -14361,4 +14393,4 @@ fn apply_sgr(p: &[u8], style: &mut Style) -> bool {
 
 #[cfg(test)]
 #[path = "recording_work.rs"]
-mod recording_work;
+pub(crate) mod recording_work;

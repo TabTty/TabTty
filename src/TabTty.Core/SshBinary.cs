@@ -41,6 +41,19 @@ internal sealed class SshWriter(int capacity = 256) : IDisposable
     public ReadOnlyMemory<byte> Memory => buffer.WrittenMemory;
     public void Dispose() => buffer.Clear();
     public void Clear() => buffer.Clear();
+    internal Span<byte> GetOutput(int length) => buffer.GetSpan(length)[..length];
+    internal void CommitOutput(int length) => buffer.Advance(length);
+    internal SshWriter CommitMessage(int length, int capacity, SessionProtocolError error)
+    {
+        if (length <= 0 || length > capacity)
+        {
+            Dispose();
+            throw SessionProtocolErrors.Invalid(error);
+        }
+        CommitOutput(length);
+        return this;
+    }
+
     public void Byte(byte value)
     {
         buffer.GetSpan(1)[0] = value;

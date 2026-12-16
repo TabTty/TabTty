@@ -4,7 +4,7 @@ internal readonly record struct SshChannelReply(bool Success, long ReceiveFence)
 
 // A committed want-reply request retains its correlation slot even when the
 // initiating caller leaves. Notifications do not enter this ledger.
-internal sealed class SshChannelRequests
+internal sealed class SshChannelRequests(NativeSshMux mux, uint channel = 0)
 {
     private readonly object gate = new();
     private TaskCompletionSource<SshChannelReply>? pending;
@@ -18,7 +18,7 @@ internal sealed class SshChannelRequests
             lock (gate)
             {
                 if (closed is { } failure) throw failure;
-                if (pending is not null) throw new InvalidDataException("An SSH channel request is still awaiting a reply.");
+                mux.Commit(channel);
                 pending = reply;
             }
         }).ConfigureAwait(false);
@@ -29,7 +29,8 @@ internal sealed class SshChannelRequests
     {
         lock (gate)
         {
-            if (pending is not { } request) throw new InvalidDataException("Unexpected SSH channel request reply.");
+            mux.Complete(channel);
+            if (pending is not { } request) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
             pending = null;
             request.TrySetResult(new(success, priorPayload));
         }

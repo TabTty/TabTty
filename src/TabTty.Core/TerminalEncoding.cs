@@ -93,20 +93,6 @@ internal sealed class TerminalEncoding
         }
     }
 
-    internal int ConfirmedEchoLength(string text, ReadOnlySpan<byte> encoded, int confirmed, bool sevenBitKana)
-    {
-        return StrictUtf8.GetByteCount(text.AsSpan(0, ConfirmedSourcePrefix(text, encoded, confirmed, sevenBitKana)));
-    }
-
-    internal int ConfirmedSourcePrefix(ReadOnlySpan<char> text, ReadOnlySpan<byte> encoded, int confirmed, bool sevenBitKana)
-    {
-        if (confirmed <= 0) return 0;
-        if (confirmed >= encoded.Length) return text.Length;
-        NativeTerminalCore.TransmitBoundaries(NativePage, text, encoded, sevenBitKana,
-            paste: false, confirmed, [], [], out int source);
-        return source;
-    }
-
     internal int GetByteCount(ReadOnlySpan<char> text, bool sevenBitKana) => IsUtf8
         ? NativeTerminalCore.CheckUtf8Input(text) : NativeTerminalCore.CheckLegacyInput(NativePage, text, sevenBitKana);
 

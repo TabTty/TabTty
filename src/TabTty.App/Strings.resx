@@ -135,6 +135,16 @@
   <data name="PasteStopped" xml:space="preserve"><value>Paste stopped.</value></data>
   <data name="NewSerial" xml:space="preserve"><value>New COM profile…</value></data>
   <data name="ComPort" xml:space="preserve"><value>COM port</value></data>
+  <data name="SerialOpenFailed" xml:space="preserve"><value>Could not open {0} with the requested settings.</value></data>
+  <data name="SerialPortMissing" xml:space="preserve"><value>Port {0} was not found.</value></data>
+  <data name="SerialPortBusy" xml:space="preserve"><value>Port {0} is in use or access was denied.</value></data>
+  <data name="SerialSettingsRejected" xml:space="preserve"><value>The driver could not apply or verify the requested settings for {0}.</value></data>
+  <data name="SerialReceiveOverrun" xml:space="preserve"><value>COM receive overrun. Some input was lost.</value></data>
+  <data name="SerialReceiveParityOrFraming" xml:space="preserve"><value>The COM driver reported a parity or framing error.</value></data>
+  <data name="SerialReceiveStatusFailed" xml:space="preserve"><value>The COM driver could not report the receive line status. {0}</value></data>
+  <data name="SerialReadFailed" xml:space="preserve"><value>Could not read from the COM port. {0}</value></data>
+  <data name="SerialWriteFailed" xml:space="preserve"><value>Could not write to the COM port. {0}</value></data>
+  <data name="SerialWriteTimedOut" xml:space="preserve"><value>The COM write timed out before all bytes were sent.</value></data>
   <data name="RefreshPorts" xml:space="preserve"><value>Refresh ports</value></data>
   <data name="BaudRate" xml:space="preserve"><value>Baud rate</value></data>
   <data name="DataBits" xml:space="preserve"><value>Data bits</value></data>
@@ -362,6 +372,7 @@
   <data name="DefaultRetainedRows" xml:space="preserve"><value>Default retained rows</value></data>
   <data name="InvalidTerminalDefaults" xml:space="preserve"><value>Choose a font, a size from 6 to 72 points, and 100 to 100000 retained rows.</value></data>
   <data name="SourceKeyPassphrase" xml:space="preserve"><value>Source key passphrase</value></data>
+  <data name="MouseTrackingChanged" xml:space="preserve"><value>Mouse tracking changed before submission.</value></data>
   <data name="InputQueueFull" xml:space="preserve"><value>The terminal input queue reached its limit.</value></data>
   <data name="ClosingConnection" xml:space="preserve"><value>Closing connection</value></data>
   <data name="RecordingCleanupCapacity" xml:space="preserve"><value>The application is still releasing earlier recording files. Continue waiting for this recording.</value></data>
@@ -585,11 +596,35 @@
   <data name="BroadcastNone" xml:space="preserve"><value>No targets selected</value></data>
   <data name="BroadcastUnready" xml:space="preserve"><value>Cannot send to the selected targets</value></data>
   <data name="BroadcastGestureCancelled" xml:space="preserve"><value>Remote mouse gesture cancelled</value></data>
+  <data name="MouseButtonLeft" xml:space="preserve"><value>Left button</value></data>
+  <data name="MouseButtonMiddle" xml:space="preserve"><value>Middle button</value></data>
+  <data name="MouseButtonRight" xml:space="preserve"><value>Right button</value></data>
+  <data name="BroadcastPressNumber" xml:space="preserve"><value>{0} (press {1})</value></data>
+  <data name="BroadcastPressCount" xml:space="preserve"><value>{0} ({1} presses)</value></data>
+  <data name="BroadcastRepeatedPress" xml:space="preserve"><value>{0} (pressed again)</value></data>
+  <data name="BroadcastDragFailed" xml:space="preserve"><value>Could not send the mouse drag. {0}</value></data>
+  <data name="BroadcastReleaseRecovered" xml:space="preserve"><value>Mouse button release sent during cleanup.</value></data>
+  <data name="BroadcastReleaseFailed" xml:space="preserve"><value>Could not send the mouse button release. {0}</value></data>
+  <data name="BroadcastSendTimedOut" xml:space="preserve"><value>Timed out waiting to send broadcast input.</value></data>
+  <data name="BroadcastInputInterrupted" xml:space="preserve"><value>Broadcast input interrupted</value></data>
   <data name="BroadcastFailed" xml:space="preserve"><value>Broadcast stopped after an input failure</value></data>
   <data name="BroadcastFailedTarget" xml:space="preserve"><value>Failed</value></data>
   <data name="BroadcastSubmitted" xml:space="preserve"><value>Sent or delivery unconfirmed</value></data>
   <data name="BroadcastNotSent" xml:space="preserve"><value>Not sent</value></data>
   <data name="BroadcastPasteFramingOnly" xml:space="preserve"><value>Paste stopped after sending the bracketed-paste markers. 0 content bytes sent.</value></data>
+  <data name="BroadcastPasteOpeningOnly" xml:space="preserve"><value>Only the bracketed-paste opening marker was sent. 0 content bytes sent.</value></data>
+  <data name="PasteOpeningTimedOut" xml:space="preserve"><value>Paste timed out before sending. No text was sent.</value></data>
+  <data name="PasteRemainderNotSent" xml:space="preserve"><value>The remaining text was not sent.</value></data>
+  <data name="PasteBodyTimedOut" xml:space="preserve"><value>Paste timed out. The remaining text was not sent.</value></data>
+  <data name="PasteReplyTimedOut" xml:space="preserve"><value>Sending the terminal reply after paste timed out.</value></data>
+  <data name="PasteReplyFailed" xml:space="preserve"><value>Could not send the terminal reply after paste. {0}</value></data>
+  <data name="PasteCloseFailed" xml:space="preserve"><value>Could not send the closing paste marker. {0}</value></data>
+  <data name="PasteEncodingResetFailed" xml:space="preserve"><value>Could not return to ASCII after paste. {0}</value></data>
+  <data name="PasteEncodingResetTimedOut" xml:space="preserve"><value>Timed out returning to ASCII after paste.</value></data>
+  <data name="BroadcastPasteBodySent" xml:space="preserve"><value>Sent all {0:N0} bytes of the paste content.</value></data>
+  <data name="InputEncodingResetFailed" xml:space="preserve"><value>Could not return to ASCII after input. {0}</value></data>
+  <data name="InputEncodingResetTimedOut" xml:space="preserve"><value>Timed out returning to ASCII after input.</value></data>
+  <data name="PasteCloseTimedOut" xml:space="preserve"><value>The wait for the closing marker timed out.</value></data>
   <data name="PasteTargetChanged" xml:space="preserve"><value>The target terminal's state changed while preparing the paste.</value></data>
   <data name="BroadcastMoveBusy" xml:space="preserve"><value>Wait for the current broadcast operation to finish or stop it before moving this tab to another window.</value></data>
   <data name="TabGroups" xml:space="preserve"><value>Tab Groups</value></data>
@@ -896,4 +931,63 @@ The AI app can send keys and multiple lines of commands without asking again, us
   <data name="ArchiveRestoreItems" xml:space="preserve"><value>Items to restore</value></data>
   <data name="RecordingPreparationTimedOut" xml:space="preserve"><value>Recording preparation timed out.</value></data>
   <data name="RecordingWriteTimedOut" xml:space="preserve"><value>Recording write timed out.</value></data>
+  <data name="RecordingOperationPending" xml:space="preserve"><value>A recording operation is still in progress. Wait for it to finish and try again.</value></data>
+  <data name="TerminalExecutionFailed" xml:space="preserve"><value>The terminal operation failed during execution.</value></data>
+  <data name="RecordingResourceLimit" xml:space="preserve"><value>The session reached its resource limit. The recording may be incomplete.</value></data>
+  <data name="RecordingQueueLimit" xml:space="preserve"><value>The recording queue reached its limit.</value></data>
+  <data name="RecordingApplicationLimit" xml:space="preserve"><value>The application recording budget reached its limit.</value></data>
+  <data name="TerminalEngineUnavailable" xml:space="preserve"><value>The native terminal engine is missing or incompatible with this application.</value></data>
+  <data name="TerminalEngineAbiMismatch" xml:space="preserve"><value>The native terminal ABI does not match this application.</value></data>
+  <data name="RecordingFilesInUse" xml:space="preserve"><value>The previous recording part is still closing its files. Try again after the files close.</value></data>
+  <data name="RecordingFlushTimedOut" xml:space="preserve"><value>Flushing the log file timed out.</value></data>
+  <data name="RecordingCloseTimedOut" xml:space="preserve"><value>Recording file close timed out.</value></data>
+  <data name="SerialDtrFailed" xml:space="preserve"><value>Could not change DTR. {0}</value></data>
+  <data name="SerialRtsFailed" xml:space="preserve"><value>Could not change RTS. {0}</value></data>
+  <data name="SerialBreakStartFailed" xml:space="preserve"><value>Could not start BREAK. {0}</value></data>
+  <data name="SerialBreakClearFailed" xml:space="preserve"><value>Could not clear BREAK. {0}</value></data>
+  <data name="SerialBreakInProgress" xml:space="preserve"><value>A COM break is in progress.</value></data>
+  <data name="PasteDeliveryUncertain" xml:space="preserve"><value>The terminal may have received part of the attempted paste unit.</value></data>
+  <data name="InputDeliveryUncertain" xml:space="preserve"><value>Some input may have reached the terminal. Check its state before sending again.</value></data>
+  <data name="SshAuthenticationReply" xml:space="preserve"><value>Invalid SSH authentication reply.</value></data>
+  <data name="SshPasswordLimit" xml:space="preserve"><value>The SSH password exceeds the 16,384-byte UTF-8 limit.</value></data>
+  <data name="SshInteractiveAnswerLimit" xml:space="preserve"><value>SSH keyboard-interactive answers exceed the UTF-8 limit of 8,192 bytes per answer or 65,536 bytes in total.</value></data>
+  <data name="SshInteractiveRoundLimit" xml:space="preserve"><value>SSH keyboard-interactive exceeded its round limit.</value></data>
+  <data name="SshPartialProgression" xml:space="preserve"><value>Invalid SSH partial authentication progression.</value></data>
+  <data name="SshRemoteDisconnect" xml:space="preserve"><value>The SSH server disconnected.</value></data>
+  <data name="TerminalReplyTimeout" xml:space="preserve"><value>The terminal reply timed out.</value></data>
+  <data name="TerminalReplyLimit" xml:space="preserve"><value>The terminal reply queue exceeded its limit.</value></data>
+  <data name="SshChannelFrame" xml:space="preserve"><value>Invalid SSH channel frame.</value></data>
+  <data name="TelnetMetadataLimit" xml:space="preserve"><value>The Telnet receive metadata budget was exhausted.</value></data>
+  <data name="TelnetControlLimit" xml:space="preserve"><value>The Telnet control reply budget was exhausted.</value></data>
+  <data name="TelnetCommand" xml:space="preserve"><value>Malformed Telnet command.</value></data>
+  <data name="TelnetIncomplete" xml:space="preserve"><value>Incomplete Telnet command.</value></data>
+  <data name="TelnetSubnegotiation" xml:space="preserve"><value>Malformed Telnet subnegotiation.</value></data>
+  <data name="TelnetTooLong" xml:space="preserve"><value>Telnet subnegotiation exceeds its size limit.</value></data>
+  <data name="SshPasswordChange" xml:space="preserve"><value>The SSH server requires a password change.</value></data>
+  <data name="SshAuthenticationFailed" xml:space="preserve"><value>SSH authentication failed or requires an unavailable method.</value></data>
+  <data name="SshControlLimit" xml:space="preserve"><value>The SSH control message limit was reached.</value></data>
+  <data name="SshApprovalLimit" xml:space="preserve"><value>Too many SSH host keys are awaiting approval.</value></data>
+  <data name="SshExchangeProof" xml:space="preserve"><value>Invalid SSH key exchange reply or host signature.</value></data>
+  <data name="SshInvalidIdentification" xml:space="preserve"><value>Unsupported SSH identification.</value></data>
+  <data name="SshPacketProtection" xml:space="preserve"><value>SSH packet protection failed.</value></data>
+  <data name="SshPacketFraming" xml:space="preserve"><value>Invalid SSH packet framing.</value></data>
+  <data name="SshNoKeyExchange" xml:space="preserve"><value>No compatible SSH key exchange algorithm.</value></data>
+  <data name="SshNoHostSignature" xml:space="preserve"><value>No compatible SSH host signature algorithm.</value></data>
+  <data name="SshNoOutgoingCipher" xml:space="preserve"><value>No compatible SSH outgoing cipher algorithm.</value></data>
+  <data name="SshNoIncomingCipher" xml:space="preserve"><value>No compatible SSH incoming cipher algorithm.</value></data>
+  <data name="SshNoOutgoingMac" xml:space="preserve"><value>No compatible SSH outgoing MAC algorithm.</value></data>
+  <data name="SshNoIncomingMac" xml:space="preserve"><value>No compatible SSH incoming MAC algorithm.</value></data>
+  <data name="SshNoOutgoingCompression" xml:space="preserve"><value>No compatible SSH outgoing compression algorithm.</value></data>
+  <data name="SshNoIncomingCompression" xml:space="preserve"><value>No compatible SSH incoming compression algorithm.</value></data>
+  <data name="SshNegotiation" xml:space="preserve"><value>Invalid SSH algorithm negotiation.</value></data>
+  <data name="SshChannelWindow" xml:space="preserve"><value>Invalid SSH channel window or packet limit.</value></data>
+  <data name="SshChannelClosed" xml:space="preserve"><value>The SSH channel is closed.</value></data>
+  <data name="RecordingReceiveEnded" xml:space="preserve"><value>Recording cannot resume because the receive stream has ended.</value></data>
+  <data name="TerminalSessionEnded" xml:space="preserve"><value>The terminal session has ended.</value></data>
+  <data name="SshControlMessage" xml:space="preserve"><value>Invalid SSH control message.</value></data>
+  <data name="SshStartupRefused" xml:space="preserve"><value>The SSH server refused terminal startup.</value></data>
+  <data name="SshLivenessFailed" xml:space="preserve"><value>The SSH server did not respond to liveness checks.</value></data>
+  <data name="SshExitStatus" xml:space="preserve"><value>Remote exit status</value></data>
+  <data name="SshExitSignal" xml:space="preserve"><value>Remote exit signal</value></data>
+  <data name="SshExitUnknown" xml:space="preserve"><value>Unknown</value></data>
 </root>

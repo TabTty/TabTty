@@ -1,0 +1,649 @@
+//! Telnet receive state owned by one native session. The adapter serializes calls.
+use std::slice;
+
+const IAC: u8 = 255;
+const DONT: u8 = 254;
+const DO: u8 = 253;
+const WONT: u8 = 252;
+const WILL: u8 = 251;
+const SB: u8 = 250;
+const SE: u8 = 240;
+const BINARY: u8 = 0;
+const ECHO: u8 = 1;
+const SGA: u8 = 3;
+const TTYPE: u8 = 24;
+const NAWS: u8 = 31;
+const CONTROL_LIMIT: usize = 64 * 1024;
+
+// tc_negotiation_parse status values shared with NativeTelnetNegotiation.
+const MALFORMED_COMMAND: i32 = -1;
+const METADATA_LIMIT: i32 = -2;
+const MALFORMED_SUBNEGOTIATION: i32 = -3;
+const SUBNEGOTIATION_LIMIT: i32 = -4;
+const REPLY_LIMIT: i32 = -5;
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Data,
+    Command,
+    Option(u8),
+    Sub,
+    SubCommand,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum OptionState {
+    Disabled,
+    Requested,
+    Enabled,
+}
+use OptionState::*;
+
+pub struct Protocol {
+    state: State,
+    local: [OptionState; 256],
+    remote: [OptionState; 256],
+    terminal_type: Vec<u8>,
+    size: [u16; 2],
+    sub: Vec<u8>,
+    reply: Vec<u8>,
+    pending_cr: bool,
+    initiate_binary: bool,
+    started: bool,
+}
+
+#[repr(C)]
+pub struct ResultInfo {
+    body: i32,
+    echoes: i32,
+    reply_len: i32,
+    reply: *const u8,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_negotiation_new(
+    name: *const u8,
+    length: i32,
+    cols: u16,
+    rows: u16,
+    binary: i32,
+) -> *mut Protocol {
+    if !(1..=64).contains(&length) {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(Protocol {
+        state: State::Data,
+        local: [Disabled; 256],
+        remote: [Disabled; 256],
+        size: [cols, rows],
+        terminal_type: slice::from_raw_parts(name, length as usize).to_vec(),
+        sub: Vec::new(),
+        reply: Vec::new(),
+        pending_cr: false,
+        initiate_binary: binary != 0,
+        started: false,
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_telnet_start(p: &mut Protocol, buffer: *mut u8, capacity: i32) -> i32 {
+    if p.started {
+        return 0;
+    }
+    if capacity < 21 || buffer.is_null() {
+        return -1;
+    }
+    p.started = true;
+    let output = slice::from_raw_parts_mut(buffer, 21);
+    let mut len = 0;
+    for (verb, option) in [
+        (WILL, TTYPE),
+        (WILL, NAWS),
+        (DO, ECHO),
+        (WILL, SGA),
+        (DO, SGA),
+        (WILL, BINARY),
+        (DO, BINARY),
+    ] {
+        if option == BINARY && !p.initiate_binary {
+            continue;
+        }
+        let state = if verb == WILL {
+            &mut p.local
+        } else {
+            &mut p.remote
+        };
+        if state[option as usize] == Disabled {
+            state[option as usize] = Requested;
+            output[len..len + 3].copy_from_slice(&[IAC, verb, option]);
+            len += 3;
+        }
+    }
+    len as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_negotiation_drop(p: *mut Protocol) {
+    drop(Box::from_raw(p));
+}
+
+fn window_size(size: [u16; 2], reply: &mut Vec<u8>) {
+    reply.extend_from_slice(&[IAC, SB, NAWS]);
+    for dimension in size {
+        for byte in dimension.to_be_bytes() {
+            reply.push(byte);
+            if byte == IAC {
+                reply.push(IAC);
+            }
+        }
+    }
+    reply.extend_from_slice(&[IAC, SE]);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_negotiation_resize(
+    p: &mut Protocol,
+    cols: u16,
+    rows: u16,
+    retry: i32,
+    output: *mut u8,
+) -> i32 {
+    let changed = p.size != [cols, rows];
+    p.size = [cols, rows];
+    if (!changed && retry == 0) || p.local[NAWS as usize] != Enabled {
+        return 0;
+    }
+    let mut reply = Vec::with_capacity(13);
+    window_size(p.size, &mut reply);
+    std::ptr::copy_nonoverlapping(reply.as_ptr(), output, reply.len());
+    reply.len() as i32
+}
+
+// A parsed reply belongs ahead of every payload which can observe its mode.
+// Keep the barrier on allocation failure so the adapter can grow and retry.
+#[no_mangle]
+pub unsafe extern "C" fn tc_telnet_writer(
+    protocol: &mut Protocol, order: &mut crate::session_order::Admission,
+    queue: *mut u64, capacity: u32, reply: i32, binary: &mut i32,
+) -> i32 {
+    if reply != (!protocol.reply.is_empty()) as i32 { return -3; }
+    let result = crate::session_order::tc_order_enter(order, queue, capacity, 1);
+    if result >= 0 {
+        *binary = tc_negotiation_local_binary(protocol);
+        if reply != 0 { protocol.reply.clear(); }
+    }
+    result
+}
+
+#[no_mangle]
+pub extern "C" fn tc_negotiation_local_binary(p: &Protocol) -> i32 {
+    (p.local[0] == Enabled) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn tc_telnet_remote_echo(p: &Protocol) -> i32 {
+    (p.remote[ECHO as usize] == Enabled) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn tc_telnet_command(command: u32, output: &mut [u8; 2]) -> i32 {
+    let code = match command {
+        1 => 246, // AYT
+        2 => 243, // BRK
+        _ => return -1,
+    };
+    *output = [IAC, code];
+    2
+}
+
+fn suffix(input: &[u8], index: usize, binary: bool) -> Option<u8> {
+    match input[index] {
+        IAC => Some(IAC),
+        13 if !binary && input.get(index + 1) != Some(&10) => Some(0),
+        _ => None,
+    }
+}
+
+// A failed write may have stopped anywhere in [confirmed, confirmed + pending].
+// Return the first complete payload boundary at or after confirmed as well,
+// so a soft stop can finish exactly one started unit, including a CR LF pair.
+fn boundary(input: &[u8], binary: bool, confirmed: usize, pending: usize) -> Option<(bool, usize)> {
+    let limit = confirmed.checked_add(pending)?;
+    let (mut raw, mut wire, mut finish) = (0, 0, 0);
+    let mut safe = true;
+    while wire < limit {
+        let byte = *input.get(raw)?;
+        let extra = suffix(input, raw, binary);
+        let pair = !binary && byte == 13 && extra.is_none();
+        if (extra.is_some() || pair) && wire + 1 >= confirmed {
+            safe = false;
+        }
+        raw += if pair { 2 } else { 1 };
+        wire += if pair || extra.is_some() { 2 } else { 1 };
+        if wire >= confirmed && finish == 0 && confirmed > 0 {
+            finish = raw;
+        }
+    }
+    Some((safe, finish))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_telnet_boundary(
+    input: *const u8,
+    length: i32,
+    binary: i32,
+    confirmed: i32,
+    pending: i32,
+    finish: &mut i32,
+) -> i32 {
+    *finish = 0;
+    if length < 0 || confirmed < 0 || pending < 0 || (length > 0 && input.is_null()) {
+        return -1;
+    }
+    let input = if length == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(input, length as usize)
+    };
+    match boundary(input, binary != 0, confirmed as usize, pending as usize) {
+        Some((safe, end)) => {
+            *finish = end as i32;
+            safe as i32
+        }
+        None => -1,
+    }
+}
+
+// The writer captures the negotiated direction once per admitted operation.
+// Keep the following byte available when measuring a prefix ending in CR.
+#[no_mangle]
+pub unsafe extern "C" fn tc_telnet_frame(
+    input: *const u8,
+    length: i32,
+    binary: i32,
+    payload_limit: i32,
+    wire_limit: i32,
+    output: *mut u8,
+    capacity: i32,
+    ends: *mut i32,
+    end_count: i32,
+    consumed: &mut i32,
+) -> i32 {
+    *consumed = 0;
+    if length == 0 {
+        return 0;
+    }
+    if input.is_null()
+        || length < 0
+        || !(0..=length).contains(&payload_limit)
+        || wire_limit < 0
+        || capacity < 0
+        || end_count < 0
+        || (end_count != 0 && ends.is_null())
+    {
+        return -1;
+    }
+    let input = slice::from_raw_parts(input, length as usize);
+    let mut wire = 0i32;
+    let mut end = 0;
+    for i in 0..payload_limit as usize {
+        let byte = input[i];
+        let extra = suffix(input, i, binary != 0);
+        let width = if extra.is_some() { 2 } else { 1 };
+        if wire_limit - wire < width {
+            break;
+        }
+        if !output.is_null() {
+            if capacity - wire < width {
+                return -1;
+            }
+            *output.add(wire as usize) = byte;
+            if let Some(next) = extra {
+                *output.add(wire as usize + 1) = next;
+            }
+        }
+        wire += width;
+        *consumed += 1;
+        if end < end_count && *ends.add(end as usize) == *consumed {
+            *ends.add(end as usize) = wire;
+            end += 1;
+        }
+    }
+    wire
+}
+
+#[no_mangle]
+pub extern "C" fn tc_negotiation_finish(p: &mut Protocol) -> i32 {
+    let tail = std::mem::take(&mut p.pending_cr) as i32;
+    if p.state != State::Data {
+        return -1 - tail;
+    }
+    tail
+}
+
+struct Body<'a> {
+    buffer: &'a mut [u8],
+    length: usize,
+}
+impl Body<'_> {
+    fn push(&mut self, byte: u8) {
+        self.buffer[self.length] = byte;
+        self.length += 1;
+    }
+}
+
+impl Protocol {
+    fn data(&mut self, byte: u8, body: &mut Body) {
+        if self.pending_cr {
+            body.push(13);
+            self.pending_cr = false;
+            if byte == 0 {
+                return;
+            }
+        }
+        if byte == 13 && self.remote[0] != Enabled {
+            self.pending_cr = true;
+        } else {
+            body.push(byte);
+        }
+    }
+    fn option(&mut self, verb: u8, option: u8, body: &mut Body) {
+        let local = verb == DO || verb == DONT;
+        let enable = verb == DO || verb == WILL;
+        let (options, yes, no) = if local {
+            (&mut self.local, WILL, WONT)
+        } else {
+            (&mut self.remote, DO, DONT)
+        };
+        let allowed = matches!(option, BINARY | SGA)
+            || if local {
+                matches!(option, TTYPE | NAWS)
+            } else {
+                option == ECHO
+            };
+        let entry = &mut options[option as usize];
+        let previous = *entry;
+        if enable && previous == Disabled {
+            if allowed {
+                *entry = Enabled;
+            }
+            self.reply
+                .extend_from_slice(&[IAC, if allowed { yes } else { no }, option]);
+        } else if enable && previous == Requested {
+            *entry = Enabled;
+        } else if !enable {
+            *entry = Disabled;
+            if previous == Enabled {
+                self.reply.extend_from_slice(&[IAC, no, option]);
+            }
+        }
+        if *entry != previous {
+            if !local
+                && option == BINARY
+                && *entry == Enabled
+                && std::mem::take(&mut self.pending_cr)
+            {
+                body.push(13);
+            }
+            if local && option == NAWS && *entry == Enabled {
+                window_size(self.size, &mut self.reply);
+            }
+        }
+    }
+    fn sub_byte(&mut self, value: u8) -> Result<(), i32> {
+        if self.sub.len() == CONTROL_LIMIT {
+            return Err(SUBNEGOTIATION_LIMIT);
+        }
+        self.sub.push(value);
+        Ok(())
+    }
+    fn parse(
+        &mut self,
+        input: &[u8],
+        body: &mut Body,
+        echoes: &mut [i32],
+        count: &mut usize,
+    ) -> Result<(), i32> {
+        self.reply.clear();
+        for &byte in input {
+            self.state = match self.state {
+                State::Data if byte == IAC => State::Command,
+                State::Data => {
+                    self.data(byte, body);
+                    State::Data
+                }
+                State::Command => match byte {
+                    IAC => {
+                        self.data(IAC, body);
+                        State::Data
+                    }
+                    WILL | WONT | DO | DONT => State::Option(byte),
+                    SB => {
+                        self.sub.clear();
+                        State::Sub
+                    }
+                    236..=239 | 241..=249 => State::Data,
+                    _ => return Err(MALFORMED_COMMAND),
+                },
+                State::Option(verb) => {
+                    let before = self.remote[ECHO as usize] == Enabled;
+                    self.option(verb, byte, body);
+                    let echo = self.remote[ECHO as usize] == Enabled;
+                    if before != echo && !echoes.is_empty() {
+                        if *count == echoes.len() {
+                            return Err(METADATA_LIMIT);
+                        }
+                        let position = body.length as i32 + 1;
+                        echoes[*count] = if echo { position } else { -position };
+                        *count += 1;
+                    }
+                    if self.reply.len() > CONTROL_LIMIT {
+                        return Err(REPLY_LIMIT);
+                    }
+                    State::Data
+                }
+                State::Sub if byte == IAC => State::SubCommand,
+                State::Sub => {
+                    self.sub_byte(byte)?;
+                    State::Sub
+                }
+                State::SubCommand if byte == IAC => {
+                    self.sub_byte(IAC)?;
+                    State::Sub
+                }
+                State::SubCommand if byte == SE && !self.sub.is_empty() => {
+                    if self.sub == [TTYPE, 1] && self.local[TTYPE as usize] == Enabled {
+                        self.reply.extend_from_slice(&[IAC, SB, TTYPE, 0]);
+                        self.reply.extend_from_slice(&self.terminal_type);
+                        self.reply.extend_from_slice(&[IAC, SE]);
+                        if self.reply.len() > CONTROL_LIMIT {
+                            return Err(REPLY_LIMIT);
+                        }
+                    }
+                    self.sub.clear();
+                    State::Data
+                }
+                State::SubCommand => return Err(MALFORMED_SUBNEGOTIATION),
+            };
+        }
+        Ok(())
+    }
+}
+
+// Input is at most one 8192-byte socket read. One deferred CR can precede it.
+// The reply pointer is copied by the caller before releasing its protocol lock.
+#[no_mangle]
+pub unsafe extern "C" fn tc_negotiation_parse(
+    p: &mut Protocol,
+    input: *const u8,
+    length: i32,
+    output: *mut u8,
+    echoes: *mut i32,
+    result: &mut ResultInfo,
+) -> i32 {
+    if !(1..=8192).contains(&length) {
+        return MALFORMED_COMMAND;
+    }
+    let mut body = Body {
+        buffer: slice::from_raw_parts_mut(output, length as usize + 1),
+        length: 0,
+    };
+    let mut count = 0;
+    let status = p.parse(
+        slice::from_raw_parts(input, length as usize),
+        &mut body,
+        if echoes.is_null() { &mut [] } else { slice::from_raw_parts_mut(echoes, 256) },
+        &mut count,
+    );
+    if status.is_err() {
+        if std::mem::take(&mut p.pending_cr) {
+            body.push(13);
+        }
+        p.state = State::Data;
+        p.reply.clear();
+    }
+    *result = ResultInfo {
+        body: body.length as i32,
+        echoes: count as i32,
+        reply_len: p.reply.len() as i32,
+        reply: p.reply.as_ptr(),
+    };
+    status.err().unwrap_or(0)
+}
+
+// The adapter consumes this stream in order. Nonnegative entries take that
+// many body bytes, -1 enables remote echo, -2 disables it. The last run can
+// be empty so a failed receive can seal its recording at the same boundary.
+#[no_mangle]
+pub unsafe extern "C" fn tc_telnet_receive(
+    p: &mut Protocol, input: *const u8, length: i32, body: *mut u8,
+    events: *mut i32, result: &mut ResultInfo,
+) -> i32 {
+    if body.is_null() || !(0..=8192).contains(&length) {
+        return MALFORMED_COMMAND;
+    }
+    if length == 0 {
+        let tail = std::mem::take(&mut p.pending_cr);
+        if tail { body.write(13); }
+        if !events.is_null() { events.write(tail as i32); }
+        *result = ResultInfo { body: tail as i32, echoes: 1, reply_len: 0, reply: std::ptr::null() };
+        return if p.state == State::Data { 0 } else { -6 };
+    }
+    if input.is_null() { return MALFORMED_COMMAND; }
+    // Public decoding needs the final negotiated state and wire reply only.
+    // Ordered session delivery still has a bounded event stream.
+    if events.is_null() {
+        return tc_negotiation_parse(p, input, length, body, std::ptr::null_mut(), result);
+    }
+    let mut boundaries = [0; 256];
+    let status = tc_negotiation_parse(p, input, length, body, boundaries.as_mut_ptr(), result);
+    let mut start = 0;
+    let mut count = 0;
+    for &boundary in &boundaries[..result.echoes as usize] {
+        let end = boundary.abs() - 1;
+        if end > start {
+            events.add(count).write(end - start);
+            count += 1;
+        }
+        events.add(count).write(if boundary > 0 { -1 } else { -2 });
+        count += 1;
+        start = end;
+    }
+    events.add(count).write(result.body - start);
+    result.echoes = count as i32 + 1;
+    status
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    #[test]
+    fn ordered_events_keep_echo_boundaries_and_flush_cr_even_on_truncated_iac() {
+        unsafe {
+            let p = tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0);
+            let bytes = b"A\xff\xfb\x01B\xff\xff\xff\xfc\x01C\r\xff";
+            let mut body = [0; 16];
+            let mut events = [0i32; 513];
+            let mut result = ResultInfo { body: 0, echoes: 0, reply_len: 0, reply: std::ptr::null() };
+            assert_eq!(tc_telnet_receive(&mut *p, bytes.as_ptr(), bytes.len() as i32,
+                body.as_mut_ptr(), events.as_mut_ptr(), &mut result), 0);
+            assert_eq!(&events[..result.echoes as usize], &[1, -1, 2, -2, 1]);
+            assert_eq!(&body[..result.body as usize], b"AB\xffC");
+            assert_eq!(tc_telnet_receive(&mut *p, std::ptr::null(), 0,
+                body.as_mut_ptr(), events.as_mut_ptr(), &mut result), -6);
+            assert_eq!(&events[..result.echoes as usize], &[1]);
+            assert_eq!(&body[..result.body as usize], b"\r");
+            assert_eq!(tc_telnet_receive(&mut *p, std::ptr::null(), 0,
+                body.as_mut_ptr(), events.as_mut_ptr(), &mut result), -6);
+            assert_eq!(result.body, 0);
+            tc_negotiation_drop(p);
+        }
+    }
+
+    #[test]
+    fn binary_order_reserves_the_reply_before_exposing_the_new_payload_mode() {
+        use crate::session_order::{Admission, tc_order_release};
+        unsafe {
+            let p = tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0);
+            let mut state = Admission::default();
+            let mut tickets = [0; 4];
+            let mut binary = -1;
+            let mut admit = |p: *mut Protocol, reply, capacity| {
+                let granted = tc_telnet_writer(&mut *p, &mut state, tickets.as_mut_ptr(),
+                    capacity, reply, &mut binary);
+                (granted, binary)
+            };
+            assert_eq!(admit(p, 0, 4), (1, 0));
+            let mut body = [0; 4];
+            let mut echoes = [0; 256];
+            let mut result = ResultInfo { body: 0, echoes: 0, reply_len: 0, reply: std::ptr::null() };
+            for (command, mode) in [(253, 1), (254, 0)] {
+                assert_eq!(tc_negotiation_parse(&mut *p, [255, command, 0].as_ptr(), 3,
+                    body.as_mut_ptr(), echoes.as_mut_ptr(), &mut result), 0);
+                assert_eq!(admit(p, 0, 4).0, -3);
+                assert_eq!(admit(p, 1, 0).0, -1);
+                assert_eq!(admit(p, 0, 4).0, -3);
+                assert_eq!(admit(p, 1, 4).0, 0);
+                assert_eq!(admit(p, 0, 4), (0, mode));
+            }
+            for id in 2..=5 {
+                assert_eq!(tc_order_release(&mut state, tickets.as_mut_ptr()), id);
+            }
+            tc_negotiation_drop(p);
+        }
+    }
+
+    #[test]
+    fn local_commands_are_not_escaped_as_input() {
+        let mut bytes = [0; 2];
+        assert_eq!(tc_telnet_command(1, &mut bytes), 2);
+        assert_eq!(bytes, [255, 246]);
+        assert_eq!(tc_telnet_command(2, &mut bytes), 2);
+        assert_eq!(bytes, [255, 243]);
+        assert_eq!(tc_telnet_command(0, &mut bytes), -1);
+    }
+
+    #[test]
+    fn only_complete_units_can_be_interrupted() {
+        for (input, binary, raw_end) in [
+            (&b"A\xffZ"[..], true, 2),
+            (&b"A\xffZ"[..], false, 2),
+            (&b"A\rZ"[..], false, 2),
+            (&b"A\r\nZ"[..], false, 3),
+        ] {
+            for confirmed in 0..=4 {
+                for pending in 0..=4 - confirmed {
+                    let safe = !(confirmed..=confirmed + pending).contains(&2);
+                    let finish = [0, 1, raw_end, raw_end, input.len()][confirmed];
+                    assert_eq!(
+                        boundary(input, binary, confirmed, pending),
+                        Some((safe, finish))
+                    );
+                }
+            }
+            assert_eq!(boundary(input, binary, 4, 1), None);
+        }
+        assert_eq!(boundary(b"A\r\nZ", true, 2, 2), Some((true, 2)));
+        assert_eq!(boundary(b"\r\r\n", false, 2, 1), Some((false, 1)));
+    }
+}

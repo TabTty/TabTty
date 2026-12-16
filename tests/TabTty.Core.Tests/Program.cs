@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -7,6 +8,272 @@ using TabTty.Core;
 
 try
 {
+    if (args is ["--ssh-transport"])
+    {
+        CheckSshChannelLayout();
+        await SshIdentificationBeforeKeyExchange();
+        Console.WriteLine("PASS SSH identification before KEXINIT");
+        await InvalidHostSignatureEndsBeforeApproval(omitSignature: true);
+        Console.WriteLine("PASS Missing SSH exchange signature classified before approval");
+        await InvalidHostSignatureEndsBeforeApproval(omitSignature: false);
+        Console.WriteLine("PASS Invalid SSH exchange signature rejected before trust or credentials");
+        await SshPacketsAuthenticateBeforeReleasingPayload();
+        await MaximumPacketsDuringRekey();
+        await SshCredentialPacketsUseCoarseLengthBuckets();
+        Console.WriteLine("PASS SSH packet protection and credential padding");
+        return 0;
+    }
+    if (args is ["--ssh-signing-failure", var signPort])
+    {
+        try
+        {
+            await SshPublicKeySignatureIsVerifiedByThePeer(int.Parse(signPort));
+            throw new InvalidOperationException("SSH opened a shell despite the injected signing failure.");
+        }
+        catch (CryptographicException error) when (error.Message == "OpenSSL SSH cryptographic operation failed.")
+        {
+            Console.WriteLine("PASS SSH signing failure ended authentication");
+            return 0;
+        }
+    }
+    if (args is ["--ssh-directional-eof", var eofPort])
+    {
+        await ArchitectureOwnershipContracts.SshEofFlushesWhileReverseInputRemainsAvailableAsync(int.Parse(eofPort));
+        Console.WriteLine("PASS directional EOF, recording drain and reverse input");
+        return 0;
+    }
+    if (args is ["--ssh-send-progress", var progressPort])
+    {
+        await ArchitectureOwnershipContracts.SshTerminalAndSftpRetainCommittedPacketsAsync(int.Parse(progressPort));
+        Console.WriteLine("PASS SSH send progress against independent peer");
+        return 0;
+    }
+    if (args is ["--ssh-session-contracts", var sessionPort])
+    {
+        int ssh = int.Parse(sessionPort);
+        await FailedChannelStartup(ssh, "tabtty-short-confirm", SessionProtocolError.SshChannelFrame);
+        await FailedChannelStartup(ssh, "tabtty-short-global", SessionProtocolError.SshControlMessage);
+        await FailedChannelStartup(ssh, "tabtty-refuse-open", SessionProtocolError.SshStartupRefused);
+        await IndependentOpenDuringStartup(ssh);
+        await ArchitectureOwnershipContracts.SshStartupReplyWaitsForReceiveCreditAsync(ssh);
+        Console.WriteLine("PASS SSH startup replies allow receive credit and precede keys");
+        await ArchitectureOwnershipContracts.SshReplyTimeoutSurvivesChannelCloseAsync(ssh);
+        Console.WriteLine("PASS SSH reply timeout survives channel close");
+        await ArchitectureOwnershipContracts.SshFailedReceiveGrantEndsSessionAsync(ssh);
+        Console.WriteLine("PASS SSH receive grant failure ends the session with an error");
+        await ArchitectureOwnershipContracts.SshStartupRetainsAdmittedBatchesAsync(ssh, cancel: false);
+        Console.WriteLine("PASS SSH partial batch history after reply exhaustion");
+        await ArchitectureOwnershipContracts.SshStartupRetainsAdmittedBatchesAsync(ssh, cancel: true);
+        Console.WriteLine("PASS SSH post-shell history during cancelled measurement");
+        await ArchitectureOwnershipContracts.SshStartupDeliversOnlyPriorOutputAsync(ssh);
+        Console.WriteLine("PASS SSH initial grid, prior delivery and post-shell output");
+        await ArchitectureOwnershipContracts.SshStartupFailurePreservesOriginalRecordingAsync(ssh);
+        Console.WriteLine("PASS SSH startup refusal and cancellation retain tab history and recordings");
+        await PasswordAfterAnotherFactor(ssh, expired: true);
+        await PasswordAfterAnotherFactor(ssh, expired: false);
+        await PublicKeyAfterPasswordFactor(ssh);
+        await DisconnectDuringPrompt(ssh, "password");
+        await ArchitectureOwnershipContracts.SshTinyAlternatingPayloadPreservesOrderAsync(ssh);
+        await RemoteExitInformationPreservesOutput(ssh);
+        await SshPasswordSessionPreservesChannelBytes(ssh);
+        await SshPublicKeySignatureIsVerifiedByThePeer(ssh);
+        await SshKeyboardInteractiveUsesEachChallenge(ssh);
+        await SshPublicKeySignatureIsVerifiedByThePeer(ssh, secondFactor: true);
+        await SshPublicKeySignatureIsVerifiedByThePeer(ssh, secondFactor: true, cancelFactor: true);
+        await SftpUsesTheSameSshConnectionWithoutRecordingFileData(ssh);
+        Console.WriteLine("PASS SSH password, public key, interactive, partial success, cancelled factor and concurrent SFTP");
+        return 0;
+    }
+    if (args is [var trial, var rekeyPort] && trial.StartsWith("--ssh-rekey-", StringComparison.Ordinal))
+    {
+        int trialPort = int.Parse(rekeyPort);
+        await (trial switch
+        {
+            "--ssh-rekey-initial" or "--ssh-rekey-stalled" => RekeyDuringHostDecision(trialPort),
+            "--ssh-rekey-cancel" => CancelPasswordDuringRekey(trialPort),
+            "--ssh-rekey-disconnect" => DisconnectAtRekeyAfterShell(trialPort),
+            "--ssh-rekey-open-history" => PreserveApprovedOutputAcrossRekeys(trialPort, duringOpen: true),
+            "--ssh-rekey-open-close" => EndStartupDecision(trialPort, channelClosed: true, duringOpen: true),
+            "--ssh-rekey-history" => PreserveApprovedOutputAcrossRekeys(trialPort),
+            "--ssh-rekey-close" => EndStartupDecision(trialPort, channelClosed: true),
+            "--ssh-rekey-reject" => EndStartupDecision(trialPort, channelClosed: false),
+            "--ssh-rekey-service" => ApproveRotatedKey(trialPort, "tabtty-rekey-service"),
+            "--ssh-rekey-pty" => ApproveRotatedKey(trialPort, "tabtty-rekey-pty"),
+            "--ssh-rekey-shell" => ApproveRotatedKey(trialPort, "tabtty-rekey-shell"),
+            "--ssh-rekey-auth" => ApproveRotatedKey(trialPort, "tabtty-rekey-auth"),
+            _ => throw new ArgumentException("Unknown rekey scenario.")
+        });
+        return 0;
+    }
+    if (args is ["--ssh-prompt-disconnect", var disconnectPort])
+    {
+        await DisconnectDuringPrompt(int.Parse(disconnectPort), "host");
+        await DisconnectDuringPrompt(int.Parse(disconnectPort), "vault");
+        return 0;
+    }
+    if (args is ["--ssh-trust-cancel", var trustPort])
+    {
+        await CancelledHostDecisionEndsTheAttempt(int.Parse(trustPort));
+        Console.WriteLine("PASS CancelledHostDecisionEndsTheAttempt");
+        return 0;
+    }
+    if (args is ["--ssh-prompt-cancel", var promptPort, var method])
+    {
+        await CancelledCredentialPromptReleasesLateAnswers(int.Parse(promptPort), method);
+        Console.WriteLine($"PASS cancelled {method} prompt and late answer cleanup");
+        return 0;
+    }
+    if (args is ["--serial-session"])
+    {
+        await ArchitectureOwnershipContracts.InterruptedSerialKeyBlocksContinuationAsync();
+        await ArchitectureOwnershipContracts.SerialReceiveFailurePreservesAcceptedOutputAsync();
+        await SerialPendingIo.ReadWithFailedStatusAsync();
+        await SerialPendingIo.ReadWithFailedStatusAsync(closePeer: true);
+        await SerialPendingIo.ReplyAndPasteAfterBreakAsync();
+        await SerialPendingIo.BreakKeepsConfirmedBroadcastPrefixAsync();
+        await SerialPendingIo.BreakAtTextBoundaryAsync();
+        await SerialPendingIo.StopWithFailedResetAsync();
+        await SerialPendingIo.StopDuringFirstWriteAsync(asciiOnly: true);
+        await SerialPendingIo.StopDuringFirstWriteAsync(asciiOnly: false);
+        await SerialPendingIo.EchoBeforeFollowingWriteAsync(paste: false);
+        await SerialPendingIo.EchoBeforeFollowingWriteAsync(paste: true);
+        await SerialPendingIo.RejectControlsAfterDisconnectAsync(readFailure: false);
+        await SerialPendingIo.RejectControlsAfterDisconnectAsync(readFailure: true);
+        await SerialPendingIo.RejectDuringReceiveFinalizationAsync(overrun: false);
+        await SerialPendingIo.RejectDuringReceiveFinalizationAsync(overrun: true);
+        await SerialPendingIo.RejectBeforeDriverWriteAsync();
+        await SerialPendingIo.CancelBeforeDriverWriteAsync();
+        await SerialPendingIo.DisconnectAfterFirstWriteAsync();
+        await SerialPendingIo.StopWithFailedCompletionAsync();
+        await SerialPendingIo.BreakAtPasteBoundaryAsync(complete: true);
+        await SerialPendingIo.BreakAtPasteBoundaryAsync(complete: false);
+        await SerialPendingIo.BreakAtPasteBoundaryAsync(complete: true, bracketed: false);
+        await SerialPendingIo.MatchingReleaseWaitsForBreakAsync(modeChanges: false);
+        await SerialPendingIo.MatchingReleaseWaitsForBreakAsync(modeChanges: true);
+        await SerialPendingIo.BreakDuringBracketedPasteAsync(rejectClosingMarker: false);
+        await SerialPendingIo.BreakDuringBracketedPasteAsync(rejectClosingMarker: true);
+        await SerialPendingIo.FailedBreakReleaseBlocksWritesAsync();
+        await SerialPendingIo.DisconnectDuringBreakAsync(releaseSucceedsOnRetry: true);
+        await SerialPendingIo.DisconnectDuringBreakAsync(releaseSucceedsOnRetry: false);
+        await MissingComPortFailsTheSavedConnectionAttempt();
+        await SavedSerialProfileKeepsItsLineSettings();
+        await SerialPasteStopsOnShortPhysicalWritesAsync();
+        await SerialPendingIo.CheckAsync();
+        Console.WriteLine("PASS serial connection failure, saved line settings and short writes");
+        return 0;
+    }
+    if (args is ["--session-recording-order"])
+    {
+        await ArchitectureOwnershipContracts.TelnetGeometryReportsSupersessionAndFailureAsync();
+        await ArchitectureOwnershipContracts.TelnetEofReleasesWireBeforeFileAsync();
+        await ArchitectureOwnershipContracts.DiscardBeforeOverwritePreservesSavedPartAsync();
+        await ArchitectureOwnershipContracts.RejectedRecordingRemainsOwnedUntilClosedAsync(duringOpen: true);
+        await ArchitectureOwnershipContracts.RejectedRecordingRemainsOwnedUntilClosedAsync(duringOpen: false);
+        await ArchitectureOwnershipContracts.RetryDuringRejectedRecordingReleaseAsync();
+        await ArchitectureOwnershipContracts.PartialOpenCloseTimeoutAsync();
+        await ArchitectureOwnershipContracts.PartialOpenCloseTimeoutAsync(protectClose: true);
+        await ArchitectureOwnershipContracts.OrdersSessionEventsAsync();
+        await ArchitectureOwnershipContracts.RejectDuplicateRecordingAsync();
+        await ArchitectureOwnershipContracts.FailedRetryKeepsMacroOnHoldAsync();
+        await TelnetSessionContracts.RecordingIntervalsDuringReception();
+        await ArchitectureOwnershipContracts.MalformedTelnetTailPreservesCrAsync(peerEof: true);
+        await ArchitectureOwnershipContracts.InvalidTelnetPreservesAcceptedPrefixAsync(split: false);
+        await ArchitectureOwnershipContracts.InvalidTelnetPreservesAcceptedPrefixAsync(split: true);
+        await ArchitectureOwnershipContracts.MalformedTelnetTailPreservesCrAsync(peerEof: false);
+        await ArchitectureOwnershipContracts.TruncatedTelnetFinalizesDecoderAsync(peerEof: true);
+        await ArchitectureOwnershipContracts.TruncatedTelnetFinalizesDecoderAsync(peerEof: false);
+        await TelnetSessionContracts.PauseWhilePeerIsSending();
+        Console.WriteLine("PASS recording intervals and concurrent receive cutoff");
+        return 0;
+    }
+    if (args is ["--session-input-order"])
+    {
+        await ArchitectureOwnershipContracts.OrdinaryTextEchoKeepsOnlyDefiniteCompleteUnitsAsync();
+        await DirectKeypadEnterUsesSessionMappingAsync();
+        await FailedUtf8InputDoesNotEchoOrReplay();
+        await ArchitectureOwnershipContracts.DisconnectReleasesUnissuedInputAsync();
+        await ArchitectureOwnershipContracts.DisconnectReleasesInputWaitingForPasteAsync();
+        await TelnetSessionContracts.AiHandoffRespectsEarlierCursorQuery();
+        await ArchitectureOwnershipContracts.BrokenTelnetUnitsBlockNextKeyAsync();
+        await ArchitectureOwnershipContracts.CancelledBroadcastReportsTransportAdmissionAsync(queued: true);
+        await ArchitectureOwnershipContracts.BroadcastPasteCancelledBeforeOpeningAsync();
+        await ArchitectureOwnershipContracts.IncompletePasteCloserStopsInputAsync();
+        await ArchitectureOwnershipContracts.InterruptedReplyBlocksQueuedKeyAsync();
+        await ArchitectureOwnershipContracts.AiPastePrecedesFailedReplyAsync();
+        await ArchitectureOwnershipContracts.InterruptedReplyBlocksQueuedPasteAsync();
+        await ArchitectureOwnershipContracts.MouseReleaseFollowsPasteAndRepliesAsync();
+        await ArchitectureOwnershipContracts.PasteReplyDuringObservationAsync();
+        await ArchitectureOwnershipContracts.StoppedJisPasteReleasesOneCursorReplyAsync();
+        await ArchitectureOwnershipContracts.DelayedReleaseLeavesTheNewPressIntactAsync();
+        await ArchitectureOwnershipContracts.CancelledBroadcastReportsTransportAdmissionAsync(queued: false);
+        await TelnetSessionContracts.GrantedAiInputFollowsBothReplies();
+        await TelnetSessionContracts.ReplyFollowsPreviouslyQueuedInput();
+        await TelnetSessionContracts.PastePreservesReplyOrder();
+        await TelnetSessionContracts.CancelledPasteReleasesReply();
+        await TelnetSessionContracts.StoppedPastePreservesFullReplyQueue();
+        await TelnetSessionContracts.RepliesWaitingAcrossReadsShareOneLimit();
+        Console.WriteLine("PASS queued input, terminal reply and bracketed paste order");
+        return 0;
+    }
+    if (args is ["--telnet-negotiation"])
+    {
+        using var large = new TelnetProtocol("xterm", 80, 24);
+        byte[] plain = Enumerable.Repeat((byte)'a', 8193).ToArray();
+        if (!large.Receive(plain).Payload.SequenceEqual(plain)) throw new IOException("Long Telnet read was truncated.");
+        byte[] prefix = plain[..8191];
+        var combined = large.Receive([.. prefix, 255, 251, 1, .. prefix, 255, 255, 13, 0]);
+        byte[] expectedPayload = [.. prefix, .. prefix, 255, 13];
+        if (!large.RemoteEcho || !combined.Payload.SequenceEqual(expectedPayload) ||
+            !combined.Reply.SequenceEqual(new byte[] { 255, 253, 1 }))
+            throw new IOException("Telnet parsing changed at a read boundary.");
+        await TelnetSessionContracts.FullSubnegotiationRetainsReceiveBudget();
+        TelnetSessionContracts.PublicReceivePreservesDenseEchoChanges();
+        await TelnetSessionContracts.NegotiatedOptionsControlBothDirections();
+        Console.WriteLine("PASS NegotiatedOptionsControlBothDirections");
+        return 0;
+    }
+    if (args is ["--rust-tcp-session"])
+    {
+        await TelnetSessionContracts.LateNegotiationCannotOpenACancelledAttempt();
+        Console.WriteLine("PASS LateNegotiationCannotOpenACancelledAttempt");
+        await TelnetSessionContracts.NativeConnectionExchangesBytes();
+        Console.WriteLine("PASS NativeConnectionExchangesBytes");
+        await TelnetSessionContracts.CancelledProfileOpenDoesNotWaitForLateViewport();
+        Console.WriteLine("PASS CancelledProfileOpenDoesNotWaitForLateViewport");
+        await TelnetSessionContracts.FailedProfileOpenCanReconnect();
+        Console.WriteLine("PASS FailedProfileOpenCanReconnect");
+        return 0;
+    }
+    if (args is ["--telnet-session-contracts"])
+    {
+        (string Name, Func<Task> Run)[] cases =
+        [
+            (nameof(SavedProfileConnectsAndExchangesTerminalData), SavedProfileConnectsAndExchangesTerminalData),
+            (nameof(RawRecordingContainsOnlyReceivedTerminalPayload), RawRecordingContainsOnlyReceivedTerminalPayload),
+            (nameof(RawResumeStartsANewPartWithoutBackfilling), RawResumeStartsANewPartWithoutBackfilling),
+            (nameof(RecordingFormatsProjectTheSameSessionIndependently), RecordingFormatsProjectTheSameSessionIndependently),
+            (nameof(RecordingResumeDoesNotBackfillSplitUnits), RecordingResumeDoesNotBackfillSplitUnits),
+            (nameof(ResizeKeepsTextRecordingBoundaries), ResizeKeepsTextRecordingBoundaries),
+            (nameof(EveryTerminalEncodingUsesTheSavedProfile), EveryTerminalEncodingUsesTheSavedProfile),
+            (nameof(TextTabsUseTheSerializedLogicalColumn), TextTabsUseTheSerializedLogicalColumn),
+            (nameof(PasteUsesNegotiatedBracketsWithoutAppendingEnter), PasteUsesNegotiatedBracketsWithoutAppendingEnter),
+            (nameof(TelnetSessionContracts.SixSessionDuplexAndEof), TelnetSessionContracts.SixSessionDuplexAndEof),
+            (nameof(TelnetSessionContracts.LocalCloseWithPendingRead), TelnetSessionContracts.LocalCloseWithPendingRead),
+            (nameof(TelnetSessionContracts.OrderCancellationAndHandoff), TelnetSessionContracts.OrderCancellationAndHandoff),
+            (nameof(TelnetSessionContracts.EscapedIacAndPendingCr), TelnetSessionContracts.EscapedIacAndPendingCr),
+            (nameof(TelnetSessionContracts.FragmentedEchoAndTruncatedIac), TelnetSessionContracts.FragmentedEchoAndTruncatedIac),
+            (nameof(TelnetSessionContracts.RemoteBinaryPreservesCrNul), TelnetSessionContracts.RemoteBinaryPreservesCrNul),
+            (nameof(TelnetSessionContracts.QueuedPasteKeepsBinaryOrder), TelnetSessionContracts.QueuedPasteKeepsBinaryOrder),
+            (nameof(TelnetSessionContracts.RejectedBinaryReplyStopsSubmissionBeforeFinalization), TelnetSessionContracts.RejectedBinaryReplyStopsSubmissionBeforeFinalization),
+            (nameof(TelnetSessionContracts.FragmentedTerminalTypeRequest), TelnetSessionContracts.FragmentedTerminalTypeRequest),
+        ];
+        foreach (var (name, run) in cases)
+        {
+            await run().WaitAsync(TimeSpan.FromSeconds(45));
+            Console.WriteLine($"PASS {name}");
+        }
+        return 0;
+    }
     if (args is ["--recording-formats"])
     {
         await RecordingCollisionContracts.RunAsync();
@@ -46,9 +313,11 @@ try
         Console.WriteLine("PASS SingleByteMappings");
         return 0;
     }
-    if (args is ["--independent-openssh", var port, var username, var userKey, var hostFingerprint, var sharedDirectory])
+    if (args is ["--independent-openssh", var port, var username, var userKey, var hostFingerprint, var sharedDirectory, .. var options]
+        && options.Length <= 1)
     {
-        await IndependentOpenSsh.RunAsync(int.Parse(port), username, userKey, hostFingerprint, sharedDirectory);
+        await IndependentOpenSsh.RunAsync(int.Parse(port), username, userKey, hostFingerprint, sharedDirectory,
+            options.FirstOrDefault() ?? "ssh-ed25519");
         Console.WriteLine("PASS IndependentOpenSshTerminalAndSftp");
         return 0;
     }
@@ -404,6 +673,199 @@ static async Task SftpUsesTheSameSshConnectionWithoutRecordingFileData(int port)
     if (available is null || !available.Contains("shell")) throw new InvalidOperationException("SFTP refusal affected the terminal.");
 }
 
+static async Task CancelledCredentialPromptReleasesLateAnswers(int port, string method)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    using var attempt = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+    string path = Path.Combine(folder.Path, "credential-prompt.ttty");
+    string username = method switch { "password" => "tabtty-interop", "publicKey" => "tabtty-key",
+        "keyboardInteractive" => "tabtty-interactive", _ => throw new ArgumentException("Unknown method.") };
+    await ConnectionProfile.CreateSsh("Pending credential", "127.0.0.1", username, port,
+        methods: [method == "publicKey" ? method : "password"]).SaveNewAsync(path);
+    var prompted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    byte[] lateAnswer = "late fixture response"u8.ToArray();
+    async Task<VaultSecret?> PromptAsync(string actual)
+    {
+        if (method != actual) throw new InvalidOperationException("Unexpected credential prompt.");
+        prompted.SetResult();
+        await release.Task;
+        return new(lateAnswer);
+    }
+    var interaction = new SshInteraction((_, _) => Task.FromResult(true), (_, _) => PromptAsync("password"),
+        RequestPrivateKey: (_, _) => PromptAsync("publicKey"),
+        RequestChallenge: async (_, _) => [(await PromptAsync("keyboardInteractive"))!]);
+    var connecting = TerminalSession.ConnectAsync(path, attempt.Token, interaction);
+    try
+    {
+        if (await Task.WhenAny(prompted.Task, connecting).WaitAsync(deadline.Token) == connecting)
+        {
+            await using var early = await connecting;
+            throw new InvalidOperationException("Connected before credential prompt.");
+        }
+        attempt.Cancel();
+        try
+        {
+            await using var unexpected = await connecting.WaitAsync(TimeSpan.FromSeconds(2));
+            throw new InvalidOperationException("A cancelled credential prompt opened a session.");
+        }
+        catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
+        release.SetResult();
+        while (lateAnswer.Any(b => b != 0)) await Task.Delay(10, deadline.Token);
+    }
+    finally { release.TrySetResult(); }
+}
+
+static async Task InvalidHostSignatureEndsBeforeApproval(bool omitSignature)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var token = deadline.Token;
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    string path = Path.Combine(folder.Path, "invalid-proof.ttty");
+    await ConnectionProfile.CreateSsh("Host proof", "127.0.0.1", "test", ((IPEndPoint)listener.LocalEndpoint).Port)
+        .SaveNewAsync(path);
+    var interaction = new SshInteraction((_, _) => throw new InvalidOperationException("Unverified key reached approval."),
+        (_, _) => throw new InvalidOperationException("Unverified key reached credentials."));
+    var connection = TerminalSession.ConnectAsync(path, token, interaction);
+    using var peer = await listener.AcceptTcpClientAsync(token);
+    var stream = peer.GetStream();
+    await stream.ReadExactlyAsync(new byte["SSH-2.0-TabTty\r\n"u8.Length], token);
+    await stream.WriteAsync("SSH-2.0-test\r\n"u8.ToArray(), token);
+    using var packets = new SshPackets(stream);
+    if ((await packets.ReadAsync(token))[0] != 20) throw new IOException("Missing SSH KEXINIT.");
+    using var proposal = new SshWriter();
+    proposal.Byte(20);
+    proposal.Raw(new byte[16]);
+    foreach (var name in new[] { "curve25519-sha256", "ssh-ed25519", "aes128-gcm@openssh.com",
+        "aes128-gcm@openssh.com", "hmac-sha2-256-etm@openssh.com", "hmac-sha2-256-etm@openssh.com",
+        "none", "none", "", "" }) proposal.Text(name);
+    proposal.Byte(0);
+    proposal.Number(0);
+    await packets.SendAsync(proposal.Memory, token);
+    if ((await packets.ReadAsync(token))[0] != 30) throw new IOException("Missing SSH key agreement request.");
+    using var host = new SshWriter();
+    host.Text("ssh-ed25519");
+    host.String(Convert.FromHexString("D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"));
+    using var proof = new SshWriter();
+    proof.Text("ssh-ed25519");
+    proof.String(new byte[64]);
+    using var reply = new SshWriter();
+    using var agreement = new SshAgreement("curve25519-sha256");
+    reply.Byte(31);
+    reply.String(host.Span);
+    reply.String(agreement.PublicKey);
+    if (!omitSignature) reply.String(proof.Span);
+    await packets.SendAsync(reply.Memory, token);
+    try
+    {
+        await using var unexpected = await connection;
+        throw new InvalidOperationException("The invalid SSH proof was accepted.");
+    }
+    catch (InvalidDataException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshExchangeProof &&
+        (omitSignature || error.GetBaseException() is CryptographicException)) { }
+    if (await stream.ReadAsync(new byte[1], token) != 0)
+        throw new IOException("The client sent NEWKEYS after an invalid signature.");
+}
+
+static async Task SshIdentificationBeforeKeyExchange()
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var token = deadline.Token;
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    string path = Path.Combine(folder.Path, "identification.ttty");
+    await ConnectionProfile.CreateSsh("Identification", "127.0.0.1", "test", ((IPEndPoint)listener.LocalEndpoint).Port).SaveNewAsync(path);
+    var interaction = new SshInteraction((_, _) => throw new InvalidOperationException("Unexpected trust prompt."),
+        (_, _) => throw new InvalidOperationException("Unexpected credential request."));
+    foreach (var (line, valid) in new[] { ("SSH-2.0-\r\n", false), ("SSH-2.0- comment\r\n", false),
+        ("SSH-1.5-peer\r\n", false), ("Welcome\r\nSSH-2.0-peer comments\r\n", true), ("SSH-1.99-peer\n", true) })
+    {
+        var connection = TerminalSession.ConnectAsync(path, token, interaction);
+        using var tcp = await listener.AcceptTcpClientAsync(token);
+        var stream = tcp.GetStream();
+        var version = new byte["SSH-2.0-TabTty\r\n"u8.Length];
+        await stream.ReadExactlyAsync(version, token);
+        ExpectBytes(version, "SSH-2.0-TabTty\r\n"u8.ToArray());
+        await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(line), token);
+        byte[] header = new byte[6];
+        int read = await stream.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false, token);
+        tcp.Close();
+        if (valid ? read != 6 || header[5] != 20 : read != 0)
+            throw new InvalidOperationException($"Unexpected KEXINIT decision for {line.Trim()}.");
+        try { await using var unexpected = await connection; throw new InvalidOperationException("Incomplete peer was accepted."); }
+        catch (IOException) { }
+        catch (InvalidDataException) { }
+        catch (SocketException) { }
+    }
+}
+
+static async Task CancelledHostDecisionEndsTheAttempt(int port)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    using var attempt = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+    string path = Path.Combine(folder.Path, "host-decision.ttty");
+    await ConnectionProfile.CreateSsh("Pending approval", "127.0.0.1", "tabtty-interop", port).SaveNewAsync(path);
+    var presented = new TaskCompletionSource<SshHostKey>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    int passwordRequests = 0;
+    var interaction = new SshInteraction((key, _) => { presented.SetResult(key); return answer.Task; },
+        (_, _) => { Interlocked.Increment(ref passwordRequests); throw new InvalidOperationException("Unexpected password request."); });
+    var connecting = TerminalSession.ConnectAsync(path, attempt.Token, interaction);
+    try
+    {
+        if (await Task.WhenAny(presented.Task, connecting).WaitAsync(deadline.Token) == connecting)
+        {
+            await using var early = await connecting;
+            throw new InvalidOperationException("Session connected before host approval.");
+        }
+        var key = await presented.Task;
+        if (key.Destination.Port != port || key.PublicBlob.IsEmpty) throw new InvalidOperationException("Wrong host key.");
+        attempt.Cancel();
+        try { await using var session = await connecting.WaitAsync(TimeSpan.FromSeconds(2)); }
+        catch (OperationCanceledException) when (attempt.IsCancellationRequested)
+        {
+            // Start the replacement on exactly the same destination and key.
+            // Approval of the abandoned prompt must not count on this wire.
+            var reopened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var replacementAnswer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var replacement = new SshInteraction((next, _) =>
+            {
+                if (next.Fingerprint != key.Fingerprint) throw new InvalidOperationException("Fixture host key changed.");
+                reopened.SetResult();
+                return replacementAnswer.Task;
+            }, (_, _) =>
+            {
+                if (!replacementAnswer.Task.IsCompletedSuccessfully)
+                    throw new InvalidOperationException("The old approval released a new credential.");
+                return Task.FromResult<VaultSecret?>(new VaultSecret("local-test-password"u8.ToArray()));
+            });
+            var retry = TerminalSession.ConnectAsync(path, deadline.Token, replacement);
+            try
+            {
+                await reopened.Task.WaitAsync(deadline.Token);
+                answer.SetResult(true);
+                if (retry.IsCompleted) throw new InvalidOperationException("Stale approval opened the replacement.");
+            }
+            finally { replacementAnswer.TrySetResult(true); }
+            await using var session = await retry.WaitAsync(deadline.Token);
+            return;
+        }
+        throw new InvalidOperationException("Cancelled host approval opened a session.");
+    }
+    finally
+    {
+        answer.TrySetResult(true);
+        try { await using var session = await connecting.WaitAsync(deadline.Token); }
+        catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
+        if (Volatile.Read(ref passwordRequests) != 0) throw new InvalidOperationException("Late approval requested credentials.");
+    }
+}
+
 static async Task SshPasswordSessionPreservesChannelBytes(int port)
 {
     using var folder = new TemporaryDirectory();
@@ -461,6 +923,20 @@ static async Task SshKeyboardInteractiveUsesEachChallenge(int port)
     string path = Path.Combine(folder.Path, "interactive.ttty");
     await ConnectionProfile.CreateSsh("SSH", "127.0.0.1", "tabtty-interactive", port,
         methods: ["password"]).SaveNewAsync(path);
+    byte[] rejected = "synthetic-answer"u8.ToArray();
+    var malformed = new SshInteraction((_, _) => Task.FromResult(true),
+        (_, _) => throw new InvalidOperationException("Unexpected password request."),
+        RequestChallenge: (_, _) => Task.FromResult<VaultSecret[]?>([new VaultSecret(rejected)]));
+    try
+    {
+        await using var unexpected = await TerminalSession.ConnectAsync(path, deadline.Token, malformed);
+        throw new InvalidOperationException("One response satisfied a two-prompt challenge.");
+    }
+    catch (InvalidDataException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshAuthenticationReply)
+    {
+        if (rejected.Any(b => b != 0) || error.ToString().Contains("synthetic-answer", StringComparison.Ordinal))
+            throw new InvalidOperationException("An invalid challenge response escaped cleanup.");
+    }
     int rounds = 0;
     var interaction = new SshInteraction((_, _) => Task.FromResult(true),
         (_, _) => throw new InvalidOperationException("Interactive authentication requested a stored password."),
@@ -477,27 +953,395 @@ static async Task SshKeyboardInteractiveUsesEachChallenge(int port)
     if (rounds != 2) throw new InvalidOperationException("SSH did not finish both challenge rounds.");
 }
 
-static async Task SshPublicKeySignatureIsVerifiedByThePeer(int port)
+static async Task DisconnectDuringPrompt(int port, string stage)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+    string path = Path.Combine(folder.Path, "disconnect.ttty");
+    await ConnectionProfile.CreateSsh("Disconnect", "127.0.0.1", "tabtty-close-prompt", port,
+        password: stage == "vault" ? new CredentialReference("fixture", "password") : null).SaveNewAsync(path);
+    var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    async Task<T> Hold<T>(T answer, CancellationToken token)
+    {
+        entered.SetResult(token);
+        await pending.Task;
+        return answer;
+    }
+    var interaction = new SshInteraction(
+        (_, token) => stage == "host" ? Hold(true, token) : Task.FromResult(true),
+        (_, token) => Hold<VaultSecret?>(null, token),
+        CheckSavedCredentials: (_, token) => Hold(new SshCredentialAvailability(new Dictionary<string, string>()), token));
+    var connection = TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+    try
+    {
+        var prompt = await entered.Task.WaitAsync(deadline.Token);
+        try
+        {
+            await using var unexpected = await connection.WaitAsync(TimeSpan.FromSeconds(3));
+            throw new InvalidOperationException("Opened a shell after disconnection.");
+        }
+        catch (IOException) when (prompt.IsCancellationRequested && !deadline.IsCancellationRequested) { }
+    }
+    finally
+    {
+        deadline.Cancel();
+        pending.TrySetResult();
+    }
+    Console.WriteLine($"PASS DisconnectDuringPrompt ({stage})");
+}
+
+static async Task CancelPasswordDuringRekey(int port)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+    string path = Path.Combine(folder.Path, "cancel.ttty");
+    await ConnectionProfile.CreateSsh("Cancel", "127.0.0.1", "tabtty-rekey-cancel", port).SaveNewAsync(path);
+    int decisions = 0;
+    bool cancelled = false;
+    var interaction = new SshInteraction((_, _) => Task.FromResult(++decisions == 1), async (_, token) =>
+    {
+        await Task.Delay(650, token);
+        cancelled = true;
+        return null;
+    });
+    try
+    {
+        await using var session = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+        throw new InvalidOperationException("Opened a shell after password cancellation.");
+    }
+    catch (SshInteractionCancelledException) when (cancelled && decisions == 1) { }
+    Console.WriteLine("PASS Password cancellation discards a pending key change");
+}
+
+static async Task RekeyDuringHostDecision(int port)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    string path = Path.Combine(folder.Path, "trust.ttty");
+    var profile = ConnectionProfile.CreateSsh("Trust", "127.0.0.1", "test", port);
+    var settings = JsonNode.Parse(profile.ToEditorJson())!;
+    settings["connection"]!["waitSeconds"] = 2;
+    await profile.Edit(settings.ToJsonString()).SaveNewAsync(path);
+    int shown = 0;
+    var interaction = new SshInteraction(async (_, token) =>
+    {
+        shown++;
+        await Task.Delay(650, token);
+        return false;
+    }, (_, _) => throw new InvalidOperationException("Credentials requested before approval."));
+    try
+    {
+        await using var unexpected = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+        throw new InvalidOperationException("A rejected connection opened a shell.");
+    }
+    catch (SshInteractionCancelledException) when (shown == 1) { }
+    Console.WriteLine("PASS One rejected decision ends the connection during rekey");
+}
+
+static async Task IndependentOpenDuringStartup(int port)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+    string path = Path.Combine(folder.Path, "cross.ttty");
+    await ConnectionProfile.CreateSsh("Open", "127.0.0.1", "tabtty-cross-open", port).SaveNewAsync(path);
+    var interaction = new SshInteraction((_, _) => Task.FromResult(true),
+        (_, _) => Task.FromResult<VaultSecret?>(new VaultSecret("test"u8.ToArray())));
+    await using var session = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+    while (!string.Concat(await session.GetOutputAsync(deadline.Token)).Contains("crossed"))
+        if (!await session.ProcessOutputAsync(deadline.Token)) throw new IOException("No shell after crossed OPEN.");
+    Console.WriteLine("PASS Final SSH extension at the control limit and crossed channel open preserved the shell");
+}
+
+static async Task FailedChannelStartup(int port, string username, SessionProtocolError expected)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+    string path = Path.Combine(folder.Path, "open.ttty");
+    await ConnectionProfile.CreateSsh("Open", "127.0.0.1", username, port).SaveNewAsync(path);
+    var interaction = new SshInteraction((_, _) => Task.FromResult(true),
+        (_, _) => Task.FromResult<VaultSecret?>(new VaultSecret("test"u8.ToArray())));
+    try
+    {
+        await using var unexpected = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+        throw new InvalidOperationException($"Unexpected shell for {username}.");
+    }
+    catch (Exception error) when (SessionProtocolErrors.Code(error) == expected)
+    {
+        Console.WriteLine($"PASS SSH startup {username} reported {expected}");
+    }
+}
+
+static async Task EndStartupDecision(int port, bool channelClosed, bool duringOpen = false)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+    string path = Path.Combine(folder.Path, "startup.ttty");
+    string user = duringOpen ? "tabtty-rekey-open-close" : channelClosed ? "tabtty-rekey-close" : "tabtty-rekey-pty";
+    await ConnectionProfile.CreateSsh("Startup", "127.0.0.1", user, port).SaveNewAsync(path);
+    int decisions = 0;
+    CancellationToken prompt = default;
+    var interaction = new SshInteraction(async (_, token) =>
+    {
+        if (++decisions == 1) return true;
+        prompt = token;
+        await Task.Delay(channelClosed ? 3000 : 150, token);
+        return false;
+    }, (_, _) => Task.FromResult<VaultSecret?>(new VaultSecret("test"u8.ToArray())));
+    try
+    {
+        await using var session = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+    }
+    catch (IOException error) when (channelClosed && prompt.IsCancellationRequested &&
+        SessionProtocolErrors.Code(error) == SessionProtocolError.SshChannelClosed)
+    {
+        Console.WriteLine("PASS Terminal close cancels startup trust approval");
+        return;
+    }
+    catch (SshInteractionCancelledException) when (!channelClosed && decisions == 2)
+    {
+        Console.WriteLine("PASS Startup key rejection remains an interaction cancellation");
+        return;
+    }
+    throw new InvalidOperationException("The startup trust decision did not end correctly.");
+}
+
+static void CheckSshChannelLayout()
+{
+    // The Rust side tests the same ABI, including both nested identities.
+    string[] fields = ["Next", "Active", "TerminalPending", "TransferPending", "TerminalState",
+        "TerminalPeer", "TransferState", "TransferPeer", "Waiting"];
+    int size = Marshal.SizeOf<NativeSshMux.Channels>();
+    if (size != 36) throw new InvalidOperationException($"SSH Channels ABI requires 36 bytes, got {size}.");
+    for (int i = 0; i < fields.Length; i++)
+        if (Marshal.OffsetOf<NativeSshMux.Channels>(fields[i]) != i * 4)
+            throw new InvalidOperationException($"Wrong SSH Channels offset for {fields[i]}.");
+    Console.WriteLine("PASS SSH Channels size and all nine offsets");
+}
+
+static async Task PreserveApprovedOutputAcrossRekeys(int port, bool duringOpen = false)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+    string path = Path.Combine(folder.Path, "history.ttty");
+    string user = duringOpen ? "tabtty-rekey-open-history" : "tabtty-rekey-history";
+    await ConnectionProfile.CreateSsh("History", "127.0.0.1", user, port, recordRaw: true)
+        .SaveNewAsync(path);
+    var profile = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+    var logs = Path.Combine(folder.Path, "logs");
+    profile["logging"]!["directory"] = logs;
+    await File.WriteAllTextAsync(path, profile.ToJsonString());
+    int decisions = 0;
+    long baseline = ApplicationResources.Receive.Used;
+    long held = 0;
+    var interaction = new SshInteraction(async (_, token) =>
+    {
+        if (++decisions == 1) return true;
+        await Task.Delay(decisions == 2 ? 750 : 150, token);
+        held = Math.Max(held, ApplicationResources.Receive.Used - baseline);
+        return decisions == 2;
+    }, (_, _) => Task.FromResult<VaultSecret?>(new VaultSecret("test"u8.ToArray())));
+    string output = "";
+    try
+    {
+        await using var session = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+        while (await session.ReadOutputAsync(deadline.Token) is { } rows) output = string.Concat(rows);
+    }
+    catch (SshInteractionCancelledException) when (decisions == 3)
+    {
+        if (held > 2 * 1024 * 1024 || ApplicationResources.Receive.Used != baseline)
+            throw new IOException($"Rekey receive reservation peaked at {held} bytes with {ApplicationResources.Receive.Used - baseline} left.");
+        if ((!duringOpen && output != "trusted") || await File.ReadAllTextAsync(Directory.GetFiles(logs).Single()) != "trusted")
+            throw new InvalidOperationException($"Expected only the approved output, got '{output}'.");
+        Console.WriteLine(duringOpen ? "PASS Approved startup output reaches Raw before the next rejection" :
+            "PASS Approved rekey output reaches the terminal and Raw before the next rejection");
+        return;
+    }
+    throw new InvalidOperationException("Expected rejection of the third host key.");
+}
+
+static async Task DisconnectAtRekeyAfterShell(int port)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+    string path = Path.Combine(folder.Path, "shell.ttty");
+    await ConnectionProfile.CreateSsh("Shell", "127.0.0.1", "tabtty-rekey-disconnect", port).SaveNewAsync(path);
+    var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    string? original = null;
+    var interaction = new SshInteraction((host, token) =>
+    {
+        if (original is null) { original = host.Fingerprint; return Task.FromResult(true); }
+        if (original == host.Fingerprint) throw new InvalidOperationException("Redundant trust decision.");
+        started.SetResult(token);
+        return decision.Task;
+    }, (_, _) => Task.FromResult<VaultSecret?>(new VaultSecret("test"u8.ToArray())));
+    try
+    {
+        await using var session = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+        var token = await started.Task.WaitAsync(deadline.Token);
+        var invalidated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = token.Register(() => invalidated.TrySetResult());
+        await invalidated.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        decision.SetResult(true);
+        while (await session.ProcessOutputAsync(deadline.Token)) { }
+    }
+    catch (IOException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshRemoteDisconnect &&
+        decision.Task.IsCompletedSuccessfully)
+    {
+        Console.WriteLine("PASS Disconnect invalidates established rekey approval");
+        return;
+    }
+    finally { decision.TrySetResult(true); }
+    throw new InvalidOperationException("The rekey disconnect was not reported.");
+}
+
+static async Task ApproveRotatedKey(int port, string username)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    string path = Path.Combine(folder.Path, "rekey.ttty");
+    var profile = ConnectionProfile.CreateSsh("Rekey", "127.0.0.1", username, port);
+    var settings = JsonNode.Parse(profile.ToEditorJson())!;
+    settings["connection"]!["waitSeconds"] = 2;
+    await profile.Edit(settings.ToJsonString()).SaveNewAsync(path);
+    var approved = new List<string>();
+    var interaction = new SshInteraction(async (host, token) =>
+    {
+        if (approved.Count != 0) await Task.Delay(username == "tabtty-rekey-auth" ? 500 : 2500, token);
+        approved.Add(host.Fingerprint);
+        return true;
+    }, (_, _) => approved.Count == (username is "tabtty-rekey-pty" or "tabtty-rekey-shell" ? 1 : 2)
+        ? Task.FromResult<VaultSecret?>(new VaultSecret("test"u8.ToArray()))
+        : throw new InvalidOperationException("Credential released before rekey approval."));
+    await using var session = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+    if (approved.Count != 2 || approved[0] == approved[1])
+        throw new InvalidOperationException("Expected one approval for each distinct host key.");
+    Console.WriteLine($"PASS {username} accepted the reply after approval");
+}
+
+static async Task RemoteExitInformationPreservesOutput(int port)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    foreach (var (user, expected) in new[] { ("tabtty-status", "exit-status: 37"), ("tabtty-signal", "exit-signal: TERM") })
+    {
+        string path = Path.Combine(folder.Path, user + ".ttty");
+        var profile = ConnectionProfile.CreateSsh(user, "127.0.0.1", user, port, methods: ["password"], recordRaw: true);
+        var settings = JsonNode.Parse(profile.ToEditorJson())!;
+        settings["connection"]!["waitSeconds"] = 1;
+        await profile.Edit(settings.ToJsonString()).SaveNewAsync(path);
+        var interaction = new SshInteraction((_, _) => Task.FromResult(true),
+            (_, _) => Task.FromResult<VaultSecret?>(new VaultSecret("test"u8.ToArray())));
+        await using var session = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+        if (session.ConnectionDetails.Contains("exit-")) throw new InvalidOperationException("Invented a remote result.");
+        await session.DeliverInputAsync(new(TerminalInputKind.Text, "finish"), deadline.Token);
+        IReadOnlyList<string>? last = null;
+        while (await session.ReadOutputAsync(deadline.Token) is { } rows) last = rows;
+        await session.DisposeAsync();
+        if (last is null || !last.SequenceEqual(new[] { "after notification" }))
+            throw new InvalidOperationException("Exit information changed terminal output.");
+        if (!session.ConnectionDetails.Contains(expected))
+            throw new InvalidOperationException($"Missing retained {expected}.");
+    }
+    string[] logs = Directory.GetFiles(folder.Path, "*.raw.tttylog", SearchOption.AllDirectories);
+    if (logs.Length != 2) throw new IOException("Missing remote exit recording.");
+    foreach (string file in logs)
+        ExpectBytes(await File.ReadAllBytesAsync(file), "after notification"u8.ToArray());
+    Console.WriteLine("PASS AuthenticationApprovalAndRemoteExitInformation");
+}
+
+static VaultSecret SshFixtureKey()
+{
+    string? fixture = Environment.GetEnvironmentVariable("TABTTY_INTEROP_USER_KEY");
+    return new VaultSecret(fixture is null ? Convert.FromHexString(
+        "302E020100300506032B6570042204209D61B19DEFFD5A60BA844AF492EC2CC44449C5697B326919703BAC031CAE7F60") :
+        File.ReadAllBytes(fixture + ".der"));
+}
+
+static async Task PublicKeyAfterPasswordFactor(int port)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    string path = Path.Combine(folder.Path, "reprobe.ttty");
+    await ConnectionProfile.CreateSsh("Retry", "127.0.0.1", "tabtty-reprobe", port,
+        methods: ["publicKey", "password"]).SaveNewAsync(path);
+    int keys = 0, passwords = 0;
+    var interaction = new SshInteraction((_, _) => Task.FromResult(true), (_, _) =>
+    {
+        passwords++;
+        return Task.FromResult<VaultSecret?>(new VaultSecret("local-test-password"u8.ToArray()));
+    }, RequestPrivateKey: (_, _) =>
+    {
+        keys++;
+        return Task.FromResult<VaultSecret?>(SshFixtureKey());
+    });
+    await using var session = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+    if (!session.AcceptsInput || keys != 1 || passwords != 1)
+        throw new InvalidOperationException("A new authentication stage must reuse the selected key.");
+    Console.WriteLine("PASS PublicKeyAfterPasswordFactor");
+}
+
+static async Task PasswordAfterAnotherFactor(int port, bool expired)
+{
+    using var folder = new TemporaryDirectory();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    string path = Path.Combine(folder.Path, "retry.ttty");
+    var saved = new CredentialReference("test password", "password");
+    await ConnectionProfile.CreateSsh("Retry", "127.0.0.1", expired ? "tabtty-expired" : "tabtty-rejected", port,
+        password: saved, methods: ["password", "publicKey"]).SaveNewAsync(path);
+    int passwords = 0, keys = 0;
+    var interaction = new SshInteraction((_, _) => Task.FromResult(true), (request, _) =>
+    {
+        passwords++;
+        if (request.Attempt != passwords || request.SavedPassword != (passwords == 1 ? saved : null))
+            throw new InvalidOperationException("Rejected password offered again after partial success.");
+        if (expired && passwords != 1) throw new InvalidOperationException("Expired password requested again after partial success.");
+        return Task.FromResult<VaultSecret?>(new VaultSecret("local-test-password"u8.ToArray()));
+    }, RequestPrivateKey: (_, _) =>
+    {
+        keys++;
+        return Task.FromResult<VaultSecret?>(SshFixtureKey());
+    });
+    try
+    {
+        await using var unexpected = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+        throw new InvalidOperationException("Partial authentication opened a shell.");
+    }
+    catch (IOException error) when (keys == 1 && (expired
+        ? SessionProtocolErrors.Code(error) == SessionProtocolError.SshPasswordChange && passwords == 1
+        : SessionProtocolErrors.Code(error) == SessionProtocolError.SshAuthenticationFailed && passwords == 4)) { }
+    Console.WriteLine($"PASS PasswordAfterAnotherFactor (expired={expired})");
+}
+
+static async Task SshPublicKeySignatureIsVerifiedByThePeer(int port, bool secondFactor = false, bool cancelFactor = false)
 {
     using var folder = new TemporaryDirectory();
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
     string path = Path.Combine(folder.Path, "public-key.ttty");
-    await ConnectionProfile.CreateSsh("SSH key", "127.0.0.1", "tabtty-key", port,
+    await ConnectionProfile.CreateSsh("SSH key", "127.0.0.1", secondFactor ? "tabtty-mfa" : "tabtty-key", port,
         methods: ["publicKey"]).SaveNewAsync(path);
-    int keys = 0;
+    int keys = 0, challenges = 0;
     var interaction = new SshInteraction((_, _) => Task.FromResult(true),
         (_, _) => throw new InvalidOperationException("Public-key authentication requested a password."),
-        RequestPrivateKey: (_, _) =>
+        RequestChallenge: (challenge, _) =>
+        {
+            if (!secondFactor || keys != 1 || challenge.Prompts is not [{ Echo: false }])
+                throw new InvalidOperationException("Unexpected second factor.");
+            challenges++;
+            return Task.FromResult<VaultSecret[]?>(cancelFactor ? null : [new VaultSecret("local-second-factor"u8.ToArray())]);
+        }, RequestPrivateKey: (_, _) =>
         {
             keys++;
-            string? fixture = Environment.GetEnvironmentVariable("TABTTY_INTEROP_USER_KEY");
-            byte[] der = fixture is null ? Convert.FromHexString(
-                "302E020100300506032B6570042204209D61B19DEFFD5A60BA844AF492EC2CC44449C5697B326919703BAC031CAE7F60") :
-                File.ReadAllBytes(fixture + ".der");
-            return Task.FromResult<VaultSecret?>(new VaultSecret(der));
+            return Task.FromResult<VaultSecret?>(SshFixtureKey());
         });
-    await using var session = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
-    if (keys != 1) throw new InvalidOperationException("The SSH client retrieved a key more than once.");
+    try
+    {
+        await using var session = await TerminalSession.ConnectAsync(path, deadline.Token, interaction);
+        if (cancelFactor || !session.AcceptsInput) throw new InvalidOperationException("Wrong shell readiness after authentication.");
+    }
+    catch (SshInteractionCancelledException) when (cancelFactor) { }
+    if (keys != 1 || challenges != (secondFactor ? 1 : 0)) throw new InvalidOperationException("Wrong SSH credential sequence.");
 }
 
 static async Task VaultEditsUseNamesAndRestoreAnOlderPasswordGeneration()
@@ -1802,7 +2646,7 @@ static async Task FailedRecordingCannotStopTheSessionOrItsReplacementPart()
     session.RecordingNoticesChanged += () => failureObserved.TrySetResult(session.RecordingStatus);
     first.MarkIncomplete(failure);
     if (await failureObserved.Task.WaitAsync(deadline.Token) is not
-        { Disposition: RecordingDisposition.Incomplete, Error: failure })
+        { Disposition: RecordingDisposition.Incomplete, Failure.Message: failure })
         throw new InvalidOperationException("The idle session did not publish the recording failure.");
     wire.Next = "visible only\r\n"u8.ToArray();
     if (!(await session.ReadOutputAsync(deadline.Token))!.Contains("visible only"))
@@ -1931,6 +2775,25 @@ static async Task TerminalSearchRevealsNearbyMatchesAndPrioritizesVisibleRows()
 static async Task SerialPasteStopsOnShortPhysicalWritesAsync()
 {
     var profile = ConnectionProfile.CreateSerial("Short write", new SerialSettings("COM15"), localEcho: true);
+    foreach (bool broadcast in new[] { false, true })
+    {
+        var wire = new PartialSerialWire(shortRequest: 2, completed: 0);
+        await using var session = new TerminalSession(wire, profile, null, 100);
+        await session.ProcessPayloadAsync(TerminalReceiveSource.Data, "\u001b[?2004h"u8.ToArray(), default);
+        using var paste = TerminalPaste.Create(new string('X', 128));
+        using var target = broadcast ? await session.PreparePasteAsync(paste, 0, 0, default, default, null, Task.FromResult(true)) : null;
+        try
+        {
+            await (target is null ? session.SendPasteAsync(paste, 0, 0) : target.SendAsync(default));
+            throw new IOException("Zero-byte COM completion reported success.");
+        }
+        catch (PasteWriteException failure) when (failure.DefiniteBytes == 0) { }
+        if (session.AcceptsInput || !wire.Requests.SequenceEqual([6, 128]) ||
+            !wire.Submitted.SelectMany(bytes => bytes).SequenceEqual("\u001b[200~"u8.ToArray()))
+            throw new IOException("Zero-byte COM completion continued the open paste or left the session writable.");
+        await session.DisposeAsync();
+        await session.ReleaseRetainedOutputAsync();
+    }
     foreach (bool bracketed in new[] { false, true })
     {
         var wire = new PartialSerialWire(bracketed ? 2 : 1);
@@ -2071,6 +2934,93 @@ static void CredentialInputBoundsPreserveValidEncodings()
     catch (InvalidDataException) { }
 }
 
+static async Task MaximumPacketsDuringRekey()
+{
+    foreach (int tag in new[] { 32, 64, 16 })
+    {
+        string cipher = tag == 16 ? "aes128-gcm@openssh.com" : "aes128-ctr";
+        string mac = tag == 64 ? "hmac-sha2-512-etm@openssh.com" : "hmac-sha2-256-etm@openssh.com";
+        int maximum = 262144 - tag - 16 - 5;
+        using var proposal = new SshWriter(262144);
+        proposal.Byte(20);
+        proposal.Raw(new byte[16]);
+        foreach (string name in new[] { "curve25519-sha256", "ssh-ed25519", cipher, cipher, mac, mac, "none", "none", "" })
+            proposal.Text(name);
+        int remaining = maximum - proposal.Span.Length - 9;
+        proposal.Text(string.Join(',', Enumerable.Repeat("en", (remaining + 1) / 3)));
+        proposal.Byte(0);
+        proposal.Number(0);
+        byte[] next = new byte[maximum];
+        next[0] = 2; // SSH_MSG_IGNORE
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(next.AsSpan(1), maximum - 5);
+        using var stream = new MemoryStream();
+        using var sender = new SshPackets(stream);
+        using var reader = new SshPackets(stream);
+        foreach (var direction in new[] { sender, reader })
+            direction.SetKeys(direction == sender, new byte[16], new byte[tag == 16 ? 12 : 16], true,
+                cipher, mac, new byte[tag == 16 ? 0 : tag]);
+        await sender.SendAsync(proposal.Memory, default);
+        await sender.SendAsync(next, default);
+        stream.Position = 0;
+        byte[] retained = await reader.ReadAsync(default);
+        NativeSshNegotiation.Choose(proposal.Span, retained);
+        // MemoryStream completes synchronously. Measure the next read while
+        // retaining KEXINIT, independently of the session reservation counter.
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var read = reader.ReadAsync(default);
+        if (!read.IsCompletedSuccessfully) throw new IOException("Expected a synchronous packet fixture.");
+        byte[] received = read.Result;
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        ExpectBytes(retained, proposal.Span.ToArray());
+        ExpectBytes(received, next);
+        // Allow 4 KiB for CLR headers and task objects outside buffer accounting.
+        if (allocated > 2 * 262144 + 4096)
+            throw new IOException($"Excess SSH workspace: {allocated} bytes with {retained.Length} retained.");
+        Console.WriteLine($"PASS SSH rekey tag={tag} retained={retained.Length} payload={received.Length} allocated={allocated}");
+        if (tag == 32) CheckLargeExchangeProof(retained);
+    }
+}
+
+static void CheckLargeExchangeProof(byte[] retained)
+{
+    using var client = new SshAgreement("curve25519-sha256");
+    using var peer = new SshAgreement("curve25519-sha256");
+    using var tx = new SshTrafficKeys();
+    using var rx = new SshTrafficKeys();
+    using var local = new SshWriter();
+    local.Byte(20);
+    local.Raw(new byte[16]);
+    foreach (string name in new[] { "curve25519-sha256", "ssh-ed25519", "aes128-ctr", "aes128-ctr",
+        "hmac-sha2-256-etm@openssh.com", "hmac-sha2-256-etm@openssh.com", "none", "none", "", "" })
+        local.Text(name);
+    local.Byte(0);
+    local.Number(0);
+    using var proof = new SshWriter();
+    proof.Text("ssh-ed25519");
+    proof.String(new byte[64]);
+    using var host = new SshWriter();
+    host.Text("ssh-ed25519");
+    host.String(Convert.FromHexString("D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"));
+    using var reply = new SshWriter();
+    reply.Byte(31);
+    reply.String(host.Span);
+    reply.String(peer.PublicKey);
+    reply.String(proof.Span);
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    try
+    {
+        NativeSshExchange.Complete(client, "ssh-ed25519", "SSH-2.0-test"u8, local.Span, retained,
+            new byte[32], reply.Span, tx, rx);
+        throw new IOException("An invalid exchange signature was accepted.");
+    }
+    catch (InvalidDataException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshExchangeProof)
+    {
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        if (allocated >= 65536) throw new IOException($"Copied the retained proposal during proof verification: {allocated} bytes.");
+        Console.WriteLine($"PASS Large SSH exchange proof allocated={allocated}");
+    }
+}
+
 static async Task SshPacketsAuthenticateBeforeReleasingPayload()
 {
     foreach (string cipher in new[] { "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr" })
@@ -2095,7 +3045,7 @@ static async Task SshPacketsAuthenticateBeforeReleasingPayload()
         using var altered = new SshPackets(new MemoryStream(packet));
         altered.SetKeys(false, key, nonce, true, cipher, "hmac-sha2-256-etm@openssh.com", mac);
         try { await altered.ReadAsync(default); throw new InvalidOperationException("An altered SSH packet was accepted."); }
-        catch (CryptographicException) { }
+        catch (CryptographicException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshPacketProtection) { }
     }
 }
 
@@ -2151,7 +3101,7 @@ static void OpenSslCiphersMatchIndependentVectors()
     OpenSsl.Gcm(true, new byte[32], new byte[12], [], new byte[16], result, tag);
     ExpectBytes(result, Convert.FromHexString("cea7403d4d606b6e074ec5d3baf39d18"));
     ExpectBytes(tag, Convert.FromHexString("d0d1c8a799996bf0265b98b5d48ab919"));
-    ExpectBytes(OpenSsl.Hmac("SHA256", Enumerable.Repeat((byte)0x0b, 20).ToArray(), 0x48692054, "here"u8, []),
+    ExpectBytes(OpenSsl.Hmac("SHA256", Enumerable.Repeat((byte)0x0b, 20).ToArray(), "Hi There"u8),
         Convert.FromHexString("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"));
 }
 
@@ -2177,9 +3127,13 @@ static async Task TemporaryLocalEchoDoesNotRewriteTheProfile()
 static async Task QueuedInputRejectsExcessWithoutDisconnecting()
 {
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-    var transport = new PausedSendWire();
+    var transport = new PausedSendWire(unblocked: 1);
     await using var session = new TerminalSession(transport,
         ConnectionProfile.CreateSerial("Input", new SerialSettings("COM1")), null, 5000);
+    await session.ProcessPayloadAsync(TerminalReceiveSource.Data, "\u001b[?1002h\u001b[?1006h"u8.ToArray(), deadline.Token);
+    var frame = (TerminalSnapshot)await session.GetOutputAsync(deadline.Token);
+    var press = new TerminalMouseInput(0, 1, 1, false, false, TerminalModifiers.None, frame.Mouse.Generation);
+    await session.SendMouseAsync(press, deadline.Token);
     var sends = new List<Task>();
     for (int index = 0; index < 256; index++) sends.Add(session.DeliverInputAsync(new(TerminalInputKind.Key, Key: TerminalKey.Up), deadline.Token));
     try
@@ -2188,10 +3142,15 @@ static async Task QueuedInputRejectsExcessWithoutDisconnecting()
         throw new InvalidOperationException("The input item limit was exceeded.");
     }
     catch (ResourceLimitException) { }
+    var release = session.SendMouseAsync(press with { Release = true }, deadline.Token);
     transport.Resume();
     await Task.WhenAll(sends);
+    await release;
+    await session.SendMouseAsync(press with { Column = 2, Motion = true }, deadline.Token);
+    if (!transport.Last.AsSpan().SequenceEqual("\u001b[<0;2;2m"u8))
+        throw new InvalidOperationException("A full input queue stranded a pressed mouse button.");
     await session.DeliverInputAsync(new(TerminalInputKind.Text, "still connected"), deadline.Token);
-    if (transport.Writes != 257) throw new InvalidOperationException("Input refusal lost or duplicated an accepted send.");
+    if (transport.Writes != 259) throw new InvalidOperationException("Input refusal lost or duplicated an accepted send.");
 }
 
 static void SearchRangesSurviveReflowThatRetiresAnEarlierPrefix()
@@ -2332,7 +3291,11 @@ static async Task MissingComPortFailsTheSavedConnectionAttempt()
         await using var session = await TerminalSession.ConnectAsync(path, deadline.Token);
         throw new InvalidOperationException("An unavailable COM port reported a successful connection.");
     }
-    catch (IOException exception) when (exception.InnerException is System.ComponentModel.Win32Exception) { }
+    catch (SerialOpenException exception) when (exception.Port == "COM4294967295" && exception.InnerException is System.ComponentModel.Win32Exception)
+    {
+        if (!exception.Message.Contains("COM4294967295", StringComparison.Ordinal))
+            throw new InvalidOperationException("The failure did not identify the selected COM device.", exception);
+    }
 }
 
 static async Task JisTransmissionUsesIcuDesignations()
@@ -2426,7 +3389,7 @@ static async Task RecordingPreservesUnicodeAcrossLargeLogBuffers()
     await profile.SaveNewAsync(path);
     var recording = SessionRecording.Open(path, profile);
     var terminal = new TerminalOutput(1024, 5000, 4);
-    using var order = new SemaphoreSlim(1);
+    var order = new SessionOrderGate();
     var lifecycle = new RecordingLifecycle(terminal, order, () => true, () => { }, _ => { }, null, recording, 1);
     lifecycle.Bind(profile, 5000, (1024, 4));
     // The first surrogate pair straddles the builder's original 16-character chunk.
@@ -2463,21 +3426,23 @@ sealed class RecordingDateClock(DateTimeOffset utcNow) : TimeProvider
         TimeZoneInfo.CreateCustomTimeZone("Recording test time", TimeSpan.FromHours(9), "Recording test time", null);
 }
 
-sealed class PausedSendWire : ISessionWire
+sealed class PausedSendWire(int unblocked = 0) : ISessionWire
 {
+    public byte[] Last { get; private set; } = [];
     private readonly TaskCompletionSource resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public int Writes { get; private set; }
     public void Resume() => resume.TrySetResult();
     public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken) => ValueTask.FromResult(0);
     public async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
-        await resume.Task.WaitAsync(cancellationToken);
+        if (Writes >= unblocked) await resume.Task.WaitAsync(cancellationToken);
+        Last = buffer.ToArray();
         Writes++;
     }
     public void Dispose() => Resume();
 }
 
-sealed class PartialSerialWire(int shortRequest) : ISessionWire
+sealed class PartialSerialWire(int shortRequest, int completed = 1) : ISessionWire
 {
     internal List<int> Requests { get; } = [];
     internal List<byte[]> Submitted { get; } = [];
@@ -2490,7 +3455,7 @@ sealed class PartialSerialWire(int shortRequest) : ISessionWire
     public ValueTask<int> WriteSomeAsync(ReadOnlyMemory<byte> buffer, CancellationToken token)
     {
         Requests.Add(buffer.Length);
-        int count = Requests.Count == shortRequest ? 1 : buffer.Length;
+        int count = Requests.Count == shortRequest ? completed : buffer.Length;
         Submitted.Add(buffer[..count].ToArray());
         return ValueTask.FromResult(count);
     }

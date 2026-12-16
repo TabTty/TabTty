@@ -51,6 +51,8 @@ internal static partial class MacroContracts
         await MacroWriteAdmissionAsync();
         Console.WriteLine("PASS MacroStopAndPauseBeforeSendCommitment");
         await MacroStopsAtConfirmedUnitAsync();
+        await MacroSerialContinuationAsync();
+        await MacroSerialEchoAsync();
         Console.WriteLine("PASS MacroStopsAtConfirmedUnit");
         await MacroSurfacesPositionWithoutExecutingAStatementAsync();
         Console.WriteLine("PASS MacroSurfacesPositionWithoutExecutingAStatement");
@@ -320,6 +322,7 @@ internal static partial class MacroContracts
     private static async Task MacroWriteAdmissionAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        await MacroFollowsAcceptedRepliesAsync(deadline.Token);
         foreach (var action in Enum.GetValues<QueuedWriteAction>())
         {
             int passwordReads = 0;
@@ -337,17 +340,24 @@ internal static partial class MacroContracts
             run.Start();
             await host.ConnectionEntered.Task.WaitAsync(deadline.Token);
             var session = host.Session!;
-            var transport = (SessionTransport)ReadField(session, "transport");
-            var gate = (SemaphoreSlim)(action == QueuedWriteAction.Stop ? ReadField(transport, "writer") : ReadField(session, "state"));
+            var replyStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseReply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            host.Wire.OnWrite = () =>
+            {
+                replyStarted.TrySetResult();
+                return new ValueTask(releaseReply.Task);
+            };
+            host.Wire.Incoming = "\u001b[5n"u8.ToArray();
+            await session.ProcessOutputAsync(deadline.Token);
+            await replyStarted.Task.WaitAsync(deadline.Token);
             var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             void OnQueued() => queued.TrySetResult();
             session.InputSendQueued += OnQueued;
-            await gate.WaitAsync(deadline.Token);
             try
             {
                 host.FinishConnect.TrySetResult();
                 await queued.Task.WaitAsync(deadline.Token);
-                Check(host.Wire.Bytes.Count == 0, "The fixture already issued a terminal write.");
+                Check(host.Wire.Bytes.SequenceEqual("\u001b[0n"u8.ToArray()), "Macro input reached the peer before admission.");
                 if (action == QueuedWriteAction.Stop) run.Stop();
                 else
                 {
@@ -360,20 +370,46 @@ internal static partial class MacroContracts
             finally
             {
                 session.InputSendQueued -= OnQueued;
-                gate.Release();
+                releaseReply.TrySetResult();
             }
             await run.Completion.WaitAsync(deadline.Token);
             Check(session.AcceptsInput, "The terminal did not release input after the macro ended.");
-            Check(Encoding.UTF8.GetString(host.Wire.Bytes.ToArray()) == (action == QueuedWriteAction.ReplacePassword ? "updated" : ""),
+            Check(Encoding.UTF8.GetString(host.Wire.Bytes.ToArray()) == (action == QueuedWriteAction.ReplacePassword ? "\u001b[0nupdated" : "\u001b[0n"),
                 "The macro submitted a stopped write or a credential obtained before pause.");
             Check(run.Status.State == (action == QueuedWriteAction.Stop ? MacroRunState.Stopped :
                 action == QueuedWriteAction.DeletePassword ? MacroRunState.Failed : MacroRunState.Completed), "Unexpected macro end state.");
             await host.CloseAsync();
 
-            static object ReadField(object owner, string name) =>
-                owner.GetType().GetField(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                    .GetValue(owner)!;
         }
+    }
+
+    private static async Task MacroFollowsAcceptedRepliesAsync(CancellationToken token)
+    {
+        var host = new Host { WaitAtConnect = true };
+        using var program = Parse("Connect(\"profile.ttty\");\nWrite(\"M\");");
+        using var run = new MacroRun(program, [], host);
+        run.Start();
+        await host.ConnectionEntered.Task.WaitAsync(token);
+        var session = host.Session!;
+        var holding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Wire.OnWrite = () => { holding.TrySetResult(); return new ValueTask(release.Task); };
+        void OnQueued() => queued.TrySetResult();
+        session.InputSendQueued += OnQueued;
+        try
+        {
+            host.Wire.Incoming = "\u001b[5n"u8.ToArray();
+            await session.ProcessOutputAsync(token);
+            await holding.Task.WaitAsync(token);
+            host.Wire.Incoming = "\u001b[6n"u8.ToArray();
+            await session.ProcessOutputAsync(token);
+            host.FinishConnect.TrySetResult();
+            await queued.Task.WaitAsync(token);
+        }
+        finally { session.InputSendQueued -= OnQueued; release.TrySetResult(); }
+        await run.Completion.WaitAsync(token);
+        Check(host.Wire.Bytes.SequenceEqual("\u001b[0n\u001b[1;1RM"u8.ToArray()), "Macro write overtook an accepted terminal reply.");
     }
 
     private static async Task MacroStopsAtConfirmedUnitAsync()
@@ -404,6 +440,63 @@ internal static partial class MacroContracts
             }
             finally { await host.CloseAsync(); }
         }
+    }
+
+    private static async Task MacroSerialContinuationAsync()
+    {
+        foreach (string encoding in new[] { "cp932", "utf-8", "jis" })
+        {
+            string text = encoding switch
+            {
+                "cp932" => "A" + new string('日', 512),
+                "utf-8" => new string('日', 342),
+                _ => new string('日', 511)
+            };
+            var host = new Host { Serial = true, TransmitEncoding = encoding };
+            using var program = Parse($"Connect(\"profile.ttty\"); Write(\"{text}\");");
+            using var run = new MacroRun(program, [], host);
+            host.Wire.ReturnZeroOnSubmission = 2;
+            host.Wire.OnWrite = () => { run.Stop(); return ValueTask.CompletedTask; };
+            try
+            {
+                run.Start();
+                await run.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+                Check(run.Status.Result == "UncertainDelivery" && host.Wire.Bytes.Count == 1024 &&
+                    host.Session is { AcceptsInput: false }, $"Unsafe {encoding} macro continuation.");
+            }
+            finally { await host.CloseAsync(); }
+        }
+    }
+
+    private static async Task MacroSerialEchoAsync()
+    {
+        var host = new Host { Serial = true, TransmitEncoding = "cp932" };
+        string prefix = new('日', 512), suffix = new('本', 512);
+        using var program = Parse($"Connect(\"profile.ttty\"); Write(\"{prefix}{suffix}\");");
+        using var run = new MacroRun(program, [], host);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Wire.OnWrite = async () =>
+        {
+            if (host.Wire.Bytes.Count <= 1024) return;
+            second.TrySetResult();
+            await resume.Task.WaitAsync(deadline.Token);
+        };
+        try
+        {
+            run.Start();
+            await second.Task.WaitAsync(deadline.Token);
+            var session = host.Session!;
+            await session.ProcessPayloadAsync(TerminalReceiveSource.Data, "PEER"u8.ToArray(), deadline.Token);
+            Check(string.Concat(await session.GetOutputAsync(deadline.Token)) == prefix + "PEER",
+                "A peer message overtook confirmed macro output.");
+            resume.TrySetResult();
+            await run.Completion.WaitAsync(deadline.Token);
+            Check(string.Concat(await session.GetOutputAsync(deadline.Token)) == prefix + "PEER" + suffix,
+                "A macro echoed the wrong suffix.");
+        }
+        finally { resume.TrySetResult(); await host.CloseAsync(); }
     }
 
     private static async Task MacroSurfacesPositionWithoutExecutingAStatementAsync()
@@ -638,6 +731,7 @@ internal static partial class MacroContracts
         public bool WaitAtConnect { get; init; }
         public string? PostConnection { get; init; }
         public string? TransmitEncoding { get; init; }
+        public bool Serial { get; init; }
         public string? ConnectedPath { get; private set; }
         public RecordingOverrides Recording { get; private set; }
         public bool ConnectionFinished { get; private set; }
@@ -666,7 +760,9 @@ internal static partial class MacroContracts
             }
             ConnectedPath = profilePath;
             Recording = recording;
-            var profile = ConnectionProfile.CreateTelnet("Macro", "localhost", transmitEncoding: TransmitEncoding);
+            var profile = Serial
+                ? ConnectionProfile.CreateSerial("Macro", new("COM1"), localEcho: true, transmitEncoding: TransmitEncoding)
+                : ConnectionProfile.CreateTelnet("Macro", "localhost", transmitEncoding: TransmitEncoding);
             Session = new TerminalSession(Wire, profile, null, 100, macro: run);
             if (Initial.Length != 0) await Session.ProcessPayloadAsync(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(Initial), token);
             ConnectionEntered.TrySetResult();

@@ -1,0 +1,514 @@
+//! SFTP v3 request bodies. The channel adapter owns the framed output.
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Parameters {
+    command: i32,
+    count: i32,
+    offset: i64,
+    modified: i64,
+    accessed: i64,
+    has_accessed: i32,
+    can_replace: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Plan {
+    operation: i32,
+    read_limit: i32,
+    file_data: i32,
+    mutation: i32,
+}
+
+const INIT: i32 = 0;
+const RESOLVE: i32 = 1;
+const STAT: i32 = 2;
+const OPEN_DIRECTORY: i32 = 3;
+const READ_DIRECTORY: i32 = 4;
+const OPEN_READ: i32 = 5;
+const CREATE_FILE: i32 = 6;
+const GET_ATTRIBUTES: i32 = 7;
+const READ: i32 = 8;
+const WRITE: i32 = 9;
+const SET_TIME: i32 = 10;
+const CLOSE: i32 = 11;
+const CREATE_DIRECTORY: i32 = 12;
+const REMOVE_FILE: i32 = 13;
+const REMOVE_DIRECTORY: i32 = 14;
+const RENAME: i32 = 15;
+const REPLACE: i32 = 16;
+
+// A size pass reserves no request ID and holds no file or path bytes.
+// The second pass writes directly into the caller's bounded buffer.
+struct Body<'a> {
+    output: Option<&'a mut [u8]>,
+    used: usize,
+}
+
+impl Body<'_> {
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), i32> {
+        let end = self.used + bytes.len();
+        if let Some(output) = &mut self.output {
+            output
+                .get_mut(self.used..end)
+                .ok_or(-1)?
+                .copy_from_slice(bytes);
+        }
+        self.used = end;
+        Ok(())
+    }
+
+    fn number(&mut self, n: u32) -> Result<(), i32> {
+        self.bytes(&n.to_be_bytes())
+    }
+
+    fn string(&mut self, bytes: &[u8]) -> Result<(), i32> {
+        self.number(bytes.len() as u32)?;
+        self.bytes(bytes)
+    }
+}
+
+fn build(
+    args: &Parameters,
+    id: u32,
+    target: &[u8],
+    data: &[u8],
+    body: &mut Body<'_>,
+    plan: &mut Plan,
+) -> Result<(), i32> {
+    let operation = match args.command {
+        INIT if target.is_empty() && id == 0 => 1,
+        RESOLVE => 16,
+        STAT => 7,
+        OPEN_DIRECTORY => 11,
+        READ_DIRECTORY => 12,
+        OPEN_READ | CREATE_FILE => 3,
+        GET_ATTRIBUTES => 8,
+        READ => 5,
+        WRITE => 6,
+        SET_TIME => 10,
+        CLOSE => 4,
+        CREATE_DIRECTORY => 14,
+        REMOVE_FILE => 13,
+        REMOVE_DIRECTORY => 15,
+        RENAME => 18,
+        REPLACE if args.can_replace == 1 => 200,
+        REPLACE => return Err(-3),
+        _ => return Err(-1),
+    };
+    plan.operation = operation;
+    if matches!(
+        args.command,
+        READ_DIRECTORY | GET_ATTRIBUTES | READ | WRITE | SET_TIME | CLOSE
+    ) {
+        if target.len() > 256 {
+            return Err(-1);
+        }
+    } else if target.contains(&0) || (matches!(args.command, RENAME | REPLACE) && data.contains(&0))
+    {
+        return Err(-2);
+    }
+    if !matches!(args.command, WRITE | RENAME | REPLACE) && !data.is_empty() {
+        return Err(-1);
+    }
+    body.bytes(&[operation as u8])?;
+    if args.command == INIT {
+        return body.number(3);
+    }
+    if id == 0 && body.output.is_some() {
+        return Err(-1);
+    }
+    body.number(id)?;
+    if args.command == REPLACE {
+        body.string(b"posix-rename@openssh.com")?;
+    }
+    body.string(target)?;
+    match args.command {
+        REMOVE_FILE | REMOVE_DIRECTORY | RENAME | REPLACE => {
+            plan.mutation = 1;
+            if matches!(args.command, RENAME | REPLACE) {
+                body.string(data)?;
+            }
+            Ok(())
+        }
+        SET_TIME => {
+            let accessed = if args.has_accessed != 0 {
+                args.accessed
+            } else {
+                args.modified
+            };
+            body.number(8)?; // SSH_FILEXFER_ATTR_ACMODTIME
+            body.number(u32::try_from(accessed).map_err(|_| -6)?)?;
+            body.number(u32::try_from(args.modified).map_err(|_| -6)?)
+        }
+        READ | WRITE => {
+            plan.file_data = 1;
+            if args.offset < 0 {
+                return Err(-4);
+            }
+            body.bytes(&args.offset.to_be_bytes())?;
+            if args.command == READ {
+                if !(1..=32768).contains(&args.count) {
+                    return Err(-5);
+                }
+                plan.read_limit = args.count;
+                body.number(args.count as u32)
+            } else {
+                if data.is_empty() {
+                    return Err(-5);
+                }
+                body.string(data)
+            }
+        }
+        OPEN_READ => {
+            body.number(1)?;
+            body.number(0)
+        }
+        CREATE_FILE | CREATE_DIRECTORY => {
+            plan.mutation = 1;
+            if args.command == CREATE_FILE {
+                body.number(2 | 8 | 32)?; // WRITE | CREAT | EXCL
+            }
+            body.number(4)?; // SSH_FILEXFER_ATTR_PERMISSIONS
+            body.number(if args.command == CREATE_FILE {
+                0o600
+            } else {
+                0o700
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_sftp_request(
+    args: &Parameters,
+    id: u32,
+    target: *const u8,
+    target_len: usize,
+    data: *const u8,
+    data_len: usize,
+    output: *mut u8,
+    capacity: usize,
+    plan: &mut Plan,
+) -> i32 {
+    if data_len > 32768 {
+        return if args.command == WRITE { -5 } else { -2 };
+    }
+    if target_len > 32768 {
+        return -2;
+    }
+    if (target.is_null() && target_len != 0)
+        || (data.is_null() && data_len != 0)
+        || (output.is_null() && capacity != 0)
+        || capacity > 262144
+    {
+        return -1;
+    }
+    let target = if target_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(target, target_len)
+    };
+    let data = if data_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(data, data_len)
+    };
+    let mut body = Body {
+        output: (!output.is_null()).then(|| std::slice::from_raw_parts_mut(output, capacity)),
+        used: 0,
+    };
+    *plan = Plan::default();
+    match build(args, id, target, data, &mut body, plan) {
+        Ok(()) => body.used as i32,
+        Err(code) => code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(args: Parameters, target: &[u8], data: &[u8]) -> Result<(Plan, Vec<u8>), i32> {
+        let mut plan = Plan::default();
+        let mut make = |id, output, capacity| unsafe {
+            tc_sftp_request(
+                &args,
+                id,
+                target.as_ptr(),
+                target.len(),
+                data.as_ptr(),
+                data.len(),
+                output,
+                capacity,
+                &mut plan,
+            )
+        };
+        let length = make(0, std::ptr::null_mut(), 0);
+        if length < 0 {
+            return Err(length);
+        }
+        let mut out = vec![0; length as usize];
+        assert_eq!(make(0x01020304, out.as_mut_ptr(), out.len()), length);
+        Ok((plan, out))
+    }
+
+    #[test]
+    fn realpath_listing_stat_and_close_preserve_the_original_path_or_opaque_handle() {
+        for (command, operation, raw) in [
+            (1, 16, b"/\xff"),
+            (2, 7, b"/\xff"),
+            (3, 11, b"/\xff"),
+            (4, 12, b"\0h"),
+            (7, 8, b"\0h"),
+            (11, 4, b"\0h"),
+        ] {
+            let (plan, out) = request(
+                Parameters {
+                    command,
+                    ..Parameters::default()
+                },
+                raw,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                (plan.operation, plan.mutation, plan.file_data),
+                (operation, 0, 0)
+            );
+            assert_eq!(
+                out,
+                [operation as u8, 1, 2, 3, 4, 0, 0, 0, 2, raw[0], raw[1]]
+            );
+        }
+    }
+
+    #[test]
+    fn exclusive_file_and_directory_creation_set_owner_permissions_in_the_request() {
+        let read = request(
+            Parameters {
+                command: 5,
+                ..Parameters::default()
+            },
+            b"a",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            read.1,
+            [3, 1, 2, 3, 4, 0, 0, 0, 1, 97, 0, 0, 0, 1, 0, 0, 0, 0]
+        );
+        assert_eq!(read.0.mutation, 0);
+        let file = request(
+            Parameters {
+                command: 6,
+                ..Parameters::default()
+            },
+            b"a",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            file.1,
+            [3, 1, 2, 3, 4, 0, 0, 0, 1, 97, 0, 0, 0, 42, 0, 0, 0, 4, 0, 0, 1, 128]
+        );
+        assert_eq!(file.0.mutation, 1);
+        let dir = request(
+            Parameters {
+                command: 12,
+                ..Parameters::default()
+            },
+            b"a",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            dir.1,
+            [14, 1, 2, 3, 4, 0, 0, 0, 1, 97, 0, 0, 0, 4, 0, 0, 1, 192]
+        );
+        assert_eq!(dir.0.mutation, 1);
+    }
+
+    #[test]
+    fn read_and_write_use_the_full_offset_and_a_bounded_file_slot() {
+        let read = Parameters {
+            command: 8,
+            offset: 0x0102030405060708,
+            count: 256,
+            ..Parameters::default()
+        };
+        let (plan, out) = request(read, b"h", &[]).unwrap();
+        assert_eq!(
+            out,
+            [5, 1, 2, 3, 4, 0, 0, 0, 1, 104, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 0]
+        );
+        assert_eq!((plan.file_data, plan.read_limit), (1, 256));
+        let write = Parameters {
+            command: 9,
+            offset: 0x100000000,
+            ..Parameters::default()
+        };
+        let (plan, out) = request(write, b"h", &[0, 255]).unwrap();
+        assert_eq!(
+            out,
+            [6, 1, 2, 3, 4, 0, 0, 0, 1, 104, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 255]
+        );
+        assert_eq!((plan.file_data, plan.read_limit), (1, 0));
+        for count in [0, 32769] {
+            assert!(request(
+                Parameters {
+                    command: 8,
+                    count,
+                    ..Parameters::default()
+                },
+                b"h",
+                &[]
+            )
+            .is_err());
+            assert!(request(
+                Parameters {
+                    command: 9,
+                    ..Parameters::default()
+                },
+                b"h",
+                &vec![0; count as usize]
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn fsetstat_preserves_explicit_access_time_or_uses_modification_time() {
+        for (has_accessed, expected) in [(0, 2), (1, 1)] {
+            let time = Parameters {
+                command: 10,
+                modified: 2,
+                accessed: 1,
+                has_accessed,
+                ..Parameters::default()
+            };
+            let (_, out) = request(time, b"h", &[]).unwrap();
+            assert_eq!(
+                out,
+                [10, 1, 2, 3, 4, 0, 0, 0, 1, 104, 0, 0, 0, 8, 0, 0, 0, expected, 0, 0, 0, 2]
+            );
+        }
+        for modified in [-1, 0x100000000] {
+            assert!(request(
+                Parameters {
+                    command: 10,
+                    modified,
+                    ..Parameters::default()
+                },
+                b"h",
+                &[]
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn removal_and_non_replacing_rename_use_standard_v3_mutations() {
+        for command in [13, 14] {
+            let (plan, out) = request(
+                Parameters {
+                    command,
+                    ..Parameters::default()
+                },
+                b"a",
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                out,
+                [
+                    if command == 13 { 13 } else { 15 },
+                    1,
+                    2,
+                    3,
+                    4,
+                    0,
+                    0,
+                    0,
+                    1,
+                    97
+                ]
+            );
+            assert_eq!(plan.mutation, 1);
+        }
+        let (plan, out) = request(
+            Parameters {
+                command: 15,
+                ..Parameters::default()
+            },
+            b"a",
+            b"b",
+        )
+        .unwrap();
+        assert_eq!(out, [18, 1, 2, 3, 4, 0, 0, 0, 1, 97, 0, 0, 0, 1, 98]);
+        assert_eq!(plan.mutation, 1);
+    }
+
+    #[test]
+    fn replacement_requires_the_negotiated_posix_rename_extension() {
+        let absent = Parameters {
+            command: 16,
+            ..Parameters::default()
+        };
+        assert_eq!(request(absent, b"a", b"b").err(), Some(-3));
+        let allowed = Parameters {
+            command: 16,
+            can_replace: 1,
+            ..Parameters::default()
+        };
+        let (plan, out) = request(allowed, b"a", b"b").unwrap();
+        assert_eq!(
+            out,
+            b"\xc8\x01\x02\x03\x04\0\0\0\x18posix-rename@openssh.com\0\0\0\x01a\0\0\0\x01b"
+        );
+        assert_eq!((plan.operation, plan.mutation), (200, 1));
+    }
+
+    #[test]
+    fn path_bounds_apply_to_both_names_while_handles_remain_opaque() {
+        let run = |command, target: &[u8], data: &[u8]| {
+            request(
+                Parameters {
+                    command,
+                    ..Parameters::default()
+                },
+                target,
+                data,
+            )
+        };
+        assert_eq!(run(2, b"x\0y", &[]).err(), Some(-2));
+        assert_eq!(run(15, b"x", b"y\0z").err(), Some(-2));
+        assert_eq!(run(15, b"x", &vec![1; 32769]).err(), Some(-2));
+        assert!(run(1, &vec![1; 32768], &[]).is_ok());
+        assert_eq!(run(1, &vec![1; 32769], &[]).err(), Some(-2));
+        assert!(run(7, &[0; 256], &[]).is_ok());
+        assert!(run(7, &[0; 257], &[]).is_err());
+    }
+
+    #[test]
+    fn init_offers_v3_without_a_request_id() {
+        let mut out = [0; 5];
+        let size = unsafe {
+            tc_sftp_request(
+                &Parameters::default(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut Plan::default(),
+            )
+        };
+        assert_eq!(size, 5);
+        assert_eq!(out, [1, 0, 0, 0, 3]);
+    }
+}

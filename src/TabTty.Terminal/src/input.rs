@@ -1,5 +1,198 @@
 use std::io::Write;
 
+#[no_mangle]
+pub unsafe extern "C" fn tc_input_text(
+    text: *const u16, length: u32, bytes: *const u8, size: u32, alt: u32,
+    payload: *mut u8, echo: *mut u8, echo_size: u32,
+) -> i32 {
+    if alt > 1 || !crate::valid(text) || bytes.is_null() || payload.is_null() || echo.is_null()
+        || length > 1 << 20 || size > 1 << 20 || echo_size > 3 << 20 {
+        return 1;
+    }
+    crate::run(|| {
+        let source = std::slice::from_raw_parts(text, length as usize);
+        payload.add(alt as usize).copy_from(bytes, size as usize);
+        if alt != 0 { payload.write(27); }
+        let mut local = std::slice::from_raw_parts_mut(echo, echo_size as usize);
+        for scalar in char::decode_utf16(source.iter().copied()) {
+            let mut unit = [0; 4];
+            local.write_all(scalar.map_err(|_| 1)?.encode_utf8(&mut unit).as_bytes()).map_err(|_| 2)?;
+        }
+        if !local.is_empty() { return Err(2); }
+        Ok(())
+    })
+}
+
+// The payload has already been unframed by the transport. Alt belongs to the
+// first scalar. An uncertain suffix must be safe at *every* possible endpoint.
+#[no_mangle]
+pub unsafe extern "C" fn tc_input_progress(
+    page: u32, text: *const u16, length: u32, flags: u32,
+    bytes: *const u8, size: u32, confirmed: u32, pending: u32, echo_size: u32,
+    out: *mut u32, reset: *mut u8,
+) -> i32 {
+    const ALT: u32 = 1;
+    const KEY: u32 = 2;
+    const FAILED: u32 = 32;
+    const BREAK_REFUSED: u32 = 64;
+    const VALID: u32 = ALT | KEY | crate::legacy_encode::SHIFT_KANA | crate::legacy_encode::JOIN_CRLF
+        | FAILED | BREAK_REFUSED;
+    let alt = flags & ALT;
+    let key = flags & KEY != 0;
+    let failed = flags & FAILED != 0;
+    let refused = flags & BREAK_REFUSED != 0;
+    if flags & !VALID != 0 || failed && refused || (length != 0 && !crate::valid(text)) || bytes.is_null()
+        || !crate::valid(out) || reset.is_null() || length > 1 << 20 || size < alt
+        || size - alt > 1 << 20 || confirmed > size || pending > size - confirmed {
+        return 1;
+    }
+    crate::run(|| {
+        let mut next = if confirmed == 0 { 0 } else { size };
+        let mut echo = if confirmed == size { echo_size } else { 0 };
+        let mut boundary = confirmed == 0 || confirmed == size;
+        let mut possible = 0;
+        let mut suffix = 0;
+        if !key && confirmed != size && (confirmed != 0 || pending != 0) {
+            if length == 0 { return Err(1); }
+            let input = std::slice::from_raw_parts(text, length as usize);
+            let payload = std::slice::from_raw_parts(bytes, size as usize);
+            let encoded = &payload[alt as usize..];
+            let mut source = 0;
+            crate::legacy_encode::visit_transmit_units(page, input, flags, encoded, |n, count| {
+                let end = count as u32 + alt;
+                if end <= confirmed { source = n; }
+                if end == confirmed { boundary = true; }
+                if end >= confirmed { next = next.min(end); }
+                if end > confirmed && end <= confirmed + pending { possible += 1; }
+            })?;
+            if echo_size != 0 {
+                for scalar in char::decode_utf16(input[..source].iter().copied()) {
+                    echo += scalar.map_err(|_| 1)?.len_utf8() as u32;
+                }
+                if echo > echo_size { return Err(1); }
+            }
+            if boundary && source > 0 && page == 50220 {
+                suffix = crate::legacy_encode::closure(page, &input[..source], flags,
+                    &payload[alt as usize..confirmed as usize], std::slice::from_raw_parts_mut(reset, 16))?;
+            }
+        }
+        let mut reusable = crate::session_order::tc_write_reusable(confirmed as i32, size as i32,
+            pending as i32, key as i32, boundary as i32, (pending == possible) as i32);
+        // BREAK refused the next request before it reached the driver.
+        // Other failures cannot safely start another JIS designation.
+        if suffix != 0 && (failed || reusable == 0 || pending != 0) {
+            reusable = 0;
+            suffix = 0;
+        }
+        out.write(echo);
+        out.add(1).write(next);
+        out.add(2).write(reusable as u32);
+        out.add(3).write(suffix as u32);
+        Ok(())
+    })
+}
+
+#[test]
+#[cfg(windows)]
+fn interrupted_jis_only_resets_a_known_unissued_suffix() {
+    let text: Vec<_> = "日本".encode_utf16().collect();
+    let wire = b"\x1b$BF|K\\\x1b(B";
+    let resolve = |failure| {
+        let mut out = [0; 4];
+        let mut reset = [0; 16];
+        assert_eq!(unsafe { crate::tc_input_progress(50220, text.as_ptr(), 2, failure, wire.as_ptr(),
+            wire.len() as u32, 5, 0, 6, out.as_mut_ptr(), reset.as_mut_ptr()) }, 0);
+        (out, reset[..out[3] as usize].to_vec())
+    };
+    assert_eq!(resolve(32), ([3, 5, 0, 0], vec![]));
+    assert_eq!(resolve(64), ([3, 5, 1, 3], b"\x1b(B".to_vec()));
+}
+
+#[test]
+fn interrupted_alt_text_excludes_unconfirmed_units_from_echo_and_recovery() {
+    let source: Vec<_> = "A😀Z".encode_utf16().collect();
+    let mut payload = [0; 7];
+    let mut echo = [0; 6];
+    assert_eq!(unsafe { crate::tc_input_text(source.as_ptr(), 4, "A😀Z".as_ptr(), 6, 1,
+        payload.as_mut_ptr(), echo.as_mut_ptr(), 6) }, 0);
+    assert_eq!(payload, "\x1bA😀Z".as_bytes());
+    assert_eq!(echo, "A😀Z".as_bytes());
+    let progress = |confirmed, pending| {
+        let mut out = [0u32; 4];
+        let mut suffix = [0; 16];
+        assert_eq!(unsafe { crate::tc_input_progress(0, source.as_ptr(), 4, 1,
+            payload.as_ptr(), 7, confirmed, pending, 6, out.as_mut_ptr(), suffix.as_mut_ptr()) }, 0);
+        out
+    };
+    // Echo bytes, next safe stop, reusable stream, encoding reset length.
+    assert_eq!(progress(1, 0), [0, 2, 0, 0]);
+    assert_eq!(progress(2, 0), [1, 2, 1, 0]);
+    assert_eq!(progress(2, 4), [1, 2, 0, 0]);
+    assert_eq!(progress(4, 0), [1, 6, 0, 0]);
+    assert_eq!(progress(6, 1), [5, 6, 1, 0]);
+}
+
+// The two lengths describe a single indivisible key and its local rendering.
+#[no_mangle]
+pub unsafe extern "C" fn tc_input_key(
+    kind: u32, code: u32, modifiers: u32, modes: u32, enter: u32, erase: u32,
+    payload: *mut u8, echo: *mut u8, lengths: *mut u32,
+) -> i32 {
+    if payload.is_null() || echo.is_null() || !crate::valid(lengths)
+        || enter > 2 || erase > 1 || modes > 3 || modifiers > 7 {
+        return 1;
+    }
+    crate::run(|| {
+        let mut special = [0; 32];
+        let (wire, local): (&[u8], &[u8]) = match kind {
+            1 | 5 if kind == 1 || (code == 35 && modes & 2 == 0) => (
+                match enter { 0 => b"\r", 1 => b"\n", _ => b"\r\n" }, b"\r\n"),
+            2 => (if erase == 0 { b"\x08" } else { b"\x7f" }, b"\x08"),
+            3 => (b"\t", b"\t"),
+            4 if (65..=90).contains(&code) => {
+                special[0] = (code - 64) as u8;
+                (&special[..1], &[])
+            }
+            5 => {
+                let n = key(code, modifiers, modes, &mut special)?;
+                let bytes = &special[..n];
+                (bytes, if code >= 24 && modes & 2 == 0 { bytes } else { &[] })
+            }
+            _ => return Err(1),
+        };
+        payload.copy_from_nonoverlapping(wire.as_ptr(), wire.len());
+        echo.copy_from_nonoverlapping(local.as_ptr(), local.len());
+        lengths.write(wire.len() as u32);
+        lengths.add(1).write(local.len() as u32);
+        Ok(())
+    })
+}
+
+#[test]
+fn input_turn_resolves_physical_keys_and_their_echo_together() {
+    let resolve = |kind, code, modes, enter, erase| {
+        let mut payload = [0; 32];
+        let mut echo = [0; 32];
+        let mut lengths = [0; 2];
+        assert_eq!(unsafe {
+            crate::tc_input_key(kind, code, 0, modes, enter, erase,
+                payload.as_mut_ptr(), echo.as_mut_ptr(), lengths.as_mut_ptr())
+        }, 0);
+        (payload[..lengths[0] as usize].to_vec(), echo[..lengths[1] as usize].to_vec())
+    };
+    for (enter, wire) in [b"\r".as_slice(), b"\n", b"\r\n"].iter().enumerate() {
+        for (kind, key, mode) in [(1, 0, 2), (5, 35, 0)] {
+            assert_eq!(resolve(kind, key, mode, enter as u32, 0), (wire.to_vec(), b"\r\n".to_vec()));
+        }
+        assert_eq!(resolve(5, 35, 2, enter as u32, 0), (b"\x1bOM".to_vec(), vec![]));
+    }
+    assert_eq!(resolve(2, 0, 0, 0, 0), (vec![8], vec![8]));
+    assert_eq!(resolve(2, 0, 0, 0, 1), (vec![127], vec![8]));
+    assert_eq!(resolve(3, 0, 0, 0, 0), (vec![9], vec![9]));
+    assert_eq!(resolve(4, 67, 0, 0, 0), (vec![3], vec![]));
+    assert_eq!(resolve(5, 25, 0, 0, 0), (vec![49], vec![49]));
+}
+
 pub(crate) fn key(
     key: u32,
     modifiers: u32,
@@ -57,6 +250,197 @@ pub(crate) fn key(
         }
     }
     Ok(capacity - output.len())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Press {
+    button: i32,
+    column: i32,
+    row: i32,
+    generation: i32,
+    modifiers: u32,
+}
+
+// Owned by one target and one input owner. Keep presses in reporting order.
+#[repr(C)]
+#[derive(Default)]
+pub struct MouseState {
+    count: u32,
+    buttons: [Press; 3],
+}
+
+// ABI values shared with ReportedMouse and TransportSubmission.
+const FIND_PRESS: u32 = 0;
+const ALLOW_REPORT: u32 = 1;
+const COMPLETE_REPORT: u32 = 2;
+const SELECT_AI_BUTTON: u32 = 3;
+const COMPLETE_BROADCAST: u32 = 4;
+
+const PRESS: u32 = 0;
+const RELEASE: u32 = 1;
+const MOTION: u32 = 2;
+
+const NOT_ISSUED: i32 = 0;
+const SUBMITTED: i32 = 1;
+const PARTIAL: i32 = 2;
+const UNCERTAIN: i32 = 3;
+const ZERO_BYTE_COMPLETION: i32 = 4;
+
+#[test]
+fn broadcast_drag_moves_all_held_buttons_only_on_confirmed_motion() {
+    for (first, last) in [(0, 2), (2, 0)] {
+        let mut target = MouseState::default();
+        let mut other = MouseState::default();
+        for state in [&mut target, &mut other] {
+            for button in [first, last] {
+                let mut press = Press { button, column: 2, row: 2, generation: 7, modifiers: 0 };
+                tc_mouse_event(state, COMPLETE_BROADCAST, 1002, 7, &mut press, PRESS, SUBMITTED);
+            }
+        }
+        let mut drag = Press { button: last, column: 7, row: 5, generation: 7, modifiers: 0 };
+        tc_mouse_event(&mut target, COMPLETE_BROADCAST, 1002, 7, &mut drag, MOTION, SUBMITTED);
+        drag.column = 12;
+        for status in [NOT_ISSUED, PARTIAL, UNCERTAIN, ZERO_BYTE_COMPLETION] {
+            tc_mouse_event(&mut target, COMPLETE_BROADCAST, 1002, 7, &mut drag, MOTION, status);
+        }
+        tc_mouse_event(&mut target, COMPLETE_BROADCAST, 1002, 8, &mut drag, MOTION, SUBMITTED);
+        for (state, position) in [(&mut target, (7, 5)), (&mut other, (2, 2))] {
+            for button in [first, last] {
+                let mut release = Press { button, ..Press::default() };
+                assert_eq!(tc_mouse_event(state, FIND_PRESS, 0, 0, &mut release, 0, NOT_ISSUED), 1);
+                assert_eq!((release.column, release.row), position);
+                tc_mouse_event(state, COMPLETE_BROADCAST, 1002, 7, &mut release, RELEASE, SUBMITTED);
+                assert_eq!(tc_mouse_event(state, FIND_PRESS, 0, 0, &mut release, 0, NOT_ISSUED), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn button_reports_move_other_held_buttons_only_after_confirmation() {
+    for event in [COMPLETE_BROADCAST, COMPLETE_REPORT] {
+        for flags in [PRESS, RELEASE] {
+            for status in NOT_ISSUED..=ZERO_BYTE_COMPLETION {
+                let mut state = MouseState::default();
+                let mut left = Press { button: 0, column: 2, row: 2, generation: 7, modifiers: 1 };
+                let mut right = Press { button: 2, modifiers: 0, ..left };
+                tc_mouse_event(&mut state, event, 1000, 7, &mut left, PRESS, SUBMITTED);
+                if flags == RELEASE {
+                    tc_mouse_event(&mut state, event, 1000, 7, &mut right, PRESS, SUBMITTED);
+                }
+                right.column = 7;
+                right.row = 5;
+                tc_mouse_event(&mut state, event, 1000, 7, &mut right, flags, status);
+                let mut held = Press::default();
+                assert_eq!(tc_mouse_event(&mut state, FIND_PRESS, 0, 0, &mut held, 0, NOT_ISSUED), 1);
+                let position = if status == SUBMITTED { (7, 5) } else { (2, 2) };
+                assert_eq!((held.column, held.row), position, "event={event} flags={flags} status={status}");
+                assert_eq!((held.button, held.generation, held.modifiers), (0, 7, 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn broadcast_release_retries_only_a_refusal_before_issue() {
+    for status in NOT_ISSUED..=ZERO_BYTE_COMPLETION {
+        let mut state = MouseState::default();
+        let mut p = Press { button: 0, generation: 7, ..Press::default() };
+        tc_mouse_event(&mut state, COMPLETE_BROADCAST, 1002, 7, &mut p, PRESS, SUBMITTED);
+        tc_mouse_event(&mut state, COMPLETE_BROADCAST, 1002, 7, &mut p, RELEASE, status);
+        assert_eq!(tc_mouse_event(&mut state, FIND_PRESS, 0, 0, &mut p, 0, NOT_ISSUED), (status == NOT_ISSUED) as i32);
+    }
+}
+
+#[test]
+fn handoff_releases_only_confirmed_presses_in_the_current_tracking_mode() {
+    let mut state = MouseState::default();
+    let mut event = |op, mode, generation, button, flags, status| {
+        let mut p = Press { button, column: 4, row: 2, generation, modifiers: 0 };
+        let accepted = tc_mouse_event(&mut state, op, mode, generation, &mut p, flags, status);
+        (accepted, p.button)
+    };
+    event(COMPLETE_REPORT, 9, 1, 0, PRESS, SUBMITTED);
+    assert_eq!(event(SELECT_AI_BUTTON, 9, 1, 0, RELEASE, NOT_ISSUED).0, 0);
+    event(COMPLETE_REPORT, 1003, 2, 0, PRESS, SUBMITTED);
+    event(COMPLETE_REPORT, 1003, 2, 2, PRESS, SUBMITTED);
+    assert_eq!(event(SELECT_AI_BUTTON, 1003, 2, 2, PRESS, NOT_ISSUED).0, 0);
+    assert_eq!(event(SELECT_AI_BUTTON, 1003, 2, 3, MOTION, NOT_ISSUED), (1, 2));
+    event(COMPLETE_REPORT, 1003, 2, 2, RELEASE, NOT_ISSUED);
+    assert_eq!(event(SELECT_AI_BUTTON, 1003, 2, 2, RELEASE, NOT_ISSUED).0, 1);
+    event(COMPLETE_REPORT, 1003, 2, 2, RELEASE, PARTIAL);
+    assert_eq!(event(SELECT_AI_BUTTON, 1003, 2, 3, MOTION, NOT_ISSUED), (1, 0));
+    assert_eq!(event(SELECT_AI_BUTTON, 1003, 3, 3, MOTION, NOT_ISSUED), (1, 3));
+}
+
+#[no_mangle]
+pub extern "C" fn tc_mouse_event(
+    state: &mut MouseState, event: u32, tracking: i32, generation: i32,
+    input: &mut Press, flags: u32, submission: i32,
+) -> i32 {
+    if state.count > 3 { return -1; }
+    let count = state.count as usize;
+    let index = state.buttons[..count].iter().position(|p| p.button == input.button);
+    if event == FIND_PRESS {
+        if let Some(i) = index {
+            *input = state.buttons[i];
+            return 1;
+        }
+        return 0;
+    }
+    if event == ALLOW_REPORT {
+        if input.generation != generation || tracking == 0 { return 0; }
+        let held = index.map_or(false, |i| state.buttons[i].generation == generation);
+        return (flags == PRESS || input.button >= 3 || held) as i32;
+    }
+    if event == SELECT_AI_BUTTON {
+        if tracking == 0 { return 0; }
+        if flags == MOTION {
+            input.button = state.buttons[..count].iter().rev()
+                .find(|p| p.generation == generation).map_or(3, |p| p.button);
+            return 1;
+        }
+        let held = index.map_or(false, |i| state.buttons[i].generation == generation);
+        return (held == (flags == RELEASE)) as i32;
+    }
+    let broadcast = event == COMPLETE_BROADCAST;
+    if (!broadcast && event != COMPLETE_REPORT) || !(NOT_ISSUED..=ZERO_BYTE_COMPLETION).contains(&submission) { return -1; }
+    if input.generation != generation || !(0..3).contains(&input.button) { return 0; }
+    if state.count != 0 && state.buttons[0].generation != generation {
+        state.count = 0;
+    }
+    if tracking == 0 || tracking == 9 {
+        state.count = 0;
+        return 0;
+    }
+    let held = index.filter(|_| state.count != 0);
+    if flags & RELEASE != 0 {
+        let i = match held { Some(i) => i, None => return 0 };
+        // Retiring a release to prevent a replay does not confirm its position.
+        if matches!(submission, SUBMITTED | PARTIAL | UNCERTAIN) || (broadcast && submission == ZERO_BYTE_COMPLETION) {
+            state.buttons.copy_within(i + 1..count, i);
+            state.count -= 1;
+        }
+    } else if flags == MOTION {
+        if broadcast && held.is_none() { return 0; }
+    } else if submission == SUBMITTED {
+        if let Some(i) = held {
+            state.buttons[i] = *input;
+        } else if flags == PRESS && state.count < 3 {
+            state.buttons[state.count as usize] = *input;
+            state.count += 1;
+        }
+    }
+    // Press, motion and release all report the shared pointer position on
+    // this target. Keep each remaining button's identity and modifiers.
+    if submission == SUBMITTED {
+        for pressed in &mut state.buttons[..state.count as usize] {
+            pressed.column = input.column;
+            pressed.row = input.row;
+        }
+    }
+    1
 }
 
 #[repr(C)]

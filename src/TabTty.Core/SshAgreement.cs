@@ -1,4 +1,5 @@
-using System.Security.Cryptography;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace TabTty.Core;
 
@@ -7,42 +8,41 @@ internal sealed class SshAgreement : IDisposable
     private readonly OpenSsl.Key key;
     private readonly OpenSsl.Key? kem;
     private readonly string? curve;
-    private readonly int secretSize;
     private readonly bool finiteField;
     public string Hash { get; }
     public int HashSize { get; }
     public byte[] PublicKey { get; }
 
+    [DllImport("tabtty_terminal", EntryPoint = "tc_ssh_kex_digest")]
+    private static extern int DigestSize(byte[] method, nuint length);
+
     public SshAgreement(string method)
     {
-        (curve, secretSize, Hash, HashSize) = method switch
+        var name = Encoding.ASCII.GetBytes(method);
+        HashSize = DigestSize(name, (nuint)name.Length);
+        Hash = HashSize switch
         {
-            "curve25519-sha256" or "curve25519-sha256@libssh.org" or "mlkem768x25519-sha256" => (null, 32, "SHA256", 32),
-            "ecdh-sha2-nistp256" => ("prime256v1", 32, "SHA256", 32),
-            "ecdh-sha2-nistp384" => ("secp384r1", 48, "SHA384", 48),
-            "ecdh-sha2-nistp521" => ("secp521r1", 66, "SHA512", 64),
-            "diffie-hellman-group14-sha256" => ("modp_2048", 256, "SHA256", 32),
-            "diffie-hellman-group16-sha512" => ("modp_4096", 512, "SHA512", 64),
-            _ => throw new InvalidDataException("Unsupported SSH key exchange."),
+            32 => "SHA256", 48 => "SHA384", 64 => "SHA512",
+            _ => throw new InvalidDataException("Unsupported SSH key exchange.")
+        };
+        curve = method switch
+        {
+            "curve25519-sha256" or "curve25519-sha256@libssh.org" or "mlkem768x25519-sha256" => null,
+            "ecdh-sha2-nistp256" => "prime256v1",
+            "ecdh-sha2-nistp384" => "secp384r1",
+            "ecdh-sha2-nistp521" => "secp521r1",
+            "diffie-hellman-group14-sha256" => "modp_2048",
+            "diffie-hellman-group16-sha512" => "modp_4096",
+            _ => throw new InvalidDataException("Unsupported SSH key exchange.")
         };
         finiteField = method.StartsWith("diffie-hellman-", StringComparison.Ordinal);
         key = curve is null ? OpenSsl.GenerateX25519() : OpenSsl.GenerateGroup(finiteField ? "DH" : "EC", curve);
         try
         {
-            if (method == "mlkem768x25519-sha256")
-            {
-                kem = OpenSsl.GenerateMlKem768();
-                PublicKey = new byte[1216];
-                OpenSsl.EncodedPublic(kem, 1184).CopyTo(PublicKey, 0);
-                OpenSsl.PublicX25519(key).CopyTo(PublicKey, 1184);
-            }
-            else if (finiteField)
-            {
-                using var integer = new SshWriter();
-                integer.PositiveMpint(OpenSsl.DhPublic(key));
-                PublicKey = integer.Span[4..].ToArray();
-            }
-            else PublicKey = curve is null ? OpenSsl.PublicX25519(key) : OpenSsl.GroupPublic(key);
+            if (method == "mlkem768x25519-sha256") kem = OpenSsl.GenerateMlKem768();
+            PublicKey = EncodePublic(method, finiteField ? OpenSsl.DhPublic(key) :
+                curve is null ? OpenSsl.PublicX25519(key) : OpenSsl.GroupPublic(key),
+                kem is null ? [] : OpenSsl.EncodedPublic(kem, 1184));
         }
         catch
         {
@@ -52,41 +52,28 @@ internal sealed class SshAgreement : IDisposable
         }
     }
 
-    public byte[] SharedSecret(ReadOnlySpan<byte> peer)
+    [DllImport("tabtty_terminal", EntryPoint = "tc_ssh_kex_public")]
+    private static unsafe extern int KexPublic(byte* method, nuint length, byte* key, nuint size,
+        byte* kem, nuint kemSize, byte* output, nuint capacity);
+
+    private static unsafe byte[] EncodePublic(string method, byte[] key, byte[] kem)
     {
-        if (kem is not null) return HybridSecret(peer);
-        byte[] secret = new byte[secretSize];
-        try
+        byte[] name = Encoding.ASCII.GetBytes(method);
+        Span<byte> buffer = stackalloc byte[1216];
+        fixed (byte* m = name, k = key, extra = kem, output = buffer)
         {
-            if (finiteField) OpenSsl.AgreeDh(key, curve!, peer, secret);
-            else if (curve is null) OpenSsl.AgreeX25519(key, peer, secret);
-            else OpenSsl.AgreeEc(key, curve, peer, secret);
-            using var encoded = new SshWriter(secret.Length + 5);
-            encoded.PositiveMpint(secret);
-            return encoded.Span.ToArray();
+            int size = KexPublic(m, (nuint)name.Length, k, (nuint)key.Length, extra, (nuint)kem.Length, output, (nuint)buffer.Length);
+            if (size <= 0) throw new InvalidDataException("Invalid SSH exchange value.");
+            return buffer[..size].ToArray();
         }
-        finally { CryptographicOperations.ZeroMemory(secret); }
     }
 
-    private byte[] HybridSecret(ReadOnlySpan<byte> peer)
+    public void Derive(bool decapsulate, ReadOnlySpan<byte> peer, Span<byte> secret)
     {
-        if (peer.Length != 1120) throw new InvalidDataException("Invalid SSH hybrid key-exchange reply length.");
-        Span<byte> combined = stackalloc byte[64];
-        byte[] digest = [];
-        try
-        {
-            OpenSsl.DecapsulateMlKem768(kem!, peer[..1088], combined[..32]);
-            OpenSsl.AgreeX25519(key, peer[1088..], combined[32..]);
-            digest = OpenSsl.Hash("SHA256", combined, 32);
-            using var encoded = new SshWriter(36);
-            encoded.String(digest);
-            return encoded.Span.ToArray();
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(combined);
-            CryptographicOperations.ZeroMemory(digest);
-        }
+        if (decapsulate) OpenSsl.DecapsulateMlKem768(kem ?? throw new InvalidDataException(), peer, secret);
+        else if (finiteField) OpenSsl.AgreeDh(key, curve!, peer, secret);
+        else if (curve is null) OpenSsl.AgreeX25519(key, peer, secret);
+        else OpenSsl.AgreeEc(key, curve, peer, secret);
     }
 
     public void Dispose()

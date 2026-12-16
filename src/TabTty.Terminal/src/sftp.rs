@@ -1,0 +1,493 @@
+//! SFTP v3 stream and request ledger. Positions count channel DATA bytes,
+//! including the length prefix. No borrowed payload survives a call.
+use super::ssh_transport::field;
+use std::slice;
+
+const INVALID: i32 = -1;
+const WRONG_VERSION: i32 = -2;
+const VERSION: i32 = 1;
+const REPLACE: i32 = 2;
+const OK: i32 = 3;
+const EOF: i32 = 4;
+const HANDLE: i32 = 5;
+const PAYLOAD: i32 = 6;
+const MISSING: i32 = 7;
+const DENIED: i32 = 8;
+const UNSUPPORTED: i32 = 9;
+const ERROR: i32 = 10;
+const STATUS: u8 = 101;
+
+#[repr(C)]
+#[derive(Default)]
+struct Slot {
+    floor: u64,
+    id: u32,
+    operation: u16,
+    read_limit: u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Session {
+    slots: [Slot; 10],
+    version_floor: u64,
+    position: u64,
+    start: u64,
+    next: u32,
+    phase: u32,
+    used: u32,
+    size: u32,
+    kind: u32,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Step {
+    consumed: u32,
+    size: u32,
+    offset: u32,
+    id: u32,
+    complete: u32,
+}
+
+fn expected(op: u16) -> Option<u8> {
+    match op {
+        3 | 11 => Some(102),
+        4 | 6 | 10 | 13 | 14 | 15 | 18 | 200 => Some(STATUS),
+        5 => Some(103),
+        7 | 8 => Some(105),
+        12 | 16 => Some(104),
+        _ => None,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tc_sftp_begin(s: &mut Session, operation: u16, read_limit: u16) -> u32 {
+    if s.phase != 2 || expected(operation).is_none() {
+        return 0;
+    }
+    if operation == 5 && !(1..=32768).contains(&read_limit) {
+        return 0;
+    }
+    // Request zero is reserved for INIT, including across wrap-around.
+    loop {
+        s.next = s.next.wrapping_add(1).max(1);
+        if !s.slots.iter().any(|r| r.id == s.next) {
+            break;
+        }
+    }
+    let slots = if matches!(operation, 5 | 6) {
+        &mut s.slots[..8]
+    } else {
+        &mut s.slots[8..]
+    };
+    if let Some(slot) = slots.iter_mut().find(|r| r.id == 0) {
+        *slot = Slot {
+            floor: u64::MAX,
+            id: s.next,
+            operation,
+            read_limit,
+        };
+        s.next
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tc_sftp_commit(s: &mut Session, id: u32, position: u64) -> i32 {
+    if id == 0 && s.phase == 0 {
+        s.phase = 1;
+        s.version_floor = position;
+        return 1;
+    }
+    if let Some(slot) = s
+        .slots
+        .iter_mut()
+        .find(|r| id != 0 && r.id == id && r.floor == u64::MAX)
+    {
+        slot.floor = position;
+        return 1;
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn tc_sftp_retire(s: &mut Session, id: u32) {
+    if let Some(slot) = s.slots.iter_mut().find(|r| r.id == id) {
+        *slot = Slot::default();
+    }
+}
+
+fn possible_reply(request: &Slot, low: u32, high: u32, kind: Option<u8>) -> bool {
+    let operation = request.operation;
+    let fits = |min, max| low <= max && high >= min;
+    let normal = expected(operation);
+    // STATUS includes the status code and two length-prefixed strings.
+    let status_fits = fits(
+        17,
+        if matches!(operation, 5 | 6) {
+            4096
+        } else {
+            262144
+        },
+    );
+    let normal_fits = match normal {
+        Some(102) => fits(9, 9 + 256),
+        // READ and READDIR require nonempty results. EOF arrives as STATUS.
+        Some(103) => fits(10, 9 + u32::from(request.read_limit)),
+        Some(104) => fits(21, 262144),
+        // ATTRS has a flags word and fixed fields in multiples of four.
+        // A variable-length extension needs a count and two string lengths.
+        Some(105) => fits(9, 9) || fits(13, 13) || fits(17, 17) || fits(21, 262144),
+        Some(STATUS) => status_fits,
+        _ => false,
+    };
+    match kind {
+        Some(STATUS) => status_fits,
+        Some(_) => kind == normal && normal_fits,
+        None => normal_fits || status_fits,
+    }
+}
+
+fn accepts(s: &Session, kind: u8, id: u32, size: u32) -> bool {
+    if s.phase != 2 {
+        return s.phase == 1 && kind == 2 && s.start >= s.version_floor;
+    }
+    s.slots.iter().any(|r| {
+        r.id == id && id != 0 && s.start >= r.floor && possible_reply(r, size, size, Some(kind))
+    })
+}
+
+fn feed(s: &mut Session, input: &[u8], out: &mut Step) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+    *out = Step::default();
+    if s.used == 0 {
+        s.start = s.position;
+    }
+    if s.used < 4 {
+        let n = input.len().min(4 - s.used as usize);
+        for b in &input[..n] {
+            s.size = (s.size << 8) | u32::from(*b);
+        }
+        out.consumed = n as u32;
+        if s.used + out.consumed == 4 && !(5..=262144).contains(&s.size) {
+            return false;
+        }
+    } else {
+        out.size = s.size;
+        out.offset = s.used - 4;
+        out.consumed = (s.size - out.offset).min(input.len() as u32);
+        for (i, b) in input[..out.consumed as usize]
+            .iter()
+            .take(5usize.saturating_sub(out.offset as usize))
+            .enumerate()
+        {
+            if out.offset == 0 && i == 0 {
+                s.kind = u32::from(*b);
+            } else {
+                s.id = (s.id << 8) | u32::from(*b);
+            }
+        }
+        if out.offset + out.consumed >= 5 {
+            if !accepts(s, s.kind as u8, s.id, s.size) {
+                return false;
+            }
+            if s.phase == 2 {
+                out.id = s.id;
+            }
+        }
+    }
+    s.used += out.consumed;
+    // A partial header can only advance a unique request already committed
+    // when this frame started. Never refresh unrelated concurrent requests.
+    if s.phase == 2 && s.used < 9 {
+        // Each missing length byte can still take any value from 0 to 255.
+        let shift = 8 * 4u32.saturating_sub(s.used);
+        let low = s.size << shift;
+        let high = low | ((1 << shift) - 1);
+        let mut candidates = s.slots.iter().filter(|r| {
+            r.id != 0
+                && r.floor <= s.start
+                && possible_reply(r, low, high, (s.used >= 5).then_some(s.kind as u8))
+                && (s.used <= 5 || r.id >> (8 * (9 - s.used)) == s.id)
+        });
+        if let Some(only) = candidates.next() {
+            if candidates.next().is_none() {
+                out.id = only.id;
+            }
+        }
+    }
+    s.position += u64::from(out.consumed);
+    if s.used == 4 + s.size {
+        s.used = 0;
+        s.size = 0;
+        s.id = 0;
+        out.complete = 1;
+    }
+    true
+}
+
+fn finish(s: &mut Session, frame: &[u8]) -> i32 {
+    if frame.len() < 5 {
+        return INVALID;
+    }
+    let id = u32::from_be_bytes(frame[1..5].try_into().unwrap());
+    if !accepts(s, frame[0], id, frame.len() as u32) {
+        return INVALID;
+    }
+    let mut fields = &frame[5..];
+    if frame[0] == 2 {
+        if id != 3 {
+            return WRONG_VERSION;
+        }
+        let mut result = VERSION;
+        while !fields.is_empty() {
+            match (field(&mut fields), field(&mut fields)) {
+                (Some(b"posix-rename@openssh.com"), Some(b"1")) => result = REPLACE,
+                (Some(_), Some(_)) => (),
+                _ => return INVALID,
+            }
+        }
+        s.phase = 2;
+        return result;
+    }
+    let slot = s.slots.iter().find(|r| r.id == id).unwrap();
+    let (op, read_limit) = (slot.operation, slot.read_limit);
+    tc_sftp_retire(s, id);
+    match frame[0] {
+        STATUS if fields.len() >= 4 => {
+            let status = u32::from_be_bytes(fields[..4].try_into().unwrap());
+            fields = &fields[4..];
+            if field(&mut fields).is_none() || field(&mut fields).is_none() || !fields.is_empty() {
+                return INVALID;
+            }
+            match status {
+                0 if expected(op) == Some(STATUS) => OK,
+                1 if matches!(op, 5 | 12) => EOF,
+                2 => MISSING,
+                3 => DENIED,
+                8 => UNSUPPORTED,
+                0 | 1 => INVALID,
+                _ => ERROR,
+            }
+        }
+        STATUS => INVALID,
+        _ if !super::sftp_reply::valid_reply(op, read_limit, fields) => INVALID,
+        102 => HANDLE,
+        _ => PAYLOAD,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_sftp_feed(
+    s: &mut Session,
+    bytes: *const u8,
+    n: usize,
+    out: &mut Step,
+) -> i32 {
+    if bytes.is_null() || n > u32::MAX as usize {
+        return 0;
+    }
+    feed(s, slice::from_raw_parts(bytes, n), out) as i32
+}
+#[no_mangle]
+pub unsafe extern "C" fn tc_sftp_finish(s: &mut Session, bytes: *const u8, n: usize) -> i32 {
+    if bytes.is_null() || n > 262144 {
+        return INVALID;
+    }
+    finish(s, slice::from_raw_parts(bytes, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready() -> Session {
+        let mut s = Session::default();
+        assert_eq!(tc_sftp_commit(&mut s, 0, 0), 1);
+        assert_eq!(finish(&mut s, &[2, 0, 0, 0, 3]), VERSION);
+        s
+    }
+
+    #[test]
+    fn one_byte_fragments_and_coalesced_frames_preserve_ids_and_offsets() {
+        let mut s = ready();
+        let mut stream = Vec::new();
+        for _ in 0..2 {
+            let id = tc_sftp_begin(&mut s, 5, 32768);
+            assert_eq!(tc_sftp_commit(&mut s, id, 0), 1);
+            stream.extend_from_slice(&[0, 0, 0, 10, 103, 0, 0, 0, id as u8, 0, 0, 0, 1, 42]);
+        }
+        let mut body = [0; 10];
+        let mut count = 0;
+        let mut remaining = &stream[..];
+        while !remaining.is_empty() {
+            let mut step = Step::default();
+            let n = if count == 0 { 1 } else { remaining.len() };
+            assert!(feed(&mut s, &remaining[..n], &mut step));
+            let used = step.consumed as usize;
+            if step.size != 0 {
+                let start = step.offset as usize;
+                body[start..start + used].copy_from_slice(&remaining[..used]);
+            }
+            if step.complete != 0 {
+                count += 1;
+                assert_eq!(step.id, count);
+                assert_eq!(finish(&mut s, &body), PAYLOAD);
+            }
+            remaining = &remaining[used..];
+        }
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn matches_reordered_replies_once_and_checks_eof_by_operation() {
+        let mut s = ready();
+        let read = tc_sftp_begin(&mut s, 5, 32768);
+        let mkdir = tc_sftp_begin(&mut s, 14, 0);
+        assert_eq!((read, mkdir), (1, 2));
+        assert_eq!(tc_sftp_commit(&mut s, read, 0), 1);
+        assert_eq!(tc_sftp_commit(&mut s, mkdir, 0), 1);
+        let mut status = [0; 17];
+        status[0] = 101;
+        status[4] = 2;
+        assert_eq!(finish(&mut s, &status), OK);
+        assert_eq!(finish(&mut s, &status), INVALID);
+        status[4] = 1;
+        status[8] = 1;
+        assert_eq!(finish(&mut s, &status), EOF);
+    }
+
+    #[test]
+    fn fragmented_header_progress_belongs_only_to_an_eligible_request() {
+        let mut s = ready();
+        let first = tc_sftp_begin(&mut s, 14, 0);
+        let second = tc_sftp_begin(&mut s, 14, 0);
+        tc_sftp_commit(&mut s, first, 0);
+        let mut step = Step::default();
+        for byte in [0, 0, 0, 17, STATUS, 0, 0, 0, 1] {
+            assert!(feed(&mut s, &[byte], &mut step));
+            assert_eq!(step.id, first);
+            tc_sftp_commit(&mut s, second, 1);
+        }
+        assert!(feed(&mut s, &[0; 12], &mut step));
+        // Both IDs are still pending until the caller completes the first reply.
+        assert!(feed(&mut s, &[0], &mut step));
+        assert_eq!(step.id, 0);
+    }
+
+    #[test]
+    fn reply_length_excludes_read_before_the_type_arrives() {
+        for (size, unique) in [(32777_u32, false), (32778, true), (57789, true)] {
+            let mut s = ready();
+            let read = tc_sftp_begin(&mut s, 5, 32768);
+            let list = tc_sftp_begin(&mut s, 12, 0);
+            tc_sftp_commit(&mut s, read, 0);
+            tc_sftp_commit(&mut s, list, 0);
+            let mut step = Step::default();
+            assert!(feed(&mut s, &size.to_be_bytes(), &mut step));
+            assert_eq!(step.id, if unique { list } else { 0 });
+        }
+    }
+
+    #[test]
+    fn length_bounds_identify_short_data_and_large_directory_before_type() {
+        for (prefix, expected_id) in [
+            (&[0, 0, 0, 13][..], 1),
+            (&[0, 1][..], 2),
+            (&[0, 1, 86][..], 2),
+            (&[0, 0, 0, 17][..], 0),
+            (&[0, 0, 0, 9][..], 0),
+        ] {
+            let mut s = ready();
+            for op in [5, 12] {
+                let id = tc_sftp_begin(&mut s, op, if op == 5 { 32768 } else { 0 });
+                tc_sftp_commit(&mut s, id, 0);
+            }
+            let mut step = Step::default();
+            assert!(feed(&mut s, prefix, &mut step));
+            assert_eq!(step.id, expected_id);
+        }
+    }
+
+    #[test]
+    fn directory_progress_excludes_data_larger_than_the_requested_read() {
+        for (size, expected_id) in [(4096_u32, 0), (4097, 2), (8489, 2)] {
+            let mut s = ready();
+            let read = tc_sftp_begin(&mut s, 5, 4);
+            let list = tc_sftp_begin(&mut s, 12, 0);
+            tc_sftp_commit(&mut s, read, 0);
+            tc_sftp_commit(&mut s, list, 0);
+            let mut step = Step::default();
+            assert!(feed(&mut s, &size.to_be_bytes(), &mut step));
+            assert_eq!(step.id, expected_id);
+        }
+    }
+
+    #[test]
+    fn read_progress_excludes_impossible_attribute_lengths() {
+        for size in 10u32..=21 {
+            let mut s = ready();
+            for op in [5, 7] {
+                let id = tc_sftp_begin(&mut s, op, if op == 5 { 32768 } else { 0 });
+                tc_sftp_commit(&mut s, id, 0);
+            }
+            let mut step = Step::default();
+            assert!(feed(&mut s, &size.to_be_bytes(), &mut step));
+            let unique = matches!(size, 10..=12 | 14..=16);
+            assert_eq!(step.id, u32::from(unique), "size {size}");
+        }
+    }
+
+    #[test]
+    fn minimal_attrs_length_excludes_empty_data_and_name() {
+        for op in [5, 12] {
+            let mut s = ready();
+            let other = tc_sftp_begin(&mut s, op, if op == 5 { 32768 } else { 0 });
+            let stat = tc_sftp_begin(&mut s, 7, 0);
+            tc_sftp_commit(&mut s, other, 0);
+            tc_sftp_commit(&mut s, stat, 0);
+            let mut step = Step::default();
+            assert!(feed(&mut s, &9u32.to_be_bytes(), &mut step));
+            assert_eq!(step.id, stat, "op {op}");
+        }
+    }
+
+    #[test]
+    fn response_kind_distinguishes_read_from_stat_before_the_id_arrives() {
+        let mut s = ready();
+        let read = tc_sftp_begin(&mut s, 5, 32768);
+        let stat = tc_sftp_begin(&mut s, 7, 0);
+        tc_sftp_commit(&mut s, read, 0);
+        tc_sftp_commit(&mut s, stat, 0);
+        let mut step = Step::default();
+        assert!(feed(&mut s, &[0, 0, 0, 13], &mut step));
+        assert_eq!(step.id, 0);
+        assert!(feed(&mut s, &[103], &mut step));
+        assert_eq!(step.id, read);
+        assert!(feed(
+            &mut s,
+            &[0, 0, 0, 1, 0, 0, 0, 4, 1, 2, 3, 4],
+            &mut step
+        ));
+        assert_eq!(step.complete, 1);
+        assert!(feed(&mut s, &[0, 0, 0, 17], &mut step));
+        assert!(feed(&mut s, &[STATUS], &mut step));
+        assert_eq!(step.id, 0);
+    }
+
+    #[test]
+    fn first_prefix_byte_precedes_commit_even_if_reply_header_arrives_later() {
+        let mut s = ready();
+        let id = tc_sftp_begin(&mut s, 5, 32768);
+        let mut step = Step::default();
+        assert!(feed(&mut s, &[0], &mut step));
+        assert_eq!(tc_sftp_commit(&mut s, id, 1), 1);
+        assert!(feed(&mut s, &[0, 0, 9], &mut step));
+        assert!(!feed(&mut s, &[103, 0, 0, 0, 1], &mut step));
+    }
+}

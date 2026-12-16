@@ -1,5 +1,8 @@
 # Session, input, and recording contract
 
+The [Rust session validation report](rust-session-validation.md) identifies
+the candidate, measured behavior and outstanding device and release checks.
+
 > Accepted logging update, 2026-12-10: [Text](text-log-format.md) records the
 > receive stream with printable control markers. [Terminal](terminal-log-format.md)
 > records unwritten normal-screen content and whole alternate-screen snapshots
@@ -15,12 +18,10 @@
 > automatically Terminal requirements. Both new contracts are settled but not
 > implemented or validated by this documentation change.
 
-Implementation allocation update, 2026-11-16: the
-[complete Rust terminal design](native-terminal-core.md) places terminal
-semantics and both required projections in Rust without handoff. C# retains
-session ordering, transports, recording group/file ownership and actual I/O.
-The ordering and recording behavior below remain binding; the target is not
-implemented. The Begin/Cutoff/Abort recording-interface design, including
+The [connection migration](https://github.com/TabTty/TabTty/issues/294)
+assigns the transport, terminal semantics and per-session operation order to
+Rust. C# owns recording files and their actual I/O, user authorization,
+cross-tab coordination and WPF. The Begin/Cutoff/Abort recording-interface design, including
 activation failure, repeated operations, cancellation, and stale-owner rules,
 is confirmed through Q5. Parser rule sharing is confirmed through Q8. The
 [closure design](tab-and-window-closure.md) records accepted Q9-Q11 and Q13,
@@ -87,10 +88,11 @@ current committed geometry before transport I/O. The transport does not construc
 or depend on a concrete `TerminalSession`, and callers do not perform a public
 read/acknowledge recipe. Operation names remain illustrative.
 
-The C# transport owns protocol framing/negotiation, startup, wire representation
+The Rust transport owns protocol framing/negotiation, startup, wire representation
 of geometry, and readiness, negotiated-echo, receive-EOF and closure facts. The
-session owns input permission/order, delivery to Rust and recording, local-echo
-policy and chosen geometry. Rust owns character encoding, VT interpretation,
+application grants input permission. The Rust session orders authorized input,
+received payload, recording boundaries, local echo and committed geometry.
+Rust owns character encoding, VT interpretation,
 terminal state, reflow and recorded content. Telnet IAC/NVT conversion is framing;
 negotiated remote echo is an ordered fact combined with session local-echo policy.
 SFTP and transport-specific actions retain dedicated operations. Existing
@@ -178,11 +180,22 @@ validation; the verification plan is required future work.
 
 ## Receive and display operations
 
-Raw admission occurs at the accepted terminal-payload boundary before character
-decoding. DATA and stderr from the SSH terminal channel preserve their
-receive-message order. Telnet IAC/options/NVT conversion happens first, and
-serial supplies received bytes. Authentication, protocol messages, and SFTP
-channel data and stderr stay outside the terminal parser and all session logs.
+For [Raw](https://github.com/TabTty/TabTty/issues/299), the Rust session
+determines which original bytes belong to the active recording interval
+in the same ordered operation that accepts the terminal payload. This happens
+after protocol processing and before character decoding. Preserve SSH terminal
+DATA and stderr in message order, use Telnet bytes after IAC, option and NVT
+processing, and use received serial bytes directly. Authentication, protocol
+messages, and SFTP channel data and stderr stay outside the terminal parser
+and all session logs.
+
+When Raw is selected, Rust delivers each eligible byte once in receive order
+through the managed adapter. Include remote echo, control bytes and malformed
+or incomplete sequences. Exclude local echo. Raw delivery is independent of
+successful decoding, VT execution and display updates. C# accepts the supplied
+bytes for the matching session generation and part without reselecting the
+payload from a receive buffer. The writer preserves those bytes exactly,
+without adding headers, source markers or separators.
 
 Each SSH source owns a decoder, VT parser, charset state, last printable
 character, and initial UTF-8-signature state. Telnet/serial have one source.
@@ -457,10 +470,12 @@ settings, this operation expands the name for the new part, rechecks the
 destination, claims a serial when needed and opens the complete set of selected
 files. On failure or cancellation before handoff, preparation closes the
 handles it acquired and releases its name claim. The writer takes ownership of
-the prepared files for that part only. The recording lifecycle owns the part
-number, interval eligibility and cutoff for all input projections. It flushes
-each eligible tail once when Pause races EOF or close. The writer owns file writes,
-drain and actual release. The interval can end while the writer still holds
+the prepared files for that part only. C# assigns the part number and requests
+activation after preparing all selected files. Rust orders activation and
+cutoff with reception and determines eligible content for every selected
+format. When Pause races EOF or close, Rust delivers each eligible tail once.
+The C# writer owns queue admission, writes, drain, flush and actual release.
+The interval can end while the writer still holds
 its files. Wait for that release before activating a part that requires those
 files. If preparation succeeds but the interval can no longer start, close
 the prepared part. See [#183](https://github.com/TabTty/TabTty/issues/183).
@@ -477,6 +492,7 @@ tab owns presentation and acknowledgement under the
 | Initial connection | Open all selected files successfully before starting transport; no files for Disabled |
 | Pause | Place a reducer cutoff, finish eligible Text including partial bytes/prefix candidates as FRG without synthetic LF, capture Terminal pending normal content or the whole alternate screen, finish accepted work, durable-flush and close parts; reception/display continue |
 | Resume/retry | Open the whole new part set, then establish a reducer-ordered interval. A start failure disconnects the session. |
+| Raw cutoff and resume | End at the last eligible byte, even inside a character or control. Start with the first eligible byte of the new interval. Omit paused bytes and never replay previously delivered bytes at EOF or close. |
 | Text resume, either screen | Admit newly eligible bytes immediately, including partial-unit suffixes as FRG. No mixed-line suppression, screen dump or backfill of paused bytes. |
 | Terminal resume | Resume alone emits no display content. Subsequent normal-screen writes/updates make the whole updated grapheme eligible. An active alternate screen becomes wholly eligible for its next exit/stop snapshot, including paused edits. An alternate screen exited while stopped is settled and not carried forward. |
 | Enter/leave alternate screen | Text records the received switch operation. Terminal entry drains all pending normal content; exit while recording snapshots the whole alternate screen before restoration. Exit while stopped settles the departing region without output. Display follows its screen-switch/reflow contract. |
@@ -822,6 +838,14 @@ on rendered frames. Preserve credential references and a replaceable naming
 policy. Do not add a macro runtime, speculative API, or replay store now.
 
 ## Required verification after authorization
+
+For Raw alone and all three formats together, compare the bytes supplied by
+Rust at the adapter and the saved bytes of each part against the same independent
+expectations. With UTF-8 terminal payload `41 E3` before pause, `81` during
+pause and `82 FF` after resume, expect exactly `41 E3` and `82 FF` in the two
+parts. Race receive with cutoff, repeat EOF and close, and check that late
+results cannot enter a replacement part. With Raw disabled, expect no Raw
+output at the adapter and no Raw file.
 
 Exercise every byte split of representative UTF-8/CP932/JIS/control sequences,
 interleaved stderr/local echo, CRLF across chunks, and recording cutoffs inside

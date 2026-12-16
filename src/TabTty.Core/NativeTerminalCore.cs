@@ -6,7 +6,10 @@ using Microsoft.Win32.SafeHandles;
 namespace TabTty.Core;
 
 internal class NativeTerminalExecutionException(Exception? cause,
-    string message = "The admitted terminal operation failed during execution.") : IOException(message, cause);
+    string message = NativeTerminalExecutionException.ExecutionFailed) : IOException(message, cause)
+{
+    internal const string ExecutionFailed = "The admitted terminal operation failed during execution.";
+}
 
 internal sealed class ReceiveConverterInitializationException()
     : NativeTerminalExecutionException(null, Description)
@@ -143,6 +146,62 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         return result;
     }
 
+    internal static (byte[] Payload, byte[] Echo) InputText(string text, byte[] encoded, bool alt, bool utf8)
+    {
+        if (encoded.Length == 0 || (utf8 && !alt)) return (encoded, encoded);
+        var payload = alt ? new byte[encoded.Length + 1] : encoded;
+        var echo = utf8 ? encoded : new byte[Encoding.UTF8.GetByteCount(text)];
+        fixed (char* input = text)
+        fixed (byte* bytes = encoded)
+        fixed (byte* wire = payload)
+        fixed (byte* local = echo)
+            Check(Native.InputText(input, (uint)text.Length, bytes, (uint)encoded.Length, alt ? 1U : 0U,
+                wire, local, (uint)echo.Length), "terminal text and echo");
+        return (payload, echo);
+    }
+
+    internal readonly record struct InputProgress(int EchoBytes, int NextBoundary, bool Reusable, byte[] Reset);
+
+    [Flags]
+    internal enum InputFlags : uint
+    {
+        None = 0, Alt = 1, Key = 2, ShiftKana = 8, JoinCrLf = 16, Failed = 32, BreakRefused = 64
+    }
+
+    internal static InputProgress ResolveInput(uint page, ReadOnlySpan<char> source, byte[] payload,
+        bool shiftKana, bool alt, int confirmed, int pending = 0, int echoBytes = 0, bool key = false,
+        Exception? failure = null)
+    {
+        if (payload.Length == 0) return new(0, 0, true, []);
+        var flags = InputFlags.JoinCrLf | (alt ? InputFlags.Alt : 0) | (key ? InputFlags.Key : 0)
+            | (shiftKana ? InputFlags.ShiftKana : 0);
+        flags |= failure switch { null => InputFlags.None, SerialBreakInProgressException => InputFlags.BreakRefused, _ => InputFlags.Failed };
+        int* result = stackalloc int[4];
+        byte* reset = stackalloc byte[MaxTransmitClosureBytes];
+        fixed (char* input = source)
+        fixed (byte* bytes = payload)
+            Check(Native.InputProgress(page, input, source.Length, flags, bytes, payload.Length,
+                confirmed, pending, echoBytes, result, reset), "confirmed input");
+        return new(result[0], result[1], result[2] != 0, new ReadOnlySpan<byte>(reset, result[3]).ToArray());
+    }
+
+    internal static (byte[] Payload, byte[] Echo) InputKey(TerminalInput input, string enter, string backspace,
+        bool applicationCursor, bool applicationKeypad)
+    {
+        uint code = input.Kind == TerminalInputKind.Control
+            ? input.Text is [var letter] ? letter : throw new ArgumentOutOfRangeException(nameof(input))
+            : (uint)input.Key;
+        uint modes = (applicationCursor ? 1U : 0) | (applicationKeypad ? 2U : 0);
+        byte* payload = stackalloc byte[32];
+        byte* echo = stackalloc byte[32];
+        uint* lengths = stackalloc uint[2];
+        if (Native.InputKey((uint)input.Kind, code, (uint)input.Modifiers, modes,
+            enter switch { "cr" => 0U, "lf" => 1U, _ => 2U }, backspace == "bs" ? 0U : 1U,
+            payload, echo, lengths) != 0) throw new ArgumentOutOfRangeException(nameof(input));
+        return (new ReadOnlySpan<byte>(payload, (int)lengths[0]).ToArray(),
+            new ReadOnlySpan<byte>(echo, (int)lengths[1]).ToArray());
+    }
+
     internal static byte[] EncodeKey(TerminalKey key, TerminalModifiers modifiers, bool applicationCursor, bool applicationKeypad)
     {
         byte* output = stackalloc byte[32];
@@ -242,8 +301,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         if (sizeof(EffectsView) != 72 || sizeof(CellView) != 32 || sizeof(RowView) != 88 ||
             sizeof(SnapshotView) != 48 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
-            Native.AbiVersion() != 16)
-            throw new InvalidOperationException("The native terminal ABI does not match this application.");
+            sizeof(NativeSshMux.Channels) != 36 || Native.AbiVersion() != 49)
+            throw new TerminalEngineException();
         this.quota = quota;
         // Admission precedes native allocation; unused temporary allowance is released
         // after each operation while the native engine keeps its own hard byte limit.
@@ -309,22 +368,57 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         catch { reservation.Dispose(); throw; }
     }
 
+    internal void BeginPart(NativeTerminalCore? text, uint flags, int interval)
+    {
+        Check(Native.BeginPart(handle, text?.handle.DangerousGetHandle() ?? 0, flags, checked((uint)interval)), "begin recording part");
+        ReconcileMemoryCharge();
+        text?.ReconcileMemoryCharge();
+    }
+
     internal void BeginRecording(uint flags, int epoch)
     {
         Check(Native.BeginRecording(handle, flags, checked((uint)epoch)), "begin recording");
         ReconcileMemoryCharge();
     }
 
-    internal void EndRecording(uint flags, int epoch, bool abort, Action<byte[]>? textSink, Action<byte[]>? terminalSink)
+    internal Action<int, byte[]>? RawSink { get; set; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ReceivePlan { public ulong DisplayBytes, TextBytes; public uint RawInterval; }
+
+    private bool PrepareReceive(uint source, ReadOnlySpan<byte> input, uint flags, ReceiveProjection projection, bool workspace)
     {
-        if (!abort && !TryPrepare(2, 0, [], flags)) throw new ResourceLimitException();
+        var sink = RawSink;
+        byte[]? raw = sink is null ? null : GC.AllocateUninitializedArray<byte>(input.Length);
+        long started = Stopwatch.GetTimestamp();
+        int status;
+        ReceivePlan plan;
+        fixed (byte* data = input, output = raw)
+            status = Native.ReceivePlan(handle, projection.Handle, projection.Flags, source, data,
+                (uint)input.Length, flags, output, workspace ? 1U : 0U, out plan);
+        Interlocked.Add(ref NativeTerminalCoreDiagnostics.NativePreflightElapsedTicks, Stopwatch.GetTimestamp() - started);
+        if (plan.RawInterval != 0) sink!(checked((int)plan.RawInterval), raw!);
+        return AdmitMemory(status, plan.DisplayBytes) &&
+            (projection.Core is not { } receive || receive.AdmitMemory(0, plan.TextBytes));
+    }
+
+    internal void EndPart(uint flags, int owner, int epoch, bool abort, ReceiveProjection text, Action<byte[]>? terminalSink)
+    {
         try
         {
-            Check(Native.CutoffRecording(handle, flags, checked((uint)epoch), abort ? 1U : 0U, out var effects),
+            if (!abort && ((flags & 1) != 0 && !TryPrepare(2, 0, [], 1) ||
+                text.Core is { } receive && !receive.TryPrepare(2, 0, [], 2))) throw new ResourceLimitException();
+            Check(Native.EndPart(handle, text.Handle, flags, checked((uint)owner), checked((uint)epoch),
+                abort ? 1U : 0U, out var effects, out var textEffects),
                 "end recording");
-            PublishEffects(effects, textSink, terminalSink, null, null);
+            text.Core?.PublishEffects(textEffects, abort ? null : text.TextSink, null, null, null);
+            if (flags != 0) PublishEffects(effects, null, abort ? null : terminalSink, null, null);
         }
-        finally { ReconcileMemoryCharge(); }
+        finally
+        {
+            ReconcileMemoryCharge();
+            text.Core?.ReconcileMemoryCharge();
+        }
     }
 
     internal bool TryComplete(uint flags, Action<byte[]>? textSink, Action<byte[]>? terminalSink,
@@ -352,12 +446,17 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         if (payload.Length > 1024 * 1024) return false;
         ResourceReservation workspace;
         int workspaceBytes = PreviewWorkspaceBytes + payload.Length;
+        bool receiving = operation == 0 && source != 2;
         try
         {
             workspace = prepaid is not null && prepaid.Size >= workspaceBytes
                 ? prepaid.Separate(workspaceBytes) : quota.Reserve(workspaceBytes);
         }
-        catch (ResourceLimitException) { return false; }
+        catch (ResourceLimitException)
+        {
+            if (receiving && RawSink is not null) PrepareReceive(source, payload, flags, projection, false);
+            return false;
+        }
         using (workspace)
         {
             Span<byte> input = payload.Length <= 1024 ? stackalloc byte[payload.Length] : new byte[payload.Length];
@@ -367,7 +466,11 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             {
                 try
                 {
-                    if (!TryPrepare(operation, source, input, flags) ||
+                    if (receiving)
+                    {
+                        if (!PrepareReceive(source, input, flags, projection, true)) return false;
+                    }
+                    else if (!TryPrepare(operation, source, input, flags) ||
                         projection.Core is { } receive && !receive.TryPrepare(operation, source, input, projection.Flags)) return false;
                     token.ThrowIfCancellationRequested();
                     EffectsView effects, textEffects = default;
@@ -606,8 +709,13 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         fixed (byte* bytes = payload)
             status = Native.Preflight(handle, operation, source, bytes, checked((uint)payload.Length), flags, out required);
         Interlocked.Add(ref NativeTerminalCoreDiagnostics.NativePreflightElapsedTicks, Stopwatch.GetTimestamp() - started);
+        return AdmitMemory(status, required);
+    }
+
+    private bool AdmitMemory(int status, ulong required)
+    {
         if (status == 2) return false;
-        if (status == 4) throw new ResourceLimitException("Terminal reply queue exceeds its size limit.");
+        if (status == 4) throw SessionProtocolErrors.Limit(SessionProtocolError.TerminalReplyLimit);
         Check(status, "operation preflight");
         long prior = memory.Size;
         try { memory.Resize(Math.Max(prior, checked((long)required))); }
@@ -830,6 +938,15 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         internal static extern uint DrawingMark(uint scalar);
         [DllImport(Library, EntryPoint = "tc_next_grapheme", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int NextGrapheme(char* input, uint count, out uint consumed);
+        [DllImport(Library, EntryPoint = "tc_input_text", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int InputText(char* text, uint length, byte* encoded, uint size, uint alt,
+            byte* payload, byte* echo, uint echoSize);
+        [DllImport(Library, EntryPoint = "tc_input_progress", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int InputProgress(uint page, char* text, int length, InputFlags flags, byte* payload,
+            int size, int confirmed, int pending, int echoBytes, int* result, byte* reset);
+        [DllImport(Library, EntryPoint = "tc_input_key", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int InputKey(uint kind, uint code, uint modifiers, uint modes, uint enter, uint erase,
+            byte* payload, byte* echo, uint* lengths);
         [DllImport(Library, EntryPoint = "tc_encode_key", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int EncodeKey(uint key, uint modifiers, uint modes, byte* output, out uint written);
         [DllImport(Library, EntryPoint = "tc_encode_mouse", CallingConvention = CallingConvention.Cdecl)]
@@ -884,10 +1001,16 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         internal static extern int SetTerminalThreshold(CoreHandle handle, ulong cells);
         [DllImport(Library, EntryPoint = "tc_flush_text", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int FlushText(CoreHandle handle, uint flags, out EffectsView effects);
+        [DllImport(Library, EntryPoint = "tc_part_end", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int EndPart(CoreHandle display, nint text, uint flags, uint owner, uint cutoff,
+            uint abort, out EffectsView effects, out EffectsView textEffects);
+        [DllImport(Library, EntryPoint = "tc_part_begin", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int BeginPart(CoreHandle display, nint text, uint flags, uint interval);
         [DllImport(Library, EntryPoint = "tc_begin_recording", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int BeginRecording(CoreHandle handle, uint flags, uint interval);
-        [DllImport(Library, EntryPoint = "tc_cutoff_recording", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int CutoffRecording(CoreHandle handle, uint flags, uint interval, uint abort, out EffectsView effects);
+        [DllImport(Library, EntryPoint = "tc_receive_plan", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int ReceivePlan(CoreHandle handle, nint projection, uint receiveFlags, uint source,
+            byte* data, uint length, uint flags, byte* raw, uint workspace, out ReceivePlan plan);
         [DllImport(Library, EntryPoint = "tc_resize_prepare", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ResizePrepare(CoreHandle handle, nint receiveOnly, int columns, int rows, out nint plan);
         [DllImport(Library, EntryPoint = "tc_resize_apply", CallingConvention = CallingConvention.Cdecl)]

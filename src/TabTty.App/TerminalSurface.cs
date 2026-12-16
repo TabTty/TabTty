@@ -11,7 +11,20 @@ using TabTty.Core;
 
 namespace TabTty.App;
 
-internal sealed class TerminalSurface : FrameworkElement
+internal static class TerminalMouseButtons
+{
+    internal const int Left = 0, Middle = 1, Right = 2;
+
+    internal static string Label(int button) => App.Text(button switch
+    {
+        Left => "MouseButtonLeft",
+        Middle => "MouseButtonMiddle",
+        Right => "MouseButtonRight",
+        _ => throw new ArgumentOutOfRangeException(nameof(button))
+    });
+}
+
+internal sealed partial class TerminalSurface : FrameworkElement
 {
     private FontFamily font = new("Consolas");
     private readonly Dictionary<uint, Brush> brushes = [];
@@ -243,11 +256,22 @@ internal sealed class TerminalSurface : FrameworkElement
     {
         updateBlink();
         if (IsPresentationActive) InvalidateVisual();
+        else
+        {
+            ClearRowDrawings();
+            ClearGlyphs();
+            cellTranslations = [];
+            translationMemory.Resize(0);
+            brushes.Clear();
+            brushMemory.Resize(0);
+        }
         PresentationChanged?.Invoke();
     }
 
     public void SetSnapshot(TerminalSnapshot value)
     {
+        if (snapshot is { } prior && (value.IsAlternateScreen != prior.IsAlternateScreen ||
+            value.Columns != prior.Columns || value.ScreenRows != prior.ScreenRows)) ClearRowDrawings();
         if (remoteGesture && value.Mouse.Generation != gestureGeneration) CancelRemoteGesture(notify: true);
         selection = selection is { } selected && snapshot is { } old ? value.MapMatchFrom(old, selected) : null;
         if (!ReferenceEquals(snapshot, value)) snapshotVersion++;
@@ -574,6 +598,9 @@ internal sealed class TerminalSurface : FrameworkElement
         InvalidateVisual();
     }
 
+    partial void ConfigureRowReuse(ref bool reuse);
+    partial void ObserveRow(bool reused);
+
     protected override void OnRender(DrawingContext drawing)
     {
         base.OnRender(drawing);
@@ -593,9 +620,9 @@ internal sealed class TerminalSurface : FrameworkElement
                 list.Add(match);
             }
         }
-        TerminalCell? cursorCell = null;
-        TerminalStyleFlags cursorFlags = default;
-        uint cursorBackground = 0;
+        bool reuse = true;
+        ConfigureRowReuse(ref reuse);
+        PrepareRows(snapshot, first, end, reuse);
         var styledCells = new List<(TerminalCell Cell, uint Foreground, TerminalStyleFlags Flags, bool Current)>();
         for (int row = first; row < end; row++)
         {
@@ -603,6 +630,39 @@ internal sealed class TerminalSurface : FrameworkElement
             var rowPosition = new TranslateTransform(0, row * rowHeight);
             rowPosition.Freeze();
             drawing.PushTransform(rowPosition);
+            bool cache = reuse && !matches.ContainsKey(row) &&
+                !(search is { } match && row >= match.StartRow && row <= match.EndRow) &&
+                !(selection is { } selected && row >= selected.StartRow && row <= selected.EndRow);
+            var identity = snapshot.DisplayIdentity(row);
+            if (cache && rowDrawings.TryGetValue(identity.Id, out var saved))
+            {
+                ObserveRow(true);
+                drawing.DrawDrawing(saved.Body);
+            }
+            else
+            {
+                ObserveRow(false);
+                if (cache && ReserveRow(snapshot, row) is { } charge)
+                {
+                    try
+                    {
+                        var body = new DrawingGroup();
+                        using (DrawingContext context = body.Open()) DrawRow(context, row);
+                        body.Freeze();
+                        drawing.DrawDrawing(body);
+                        // Rule style edits mutate the projected spans in place.
+                        rowDrawings.Add(identity.Id, new CachedRow(identity.Revision, body, charge,
+                            highlights.GetValueOrDefault(row).ToArray()));
+                    }
+                    catch { charge.Dispose(); throw; }
+                }
+                else DrawRow(drawing, row);
+            }
+            drawing.Pop();
+        }
+
+        void DrawRow(DrawingContext drawing, int row)
+        {
             var rules = highlights.GetValueOrDefault(row).Span;
             matches.TryGetValue(row, out var found);
             int backgroundStart = 0, backgroundEnd = 0;
@@ -610,36 +670,7 @@ internal sealed class TerminalSurface : FrameworkElement
             styledCells.Clear();
             foreach (TerminalCell cell in snapshot.GetCells(row).Span)
             {
-                TerminalStyle style = cell.Style;
-                uint foreground = style.Foreground ?? 0xFFFFFF;
-                uint background = style.Background ?? 0;
-                var flags = style.Flags;
-                if (flags.HasFlag(TerminalStyleFlags.Inverse)) (foreground, background) = (background, foreground);
-                if (flags.HasFlag(TerminalStyleFlags.Faint)) foreground = (foreground >> 1) & 0x7F7F7F;
-                if (!rules.IsEmpty)
-                {
-                    foreach (TerminalHighlightSpan rule in rules)
-                    {
-                        if (rule.Start >= cell.TextOffset + cell.Text.Length || rule.End <= cell.TextOffset) continue;
-                        foreground = rule.Style.Foreground ?? foreground;
-                        background = rule.Style.Background ?? background;
-                        if (rule.Style.Bold is { } bold) flags = Set(flags, TerminalStyleFlags.Bold, bold);
-                        if (rule.Style.Underline is { } underline) flags = Set(flags, TerminalStyleFlags.Underline, underline);
-                        break;
-                    }
-                }
-                bool current = search is { } item && Covers(item, row, cell);
-                if (current || (found?.Any(match => Covers(match, row, cell)) ?? false))
-                    (foreground, background) = (0, 0xFFD54F);
-                if (selection is { } selected && Covers(selected, row, cell))
-                    (foreground, background) = (0xFFFFFF, 0x0050A0);
-                if (row == snapshot.CursorRow && snapshot.CursorColumn >= cell.Column &&
-                    snapshot.CursorColumn < cell.Column + cell.Width)
-                {
-                    cursorCell = cell;
-                    cursorFlags = flags;
-                    cursorBackground = background;
-                }
+                var (foreground, background, flags, current) = ResolveStyle(row, cell, rules, found);
                 if (background != runBackground || cell.Column != backgroundEnd)
                 {
                     PaintBackground();
@@ -663,8 +694,6 @@ internal sealed class TerminalSurface : FrameworkElement
                 double x = HorizontalInset + marker * cellWidth;
                 drawing.DrawLine(new Pen(Brushes.White, 1), new Point(x, 0), new Point(x, rowHeight));
             }
-            drawing.Pop();
-
             void PaintBackground()
             {
                 if (runBackground != 0)
@@ -673,6 +702,8 @@ internal sealed class TerminalSurface : FrameworkElement
             }
         }
         // The cursor can be on a blank row beyond the retained text.
+        TerminalCell? cursorCell = connected && snapshot.CursorRow >= first && snapshot.CursorRow < end
+            ? CursorCell(snapshot.GetCells(snapshot.CursorRow).Span, snapshot.CursorColumn) : null;
         double cursorTop = snapshot.CursorRow * rowHeight;
         if (connected && composition.Length > 0 && cursorTop < viewportClip.Rect.Bottom &&
             cursorTop + rowHeight > viewportClip.Rect.Top)
@@ -685,6 +716,10 @@ internal sealed class TerminalSurface : FrameworkElement
         }
         else if (connected && snapshot.CursorVisible && cursorOn && snapshot.CursorRow >= first && snapshot.CursorRow < end)
         {
+            matches.TryGetValue(snapshot.CursorRow, out var found);
+            var (_, cursorBackground, cursorFlags, _) = cursorCell is { } under
+                ? ResolveStyle(snapshot.CursorRow, under, highlights.GetValueOrDefault(snapshot.CursorRow).Span, found)
+                : default;
             Rect caret = CellRect(snapshot.CursorRow, cursorCell?.Column ?? snapshot.CursorColumn, cursorCell?.Width ?? 1);
             uint cursor = ContrastCursor(cursorBackground);
             if (IsKeyboardFocusWithin)
@@ -790,7 +825,10 @@ internal sealed class TerminalSurface : FrameworkElement
 
     private static int Button(MouseButton button) => button switch
     {
-        MouseButton.Left => 0, MouseButton.Middle => 1, MouseButton.Right => 2, _ => -1,
+        MouseButton.Left => TerminalMouseButtons.Left,
+        MouseButton.Middle => TerminalMouseButtons.Middle,
+        MouseButton.Right => TerminalMouseButtons.Right,
+        _ => -1,
     };
 
     private (int Row, int Leading, int Trailing) Boundary(Point point)
@@ -806,7 +844,8 @@ internal sealed class TerminalSurface : FrameworkElement
         double pixels = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         if (pixels == dpi) return;
         dpi = pixels;
-        glyphs.Clear();
+        ClearRowDrawings();
+        ClearGlyphs();
         cellTranslations = [];
         translationMemory.Resize(0);
         var measure = Glyph("M", 0xFFFFFF, 0);
@@ -879,16 +918,22 @@ internal sealed class TerminalSurface : FrameworkElement
         return drawing;
     }
 
+    private void ClearGlyphs()
+    {
+        foreach (var entry in glyphs.Values) entry.Memory.Dispose();
+        glyphs.Clear();
+    }
+
     private FormattedText Glyph(string text, uint foreground, TerminalStyleFlags flags)
     {
         var key = (text, foreground, flags);
         if (glyphs.TryGetValue(key, out var cached)) return cached.Text;
-        if (glyphs.Count >= 4096) glyphs.Clear();
+        if (glyphs.Count >= 4096) ClearGlyphs();
         ResourceReservation? memory;
         try { memory = ApplicationResources.LayoutCache.Reserve(8192 + text.Length * 32L); }
         catch (ResourceLimitException)
         {
-            glyphs.Clear();
+            ClearGlyphs();
             memory = null;
         }
         if (text.Length != 0 && text[0] >= 128 &&

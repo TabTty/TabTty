@@ -2,6 +2,8 @@
 use crate::windows_icu;
 
 const LIMIT: usize = 1024 * 1024;
+pub(crate) const SHIFT_KANA: u32 = 8;
+pub(crate) const JOIN_CRLF: u32 = 16;
 
 struct WipeOnDrop<'a, T: Copy + Default>(&'a mut [T]);
 
@@ -89,7 +91,7 @@ pub(crate) fn visit_transmit_units(
     encoded: &[u8],
     mut visit: impl FnMut(usize, usize),
 ) -> Result<(), i32> {
-    let join_crlf = flags & 16 != 0;
+    let join_crlf = flags & JOIN_CRLF != 0;
     let mut source = 0;
     let mut position = 0;
     let mut unit = |scalar: char, bytes: &[u8], position: &mut usize| -> Result<(), i32> {
@@ -214,7 +216,7 @@ pub(crate) fn supports(page: u32) -> bool {
 fn icu_name(page: u32, flags: u32) -> Option<&'static [u8]> {
     match page {
         51932 => Some(windows_icu::EUC_JP),
-        50220 if flags & 8 != 0 => Some(windows_icu::JIS_SHIFT_KANA),
+        50220 if flags & SHIFT_KANA != 0 => Some(windows_icu::JIS_SHIFT_KANA),
         50220 => Some(windows_icu::JIS_EIGHT_BIT_KANA),
         _ => windows_icu::iso_name(page),
     }

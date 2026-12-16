@@ -281,9 +281,10 @@ historical evidence, not the oracle for the new Text mode.
 
 The Text behavioral contract and conversion table are ready for separately
 authorized implementation. This documentation update performs no runtime
-validation and changes no DLL. Rust continues to own terminal/recording
-semantics and C# the file/session lifecycle under ADR 0007; that allocation
-does not change the accepted receive-stream behavior. The separate
+validation and changes no DLL. Under [ADR 0007](../adr/0007-complete-terminal-processing-in-rust.md),
+Rust applies the same recording intervals to Raw and Text, delivering the
+original bytes for Raw and the converted stream for Text. C# manages the
+recording group and saves each selected format to its file. The separate
 [Terminal contract](terminal-log-format.md) is also settled but unimplemented. Existing
 ABI/test success and issue closure must not be reinterpreted as acceptance of
 this unimplemented format.

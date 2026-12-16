@@ -105,6 +105,28 @@ internal static partial class Program
                     ("en", "Recording write timed out.") })
                 {
                     await app.SaveSettingsAsync(app.SettingsRevision, new(Language: language));
+                    foreach (var (diagnostic, key) in new[]
+                    {
+                        (RecordingFailure.FlushTimeout.Message, "RecordingFlushTimedOut"),
+                        (RecordingFailure.CloseTimeout.Message, "RecordingCloseTimedOut"),
+                        (RecordingFailure.OperationPending.Message, "RecordingOperationPending"),
+                        (RecordingFailure.FilesInUse.Message, "RecordingFilesInUse"),
+                        (RecordingFailure.QueueLimit.Message, "RecordingQueueLimit"),
+                        (RecordingFailure.ResourceLimit.Message, "RecordingResourceLimit"),
+                        (RecordingFailure.ApplicationLimit.Message, "RecordingApplicationLimit"),
+                        (TerminalEngineException.Unavailable, "TerminalEngineUnavailable"),
+                        (TerminalEngineException.AbiMismatch, "TerminalEngineAbiMismatch"),
+                    })
+                        if (TerminalTab.FailureDetail(new IOException(diagnostic)) != App.Text(key))
+                            throw new InvalidOperationException($"Untranslated {key} in {language}.");
+                    if (TerminalTab.FailureDetail(new TerminalEngineException()) != App.Text("TerminalEngineAbiMismatch") ||
+                        TerminalTab.FailureDetail(new TerminalEngineException(new DllNotFoundException())) != App.Text("TerminalEngineUnavailable"))
+                        throw new InvalidOperationException($"Untranslated engine failure in {language}.");
+                    foreach (var failure in new[] { RecordingFailure.OperationPending, RecordingFailure.FilesInUse, RecordingFailure.ResourceLimit,
+                        RecordingFailure.QueueLimit, RecordingFailure.ApplicationLimit })
+                        if (TerminalTab.FailureDetail(new RecordingOperationException(failure with { Message = "changed" }))
+                            != App.Text("Recording" + failure.Kind))
+                            throw new InvalidOperationException($"Untranslated typed failure {failure.Kind} in {language}.");
                     int failed = active.RecordingStatus.Part;
                     lifecycle.MarkIncomplete(SessionRecording.WriteTimedOut);
                     while (!tab.Reports.HasReports) await Idle();

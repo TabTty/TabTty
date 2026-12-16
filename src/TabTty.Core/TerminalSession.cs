@@ -15,26 +15,34 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     private readonly MacroRun? macro;
     private readonly TerminalEncoding transmitter;
     private readonly RecordingLifecycle recordings;
-    private readonly SemaphoreSlim state = new(1);
-    private readonly SemaphoreSlim manualInputOrder = new(1);
+    private readonly SessionOrderGate state;
+    private readonly SessionOrderGate manualInputOrder;
     private volatile bool ended;
     private bool terminalReleased;
     private volatile bool disconnected;
-    private volatile bool pasteActive;
+    private TaskCompletionSource? pasteCompletion;
+    private bool pasteActive => Volatile.Read(ref pasteCompletion) is not null;
+    private void EndPaste() => Interlocked.Exchange(ref pasteCompletion, null)?.TrySetResult();
     private volatile string echoPolicy;
-    private volatile bool remoteEcho;
+    private bool hasReceivedOutput;
+    private long receivedPayloadBytes;
+    internal long ReceivedPayloadBytes => Interlocked.Read(ref receivedPayloadBytes);
+    private System.Runtime.ExceptionServices.ExceptionDispatchInfo? replyFailure;
+    private Task terminalReplies = Task.CompletedTask;
     private readonly object closeGate = new();
     private Task? transportClose;
     private string? recordingStartFailure;
     private System.Runtime.ExceptionServices.ExceptionDispatchInfo? receiveFinalizationFailure;
     private readonly ResourceQuota inputBytes = new(2 * 1024 * 1024, message: "The terminal input budget reached its limit.");
-    private readonly ResourceQuota inputUnits = new(256, message: "The terminal input queue reached its limit.");
+    private readonly ResourceQuota inputUnits = new(256, failure: static () => new InputQueueFullException());
 
     internal TerminalSession(ISessionWire? wire, ConnectionProfile profile, SessionRecording? recording, int defaultRetainedRows,
         (int Columns, int Rows)? initialGrid = null, MacroRun? macro = null, int initialRecordingPart = 1,
         ResourceQuota? terminalState = null)
     {
         this.profile = profile;
+        state = new();
+        manualInputOrder = new();
         this.macro = macro;
         echoPolicy = profile.LocalEcho;
         var grid = initialGrid ?? (80, 24);
@@ -48,7 +56,8 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         try
         {
             transport = new SessionTransport(wire, profile, grid, ConsumeTransportPayloadAsync, ApplyRemoteEchoAsync,
-                ConsumeTransportEofAsync);
+                ConsumeTransportEofAsync, receiveFailed: ReceiveFailedAsync, abortSession: Disconnect);
+            terminal.Replies.Bind(inputUnits, inputBytes, transport.IsTelnet);
             recordings.Bind(profile, RetainedRows, grid);
         }
         catch
@@ -81,6 +90,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         remove => recordings.NoticesChanged -= value;
     }
     internal string? RecordingStartFailure => Volatile.Read(ref recordingStartFailure);
+    internal string SessionBackend => transport.SessionBackend;
     internal RecordingStatus RecordingStatus => recordings.Status;
     internal Task RecordingActualRelease => recordings.ActualRelease;
     internal TransportStatus TransportStatus => transport.Status;
@@ -90,7 +100,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     internal bool IsSsh => transport.IsSsh;
     internal CredentialReference? ConfiguredSshPassword => IsSsh ? profile.SshPassword : null;
     public bool IsSerial => transport.IsSerial;
-    public bool CanTransfer => !disconnected && (!ended || HasExternalMacro) && transport.IsSsh;
+    public bool CanTransfer => SendDirectionAvailable && transport.IsSsh;
 
     public Task<SftpClient> OpenFileTransferAsync(CancellationToken cancellationToken = default)
     {
@@ -107,7 +117,8 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     public bool CanSetDtr => transport.CanSetDtr;
     public bool CanSetRts => transport.CanSetRts;
     internal SshNegotiatedAlgorithms? SshAlgorithms => transport.SshAlgorithms;
-    public string ConnectionDetails => IsSsh ? SshAlgorithms?.ToString() ?? "" :
+    internal SshRemoteExit? SshExit => transport.SshExit;
+    public string ConnectionDetails => IsSsh ? $"{SshAlgorithms}{SshExit}" :
         (profile.Type == "serial" ? profile.Serial.PortName : $"{profile.Host}:{profile.Port}");
 
     public static async Task<TerminalSession> ConnectAsync(string path, CancellationToken cancellationToken = default,
@@ -167,7 +178,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         {
             if (profile.Type != "ssh") grid = await GetGridAsync(deadline.Token).ConfigureAwait(false);
             session = new TerminalSession(null, profile, recording, defaultRetainedRows, grid, macro);
-            await session.transport.StartAsync(deadline.Token, ssh, GetSshGridAsync, session.ProcessPayloadAsync, cancellationToken)
+            await session.transport.StartAsync(deadline.Token, ssh, GetSshGridAsync, ConsumeStartupAsync, cancellationToken)
                 .ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             if (profile.Type == "ssh")
@@ -176,13 +187,20 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
                 replyDeadline.CancelAfter(TimeSpan.FromSeconds(profile.WaitSeconds));
                 var pty = grid;
                 var latest = await GetSshGridAsync(replyDeadline.Token).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                session.EnsureSshStartupActive();
                 if (latest != pty)
                 {
                     var geometry = session.transport.CommitGeometry(latest.Columns, latest.Rows);
                     var result = await session.transport.ApplyGeometryAsync(geometry, replyDeadline.Token).ConfigureAwait(false);
                     if (result.Error is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
                 }
-                await session.SendRepliesAsync(replyDeadline.Token).ConfigureAwait(false);
+                // Admit startup replies before the first key. The receive consumer
+                // must be free to return channel credit while writes await the peer.
+                cancellationToken.ThrowIfCancellationRequested();
+                session.EnsureSshStartupActive();
+                session.QueueRepliesAfterConsumption();
+                session.EnsureSshStartupActive();
             }
             if (session.RecordingStartFailure is { } failure) throw new RecordingStartException(failure);
             return session;
@@ -193,7 +211,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             {
                 bool receiveFailure = exception is ReceiveConverterInitializationException;
                 if (receiveFailure) session.FailTerminalOperation(exception);
-                else if (exception is ResourceLimitException) session.recordings.MarkIncomplete(exception.Message);
+                else if (exception is ResourceLimitException) session.recordings.MarkIncomplete(RecordingFailure.FromReceive(exception));
                 try
                 {
                     if (macro is not null) await session.ReleaseMacroObservationsAsync(macro).ConfigureAwait(false);
@@ -201,7 +219,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
                 }
                 finally
                 {
-                    if (receiveFailure && retainReceiveFailure is not null) retainReceiveFailure(session);
+                    if ((receiveFailure || session.hasReceivedOutput) && retainReceiveFailure is not null) retainReceiveFailure(session);
                     else await session.ReleaseRetainedOutputAsync().ConfigureAwait(false);
                 }
             }
@@ -209,6 +227,14 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             if (session?.RecordingStartFailure is { } failure && exception is not RecordingStartException)
                 throw new RecordingStartException(failure, exception);
             throw;
+        }
+
+        async Task ConsumeStartupAsync(TerminalReceiveSource source, byte[] bytes, CancellationToken token)
+        {
+            var owner = session!;
+            await owner.state.WaitAsync(token).ConfigureAwait(false);
+            try { await owner.ProcessPayloadAsync(source, bytes, token).ConfigureAwait(false); }
+            finally { owner.state.Release(); }
         }
 
         async Task<(int Columns, int Rows)> GetSshGridAsync(CancellationToken token)
@@ -231,7 +257,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         async Task<(int Columns, int Rows)> GetGridAsync(CancellationToken token)
         {
             if (viewport is null) return grid;
-            var requested = await viewport(token).ConfigureAwait(false);
+            var requested = await viewport(token).WaitAsync(token).ConfigureAwait(false);
             grid = (Math.Clamp(requested.Columns, 2, 1024),
                 Math.Clamp(requested.Rows, 1, Math.Min(512, profile.RetainedRows ?? defaultRetainedRows)));
             return grid;
@@ -245,16 +271,20 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         return await GetOutputAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<bool> ProcessOutputAsync(CancellationToken cancellationToken = default)
+    public Task<bool> ProcessOutputAsync(CancellationToken cancellationToken = default) =>
+        ProcessOutputAsync(cancellationToken, waitForRecording: true);
+
+    private async Task<bool> ProcessOutputAsync(CancellationToken cancellationToken, bool waitForRecording)
     {
         if (ended) return false;
         try
         {
             var outcome = await transport.ReceiveAsync(cancellationToken).ConfigureAwait(false);
-            if (outcome == ReceiveOutcome.Ended) return false;
-            if (outcome == ReceiveOutcome.Completed && recordings.Status.Disposition == RecordingDisposition.Saving)
+            // A direct reader may open the completed log immediately after EOF.
+            if (outcome == ReceiveOutcome.Completed && waitForRecording && !transport.CanSendAfterEof &&
+                recordings.Status.Disposition == RecordingDisposition.Saving)
                 await recordings.ActualRelease.WaitAsync(cancellationToken).ConfigureAwait(false);
-            return true;
+            return outcome != ReceiveOutcome.Ended;
         }
         catch (Exception exception) when (exception is ResourceLimitException or NativeTerminalExecutionException)
         {
@@ -271,14 +301,18 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     private async Task ApplyRemoteEchoAsync(bool enabled, CancellationToken token)
     {
         await state.WaitAsync(token).ConfigureAwait(false);
-        try { if (!ended) remoteEcho = enabled; }
+        try { if (!ended) transport.Progress.SetRemoteEcho(enabled); }
         finally { state.Release(); }
     }
 
     private Task ConsumeTransportEofAsync(byte[] tail, CancellationToken token) =>
         ConsumeTransportReceiveAsync(null, tail, token);
 
-    private async Task ConsumeTransportReceiveAsync(TerminalReceiveSource? source, byte[] bytes, CancellationToken token)
+    private Task ReceiveFailedAsync(byte[] prefix, Exception error) =>
+        ConsumeTransportReceiveAsync(null, prefix, CancellationToken.None, error);
+
+    private async Task ConsumeTransportReceiveAsync(TerminalReceiveSource? source, byte[] bytes, CancellationToken token,
+        Exception? receiveLoss = null)
     {
         await state.WaitAsync(token).ConfigureAwait(false);
         try
@@ -286,11 +320,19 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             if (ended) return;
             if (source is { } origin)
             {
-                await ProcessPayloadAsync(origin, bytes, token).ConfigureAwait(false);
+                manualInputOrder.BeginReceive();
+                try
+                {
+                    await ProcessPayloadAsync(origin, bytes, token).ConfigureAwait(false);
+                    QueueRepliesAfterConsumption();
+                }
+                finally { manualInputOrder.EndReceive(); }
             }
             else
             {
-                await ProcessBatchAsync(() => CompleteReceive(bytes, keepInterval: transport.CanSendAfterEof && !disconnected),
+                recordings.ReceiveEnding();
+                await ProcessBatchAsync(() => CompleteReceive(bytes,
+                    keepInterval: receiveLoss is null && transport.CanSendAfterEof && !disconnected, receiveLoss),
                     token).ConfigureAwait(false);
                 ended = true;
                 SignalAiActivity();
@@ -302,49 +344,38 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             throw;
         }
         finally { state.Release(); }
-        if (source.HasValue) await SendRepliesAfterConsumptionAsync(token).ConfigureAwait(false);
     }
 
-    private void CompleteReceive(byte[] tail, bool keepInterval)
+    private void CompleteReceive(byte[] tail, bool keepInterval, Exception? failure = null)
     {
         Receive(TerminalReceiveSource.Data, tail);
-        recordings.CompleteReceive(keepInterval);
+        recordings.CompleteReceive(keepInterval, failure);
         terminal.ReceiveObserver?.Invoke(new(TerminalReceiveEventKind.Eof));
     }
 
-    private async Task SendRepliesAfterConsumptionAsync(CancellationToken token)
+    // The receive operation holds the state grant until all replies are admitted.
+    private void QueueRepliesAfterConsumption()
     {
-        await state.WaitAsync(token).ConfigureAwait(false);
-        try
-        {
-            if (pasteActive || disconnected) return;
-            byte[][] replies = terminal.TakeReplies();
-            if (replies.Length == 0) return;
-            var units = inputUnits.Reserve(replies.Length);
-            ResourceReservation memory;
-            try { memory = inputBytes.Reserve(replies.Sum(reply => reply.LongLength) * (IsTelnet ? 3 : 1)); }
-            catch { units.Dispose(); throw; }
-            _ = DeliverRepliesAsync(replies, memory, units);
-        }
-        finally { state.Release(); }
-        // The receive consumer completes at bounded reply admission.
+        if (!terminal.Replies.HasPending) return;
+        var replies = terminal.Replies.Claim(() => !pasteActive && !disconnected);
+        if (replies is null) return;
+        var delivery = DeliverRepliesAsync(replies);
+        if (!IsSsh) Volatile.Write(ref terminalReplies, delivery);
     }
 
-    private async Task DeliverRepliesAsync(byte[][] replies, ResourceReservation memory,
-        ResourceReservation units)
+    private async Task DeliverRepliesAsync(TerminalReplyQueue.Batch replies)
     {
-        using (memory)
-        using (units)
         using (var deadline = PasteWriteDeadline(CancellationToken.None))
         {
             try
             {
-                await transport.WriteBatchAsync(replies.Select(EncodeInput), deadline.Token).ConfigureAwait(false);
+                await WriteOrderedRepliesAsync(replies, deadline.Token).ConfigureAwait(false);
             }
             catch (Exception problem) when (problem is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
             {
                 if (!disconnected) Disconnect();
             }
+            catch (SerialBreakInProgressException) { } // A line controlled outside the session refused this write.
         }
     }
 
@@ -369,6 +400,9 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     private void Receive(TerminalReceiveSource source, byte[] payload, CancellationToken token = default)
     {
         recordings.Receive(source, payload, token);
+        Interlocked.Add(ref receivedPayloadBytes, payload.Length);
+        // A later batch can fail, or the first output can arrive during the final drain.
+        if (payload.Length != 0) hasReceivedOutput = true;
         terminal.ReceiveObserver?.Invoke(new(TerminalReceiveEventKind.Batch));
         if (payload.Length != 0) SignalAiActivity();
     }
@@ -390,14 +424,41 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     private void FailTerminalOperation(Exception exception)
     {
         ended = true;
-        recordings.MarkIncomplete(exception.Message);
+        recordings.MarkIncomplete(RecordingFailure.FromReceive(exception));
         Disconnect();
+    }
+
+    // The second viewport measurement and the UI dispatch can both yield to CLOSE.
+    internal void EnsureSshStartupActive()
+    {
+        if (!IsSsh) return;
+        if (RecordingStartFailure is { } failure) throw new RecordingStartException(failure);
+        Volatile.Read(ref replyFailure)?.Throw();
+        if (transport.PeerCloseFailure is { } error)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
+        if (disconnected || !transport.Status.Ready || transport.PeerClosed.IsCompleted)
+            throw SessionProtocolErrors.Connection(SessionProtocolError.SshChannelClosed);
+    }
+
+    internal async Task ReceiveUntilClosedAsync(Action updated, CancellationToken token)
+    {
+        // A directional connection drains accepted input through peer close
+        // even if the view has already stopped accepting new operations.
+        var readLifetime = transport.Progress.DrainThroughClose ? CancellationToken.None : token;
+        // Let the owner drain replies and dispose the transport while DisposeAsync
+        // independently joins the recording writer.
+        while (await ProcessOutputAsync(readLifetime, waitForRecording: false).ConfigureAwait(false))
+            updated();
+        await WaitForTerminalPeerCloseAsync(token).ConfigureAwait(false);
     }
 
     internal async Task WaitForTerminalPeerCloseAsync(CancellationToken token)
     {
-        if (!transport.IsSsh)
+        if (!transport.Progress.DrainThroughClose)
         {
+            await Volatile.Read(ref terminalReplies).WaitAsync(token).ConfigureAwait(false);
+            await transport.CompleteControlWritesAsync(token).ConfigureAwait(false);
+            Volatile.Read(ref replyFailure)?.Throw();
             if (HasExternalMacro)
                 await Task.Delay(Timeout.Infinite, token).ConfigureAwait(false);
             else if (macro is not null)
@@ -405,15 +466,44 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             return;
         }
         await transport.PeerClosed.WaitAsync(token).ConfigureAwait(false);
+        Volatile.Read(ref replyFailure)?.Throw();
         if (!HasExternalMacro && transport.PeerCloseFailure is { } failure)
             throw new IOException(failure.Message, failure);
     }
 
-    private async Task SendRepliesAsync(CancellationToken token)
+    private async Task WriteOrderedRepliesAsync(TerminalReplyQueue.Batch replies, CancellationToken token,
+        bool deferred = false)
     {
-        byte[][] replies = terminal.TakeReplies();
-        if (replies.Length != 0)
-            await transport.WriteBatchAsync(replies.Select(EncodeInput), token).ConfigureAwait(false);
+        using var reservation = replies;
+        bool entered = false;
+        try
+        {
+            await replies.EnterAsync(manualInputOrder, token).ConfigureAwait(false);
+            entered = true;
+            if (disconnected) throw new TransportClosedException();
+            // Each waiting reply occupies a slot. The sole ordered writer submits
+            // one indivisible batch and retains the full byte charge until completion.
+            replies.BeginWrite();
+            await transport.WriteBatchAsync(replies.Replies, token).ConfigureAwait(false);
+        }
+        catch (IOException error) when (IsSsh && SessionProtocolErrors.Code(error) == SessionProtocolError.SshChannelClosed)
+        {
+            // Final buffered output can request a reply after CLOSE. The
+            // channel rejected it before submission and still owns shutdown.
+        }
+        catch (Exception error) when (error is not SerialBreakInProgressException)
+        {
+            // A queued reply has no awaiting sender. Telnet may already have
+            // invalidated input under the writer grant after a partial send.
+            if (!deferred && (IsSsh && !disconnected || (IsTelnet || IsSerial) && error is not TransportClosedException))
+                Interlocked.CompareExchange(ref replyFailure,
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error), null);
+            // An incomplete control sequence can consume the next key. Invalidate
+            // the generation before transferring the grant to a waiting writer.
+            Disconnect();
+            throw;
+        }
+        finally { if (entered) manualInputOrder.Release(); }
     }
 
     public async Task SendBreakAsync(CancellationToken cancellationToken = default)
@@ -432,36 +522,138 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     public Task SendAreYouThereAsync(CancellationToken cancellationToken = default) =>
         SendTelnetCommandAsync(isBreak: false, cancellationToken);
 
-    private readonly TerminalMouseInput?[] manualMouseButtons = new TerminalMouseInput?[3];
+    private readonly ReportedMouse manualMouseButtons = new();
 
-    public async Task SendMouseAsync(TerminalMouseInput input, CancellationToken cancellationToken = default)
+    // Register the input operation while holding the same state grant that
+    // admits a paste. Earlier registrants keep their turn after paste admission.
+    private enum DuringPaste { Reject, Ignore, WaitForRelease }
+
+    private async Task<bool> EnterOrderedInputAsync(CancellationToken token, DuringPaste policy = DuringPaste.Reject)
     {
-        using var unit = inputUnits.Reserve(1);
-        await manualInputOrder.WaitAsync(cancellationToken).ConfigureAwait(false);
+        while (true)
+        {
+            Task wait;
+            bool ordered;
+            await state.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                var paste = Volatile.Read(ref pasteCompletion);
+                if (disconnected) throw new TransportClosedException();
+                ordered = paste is null;
+                if (paste is null) wait = manualInputOrder.WaitAsync(token);
+                else if (policy == DuringPaste.Ignore) return false;
+                else if (policy == DuringPaste.WaitForRelease) wait = paste.Task.WaitAsync(token);
+                else throw new InvalidOperationException("A paste is in progress.");
+            }
+            finally { state.Release(); }
+            await wait.ConfigureAwait(false);
+            if (ordered) return true;
+            // Recheck the active paste under state before joining the ordered writer.
+        }
+    }
+
+    public Task SendMouseAsync(TerminalMouseInput input, CancellationToken cancellationToken = default) =>
+        DeliverMouseAsync(input, cancellationToken, null);
+
+    internal async Task ReleaseManualMouseAsync(CancellationToken token, Action<TransportSendResult> record)
+    {
+        foreach (var press in manualMouseButtons.Held())
+            await DeliverMouseAsync(press with { Release = true }, token, record).ConfigureAwait(false);
+    }
+
+    internal async Task DeliverMouseAsync(TerminalMouseInput input, CancellationToken cancellationToken,
+        Action<TransportSendResult>? recordSubmission)
+    {
+        // The mouse pump retains the release in its bounded queue until a slot opens.
+        // Retry admission only, never a write whose outcome may be uncertain.
+        bool release = input.Release && input.Button is >= 0 and < 3;
+        using var unit = release
+            ? await inputUnits.ReserveUnitWhenAvailableAsync(cancellationToken).ConfigureAwait(false)
+            : inputUnits.Reserve(1);
+        var policy = release ? DuringPaste.WaitForRelease : DuringPaste.Ignore;
+        if (!await EnterOrderedInputAsync(cancellationToken, policy).ConfigureAwait(false)) return;
         try
         {
             TerminalMouseReport report;
             ValueTask<TransportSendResult> submission;
-            bool heldButton = input.Button is >= 0 and < 3;
+            var previous = manualMouseButtons.Find(input.Button);
+            using var control = IsSerial && input.Release && previous.HasValue
+                ? await transport.EnterSerialControlAsync(cancellationToken).ConfigureAwait(false) : default;
+            TerminalMouseMode mode;
             await state.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 EnsureConnected();
-                if (pasteActive || IsMacroOwned || HasAiInputOwner) return;
-                var previous = heldButton ? manualMouseButtons[input.Button] : null;
-                if (previous?.Generation != terminal.MouseMode.Generation) previous = null;
-                if (heldButton && (input.Release || input.Motion) && previous is null) return;
+                if (IsMacroOwned || HasAiInputOwner) return;
+                mode = terminal.MouseMode;
+                if (!manualMouseButtons.Allows(input, mode)) return;
                 report = terminal.PlanMouse(input, previous);
-                if (heldButton && (input.Release || !input.Motion)) manualMouseButtons[input.Button] = null;
                 if (report.Payload.Length == 0) return;
-                submission = SubmitInputAsync(report.Payload, cancellationToken);
+                submission = SubmitMouseReportAsync(report, cancellationToken);
             }
             finally { state.Release(); }
             var result = await submission.ConfigureAwait(false);
+            manualMouseButtons.Complete(report.Effective, mode, result.Status);
+            recordSubmission?.Invoke(result);
             if (result.Error is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
-            if (heldButton && !input.Release) manualMouseButtons[input.Button] = report.Effective;
+        }
+        catch (TransportAdmissionRejectedException)
+        {
+            // A changed tracking generation retires its presses and releases.
         }
         finally { manualInputOrder.Release(); }
+    }
+
+    // Plan under state, then validate again at the first physical write.
+    // A mode disabled and re-enabled during the wait is a new gesture.
+    private void RequireMouseGeneration(int generation)
+    {
+        if (terminal.MouseMode.Generation != generation)
+            throw new MouseTrackingChangedException();
+    }
+
+    internal sealed class MouseTrackingChangedException() :
+        TransportAdmissionRejectedException("Mouse tracking changed before submission.");
+
+    private sealed class MouseGridChangedException() :
+        TransportAdmissionRejectedException("The target grid changed before mouse submission.");
+
+    private async ValueTask<TransportSendResult> SubmitMouseReportAsync(TerminalMouseReport report,
+        CancellationToken token, PreparedInput? request = null, CancellationToken? completion = null)
+    {
+        var original = report.Effective;
+        while (true)
+        {
+            try
+            {
+                int length = report.Payload.Length;
+                InputCutoff? cutoff = completion.HasValue
+                    ? new(new(token), offset => offset == 0 ? 0 : length, null)
+                    : null;
+                return await transport.SubmitPayloadAsync(report.Payload, token, () =>
+                {
+                    RequireMouseGeneration(original.Generation);
+                    if (report.Effective.Column >= terminal.AiColumns || report.Effective.Row >= terminal.AiRows)
+                        throw new MouseGridChangedException();
+                    request?.MarkWriteStarted();
+                }, cutoff, completion, singleOperation: true).ConfigureAwait(false);
+            }
+            catch (MouseGridChangedException)
+            {
+                // No byte was issued. Keep the input turn while the encoder
+                // bounds a matching release or skips a now out-of-grid press.
+                await state.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    EnsureConnected();
+                    RequireMouseGeneration(original.Generation);
+                    report = terminal.PlanMouse(original, original.Release ? original : null);
+                    if (report.Payload.Length == 0) return new(TransportSubmission.NotIssued, 0, null);
+                    request?.SetMouseReport(report.Effective);
+                }
+                finally { state.Release(); }
+            }
+        }
     }
 
     private async Task SendTelnetCommandAsync(bool isBreak, CancellationToken cancellationToken)
@@ -487,8 +679,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         transport.SetSerialLine(dtr, enabled);
     }
 
-    private bool LocalEcho => echoPolicy == "on" ||
-        (echoPolicy == "followRemote" && IsTelnet && !remoteEcho);
+    private bool LocalEcho => transport.Progress.LocalEcho(echoPolicy, IsTelnet);
 
     public async Task SetLocalEchoAsync(string policy, CancellationToken cancellationToken = default)
     {
@@ -500,9 +691,8 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         finally { state.Release(); }
     }
 
-    private byte[] EncodeInput(byte[] bytes) => transport.EncodeInput(bytes);
-
-    private Task SendTextCoreAsync(string text, CancellationToken cancellationToken, bool altPrefix)
+    private Task SendTextCoreAsync(string text, CancellationToken cancellationToken, bool altPrefix,
+        Action<TransportSendResult>? recordSubmission)
     {
         if (text.Length > 1024 * 1024 || text.Any(char.IsControl))
             throw new ArgumentException("Terminal text contains a control character or exceeds its size limit.", nameof(text));
@@ -512,10 +702,9 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             var memory = inputBytes.Reserve(size + (altPrefix ? size + 1L : 0L));
             try
             {
-                byte[] echo = NativeTerminalCore.PrepareUtf8Input(text, size);
-                byte[] payload = altPrefix ? [0x1B, .. echo] : echo;
-                return SendAsync(() => payload, echo, cancellationToken, memory,
-                    payloadAlreadyCharged: true, text: text, altPrefix: altPrefix);
+                var (payload, echo) = NativeTerminalCore.InputText(text, NativeTerminalCore.PrepareUtf8Input(text, size), altPrefix, true);
+                return SendAsync(() => (payload, echo), cancellationToken, memory,
+                    payloadAlreadyCharged: true, text: text, altPrefix: altPrefix, recordSubmission: recordSubmission);
             }
             catch { memory.Dispose(); throw; }
         }
@@ -523,15 +712,18 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         try { return SendAsync(() =>
         {
             byte[] encoded = EncodeText(text);
-            return altPrefix ? [0x1B, .. encoded] : encoded;
-        }, StrictUtf8.GetBytes(text), cancellationToken, echoMemory, text: text, altPrefix: altPrefix); }
+            return NativeTerminalCore.InputText(text, encoded, altPrefix, false);
+        }, cancellationToken, echoMemory, text: text, altPrefix: altPrefix, recordSubmission: recordSubmission); }
         catch { echoMemory.Dispose(); throw; }
     }
 
     internal Task DeliverInputAsync(TerminalInput input, CancellationToken token = default) =>
+        DeliverInputAsync(input, token, null);
+
+    internal Task DeliverInputAsync(TerminalInput input, CancellationToken token, Action<TransportSendResult>? recordSubmission) =>
         input.Kind == TerminalInputKind.Text
-            ? SendTextCoreAsync(input.Text, token, input.Alt)
-            : SendAsync(() => EncodeOperation(input), token);
+            ? SendTextCoreAsync(input.Text, token, input.Alt, recordSubmission)
+            : SendAsync(() => EncodeOperation(input), token, recordSubmission: recordSubmission);
 
     public async Task ValidatePasteAsync(TerminalPaste paste, CancellationToken cancellationToken = default)
     {
@@ -549,8 +741,17 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     {
         using var unit = inputUnits.Reserve(1);
         using var memory = ReservePasteWork(paste);
-        return await SendReservedPasteAsync(paste, characterDelay, lineDelay, stopToken, cancellationToken, progress)
-            .ConfigureAwait(false);
+        var delivery = new PasteDelivery();
+        try
+        {
+            return await SendReservedPasteAsync(paste, characterDelay, lineDelay, stopToken, cancellationToken, progress,
+                delivery: delivery).ConfigureAwait(false);
+        }
+        catch (PasteWriteException failure)
+        {
+            failure.ConfirmedPayloadBytes = delivery.DefinitePayloadBytes;
+            throw;
+        }
     }
 
     private const int PasteReservationSize = 64 * 1024;
@@ -585,7 +786,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     private async Task<bool> SendReservedPasteAsync(TerminalPaste paste, int characterDelay, int lineDelay,
         CancellationToken stopToken, CancellationToken cancellationToken, IProgress<int>? progress,
         bool preflightComplete = false, AiInputAttempt? ai = null, bool framePaste = true, PasteAdmission? admission = null,
-        Action<int>? recordPayloadProgress = null, Action? recordFrameSubmission = null)
+        PasteDelivery? delivery = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(characterDelay);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(characterDelay, 10_000);
@@ -609,12 +810,22 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             catch (OperationCanceledException) when (stopToken.IsCancellationRequested &&
                 !cancellationToken.IsCancellationRequested) { return false; }
         }
-        bool bracketed;
-        ValueTask<bool> startFrame = ValueTask.FromResult(true);
+        var frame = new PasteFrame();
+        byte[] opener;
         ResourceReservation? echoAllowance = null;
         using var opening = admission is null ? PasteWriteDeadline(cancellationToken) :
             CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        await state.WaitAsync(admission is null ? opening.Token : pacing.Token).ConfigureAwait(false);
+        using var claim = CancellationTokenSource.CreateLinkedTokenSource(opening.Token, stopToken);
+        PasteWriteException OpeningTimeout(Exception cause) =>
+            new(new PasteOpeningTimeoutException(cause), 0, TransportSubmission.NotIssued);
+        try
+        {
+            await state.WaitAsync(claim.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        { return false; }
+        catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+        { throw OpeningTimeout(error); }
         try
         {
             EnsureConnected();
@@ -622,7 +833,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             else CheckAiInput(ai);
             if (pasteActive) throw new InvalidOperationException("A paste is already in progress.");
             if (stopToken.IsCancellationRequested) return false;
-            bracketed = framePaste && terminal.BracketedPaste;
+            opener = frame.Prepare(framePaste, terminal.BracketedPaste);
             bool localEcho = LocalEcho;
             if (admission is not null)
             {
@@ -634,41 +845,80 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
                     echoAllowance = terminal.ReserveEcho(echoBytes);
                 }
                 admission.CheckCommit = () => AcceptsInput && !cancellationToken.IsCancellationRequested &&
-                    bracketed == (framePaste && terminal.BracketedPaste) && localEcho == LocalEcho;
+                    frame.Current(framePaste, terminal.BracketedPaste) && localEcho == LocalEcho;
             }
-            pasteActive = true;
-            if (bracketed && admission is null) startFrame = TryOpenPasteFrameAsync(opening.Token, stopToken, ai);
+            Volatile.Write(ref pasteCompletion, new(TaskCreationOptions.RunContinuationsAsynchronously));
         }
         finally { state.Release(); }
         using var reservedEcho = echoAllowance;
 
+        Action? markWriteStarted = delivery is null ? null : delivery.MarkWriteStarted;
+        bool openingSettled = false;
         try
         {
             if (admission is not null)
             {
                 admission.Ready.TrySetResult(true);
                 if (!await admission.Commit.WaitAsync(pacing.Token).ConfigureAwait(false))
-                {
-                    await ClosePasteFrameAsync(bracketed: false, cancellationToken).ConfigureAwait(false);
                     return false;
-                }
                 opening.CancelAfter(TimeSpan.FromSeconds(profile.WaitSeconds));
-                if (bracketed) startFrame = TryOpenPasteFrameAsync(opening.Token, stopToken, ai);
             }
-            if (!await startFrame.ConfigureAwait(false))
+            // Earlier replies share manual input ordering. Later ones remain in
+            // the terminal until the closing bracket. Keep reception independent.
+            try
             {
-                await ClosePasteFrameAsync(bracketed: false, cancellationToken).ConfigureAwait(false);
+                var preceding = manualInputOrder.WaitAsync(claim.Token);
+                if (!preceding.IsCompleted) InputSendQueued?.Invoke();
+                await preceding.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stopToken.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
                 return false;
             }
-            if (bracketed) recordFrameSubmission?.Invoke();
+            try
+            {
+                // A preceding reply may have invalidated this generation while we waited.
+                EnsureConnected();
+                if (opener.Length != 0)
+                {
+                    int submitted = await transport.WriteBoundedPayloadAsync(opener, [opener.Length], opening.Token,
+                        ai?.StopSignals(stopToken) ?? new(stopToken),
+                        onFirstSubmission: ai is null ? markWriteStarted : () => AdmitAiWrite(ai),
+                        onQueued: InputSendQueued).ConfigureAwait(false);
+                    if (submitted == 0) return false;
+                    if (!frame.Opened(submitted))
+                        throw new PasteWriteException(new TransportClosedException(), submitted, TransportSubmission.Partial);
+                    ai?.CompleteWrite();
+                    delivery?.MarkOpened();
+                }
+                openingSettled = true;
+            }
+            finally { manualInputOrder.Release(); }
         }
-        catch
+        catch (OperationCanceledException error) when (admission is null && opening.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        { throw OpeningTimeout(error); }
+        catch (PasteWriteException error) when (error is { Submission: TransportSubmission.NotIssued, InnerException: OperationCanceledException } &&
+            admission is null && opening.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        { throw OpeningTimeout(error); }
+        catch (PasteWriteException failure) when (failure.Submission != TransportSubmission.NotIssued)
         {
-            pasteActive = false;
+            Disconnect();
+            openingSettled = true;
+            EndPaste();
             throw;
+        }
+        finally
+        {
+            if (!openingSettled)
+            {
+                frame.Opened(0);
+                frame.Release(0);
+                await ReleaseUnopenedPasteAsync().ConfigureAwait(false);
+            }
         }
 
         int submittedSourceLength = 0;
+        Func<byte[]>? interruptedClosure = null;
         try
         {
             int sent = 0;
@@ -687,43 +937,71 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
                 ValueTask<int> submission;
                 byte[] payload;
                 TerminalEncoding.PasteBoundaries boundaries;
-                bool echo;
-                await state.WaitAsync(writing.Token).ConfigureAwait(false);
+                Func<int, byte[]>? closeCodec;
+                EncodedEchoProgress? echo;
+                using var preparing = CancellationTokenSource.CreateLinkedTokenSource(writing.Token, stopToken);
+                try { await state.WaitAsync(preparing.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (stopToken.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new PasteWriteException(new TimeoutException("Timed out preparing the next paste unit.", error),
+                        0, TransportSubmission.NotIssued);
+                }
                 try
                 {
                     if (stopToken.IsCancellationRequested) break;
-                    EnsureConnected();
-                    var text = paste.Text.AsSpan(chunk.Offset, chunk.Length);
-                    payload = transmitter.Encode(text, profile.TransmitSevenBitKana);
-                    boundaries = transmitter.MapPasteBoundaries(text, payload, profile.TransmitSevenBitKana);
-                    echo = LocalEcho;
-                    Func<int, byte[]>? closeCodec = transmitter.CanClosePrefix ? bytes =>
-                        transmitter.ClosePrefix(paste.Text.AsSpan(chunk.Offset, boundaries.SourcePrefix(bytes)),
-                            payload.AsSpan(0, bytes), profile.TransmitSevenBitKana) : null;
+                    if (!SendDirectionAvailable)
+                        throw new PasteWriteException(new TransportClosedException(), 0, TransportSubmission.NotIssued);
+                    var text = paste.Text.AsMemory(chunk.Offset, chunk.Length);
+                    payload = transmitter.Encode(text.Span, profile.TransmitSevenBitKana);
+                    (boundaries, closeCodec, echo) = MapEncodedChunk(text, payload, LocalEcho, reservedEcho);
 
+                    Func<int, ValueTask>? advance = echo is null ? null : echo.AdvanceAsync;
                     if (ai is null)
-                        submission = transport.WriteBoundedPayloadAsync(payload, boundaries.Bytes, writing.Token, stopToken, closeCodec);
+                        submission = transport.WriteBoundedPayloadAsync(payload, boundaries.Bytes, writing.Token, new(stopToken),
+                            onFirstSubmission: markWriteStarted, onConfirmed: advance);
                     else
                     {
                         CheckAiInput(ai);
-                        submission = transport.WriteBoundedPayloadAsync(payload, boundaries.Bytes, writing.Token, stopToken, closeCodec,
-                            onFirstSubmission: () => AdmitAiWrite(ai), onQueued: InputSendQueued, stopRequested: ai.IsStopped);
+                        submission = transport.WriteBoundedPayloadAsync(payload, boundaries.Bytes, writing.Token, ai.StopSignals(stopToken),
+                            onFirstSubmission: () => AdmitAiWrite(ai), onQueued: InputSendQueued,
+                            onConfirmed: advance);
                     }
                 }
                 finally { state.Release(); }
                 int submitted;
                 try { submitted = await submission.ConfigureAwait(false); }
+                catch (PasteWriteException failure) when (failure is
+                    { Submission: TransportSubmission.NotIssued, InnerException: OperationCanceledException } &&
+                    writing.IsCancellationRequested && !stopToken.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                {
+                    throw new PasteWriteException(new TimeoutException("Timed out waiting to send paste data.", failure.InnerException),
+                        0, TransportSubmission.NotIssued);
+                }
                 catch (PasteWriteException failure)
                 {
-                        recordPayloadProgress?.Invoke(failure.DefiniteBytes);
-                        await ApplySubmittedPasteAsync(paste, chunk, payload, boundaries, failure.DefiniteBytes, echo, ai,
-                        reservedEcho).ConfigureAwait(false);
+                    int prefix = failure.DefiniteBytes;
+                    if (frame.CanFinish(failure, boundaries.CompletePrefix(prefix) == prefix) && prefix != 0)
+                    {
+                        interruptedClosure = () => closeCodec?.Invoke(prefix) ?? [];
+                    }
+                    delivery?.AddPayload(failure.DefiniteBytes);
+                    await ApplySubmittedPasteAsync(failure.DefiniteBytes, echo, ai).ConfigureAwait(false);
                     throw;
                 }
-                recordPayloadProgress?.Invoke(submitted);
-                await ApplySubmittedPasteAsync(paste, chunk, payload, boundaries, submitted, echo, ai,
-                    reservedEcho).ConfigureAwait(false);
-                if (submitted != payload.Length) break;
+                delivery?.AddPayload(submitted);
+                // During pacing, the next chunk has not reached the transport.
+                // Preserve that boundary even if cancellation interrupts the delay.
+                delivery?.FinishBody(submitted == payload.Length && chunk.Offset + chunk.Length == paste.Text.Length);
+                await ApplySubmittedPasteAsync(submitted, echo, ai).ConfigureAwait(false);
+                if (submitted != payload.Length)
+                {
+                    if (submitted > 0 && closeCodec is not null) interruptedClosure = () => closeCodec(submitted);
+                    break;
+                }
 
                 submittedSourceLength = chunk.Offset + chunk.Length;
                 sent += chunk.CompletedGraphemes;
@@ -731,77 +1009,174 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
                 progress?.Report(sent);
             }
         }
-        catch (PasteWriteException failure) when (failure.Submission != TransportSubmission.NotIssued)
+        catch (PasteWriteException failure) when (failure.Submission != TransportSubmission.NotIssued && interruptedClosure is null)
         {
             Disconnect();
-            pasteActive = false;
+            EndPaste();
             throw;
         }
-        catch
+        catch (Exception error)
         {
-            try { await ClosePasteFrameAsync(bracketed, cancellationToken).ConfigureAwait(false); }
-            catch (Exception exception) when (exception is IOException or SocketException or OperationCanceledException or InvalidOperationException) { }
+            try { await ClosePasteFrameAsync(frame, cancellationToken, delivery, interruptedClosure).ConfigureAwait(false); }
+            catch (PasteCompletionException close) when (error is PasteWriteException failure)
+            {
+                failure.CloseFailure = close;
+            }
+            catch (Exception cleanup) when (cleanup is not PasteCompletionException &&
+                cleanup is IOException or SocketException or OperationCanceledException or InvalidOperationException)
+            {
+                // Releasing paste ownership can observe the disconnect caused by the original failure.
+            }
             throw;
         }
-        await ClosePasteFrameAsync(bracketed, cancellationToken).ConfigureAwait(false);
-        return submittedSourceLength == paste.Text.Length;
+        bool complete = submittedSourceLength == paste.Text.Length;
+        delivery?.FinishBody(complete);
+        await ClosePasteFrameAsync(frame, cancellationToken, delivery, interruptedClosure).ConfigureAwait(false);
+        return complete;
     }
 
-    private async ValueTask<bool> TryOpenPasteFrameAsync(CancellationToken deadline, CancellationToken stop, AiInputAttempt? ai)
+    private static ValueTask ApplySubmittedPasteAsync(int submitted, EncodedEchoProgress? echo, AiInputAttempt? ai)
     {
-        byte[] opener = "\u001B[200~"u8.ToArray();
-        int submitted = await transport.WriteBoundedPayloadAsync(opener, [opener.Length], deadline, stop,
-            onFirstSubmission: ai is null ? null : () => AdmitAiWrite(ai), onQueued: InputSendQueued,
-            stopRequested: ai is null ? null : ai.IsStopped).ConfigureAwait(false);
-        if (submitted == 0) return false;
-        ai?.CompleteWrite();
-        return true;
+        if (submitted > 0) ai?.CompleteWrite(submitted);
+        return echo?.AdvanceAsync(submitted) ?? ValueTask.CompletedTask;
     }
 
-    private async Task ApplySubmittedPasteAsync(TerminalPaste paste, TerminalPaste.Chunk chunk, byte[] payload,
-        TerminalEncoding.PasteBoundaries boundaries, int submitted, bool echo, AiInputAttempt? ai,
-        ResourceReservation? reservedEcho)
+    private (TerminalEncoding.PasteBoundaries Boundaries, Func<int, byte[]>? Close, EncodedEchoProgress? Echo)
+        MapEncodedChunk(ReadOnlyMemory<char> source, byte[] payload, bool echo, ResourceReservation? reservedEcho = null)
     {
-        if (submitted == 0) return;
-        ai?.CompleteWrite(submitted);
-        if (!echo) return;
+        var boundaries = transmitter.MapPasteBoundaries(source.Span, payload, profile.TransmitSevenBitKana);
+        byte[] Close(int bytes) => transmitter.ClosePrefix(source.Span[..boundaries.SourcePrefix(bytes)],
+            payload.AsSpan(0, bytes), profile.TransmitSevenBitKana);
+        return (boundaries, transmitter.CanClosePrefix ? Close : null,
+            echo ? new EncodedEchoProgress(this, source, payload, boundaries, reservedEcho) : null);
+    }
+
+    private sealed class EncodedEchoProgress(TerminalSession session, ReadOnlyMemory<char> source,
+        byte[] payload, TerminalEncoding.PasteBoundaries boundaries, ResourceReservation? reservedEcho)
+    {
+        private int echoed;
+
+        internal ValueTask AdvanceAsync(int confirmed)
+        {
+            int end = boundaries.CompletePrefix(confirmed);
+            if (end <= echoed) return ValueTask.CompletedTask;
+            int previous = echoed;
+            echoed = end;
+            return session.EchoEncodedRangeAsync(source, payload, boundaries, previous, end, reservedEcho);
+        }
+    }
+
+    private async ValueTask EchoEncodedRangeAsync(ReadOnlyMemory<char> source, byte[] payload,
+        TerminalEncoding.PasteBoundaries boundaries, int previous, int submitted, ResourceReservation? reservedEcho)
+    {
         await state.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
             if (terminalReleased) return;
-            if (transmitter.IsUtf8) Echo(payload.AsSpan(0, boundaries.CompletePrefix(submitted)), reservedEcho);
+            if (transmitter.IsUtf8)
+            {
+                int end = boundaries.CompletePrefix(submitted);
+                if (end > previous) Echo(payload.AsSpan(previous, end - previous), reservedEcho);
+            }
             else
             {
+                int start = boundaries.SourcePrefix(previous);
                 int sourceCount = boundaries.SourcePrefix(submitted);
-                var echoedText = paste.Text.AsSpan(chunk.Offset, sourceCount);
-                byte[] utf8 = new byte[StrictUtf8.GetByteCount(echoedText)];
-                StrictUtf8.GetBytes(echoedText, utf8);
+                if (sourceCount <= start) return;
+                var echoedText = source.Span.Slice(start, sourceCount - start);
+                byte[] utf8 = NativeTerminalCore.PrepareUtf8Input(echoedText, NativeTerminalCore.CheckUtf8Input(echoedText));
                 Echo(utf8, reservedEcho);
             }
         }
         finally { state.Release(); }
     }
 
-    private async Task ClosePasteFrameAsync(bool bracketed, CancellationToken cancellationToken)
+    private async Task ClosePasteFrameAsync(PasteFrame frame, CancellationToken cancellationToken, PasteDelivery? delivery,
+        Func<byte[]>? interruptedClosure = null)
     {
         using var closing = PasteWriteDeadline(cancellationToken);
+        bool released = false;
         try
         {
-            if (bracketed)
-                await transport.WriteAsync("\u001B[201~"u8.ToArray(), closing.Token).ConfigureAwait(false);
-            // Keep paste ownership until all admitted replies have reached the ordered writer.
-            await state.WaitAsync(closing.Token).ConfigureAwait(false);
-            Task replies;
-            try
+            byte[] end = frame.Finish();
+            bool bracketed = end.Length != 0;
+            if (bracketed || interruptedClosure is not null)
             {
-                EnsureConnected();
-                replies = SendRepliesAsync(closing.Token);
-                pasteActive = false;
+                bool restoring = interruptedClosure is not null;
+                try
+                {
+                    // A started frame owns input until its closing marker can follow BREAK.
+                    if (!SendDirectionAvailable) throw new TransportClosedException();
+                    byte[] reset = interruptedClosure?.Invoke() ?? [];
+                    restoring = reset.Length != 0;
+                    if (IsSerial)
+                    {
+                        if (restoring || bracketed)
+                            await transport.WriteBatchAsync(Closure(), closing.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        foreach (byte[] message in Closure())
+                        {
+                            var outcome = await transport.SubmitPayloadAsync(message, closing.Token).ConfigureAwait(false);
+                            if (outcome.Error is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
+                        }
+                    }
+
+                    // Keep the serial lease across both writes. On network
+                    // transports each write must still track partial submission.
+                    IEnumerable<byte[]> Closure()
+                    {
+                        if (restoring) yield return reset;
+                        restoring = false;
+                        if (bracketed) yield return end;
+                    }
+                    if (bracketed) delivery?.MarkClosed();
+                }
+                catch (Exception error) when (error is IOException or SocketException or OperationCanceledException or InvalidOperationException)
+                {
+                    // The peer may still be interpreting subsequent input as paste content.
+                    Disconnect();
+                    long confirmed = delivery?.DefinitePayloadBytes ?? 0;
+                    PasteCompletionException failure = restoring
+                        ? new PasteEncodingResetException(error, confirmed)
+                        : new PasteCloseException(error, confirmed);
+                    delivery?.RecordCloseFailure(failure);
+                    throw failure;
+                }
             }
-            finally { state.Release(); }
-            await replies.ConfigureAwait(false);
+            frame.Release(end.Length);
+            // Reserve the reply's position before admitting keys. A screen observer
+            // can hold state for the entire close deadline without blocking this handoff.
+            var replies = terminal.Replies.FinishPaste(manualInputOrder, closing.Token, EnsureConnected,
+                EndPaste);
+            released = true;
+            if (replies is null) return;
+            try { await WriteOrderedRepliesAsync(replies, closing.Token, deferred: true).ConfigureAwait(false); }
+            catch (Exception error) when (error is IOException or SocketException or OperationCanceledException or InvalidOperationException)
+            {
+                var failure = new PasteReplyException(error, delivery?.DefinitePayloadBytes ?? 0);
+                delivery?.RecordCloseFailure(failure);
+                throw failure;
+            }
         }
-        finally { pasteActive = false; }
+        finally { if (!released) EndPaste(); }
+    }
+
+    private async Task ReleaseUnopenedPasteAsync()
+    {
+        await state.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            EndPaste();
+            QueueRepliesAfterConsumption();
+        }
+        catch (ResourceLimitException error)
+        {
+            FailTerminalOperation(error);
+            throw;
+        }
+        finally { state.Release(); }
     }
 
     private CancellationTokenSource PasteWriteDeadline(CancellationToken lifetime)
@@ -853,12 +1228,12 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         return (TerminalSnapshot)await GetOutputAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private bool SendDirectionAvailable => !disconnected &&
+    private bool SendDirectionAvailable => !disconnected && transport.AcceptsTerminalWork &&
         (!ended || HasExternalMacro || transport.CanSendAfterEof);
 
     private void EnsureConnected()
     {
-        if (!SendDirectionAvailable) throw new IOException("The terminal session has ended.");
+        if (!SendDirectionAvailable) throw new TransportClosedException();
     }
 
     private byte[] EncodeText(string text) => transmitter.Encode(text, profile.TransmitSevenBitKana);
@@ -874,15 +1249,10 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         token.ThrowIfCancellationRequested();
     }
 
-    private Task SendAsync(Func<byte[]> encode, byte[] echo, CancellationToken cancellationToken,
-        ResourceReservation? echoMemory = null, bool payloadAlreadyCharged = false, string? text = null,
-        bool altPrefix = false) =>
-        SendAsync(() => (encode(), echo), cancellationToken, echoMemory ?? inputBytes.Reserve(echo.LongLength),
-            payloadAlreadyCharged, text, altPrefix);
-
     private async Task SendAsync(Func<(byte[] Payload, byte[] Echo)> encode,
         CancellationToken cancellationToken, ResourceReservation? queued = null,
-        bool payloadAlreadyCharged = false, string? text = null, bool altPrefix = false)
+        bool payloadAlreadyCharged = false, string? text = null, bool altPrefix = false,
+        Action<TransportSendResult>? recordSubmission = null)
     {
         using var queuedMemory = queued ?? inputBytes.Reserve(0);
         using var unit = inputUnits.Reserve(1);
@@ -894,67 +1264,150 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             if (queued is null) queuedMemory.Resize(input.Echo.LongLength);
             transmitMemory.Resize(input.Payload.LongLength * (IsTelnet ? 3 : payloadAlreadyCharged ? 0 : 1));
             return input;
-        }, cancellationToken, text, altPrefix).ConfigureAwait(false);
+        }, cancellationToken, text, altPrefix, recordSubmission: recordSubmission).ConfigureAwait(false);
     }
 
     private async Task<bool> SubmitOrderedManualInputAsync(
         Func<ValueTask<(byte[] Payload, byte[] Echo)?>> prepare, CancellationToken cancellationToken,
-        string? text = null, bool altPrefix = false, Action? admit = null, Action<TransportSendResult>? recordSubmission = null)
+        string? text = null, bool altPrefix = false, Action? admit = null, Action<TransportSendResult>? recordSubmission = null,
+        bool matchingMouseRelease = false, CancellationToken? completion = null, PreparedInput? mouseRequest = null)
     {
-        await manualInputOrder.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await EnterOrderedInputAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var control = IsSerial && matchingMouseRelease
+                ? await transport.EnterSerialControlAsync(cancellationToken).ConfigureAwait(false) : default;
             ValueTask<TransportSendResult> submission;
             byte[] payload, echo;
-            bool localEcho;
+            InputCutoff? cutoff = null;
             await state.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 EnsureConnected();
                 EnsureManualInput();
-                if (pasteActive) throw new InvalidOperationException("A paste is in progress.");
                 if (await prepare().ConfigureAwait(false) is not { } input) return false;
                 (payload, echo) = input;
-                localEcho = echo.Length != 0 && LocalEcho;
-                submission = SubmitInputAsync(payload, cancellationToken, admit);
+                if (completion.HasValue || (IsSerial || IsTelnet) && text is not null)
+                {
+                    var stop = completion.HasValue ? new InputStop(cancellationToken) : default;
+                    cutoff = text is null
+                        ? new(stop, offset => offset == 0 ? 0 : payload.Length, null)
+                        : CreateTextCutoff(text, payload, altPrefix ? 1 : 0, stop);
+                }
+                submission = mouseRequest?.MouseReport is { } mouse
+                    ? SubmitMouseReportAsync(new(payload, mouse), cancellationToken, mouseRequest, completion)
+                    : SubmitOrderedPayloadAsync(payload, echo, text, altPrefix, cancellationToken,
+                        admit, cutoff, completion, recordSubmission);
             }
             finally { state.Release(); }
             var result = await submission.ConfigureAwait(false);
-            recordSubmission?.Invoke(result);
-            await state.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                if (localEcho)
-                    await EchoSubmittedInputAsync(echo, ConfirmedInputEchoLength(result, payload, echo, text, altPrefix))
-                        .ConfigureAwait(false);
-                if (result.Error is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
-                return true;
-            }
-            finally { state.Release(); }
+            mouseRequest?.RecordOrdinarySubmission(result);
+            if (result.Error is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
+            return result.Status != TransportSubmission.NotIssued;
         }
         finally { manualInputOrder.Release(); }
     }
 
-    private ValueTask EchoSubmittedInputAsync(byte[] echo, int length) =>
-        terminalReleased || length == 0 ? ValueTask.CompletedTask :
-            new ValueTask(ProcessBatchAsync(() => Echo(echo.AsSpan(0, length)), CancellationToken.None));
-
-    private ValueTask<TransportSendResult> SubmitInputAsync(byte[] payload, CancellationToken token,
-        Action? admit = null) => transport.SubmitPayloadAsync(payload, token, onFirstSubmission: admit);
-
-    private int ConfirmedInputEchoLength(TransportSendResult result, byte[] payload, byte[] echo, string? text, bool altPrefix)
+    // Start under the state grant, then await completion after the caller releases
+    // that grant. The ordered input turn spans recovery and the last echo.
+    private async ValueTask<TransportSendResult> SubmitOrderedPayloadAsync(byte[] payload, byte[] echo, string? text,
+        bool alt, CancellationToken token, Action? admit, InputCutoff? cutoff, CancellationToken? completion,
+        Action<TransportSendResult>? recordSubmission)
     {
-        if (result.Error is null || echo.Length == 0) return echo.Length;
-        if (text is null || result.DefiniteBytes == 0 || text.Any(char.IsControl)) return 0;
-        int prefix = altPrefix ? 1 : 0;
-        return transmitter.ConfirmedEchoLength(text, payload.AsSpan(prefix), result.DefiniteBytes - prefix,
-            profile.TransmitSevenBitKana);
+        bool localEcho = echo.Length != 0 && LocalEcho;
+        TextEchoProgress? partial = localEcho && text is not null &&
+            (IsTelnet || IsSerial && payload.Length > SerialWrite.WriteRequestLength(payload.Length))
+            ? new(this, text, payload, echo, alt) : null;
+        var result = await transport.SubmitPayloadAsync(payload, token, admit, cutoff, completion,
+            partial is null ? null : partial.AdvanceAsync, singleOperation: text is null).ConfigureAwait(false);
+        if (text is not null && result.Error is not null && !result.PrefixClosed)
+            result = await RestoreInputPrefixAsync(result, payload, text.AsMemory(), alt)
+                .ConfigureAwait(false);
+        recordSubmission?.Invoke(result);
+        if (localEcho)
+        {
+            int length = NativeTerminalCore.ResolveInput(transmitter.NativePage, text, payload,
+                profile.TransmitSevenBitKana, alt, result.DefiniteBytes, echoBytes: echo.Length, key: text is null).EchoBytes;
+            await state.WaitAsync().ConfigureAwait(false);
+            try { await EchoSubmittedInputAsync(echo, length, partial?.Applied ?? 0).ConfigureAwait(false); }
+            finally { state.Release(); }
+        }
+        return result;
+    }
+
+    private async ValueTask<TransportSendResult> RestoreInputPrefixAsync(TransportSendResult result, byte[] payload,
+        ReadOnlyMemory<char> source, bool alt = false)
+    {
+        if (result.Error is InputEncodingResetException)
+        {
+            Disconnect();
+            return result;
+        }
+        if (disconnected) return result;
+        try
+        {
+            // A failed write may have stopped anywhere in the issued range.
+            // The transport has already excluded incomplete Telnet escaping.
+            int start = result.DefiniteBytes;
+            int pending = result.Status == TransportSubmission.Uncertain ? result.PendingBytes : 0;
+            var progress = NativeTerminalCore.ResolveInput(transmitter.NativePage, source.Span, payload,
+                profile.TransmitSevenBitKana, alt, start, pending, failure: result.Error);
+            if (!progress.Reusable)
+            {
+                Disconnect();
+                return result;
+            }
+            byte[] reset = progress.Reset;
+            if (reset.Length != 0)
+            {
+                using var deadline = PasteWriteDeadline(CancellationToken.None);
+                await transport.WriteBatchAsync([reset], deadline.Token).ConfigureAwait(false);
+            }
+            return result;
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or InvalidOperationException or InvalidDataException)
+        {
+            Disconnect();
+            return result with { Error = new InputEncodingResetException(error) };
+        }
+    }
+
+    // Complete one driver's confirmed prefix before issuing another write.
+    private sealed class TextEchoProgress(TerminalSession session, string text, byte[] payload, byte[] echo, bool alt)
+    {
+        internal int Applied { get; private set; }
+
+        internal async ValueTask AdvanceAsync(int confirmed)
+        {
+            int length = NativeTerminalCore.ResolveInput(session.transmitter.NativePage, text, payload,
+                session.profile.TransmitSevenBitKana, alt, confirmed, echoBytes: echo.Length).EchoBytes;
+            if (length <= Applied) return;
+            await session.state.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                int start = Applied;
+                Applied = length;
+                await session.EchoSubmittedInputAsync(echo, length, start).ConfigureAwait(false);
+            }
+            finally { session.state.Release(); }
+        }
+    }
+
+    private ValueTask EchoSubmittedInputAsync(byte[] echo, int length, int start = 0) =>
+        terminalReleased || length <= start ? ValueTask.CompletedTask :
+            new ValueTask(ProcessBatchAsync(() => Echo(echo.AsSpan(start, length - start)), CancellationToken.None));
+
+    private InputCutoff CreateTextCutoff(string text, byte[] payload, int alt, InputStop stop)
+    {
+        NativeTerminalCore.InputProgress At(int confirmed) =>
+            NativeTerminalCore.ResolveInput(transmitter.NativePage, text, payload, profile.TransmitSevenBitKana, alt != 0, confirmed);
+        return new(stop, offset => At(offset).NextBoundary, transmitter.CanClosePrefix ? count => At(count).Reset : null);
     }
 
     public async Task PauseRecordingAsync(CancellationToken cancellationToken = default)
     {
         var outcome = await recordings.PauseAsync(cancellationToken).ConfigureAwait(false);
-        if (outcome.Status.Error is { } failure) throw new IOException(failure);
+        if (outcome.Status.Failure is { } failure) throw new RecordingOperationException(failure);
     }
     public Task ResumeRecordingAsync(CancellationToken cancellationToken = default) => recordings.ResumeAsync(cancellationToken);
     internal Task RetryRecordingAsync(CancellationToken cancellationToken = default) => recordings.RetryAsync(cancellationToken);
@@ -970,9 +1423,12 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     public void Disconnect()
     {
         disconnected = true;
+        manualInputOrder.Close();
+        // Wake releases waiting outside the writer queue. The paste still owns cleanup.
+        Volatile.Read(ref pasteCompletion)?.TrySetResult();
+        lock (closeGate) transportClose ??= transport.DisconnectAsync();
         SignalAiActivity();
         macro?.Disconnected();
-        lock (closeGate) transportClose ??= transport.DisconnectAsync();
     }
 
     public bool RecordingReleasePending => recordings.Status.ReleasePending;
@@ -1026,17 +1482,18 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         }
         try
         {
-            CompleteReceive(transport.CompleteReceive(), keepInterval: false);
+            byte[] tail = transport.CompleteReceive(out var failure);
+            CompleteReceive(tail, keepInterval: false, failure);
         }
         catch (ReceiveConverterInitializationException exception)
         {
             receiveFinalizationFailure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception);
-            recordings.MarkIncomplete(exception.Message);
+            recordings.MarkIncomplete(RecordingFailure.FromReceive(exception));
         }
         catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException or
             ResourceLimitException or NativeTerminalExecutionException)
         {
-            recordings.MarkIncomplete(exception.Message);
+            recordings.MarkIncomplete(RecordingFailure.FromReceive(exception));
         }
         finally
         {
