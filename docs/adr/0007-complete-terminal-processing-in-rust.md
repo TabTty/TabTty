@@ -70,8 +70,7 @@ confirmation, without duplicate work or a user retry. Q14 accepts the exceptiona
 changed-target outcome and completes candidate 3's final shared-understanding
 review. All three designs are ready for separately requested implementation.
 These are design decisions; this review performed no implementation, prototyping,
-or runtime validation, and current source still implements the earlier partial
-Rust design.
+or runtime validation, and the earlier partial Rust design was still in use at that review.
 The [codec consultation](../drafts/terminal-codec-consultation.md) separately
 records approved ISO-8859-10/11/14/16 table reuse and Japanese proposals A+B,
 including Microsoft CP932 as the candidate base with the specified Rust-owned

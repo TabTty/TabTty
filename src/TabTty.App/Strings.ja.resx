@@ -280,6 +280,9 @@
   <data name="HostStoreInvalid" xml:space="preserve"><value>SSHホスト鍵の保存ファイルが無効です。</value></data>
   <data name="Authenticate" xml:space="preserve"><value>認証</value></data>
   <data name="SshMessages" xml:space="preserve"><value>SSHメッセージ</value></data>
+  <data name="SshReconnectOutput" xml:space="preserve"><value>直前の再接続時に受信した端末出力</value></data>
+  <data name="SshReconnectOutputHint" xml:space="preserve"><value>端末を右クリックして「SSHメッセージ」を選ぶと、今回の出力を確認できます。</value></data>
+  <data name="SshReconnectOutputUnavailable" xml:space="preserve"><value>端末出力を表示できません。「SSHメッセージ」を開き直して再試行してください。</value></data>
   <data name="NoHighlighting" xml:space="preserve"><value>強調なし</value></data>
   <data name="HighlightSet" xml:space="preserve"><value>強調セット</value></data>
   <data name="HighlightSets" xml:space="preserve"><value>強調セットの管理</value></data>
@@ -933,6 +936,9 @@ AI アプリは個別の確認なしでキーや複数行のコマンドを入�
   <data name="RecordingWriteTimedOut" xml:space="preserve"><value>ログの書き込みがタイムアウトしました。</value></data>
   <data name="RecordingOperationPending" xml:space="preserve"><value>記録の操作を処理中です。完了後にもう一度お試しください。</value></data>
   <data name="TerminalExecutionFailed" xml:space="preserve"><value>端末操作の実行中にエラーが発生しました。</value></data>
+  <data name="TerminalResizeLimit" xml:space="preserve"><value>リソースの上限に達したため、端末のサイズを変更できませんでした。</value></data>
+  <data name="TerminalCaptureLimit" xml:space="preserve"><value>リソースの上限に達しました。端末の表示が古い可能性があります。</value></data>
+  <data name="TerminalCaptureFailed" xml:space="preserve"><value>端末の表示を更新できませんでした。古い出力が表示されている可能性があります。</value></data>
   <data name="RecordingResourceLimit" xml:space="preserve"><value>セッションのリソース使用量が上限に達しました。記録が一部欠けている可能性があります。</value></data>
   <data name="RecordingQueueLimit" xml:space="preserve"><value>記録キューが上限に達しました。</value></data>
   <data name="RecordingApplicationLimit" xml:space="preserve"><value>アプリ全体の記録用メモリが上限に達しました。</value></data>

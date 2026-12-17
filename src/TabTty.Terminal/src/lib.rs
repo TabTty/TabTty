@@ -236,7 +236,7 @@ fn run<F: FnOnce() -> Result<(), i32>>(f: F) -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn tc_abi_version() -> u32 {
-    49
+    50
 }
 
 #[no_mangle]
@@ -913,48 +913,6 @@ pub unsafe extern "C" fn tc_part_end(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tc_begin_recording(handle: *mut c_void, flags: u32, interval: u32) -> i32 {
-    run(|| model(handle)?.begin_recording(flags, interval))
-}
-
-// Deliver the accepted pre-decoding payload into caller-owned storage.
-// No pointers survive the call and neither previews nor local echoes enter here.
-#[no_mangle]
-pub unsafe extern "C" fn tc_record_raw(
-    handle: *mut c_void, input: *const u8, length: u32, output: *mut u8, interval: *mut u32,
-) -> i32 {
-    if !valid(interval) || length > 1024 * 1024 || (length != 0 && (!valid(input) || !valid(output))) {
-        return 1;
-    }
-    run(|| {
-        let owner = model(handle)?.raw_interval;
-        if owner != 0 && length != 0 {
-            std::ptr::copy(input, output, length as usize);
-        }
-        interval.write(owner);
-        Ok(())
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn tc_cutoff_recording(
-    handle: *mut c_void,
-    flags: u32,
-    interval: u32,
-    abort: u32,
-    out: *mut Effects,
-) -> i32 {
-    if abort > 1 || !valid(out) {
-        return 1;
-    }
-    run(|| {
-        let terminal = model(handle)?;
-        terminal.cutoff_recording(flags, interval, abort != 0)?;
-        out.write(terminal.effects());
-        Ok(())
-    })
-}
-#[no_mangle]
 pub unsafe extern "C" fn tc_resize_required(
     handle: *mut c_void,
     columns: i32,
@@ -1391,6 +1349,7 @@ mod tests {
         display: Model,
         projection: Model,
         rows: i32,
+        owner: u32,
     }
 
     impl TextRecordingPair {
@@ -1405,7 +1364,7 @@ mod tests {
         fn with_retention(columns: usize, rows: usize, retained: usize) -> Self {
             let mut projection = Model::new(columns, rows, retained, 1);
             projection.set_receive_only();
-            Self { display: Model::new(columns, rows, retained, 1), projection, rows: rows as i32 }
+            Self { display: Model::new(columns, rows, retained, 1), projection, rows: rows as i32, owner: 0 }
         }
 
         fn receive(&mut self, bytes: &[u8], flags: u32) -> Vec<u8> {
@@ -1466,16 +1425,20 @@ mod tests {
         }
 
         fn begin_formats(&mut self, interval: u32) {
-            for (model, flags) in [(&mut self.display, 1), (&mut self.projection, 2)] {
-                assert_eq!(unsafe { tc_begin_recording(model as *mut Model as *mut c_void, flags, interval) }, 0);
-            }
+            let display = &mut self.display as *mut Model as *mut c_void;
+            let projection = &mut self.projection as *mut Model as *mut c_void;
+            assert_eq!(unsafe { tc_part_begin(display, projection, 1, interval) }, 0);
+            self.owner = interval;
         }
 
         fn end_formats(&mut self, interval: u32, text: &[u8], terminal: &str) {
-            for (model, flags) in [(&mut self.display, 1), (&mut self.projection, 2)] {
-                let mut out = std::mem::MaybeUninit::uninit();
-                assert_eq!(unsafe { tc_cutoff_recording(model as *mut Model as *mut c_void, flags, interval, 0, out.as_mut_ptr()) }, 0);
-            }
+            let display = &mut self.display as *mut Model as *mut c_void;
+            let projection = &mut self.projection as *mut Model as *mut c_void;
+            let mut out = std::mem::MaybeUninit::uninit();
+            let mut text_out = std::mem::MaybeUninit::uninit();
+            assert_eq!(unsafe { tc_part_end(display, projection, 1, self.owner, interval, 0,
+                out.as_mut_ptr(), text_out.as_mut_ptr()) }, 0);
+            self.owner = 0;
             assert_eq!(effects(&self.projection).0, text);
             assert_eq!(effects(&self.display).1, utf16le(terminal));
         }

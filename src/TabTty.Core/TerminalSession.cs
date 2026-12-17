@@ -1206,7 +1206,22 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         return snapshot!;
     }
 
+    // A rejected reflow and a failed post-commit snapshot can report the same quota error.
+    // Read the committed dimensions under the session gate without allocating a snapshot.
+    internal async Task<((int Columns, int Rows) Grid, long Epoch)> GetCommittedLayoutAsync()
+    {
+        await state.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try { return ((terminal.AiColumns, terminal.AiRows), terminal.AiLayoutEpoch); }
+        finally { state.Release(); }
+    }
+
     public async Task<TerminalSnapshot> ResizeAsync(int columns, int rows, CancellationToken cancellationToken = default)
+    {
+        await ResizeGridAsync(columns, rows, cancellationToken).ConfigureAwait(false);
+        return (TerminalSnapshot)await GetOutputAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task ResizeGridAsync(int columns, int rows, CancellationToken cancellationToken)
     {
         SessionTransport.GeometryUpdate geometry;
         await state.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1225,7 +1240,6 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         finally { state.Release(); }
         var notification = await transport.ApplyGeometryAsync(geometry, cancellationToken).ConfigureAwait(false);
         if (notification.Error is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
-        return (TerminalSnapshot)await GetOutputAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private bool SendDirectionAvailable => !disconnected && transport.AcceptsTerminalWork &&

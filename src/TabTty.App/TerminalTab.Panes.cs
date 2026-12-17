@@ -122,8 +122,20 @@ internal sealed partial class TerminalTab
         {
             if (pane == output) UpdateMouseRouting();
             if (!pane.IsPresentationActive) return;
+            // Order an unapplied resize before the first restored capture, without the drag debounce.
+            if (NextResize() is not null) _ = ResizeTerminalAsync();
+            // A pre-hide capture can still be awaiting its dispatcher turn.
+            // Only a capture ordered after this restore may release the wait.
+            if (CaptureSource is { } active &&
+                (retryCaptureOnRestore || HasPendingFrame || active.ReceivedPayloadBytes > capturedThroughBytes))
+            {
+                frameGeneration++;
+                // Keep the queued frame as a fallback until the refresh succeeds.
+                Interlocked.Exchange(ref receivedRevision, 1);
+                pane.WaitForRestoredSnapshot();
+            }
+            else if (HasPendingFrame) pane.WaitForRestoredSnapshot();
             ScheduleFrame(immediately: true);
-            ScheduleResize();
         };
         pane.Scroller.Loaded += (_, _) =>
         {
@@ -221,7 +233,8 @@ internal sealed partial class TerminalTab
     {
         if (!panes.ContainsKey(source) || !SplitLayout.CanSplit(source.Scroller, orientation, source.PaneMinimum())) return;
         var added = new TerminalSurface();
-        double x = source.Scroller.HorizontalOffset, y = source.VerticalOffset;
+        double x = source.Scroller.HorizontalOffset;
+        var anchor = source.HistoryAnchor;
         bool createdLayout = paneLayout is null;
         if (paneLayout is null)
         {
@@ -247,7 +260,8 @@ internal sealed partial class TerminalTab
         }
         AttachPane(added);
         added.Scroller.ScrollToHorizontalOffset(x);
-        added.Scroller.ScrollToVerticalOffset(y);
+        if (anchor is int row) added.ScrollToRow(row);
+        else added.ScrollToEnd();
         ActivatePane(added);
         added.Focus();
         LabelPanes();

@@ -547,7 +547,21 @@ another tab is selected, using the ordinary manual reconnect workflow.
 | The user cancels an initial connection before Connected | Close the tab | Close the tab |
 
 For either failure, retain the available output and the specific failure
-reason. Show an exclamation mark in the header's connection indicator position
+reason. If an SSH reconnect ends before Connected and the tab has a previous
+screen or a queued final frame, keep that output in the main pane. When the
+new attempt received terminal data, the status bar points to **SSH messages**
+in the terminal context menu. Show the new attempt's terminal output there
+in a separate read-only view until the next connection attempt or tab removal.
+Place the caption above a flat rectangular frame and associate it with the
+output for assistive technology. Keep the terminal colors inside the frame.
+Enable **Copy** on that view's context menu and through Ctrl+C when text
+is selected. Copy only the selection in that view. Tab and Shift+Tab
+between the output surface and its input control must preserve this
+shortcut. Clearing the selection disables both ways of copying.
+Keep that output separate from SSH banners and from the AI sharing target.
+When no previous screen exists, show startup output in the main pane.
+
+Show an exclamation mark in the header's connection indicator position
 before the tab name. In the light theme, use a dark background and a light mark.
 In the dark theme, use a light background and a dark mark.
 The tooltip and accessible tab name distinguish a failed connection attempt

@@ -311,15 +311,6 @@ pub unsafe extern "C" fn tc_telnet_frame(
     wire
 }
 
-#[no_mangle]
-pub extern "C" fn tc_negotiation_finish(p: &mut Protocol) -> i32 {
-    let tail = std::mem::take(&mut p.pending_cr) as i32;
-    if p.state != State::Data {
-        return -1 - tail;
-    }
-    tail
-}
-
 struct Body<'a> {
     buffer: &'a mut [u8],
     length: usize,

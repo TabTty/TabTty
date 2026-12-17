@@ -99,22 +99,22 @@ impl Recording {
         assert!(!self.active);
         self.interval += 1;
         unsafe {
-            assert_eq!(tc_begin_recording(self.display.0, 1, self.interval), 0);
-            assert_eq!(tc_begin_recording(self.text.0, 2, self.interval), 0);
+            assert_eq!(tc_part_begin(self.display.0, self.text.0, 1, self.interval), 0);
         }
         self.active = true;
     }
 
     fn cutoff(&mut self) -> Bodies {
         assert!(self.active);
+        let owner = self.interval;
         self.interval += 1;
         self.active = false;
         let mut display = MaybeUninit::uninit();
         let mut text = MaybeUninit::uninit();
         let mut bodies = Bodies::default();
         unsafe {
-            assert_eq!(tc_cutoff_recording(self.display.0, 1, self.interval, 0, display.as_mut_ptr()), 0);
-            assert_eq!(tc_cutoff_recording(self.text.0, 2, self.interval, 0, text.as_mut_ptr()), 0);
+            assert_eq!(tc_part_end(self.display.0, self.text.0, 1, owner, self.interval, 0,
+                display.as_mut_ptr(), text.as_mut_ptr()), 0);
             bodies.collect(display.assume_init(), text.assume_init());
         }
         bodies

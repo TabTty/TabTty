@@ -51,12 +51,31 @@ internal sealed partial class TerminalTab : UserControl
     private readonly DispatcherTimer frameTimer;
     private IReadOnlyList<string>? pendingFrame;
     private int receivedRevision;
+    private long frameGeneration;
+    private long capturedThroughBytes;
     private bool capturingFrame;
+    private enum CaptureIssue { None, Unavailable, ResourceLimit }
+    private CaptureIssue captureIssue;
+    private bool retryCaptureOnRestore;
+    private bool capturingFinalFrame;
+    private int pendingResizes;
+    private sealed record ResizeRequest((int Columns, int Rows) Grid);
+    private ResizeRequest? requestedResize;
+    private bool resizeNeedsSnapshot;
+    private bool resizeRejected;
+    private long requiredLayoutEpoch;
     private bool immediateFrameQueued;
     private readonly DispatcherTimer bellTimer;
     private int bellPending;
     private (int Columns, int Rows) appliedGrid = (80, 24);
     private TerminalSession? session;
+    private TerminalSession? retainedSession;
+    // A refused SSH reconnect can have output of its own. Only the main pane's
+    // retainedSession may supply a restored viewport or an AI sharing target.
+    private TerminalSession? failedReconnectOutput;
+    private bool established;
+    private TerminalSession? DisplaySession => established ? session : null;
+    private TerminalSession? CaptureSource => DisplaySession ?? (retryCaptureOnRestore ? retainedSession : null);
     private RecordingStatus? lastRecordingStatus;
     private readonly HashSet<int> reportedRecordingParts = [];
     private FileTransferWindow? transferWindow;
@@ -292,9 +311,8 @@ internal sealed partial class TerminalTab : UserControl
         CancellationToken attempt = default, RecordingOverrides recordingOverrides = default, bool reconnect = false)
     {
         var generation = stop;
-        pendingFrame = null;
         ResetMouseRouting();
-        bool established = false;
+        established = false;
         TerminalSession? failedStartup = null;
         Action? queueRecordingNotices = null;
         MacroRun? postConnection = null;
@@ -304,9 +322,16 @@ internal sealed partial class TerminalTab : UserControl
         reportedRecordingParts.Clear();
         try
         {
-            if (retainedAiSession is { } previous)
+            if (TakeRetainedOutput() is { } previous)
             {
-                retainedAiSession = null;
+                if (retryCaptureOnRestore)
+                {
+                    // Dropping the source cancels the retry, but cannot refresh the displayed frame.
+                    frameGeneration++;
+                    Interlocked.Exchange(ref receivedRevision, 0);
+                    retryCaptureOnRestore = false;
+                    UseAvailableFrame();
+                }
                 await previous.ReleaseRetainedOutputAsync();
             }
             stop.Token.ThrowIfCancellationRequested();
@@ -394,6 +419,9 @@ internal sealed partial class TerminalTab : UserControl
                 }));
             };
             stop.Token.ThrowIfCancellationRequested();
+#if RENDER_DIAGNOSTICS
+            BeforeStartupValidation?.Invoke();
+#endif
             session.EnsureSshStartupActive();
             var destination = ConnectionDestination.From(session);
             if (lastDestination is { } previousDestination && previousDestination != destination)
@@ -409,6 +437,10 @@ internal sealed partial class TerminalTab : UserControl
             lastDestination = destination;
             connectedName = session.DisplayName;
             established = true;
+            awaitingReconnectFrame = reconnect && snapshot is not null;
+            // A failed reconnect must leave the previous session's queued final frame available.
+            pendingFrame = null;
+            capturedThroughBytes = 0;
             SetStatus("Connected");
             var recordingOwner = session;
             queueRecordingNotices = () =>
@@ -477,6 +509,7 @@ internal sealed partial class TerminalTab : UserControl
                     if (mouseFailure is not null && connectionEnd == ConnectionEnd.Normal)
                         ShowConnectionFailure(closing.TransportStatus.DeliveryFailure ?? mouseFailure, established);
                     if (ClosePending) closing.ProtectRecordingClose();
+                    bool retainOutput;
                     try { await closing.DisposeAsync(); }
                     catch (SerialSignalException release) when (closing.TransportStatus.DeliveryFailure is SerialLineException receive)
                     {
@@ -490,18 +523,42 @@ internal sealed partial class TerminalTab : UserControl
                         closing.RecordingNoticesChanged -= queueRecordingNotices;
                         lastRecordingStatus = closing.RecordingStatus;
                         session = null;
-                        if (removed) await closing.ReleaseRetainedOutputAsync();
-                        else retainedAiSession = closing;
+                        frameGeneration++;
+                        Interlocked.Exchange(ref receivedRevision, 0);
+                        pendingResizes = 0;
+                        requestedResize = null;
+                        resizeNeedsSnapshot = false;
+                        resizeRejected = false;
+                        requiredLayoutEpoch = 0;
+                        retryCaptureOnRestore = false;
+                        // A failed startup must not offer a different session from the retained screen.
+                        retainOutput = !removed && (established || !reconnect || snapshot is null && pendingFrame is null);
+                        if (retainOutput) retainedSession = closing;
+                        else if (!removed && closing.IsSsh && closing.ReceivedPayloadBytes > 0)
+                            failedReconnectOutput = closing;
+                        else await closing.ReleaseRetainedOutputAsync();
                     }
-                    if (!removed)
+                    if (retainOutput)
                     {
+                        // Hold the queued viewport until the final capture succeeds or fails.
+                        capturingFinalFrame = true;
                         try
                         {
+#if RENDER_DIAGNOSTICS
+                            if (BeforeFinalSnapshot is { } wait) await wait();
+#endif
                             var rows = await closing.GetOutputAsync();
-                            if (!removed) Display(rows);
+                            if (!removed) QueueCapturedFrame(rows);
                         }
                         catch (Exception exception) when (exception is IOException or InvalidOperationException)
-                        { if (!removed) SetStatus("Failed", exception.Message); }
+                        {
+                            HandleCaptureFailure(exception);
+                        }
+                        finally
+                        {
+                            capturingFinalFrame = false;
+                            ScheduleFrame();
+                        }
                     }
                     if (closing.RecordingStartFailure is { } failure)
                     {
@@ -531,6 +588,13 @@ internal sealed partial class TerminalTab : UserControl
             or InvalidDataException or CryptographicException or DllNotFoundException or EntryPointNotFoundException
             or FormatException or System.Text.Json.JsonException or KeyNotFoundException or MacroError or MacroSourceException;
 
+    private TerminalSession? TakeRetainedOutput()
+    {
+        var owner = retainedSession ?? failedReconnectOutput;
+        retainedSession = failedReconnectOutput = null;
+        return owner;
+    }
+
     internal Task ReleaseRemovedOutputAsync()
     {
         removed = true;
@@ -546,8 +610,7 @@ internal sealed partial class TerminalTab : UserControl
         paneLayout?.ReleaseReservations();
         visibleHighlights.Detach();
         pendingFrame = null;
-        var owner = session ?? retainedAiSession;
-        retainedAiSession = null;
+        var owner = session ?? TakeRetainedOutput();
         return owner?.ReleaseRetainedOutputAsync() ?? Task.CompletedTask;
     }
 
@@ -612,10 +675,25 @@ internal sealed partial class TerminalTab : UserControl
         return null;
     }
 
+    private (int Columns, int Rows)? NextResize()
+    {
+        if (DisplaySession is not { } active || !output.IsPresentationActive || stop.IsCancellationRequested ||
+            GridHost.ActualWidth <= 0 || GridHost.ActualHeight <= 0) return null;
+        var grid = EffectiveGrid(active.RetainedRows);
+        if (grid == appliedGrid) SetResizeRejected(false);
+        return grid == (requestedResize?.Grid ?? appliedGrid) ? null : grid;
+    }
+
+    private void SetResizeRejected(bool rejected)
+    {
+        if (resizeRejected == rejected) return;
+        resizeRejected = rejected;
+        UpdateStatusText();
+    }
+
     private void ScheduleResize()
     {
-        if (session is null || !output.IsPresentationActive || GridHost.ActualWidth <= 0 ||
-            GridHost.ActualHeight <= 0 || EffectiveGrid(session.RetainedRows) == appliedGrid) return;
+        if (NextResize() is null) return;
         resizeTimer.Stop();
         resizeTimer.Start();
     }
@@ -623,21 +701,57 @@ internal sealed partial class TerminalTab : UserControl
     private async Task ResizeTerminalAsync()
     {
         resizeTimer.Stop();
-        if (session is not { } active || !output.IsPresentationActive || stop.IsCancellationRequested ||
-            GridHost.ActualWidth <= 0 || GridHost.ActualHeight <= 0) return;
-        var grid = EffectiveGrid(active.RetainedRows);
-        if (grid == appliedGrid) return;
-        appliedGrid = grid;
+        if (DisplaySession is not { } active || NextResize() is not { } grid) return;
+        var request = requestedResize = new ResizeRequest(grid);
+        long generation = frameGeneration;
+        bool capturingLayout = false;
+        pendingResizes++;
         try
         {
-            IReadOnlyList<string> frame = await active.ResizeAsync(grid.Columns, grid.Rows, stop.Token);
-            if (session == active) Display(frame);
+            await active.ResizeGridAsync(grid.Columns, grid.Rows, stop.Token);
+            if (!ReferenceEquals(requestedResize, request) || stop.IsCancellationRequested) return;
+            SetResizeRejected(false);
+            capturingLayout = true;
+            var frame = (TerminalSnapshot)await active.GetOutputAsync(stop.Token);
+#if RENDER_DIAGNOSTICS
+            if (BeforeResizePublication is { } wait) await wait();
+#endif
+            if (ReferenceEquals(requestedResize, request))
+            {
+                appliedGrid = (frame.Columns, frame.ScreenRows);
+                // A concurrent viewport may already include output newer than this resize.
+                if (generation == frameGeneration && !capturingFrame && grid == appliedGrid)
+                {
+                    frameGeneration++;
+                    QueueCapturedFrame(frame);
+                    ScheduleFrame();
+                }
+                else RefreshInputOutput();
+            }
         }
-        catch (OperationCanceledException) { }
-        catch (Exception exception) when (exception is IOException or SocketException or InvalidOperationException
+        catch (Exception exception) when (exception is OperationCanceledException or IOException or SocketException or InvalidOperationException
             or CryptographicException)
         {
-            if (IsRunning && session == active && !stop.IsCancellationRequested) ShowConnectionCommandFailure(exception);
+            if (!ReferenceEquals(requestedResize, request) || stop.IsCancellationRequested) return;
+            var committed = await active.GetCommittedLayoutAsync();
+            if (!ReferenceEquals(requestedResize, request) || stop.IsCancellationRequested) return;
+            appliedGrid = committed.Grid;
+            // A round trip to the original grid can still have clipped alternate-screen text.
+            requiredLayoutEpoch = committed.Epoch;
+            resizeNeedsSnapshot = awaitingReconnectFrame || !ReflectsCommittedLayout(snapshot);
+            if (exception is OperationCanceledException) return;
+            if (capturingLayout)
+            {
+                if (resizeNeedsSnapshot && !ReflectsCommittedLayout(pendingFrame as TerminalSnapshot))
+                    HandleCaptureFailure(exception);
+            }
+            else if (exception is ResourceLimitException && appliedGrid != grid) SetResizeRejected(true);
+            else ShowConnectionCommandFailure(exception);
+        }
+        finally
+        {
+            if (ReferenceEquals(requestedResize, request)) requestedResize = null;
+            if (session == active) pendingResizes--;
         }
     }
 
@@ -785,7 +899,7 @@ internal sealed partial class TerminalTab : UserControl
 
     public void ShowConnectionCommands()
     {
-        var active = session ?? retainedAiSession;
+        var active = session ?? retainedSession;
         if (active is null || (session is null || stop.IsCancellationRequested) && !active.IsSsh) return;
         if (HasPendingInput)
         {
@@ -950,7 +1064,7 @@ internal sealed partial class TerminalTab : UserControl
         search.Click += (_, _) => { ActivatePane(pane); OpenSearch(); };
         menu.Items.Add(search);
         var messages = new MenuItem { Header = Text("SshMessages") };
-        messages.Click += (_, _) => ShowSshMessages();
+        messages.Click += async (_, _) => await ShowSshMessagesAsync();
         menu.Items.Add(messages);
         var resumeHighlight = new MenuItem { Header = Text("ResumeHighlighting") };
         resumeHighlight.Click += (_, _) => highlightState.Resume();
@@ -979,11 +1093,33 @@ internal sealed partial class TerminalTab : UserControl
     public void CopySelection() => output.Copy();
     public Task PasteAsync() => PasteClipboardAsync();
 
-    private void ShowSshMessages()
+    private async Task ShowSshMessagesAsync()
     {
         if (Window.GetWindow(this) is not { } owner) return;
+        TerminalSnapshot? startup = null;
+        if (failedReconnectOutput is { } failed)
+        {
+            // Capture on demand so a transient quota failure can be retried by reopening the dialog.
+            try { startup = (TerminalSnapshot)await failed.GetOutputAsync(); }
+            catch (Exception error) when (error is IOException or InvalidOperationException) { }
+            if (removed || failedReconnectOutput != failed || Window.GetWindow(this) != owner) return;
+        }
         var form = new MainWindow.FormWindow(owner, Text("SshMessages")) { Width = 650 };
         form.AddField("SshMessages", new DialogText(string.Join(Environment.NewLine, sshMessages), 360) { MinHeight = 80 });
+        if (startup is not null)
+        {
+            var view = new TerminalSurface();
+            view.SetConnected(false);
+            view.EnableReadOnlyCopy();
+            view.ConfigureFont(baseFontFamily, zoomFontSize);
+            view.Scroller.Height = 260;
+            view.SetSnapshot(startup);
+            var frame = new Border { BorderThickness = new Thickness(1), Child = view.Scroller };
+            frame.SetResourceReference(Border.BorderBrushProperty, "SurfaceStrokeColorDefaultBrush");
+            form.AddDisplay("SshReconnectOutput", frame);
+            AutomationProperties.SetLabeledBy(view, AutomationProperties.GetLabeledBy(frame));
+        }
+        else if (failedReconnectOutput is not null) form.AddNotice("SshReconnectOutputUnavailable");
         form.AddCloseAction();
         ((App)Application.Current).Modal(form.ShowDialog);
     }
@@ -1202,6 +1338,11 @@ internal sealed partial class TerminalTab : UserControl
         if (statusFailure is { } failure)
             detail = detail is null ? FailureDetail(failure) : FailureDetail(failure) + "  " + detail;
         string text = detail is null ? Text(statusKey) : $"{Text(statusKey)} — {detail}";
+        if (captureIssue != CaptureIssue.None)
+            text += "   " + Text(captureIssue == CaptureIssue.ResourceLimit ? "TerminalCaptureLimit" : "TerminalCaptureFailed");
+        if (resizeRejected) text += "   " + Text("TerminalResizeLimit");
+        if (failedReconnectOutput is not null && statusKey != "Connecting")
+            text += "   " + Text("SshReconnectOutputHint");
         if (session is { } active)
         {
             if (active.IsTelnet) text = $"{Text("TelnetUnencrypted")}   {text}";
@@ -1320,31 +1461,44 @@ internal sealed partial class TerminalTab : UserControl
         AutomationProperties.SetName(highlightStatus, highlightStatus.Text);
     }
 
-    private void Display(IReadOnlyList<string> rows)
-    {
-        pendingFrame = rows;
-        ScheduleFrame();
-    }
+    partial void BeginSnapshot(long through);
+    partial void EndSnapshot(IReadOnlyList<string> frame);
 
     private async Task CaptureAndRenderFrameAsync()
     {
         frameTimer.Stop();
         if (!output.IsPresentationActive || capturingFrame) return;
-        if (session is { } active && Interlocked.Exchange(ref receivedRevision, 0) != 0)
+        if (CaptureSource is { } active && Interlocked.Exchange(ref receivedRevision, 0) != 0)
         {
+            long generation = frameGeneration;
             capturingFrame = true;
             try
             {
+                long through = active.ReceivedPayloadBytes;
+                BeginSnapshot(through);
                 IReadOnlyList<string> frame = await active.GetViewportOutputAsync();
-                if (!removed && session == active) pendingFrame = frame;
+                EndSnapshot(frame);
+                if (!removed && CaptureSource == active && generation == frameGeneration)
+                {
+                    capturedThroughBytes = through;
+                    QueueCapturedFrame(frame);
+                }
             }
             catch (Exception exception) when (exception is InvalidOperationException or IOException or ObjectDisposedException)
             {
-                if (session == active) SetStatus(statusKey, exception.Message);
+                if (CaptureSource == active && generation == frameGeneration)
+                    HandleCaptureFailure(exception);
             }
             finally { capturingFrame = false; }
+            if (generation != frameGeneration)
+            {
+                ScheduleFrame(immediately: true);
+                return;
+            }
+            // Resize results started before this capture completed must refresh instead.
+            frameGeneration++;
         }
-        if (output.IsPresentationActive && pendingFrame is { } ready)
+        if (!capturingFinalFrame && output.IsPresentationActive && pendingFrame is { } ready)
         {
             pendingFrame = null;
             Render(ready);
@@ -1352,12 +1506,47 @@ internal sealed partial class TerminalTab : UserControl
         ScheduleFrame();
     }
 
-    internal bool HasPendingFrame => pendingFrame is not null || capturingFrame || Volatile.Read(ref receivedRevision) != 0;
+    private void QueueCapturedFrame(IReadOnlyList<string> frame)
+    {
+        pendingFrame = frame;
+        retryCaptureOnRestore = false;
+        SetCaptureIssue(CaptureIssue.None);
+    }
+
+    private void SetCaptureIssue(CaptureIssue issue)
+    {
+        if (captureIssue == issue) return;
+        captureIssue = issue;
+        UpdateStatusText();
+    }
+
+    private void HandleCaptureFailure(Exception exception)
+    {
+        if (removed) return;
+        // Retry local changes on restoration without spinning the frame timer under pressure.
+        retryCaptureOnRestore = true;
+        SetCaptureIssue(exception is ResourceLimitException ? CaptureIssue.ResourceLimit : CaptureIssue.Unavailable);
+        UseAvailableFrame();
+    }
+
+    private void UseAvailableFrame()
+    {
+        if (pendingFrame is not null)
+        {
+            ScheduleFrame(immediately: true);
+            return;
+        }
+        foreach (var pane in panes.Keys) pane.CancelRestoreWait();
+    }
+
+    internal bool HasPendingFrame => pendingFrame is not null || capturingFinalFrame ||
+        CaptureSource is not null && (capturingFrame || pendingResizes != 0 || resizeNeedsSnapshot ||
+            Volatile.Read(ref receivedRevision) != 0);
 
     private void ScheduleFrame(bool immediately = false)
     {
-        if (removed || !output.IsPresentationActive || capturingFrame || immediateFrameQueued ||
-            pendingFrame is null && (session is null || Volatile.Read(ref receivedRevision) == 0)) return;
+        if (removed || !output.IsPresentationActive || capturingFrame || capturingFinalFrame || immediateFrameQueued ||
+            pendingFrame is null && (CaptureSource is null || Volatile.Read(ref receivedRevision) == 0)) return;
         if (immediately)
         {
             frameTimer.Stop();
@@ -1374,6 +1563,9 @@ internal sealed partial class TerminalTab : UserControl
         }
     }
 
+    private bool ReflectsCommittedLayout(TerminalSnapshot? view) =>
+        view is not null && view.LayoutEpoch >= requiredLayoutEpoch && (view.Columns, view.ScreenRows) == appliedGrid;
+
     private void Render(IReadOnlyList<string> rows)
     {
         UpdateStatusText();
@@ -1388,12 +1580,14 @@ internal sealed partial class TerminalTab : UserControl
             !updated.HasSameHighlightText(prior))
             ScheduleSearchRefresh();
         snapshot = updated;
+        if (resizeNeedsSnapshot && ReflectsCommittedLayout(updated)) resizeNeedsSnapshot = false;
         foreach (var (surface, pane) in panes)
         {
             if (updated is not null) surface.UpdateSnapshotPosition(updated);
             surface.SetSearch(pane.CurrentMatch, searchMatches, scroll: false);
         }
         if (updated is not null) visibleHighlights.SetSnapshot(updated);
+        awaitingReconnectFrame = false;
         UpdateMouseRouting();
         if (searchBar.Visibility == Visibility.Visible)
         {

@@ -9,6 +9,38 @@ using TabTty.Core;
 
 internal static partial class Program
 {
+    private static void CheckChangingRows(string cycle)
+    {
+        string[] lines = System.IO.File.ReadAllText(cycle).Split("\r\n");
+        var terminal = new TerminalOutput(columns: 120, screenRows: 40, retainedRowLimit: 100);
+        try
+        {
+            var panes = new[] { new RowViewport(terminal.GetRows(), false, false),
+                new RowViewport(terminal.GetRows(), true, true) };
+            List<double>[] samples = [[], []];
+            for (int i = 0; i < panes.Length; i++) panes[i].Surface.DrawingPrepared += samples[i].Add;
+            for (int i = 0; i < 32; i++)
+            {
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(
+                    "\r\n" + string.Join("\r\n", lines.Skip(i * 40).Take(40))));
+                var snapshot = terminal.GetRows();
+                if (i == 8) foreach (var timings in samples) timings.Clear();
+                panes[i % 2].Follow(snapshot);
+                panes[1 - i % 2].Follow(snapshot);
+            }
+            foreach (var pane in panes) pane.Surface.SetPresentationEnabled(false);
+            double[] medians = samples.Select(s =>
+            {
+                s.Sort();
+                return (s[(s.Count - 1) / 2] + s[s.Count / 2]) / 2;
+            }).ToArray();
+            Console.WriteLine($"Mixed turnover median ms: reference {medians[0]:F3}, combined {medians[1]:F3}.");
+            if (medians[1] > 2 * medians[0])
+                throw new InvalidOperationException("Full row replacements more than doubled drawing preparation.");
+        }
+        finally { terminal.ReleaseNativeState(); }
+    }
+
     private static void TerminalRowReuse()
     {
         ChangedTerminalViewsUseCurrentRows();
@@ -247,7 +279,8 @@ internal static partial class Program
         private readonly double rowHeight;
         private ScrollViewer Frame => Surface.Scroller;
 
-        public RowViewport(TerminalSnapshot snapshot, bool batch, bool reuse, double height = 40, int? width = null)
+        public RowViewport(TerminalSnapshot snapshot, bool batch, bool reuse, double height = 40, int? width = null,
+            double initialScale = 1)
         {
             Surface.BatchAscii(batch);
             Surface.ReuseRows(reuse);
@@ -261,6 +294,7 @@ internal static partial class Program
             Frame.Measure(size);
             Frame.Arrange(new Rect(size));
             Frame.UpdateLayout();
+            SetTerminalTestDpi(Frame, Surface, initialScale);
         }
 
         public void ScrollTo(int first, int rows = 40)
@@ -303,12 +337,7 @@ internal static partial class Program
             Surface.ViewportRendered += OnFirstPaint;
             if (Surface.AutomationFontFamily != font || Math.Abs(Surface.AutomationFontPoints - points) > 0.01)
                 Surface.ConfigureFont(font, points);
-            if (VisualTreeHelper.GetDpi(Frame).PixelsPerDip != scale)
-            {
-                VisualTreeHelper.SetRootDpi(Frame, new DpiScale(scale, scale));
-                Surface.InvalidateMeasure();
-                Surface.InvalidateVisual();
-            }
+            SetTerminalTestDpi(Frame, Surface, scale);
             Frame.Measure(size);
             Frame.Arrange(new Rect(size));
             Frame.UpdateLayout();
@@ -332,12 +361,15 @@ internal static partial class Program
                 throw new InvalidOperationException($"{step} differed from uncached rendering.");
         }
 
-        private byte[] Pixels()
+        public byte[] Pixels() => Pixels(out _);
+
+        public byte[] Pixels(out int width)
         {
             double scale = VisualTreeHelper.GetDpi(Frame).PixelsPerDip;
             var bitmap = new RenderTargetBitmap((int)Math.Ceiling(Frame.ActualWidth * scale),
                 (int)Math.Ceiling(Frame.ActualHeight * scale), 96 * scale, 96 * scale, PixelFormats.Pbgra32);
             bitmap.Render(Frame);
+            width = bitmap.PixelWidth;
             byte[] pixels = new byte[bitmap.PixelWidth * bitmap.PixelHeight * 4];
             bitmap.CopyPixels(pixels, bitmap.PixelWidth * 4, 0);
             return pixels;

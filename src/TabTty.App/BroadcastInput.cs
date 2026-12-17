@@ -119,6 +119,12 @@ internal sealed class BroadcastInput(App app)
             return number;
         }
 
+        public void RecordMouseResult(Target target, TerminalSession.PreparedInput? request, MouseFailure? failure = null)
+        {
+            if (request?.MouseReport is { } report)
+                Presses[target].CompleteBroadcast(report, request.ReportMode, failure?.Submission ?? TransportSubmission.Submitted);
+        }
+
         public void Delivered(Target target, TerminalMouseInput actual, MouseAction action, int number)
         {
             if (action == MouseAction.Press)
@@ -647,15 +653,13 @@ internal sealed class BroadcastInput(App app)
             release = await target.Session.PrepareInputAsync(new(TerminalInputKind.Mouse, Mouse: input),
                 press.Generation, timeout.Token, press);
             if (release is null || !await release.SendAsync(timeout.Token)) return;
-            if (release.MouseReport is { } report)
-                presses.CompleteBroadcast(report, release.ReportMode, TransportSubmission.Submitted);
+            gesture.RecordMouseResult(target, release);
             if (refusal is not null) gesture.Outcomes[operation] = new(InitialRefusal: refusal);
         }
         catch (Exception exception) when (IsInputError(exception))
         {
             var failure = MouseFailure.From(exception, release);
-            if (release?.MouseReport is { } report)
-                presses.CompleteBroadcast(report, release.ReportMode, failure.Submission);
+            gesture.RecordMouseResult(target, release, failure);
             gesture.Outcomes[operation] = new(Failure: failure, InitialRefusal: refusal);
         }
         finally { release?.Dispose(); }
@@ -824,7 +828,7 @@ internal sealed class BroadcastInput(App app)
                         request.MouseReport is not null)
                     {
                         var failure = MouseFailure.From(error, request, admission.Token);
-                        gesture.Presses[target].CompleteBroadcast(request.MouseReport.Value, request.ReportMode, failure.Submission);
+                        gesture.RecordMouseResult(target, request, failure);
                         if (failure.Submission == TransportSubmission.NotIssued && failure.CancelledByStop) return false;
                         gesture.Failed(operation, failure);
                         // Cleanup reports all buttons together under the gesture's existing incident.
@@ -834,8 +838,7 @@ internal sealed class BroadcastInput(App app)
                     if (gesture is not null) gesture.Sending = null;
                     if (sent)
                     {
-                        if (gesture is not null && request.MouseReport is { } report)
-                            gesture.Presses[target].CompleteBroadcast(report, request.ReportMode, TransportSubmission.Submitted);
+                        gesture?.RecordMouseResult(target, request);
                         submitted.Add(target);
                         delivered?.Invoke(target, request.MouseReport);
                         target.Tab.RefreshInputOutput();

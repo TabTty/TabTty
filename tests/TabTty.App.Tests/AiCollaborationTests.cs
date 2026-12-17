@@ -1,6 +1,7 @@
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
@@ -12,6 +13,14 @@ using TabTty.Core;
 
 internal static partial class Program
 {
+    // The fault-injection peers bypass ConnectAsync and represent established connections.
+    private static void AttachAiFixtureSession(TerminalTab tab, TerminalSession terminal)
+    {
+        const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.Instance;
+        typeof(TerminalTab).GetField("session", fields)!.SetValue(tab, terminal);
+        typeof(TerminalTab).GetField("established", fields)!.SetValue(tab, true);
+    }
+
     private static async Task CheckAiHighlightCoverageAsync(App app, string directory)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
@@ -125,8 +134,7 @@ internal static partial class Program
             await terminal.ProcessPayloadAsync(TerminalReceiveSource.Data, "\u001b[?1000h\u001b[?1006h"u8.ToArray(), token);
             var host = new MainWindow(app, () => true);
             var tab = new TerminalTab(Path.Combine(directory, "ai-release.ttty"));
-            typeof(TerminalTab).GetField("session", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
-                .SetValue(tab, terminal);
+            AttachAiFixtureSession(tab, terminal);
             host.AddTerminalTab(tab);
             host.Show();
             host.SelectNotificationTab(tab);
@@ -194,8 +202,7 @@ internal static partial class Program
             var profile = serial ? ConnectionProfile.CreateSerial("Serial paste", new("COM254")) :
                 ConnectionProfile.CreateTelnet("Telnet paste", "127.0.0.1", transmitEncoding: "iso-8859-1");
             await using var terminal = new TerminalSession(wire, profile, null, 100);
-            typeof(TerminalTab).GetField("session", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
-                .SetValue(tab, terminal);
+            AttachAiFixtureSession(tab, terminal);
             host.AddTerminalTab(tab);
             host.Show();
             host.SelectNotificationTab(tab);
@@ -249,10 +256,9 @@ internal static partial class Program
             var token = deadline.Token;
             var host = new MainWindow(app, () => true);
             var tab = new TerminalTab(Path.Combine(directory, "ai-queued-paste.ttty"));
-            using var wire = new HeldPasteReplyWire();
+            using var wire = new HeldPasteReplyWire(bracketed);
             await using var terminal = new TerminalSession(wire, ConnectionProfile.CreateTelnet("Queued paste", "127.0.0.1"), null, 100);
-            typeof(TerminalTab).GetField("session", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
-                .SetValue(tab, terminal);
+            AttachAiFixtureSession(tab, terminal);
             host.AddTerminalTab(tab);
             host.Show();
             host.SelectNotificationTab(tab);
@@ -263,8 +269,6 @@ internal static partial class Program
             terminal.InputSendQueued += InputQueued;
             try
             {
-                if (bracketed)
-                    await terminal.ProcessPayloadAsync(TerminalReceiveSource.Data, "\u001b[?2004h"u8.ToArray(), token);
                 Check(ai.Share(tab, peer) is null && ai.Grant(tab) is null, "The queued paste fixture could not obtain control.");
                 string session = tab.AiSharing!.Id, control = tab.AiSharing.Control!.Id;
                 Check(await terminal.ProcessOutputAsync(token), "The fixture did not receive the status query.");
@@ -320,8 +324,7 @@ internal static partial class Program
             var tab = new TerminalTab(Path.Combine(directory, "ai-paste-takeover-delivery.ttty"));
             using var wire = new TakeoverPasteWire(accepted);
             await using var terminal = new TerminalSession(wire, ConnectionProfile.CreateTelnet("Paste takeover", "127.0.0.1"), null, 100);
-            typeof(TerminalTab).GetField("session", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
-                .SetValue(tab, terminal);
+            AttachAiFixtureSession(tab, terminal);
             host.AddTerminalTab(tab);
             host.Show();
             host.SelectNotificationTab(tab);
@@ -422,7 +425,7 @@ internal static partial class Program
         public void Dispose() { }
     }
 
-    private sealed class HeldPasteReplyWire : ISessionWire
+    private sealed class HeldPasteReplyWire(bool bracketed) : ISessionWire
     {
         internal TaskCompletionSource ReplyStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource ReleaseReply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -430,8 +433,10 @@ internal static partial class Program
         internal int PasteWrites { get; private set; }
         public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token)
         {
-            "\u001b[5n"u8.CopyTo(buffer.Span);
-            return ValueTask.FromResult(4);
+            // Deliver the mode change under the same session lock as the status query and viewport updates.
+            var request = bracketed ? "\u001b[?2004h\u001b[5n"u8 : "\u001b[5n"u8;
+            request.CopyTo(buffer.Span);
+            return ValueTask.FromResult(request.Length);
         }
         public ValueTask<int> WriteSomeAsync(ReadOnlyMemory<byte> buffer, CancellationToken token)
         {

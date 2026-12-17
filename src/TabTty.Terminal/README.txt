@@ -1,4 +1,4 @@
-TabTty Rust terminal core (ABI 10)
+TabTty Rust terminal core
 
 The Rust terminal model owns source decoding, VT execution, screen buffers,
 retained history, input-mode encoding, and Text and Terminal recording effects.
@@ -6,10 +6,11 @@ DATA and stderr have separate decoder and parser state. Local echo uses UTF-8.
 The supported legacy mappings use Win32 or Windows ICU. JIS designations and
 character conversion use Windows ICU.
 
-The application orders model calls and owns transports, Raw recording,
-file writers, presentation, and AI authorization and publication. The native
-history seam supplies stable row anchors, bounded Unicode slices, and proofs
-that detect changes to retained text, including edits that restore prior text.
+Rust owns the session protocols and orders operations within each session.
+The application owns recording-file writes, presentation, and AI authorization
+and publication. Native history supplies stable row anchors, bounded Unicode
+slices, and proofs that detect changes to retained text, including edits
+that restore prior text.
 
 Resource admission
 
@@ -29,8 +30,14 @@ Resource admission
 C ABI
 
 The library is tabtty_terminal.dll with the cdecl calling convention.
-Entry points and repr(C) layouts are defined in src/lib.rs. The .NET adapter
-checks ABI version and layout compatibility when opening a terminal.
+See eng/TerminalBundle.props for the required ABI and src/ for the exported
+functions and repr(C) layouts. The .NET adapter checks the ABI and layouts
+when opening a terminal.
+
+tc_part_begin and tc_part_end coordinate the display and receive-only
+models. The end request identifies the part that owns the recording.
+tc_receive_plan copies Raw bytes with their part number before checking
+display and Text resource limits. Local echo does not enter Raw recording.
 
 Operation numbers for tc_preflight
 

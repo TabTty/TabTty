@@ -166,6 +166,12 @@ internal static class ApplicationResources
     public static ResourceQuota LogPayload { get; } = new(256L * 1024 * 1024, trackPeak: true);
     public static SemaphoreSlim LogIo { get; } = new(128);
     public static ResourceQuota SearchCache { get; } = new(64L * 1024 * 1024);
-    public static ResourceQuota LayoutCache { get; } = new(128L * 1024 * 1024);
+    // WPF finalizers can need the dispatcher that is requesting this cache
+    // entry. Fall back to uncached drawing instead of waiting during layout.
+    public static ResourceQuota LayoutCache { get; } = new(128L * 1024 * 1024, collectOnPressure: false
+#if RENDER_DIAGNOSTICS
+        , trackPeak: true
+#endif
+    );
     public static SemaphoreSlim FilePreparations { get; } = new(4);
 }

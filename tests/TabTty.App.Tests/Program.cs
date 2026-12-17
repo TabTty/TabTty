@@ -79,6 +79,30 @@ internal static partial class Program
 #pragma warning restore WPF0001
         try
         {
+#if RENDER_DIAGNOSTICS
+            if (args is ["--render-turnover", var cycle])
+            {
+                CheckChangingRows(cycle);
+                return 0;
+            }
+            if (args is ["--render-workload", var config, var traceFile, var outputFile])
+            {
+                RequireDesktopInput();
+                RunScenario(application.Dispatcher, () =>
+                    RenderWorkload(settingsDirectory, config, traceFile, outputFile));
+                return 0;
+            }
+            if (args is ["--render-check"])
+            {
+                RequireDesktopInput();
+                CheckTailAfterEviction();
+                RunScenario(application.Dispatcher, CheckAsciiDrawing);
+                TerminalRowReuse();
+                RunScenario(application.Dispatcher, () => CheckTabRestoreAsync(settingsDirectory));
+                Console.WriteLine("PASS terminal rendering");
+                return 0;
+            }
+#endif
             if (args is ["--maintenance"])
             {
                 CheckMaintenancePersistence(application, settingsDirectory);
@@ -234,7 +258,7 @@ internal static partial class Program
                 "--telnet-profile-addresses" or "--tab-interactions" or "--profile-editor-heading" or "--profile-log-collision" or "--macro-profile-connect" or
                     "--macro-launch" or "--macro-network" or "--macro-cloud" or "--profile-trust" or "--vault-first-use" or "--vault-rename" or
                     "--post-connection-macro" or "--post-connection-editor"] or
-                ["--transfer-window-close" or "--fullscreen-vim" or "--overload-controls" or "--sftp-batch" or "--transfer-followups" or "--mixed-network-profiles", _] or
+                ["--transfer-window-close" or "--fullscreen-vim" or "--overload-controls" or "--sftp-batch" or "--transfer-followups" or "--mixed-network-profiles" or "--ssh-reconnect-output", _] or
                 ["--ssh-profile-dialogs", _, _] or
                 ["--macro-reset-relaunch", _, _])
             {
@@ -244,6 +268,7 @@ internal static partial class Program
                     "--native-utf8-baseline" => TerminalReceivesWhilePresentationIsPaused(verifyNativeResidency: true),
                     "--telnet-profile-addresses" => CheckTelnetProfileAddresses(),
                     "--ssh-profile-dialogs" => CheckSshProfileDialogs(application, settingsDirectory, int.Parse(args[1]), args[2]),
+                    "--ssh-reconnect-output" => CheckSshReconnectOutputAsync(settingsDirectory, int.Parse(args[1])),
                     "--mixed-network-profiles" => CheckMixedNetworkProfiles(application, settingsDirectory, int.Parse(args[1])),
                     "--disconnected-tabs" => DisconnectedTabsRespectSettingsAndBulkClose(application, settingsPath),
                     "--terminal-tab-close" => CheckTerminalClosure(application, settingsDirectory),
@@ -2119,6 +2144,24 @@ internal static partial class Program
         }
     }
 
+    private static async Task<TerminalSnapshot?> FirstRestoredFrameAsync(TerminalSurface surface,
+        TabControl tabs, TabItem sessionTab, CancellationToken token)
+    {
+        var first = new TaskCompletionSource<TerminalSnapshot?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Painted()
+        {
+            if (surface.IsPresentationActive) first.TrySetResult(surface.Snapshot);
+        }
+        surface.ViewportRendered += Painted;
+        try
+        {
+            tabs.SelectedItem = sessionTab;
+            tabs.UpdateLayout();
+            return await first.Task.WaitAsync(token);
+        }
+        finally { surface.ViewportRendered -= Painted; }
+    }
+
     private static async Task TerminalReceivesWhilePresentationIsPaused(bool verifyNativeResidency, string peerHost = "127.0.0.1")
     {
         long initialModels = Interlocked.Read(ref NativeTerminalCoreDiagnostics.CreatedModels);
@@ -2209,8 +2252,37 @@ internal static partial class Program
             host.UpdateLayout();
             expectedText += "!![[SGR:32]]!!background!![[SGR:0]]!!\r\n" + query;
             await CheckPausedAsync("\u001b[32mbackground\u001b[0m\r\n", expectedText);
-            tabs.SelectedItem = sessionTab;
+            var oldView = surface.Snapshot;
+            var restored = await FirstRestoredFrameAsync(surface, tabs, sessionTab, deadline.Token);
+            if (ReferenceEquals(restored, oldView) || restored?.Contains("background") != true)
+                throw new InvalidOperationException("The restored tab drew stale output before the pending snapshot.");
             await WaitForLineAsync("background");
+
+            // Queue a capture, hide the tab before its dispatcher continuation,
+            // then commit another line while the dispatcher is still occupied.
+            var session = terminal.InputSession!;
+            tabs.SelectedItem = otherTab;
+            host.UpdateLayout();
+            await SendOutputAsync("before-hide\r\n");
+            expectedText += "before-hide\r\n" + query;
+            tabs.SelectedItem = sessionTab;
+            host.UpdateLayout();
+            await Dispatcher.Yield(DispatcherPriority.Input);
+            tabs.SelectedItem = otherTab;
+            host.UpdateLayout();
+            var prior = session.GetOutputAsync(deadline.Token).GetAwaiter().GetResult();
+            if (!prior.Contains("before-hide") || surface.Snapshot!.Contains("before-hide") || !terminal.HasPendingFrame)
+                throw new InvalidOperationException("Expected an outstanding viewport update.");
+            byte[] late = "before-restore\r\n"u8.ToArray();
+            received.Write(late);
+            expectedText += "before-restore\r\n";
+            wire.Write(late);
+            if (!SpinWait.SpinUntil(() => session.ReceivedPayloadBytes >= received.Length, 3000) ||
+                !session.GetOutputAsync(deadline.Token).GetAwaiter().GetResult().Contains("before-restore"))
+                throw new InvalidOperationException("Output was not committed before restoring the tab.");
+            restored = await FirstRestoredFrameAsync(surface, tabs, sessionTab, deadline.Token);
+            if (restored?.Contains("before-restore") != true)
+                throw new InvalidOperationException("A capture started before hiding satisfied a later restore.");
 
             SystemCommands.MinimizeWindow(host);
             await WaitUntilAsync(() => host.WindowState == WindowState.Minimized);
@@ -2848,6 +2920,7 @@ internal static partial class Program
         frame.Measure(new Size(900, 230));
         frame.Arrange(new Rect(0, 0, 900, 230));
         frame.UpdateLayout();
+        SetTerminalTestDpi(frame, surface, 1);
         var bitmap = new RenderTargetBitmap(900, 230, 96, 96, PixelFormats.Pbgra32);
         bitmap.Render(frame);
         byte[] pixels = new byte[900 * 230 * 4];
@@ -2895,6 +2968,24 @@ internal static partial class Program
         output.ReleaseNativeState();
     }
 
+    private static void SetTerminalTestDpi(FrameworkElement root, TerminalSurface surface, double scale)
+    {
+        static bool Matches(Visual visual, double scale)
+        {
+            var dpi = VisualTreeHelper.GetDpi(visual);
+            return dpi.DpiScaleX == scale && dpi.DpiScaleY == scale;
+        }
+        if (!Matches(root, scale) || !Matches(surface, scale))
+        {
+            VisualTreeHelper.SetRootDpi(root, new DpiScale(scale, scale));
+            surface.InvalidateMeasure();
+            surface.InvalidateVisual();
+            root.UpdateLayout();
+        }
+        if (!Matches(root, scale) || !Matches(surface, scale))
+            throw new InvalidOperationException($"The test root and terminal must both render at {scale}.");
+    }
+
     private static void TerminalBackgroundAndViewportUseWholeCells()
     {
         var glyph = new FormattedText("M", System.Globalization.CultureInfo.InvariantCulture,
@@ -2922,6 +3013,7 @@ internal static partial class Program
                 frame.Measure(size);
                 frame.Arrange(new Rect(size));
                 frame.UpdateLayout();
+                SetTerminalTestDpi(frame, surface, 1);
                 surface.ScrollToEnd();
                 frame.UpdateLayout();
                 int visible = (int)Math.Floor(heightInRows);
@@ -2935,9 +3027,10 @@ internal static partial class Program
                 if (Math.Abs(top) > 0.01)
                     throw new InvalidOperationException("The latest output moved away from the top of the terminal.");
             }
-            double firstRowTop = surface.TranslatePoint(((RectangleGeometry)surface.Clip).Rect.TopLeft, frame).Y;
             foreach (double scale in new[] { 1.0, 1.25 })
             {
+                SetTerminalTestDpi(frame, surface, scale);
+                double firstRowTop = surface.TranslatePoint(((RectangleGeometry)surface.Clip).Rect.TopLeft, frame).Y;
                 var bitmap = new RenderTargetBitmap((int)Math.Ceiling(frame.ActualWidth * scale),
                     (int)Math.Ceiling(frame.ActualHeight * scale), 96 * scale, 96 * scale, PixelFormats.Pbgra32);
                 bitmap.Render(frame);
@@ -2952,6 +3045,7 @@ internal static partial class Program
                 if (pixels[0] < 250 || pixels[2] > 5)
                     throw new InvalidOperationException("The next background color did not start at its cell.");
             }
+            SetTerminalTestDpi(frame, surface, 1);
             frame.ScrollToTop();
             frame.UpdateLayout();
             var historyClip = ((RectangleGeometry)surface.Clip).Rect;
@@ -3081,6 +3175,7 @@ internal static partial class Program
             frame.Measure(size);
             frame.Arrange(new Rect(size));
             frame.UpdateLayout();
+            SetTerminalTestDpi(frame, surface, 1);
             var input = (TextBox)VisualTreeHelper.GetChild(surface, 0);
             byte[] before = Capture();
             var composition = new ImeTestComposition(input);
@@ -3175,6 +3270,7 @@ internal static partial class Program
             tab.Measure(size);
             tab.Arrange(new Rect(size));
             tab.UpdateLayout();
+            SetTerminalTestDpi(tab, surface, 1);
             surface.ScrollToEnd();
             tab.UpdateLayout();
             double chrome = surface.Scroller.ActualHeight - surface.Scroller.ViewportHeight;

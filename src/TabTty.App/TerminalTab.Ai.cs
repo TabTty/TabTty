@@ -13,10 +13,10 @@ internal sealed partial class TerminalTab
     private readonly WrapPanel aiActions = new();
     private AiCollaboration.Sharing? actionShare;
     private AiCollaboration.Control? actionControl;
-    private TerminalSession? retainedAiSession;
+    private bool awaitingReconnectFrame;
     private long aiAuthorityRevision;
     internal AiCollaboration.Sharing? AiSharing { get; set; }
-    internal TerminalSession? AiSession => removed ? null : session ?? retainedAiSession;
+    internal TerminalSession? AiSession => removed || awaitingReconnectFrame ? null : DisplaySession ?? retainedSession;
     internal MainWindow? AiHost => tabHost?.Invoke();
     internal (int Columns, int Rows) AiGrid => snapshot is { } view ? (view.Columns, view.ScreenRows) : appliedGrid;
     internal bool HasAiHighlightRules => highlightState.Matcher is { IsEmpty: false };

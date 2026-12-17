@@ -16,6 +16,8 @@ for (let index = 0; index < 4096; index++) {
     ][index % 6]);
 }
 const cycle = Buffer.from(lines.join(''), 'utf8');
+module.exports = cycle;
+if (require.main !== module) return;
 const output = process.argv[2];
 if (!output) throw new Error('Pass an output filename stem.');
 fs.mkdirSync(path.dirname(output), { recursive: true });

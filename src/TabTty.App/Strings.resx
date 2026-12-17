@@ -280,6 +280,9 @@
   <data name="HostStoreInvalid" xml:space="preserve"><value>The SSH host-key store is invalid.</value></data>
   <data name="Authenticate" xml:space="preserve"><value>Authenticate</value></data>
   <data name="SshMessages" xml:space="preserve"><value>SSH messages</value></data>
+  <data name="SshReconnectOutput" xml:space="preserve"><value>Terminal output from the last reconnect attempt</value></data>
+  <data name="SshReconnectOutputHint" xml:space="preserve"><value>Right-click the terminal and select SSH messages to view output from this attempt.</value></data>
+  <data name="SshReconnectOutputUnavailable" xml:space="preserve"><value>Unable to display the terminal output. Reopen SSH messages to try again.</value></data>
   <data name="NoHighlighting" xml:space="preserve"><value>No highlighting</value></data>
   <data name="HighlightSet" xml:space="preserve"><value>Highlight set</value></data>
   <data name="HighlightSets" xml:space="preserve"><value>Highlight set management</value></data>
@@ -933,6 +936,9 @@ The AI app can send keys and multiple lines of commands without asking again, us
   <data name="RecordingWriteTimedOut" xml:space="preserve"><value>Recording write timed out.</value></data>
   <data name="RecordingOperationPending" xml:space="preserve"><value>A recording operation is still in progress. Wait for it to finish and try again.</value></data>
   <data name="TerminalExecutionFailed" xml:space="preserve"><value>The terminal operation failed during execution.</value></data>
+  <data name="TerminalResizeLimit" xml:space="preserve"><value>Resource limit reached. The terminal could not be resized.</value></data>
+  <data name="TerminalCaptureLimit" xml:space="preserve"><value>Resource limit reached. The terminal view may be out of date.</value></data>
+  <data name="TerminalCaptureFailed" xml:space="preserve"><value>Unable to refresh the terminal view. The displayed output may be out of date.</value></data>
   <data name="RecordingResourceLimit" xml:space="preserve"><value>The session reached its resource limit. The recording may be incomplete.</value></data>
   <data name="RecordingQueueLimit" xml:space="preserve"><value>The recording queue reached its limit.</value></data>
   <data name="RecordingApplicationLimit" xml:space="preserve"><value>The application recording budget reached its limit.</value></data>

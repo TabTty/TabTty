@@ -190,17 +190,6 @@ public sealed class TerminalOutput
         }
     }
 
-    internal void BeginRecording(bool text, int interval, Action<byte[]>? publish, Action? rejected = null, bool raw = false)
-    {
-        uint flags = (publish is null ? 0U : text ? 2U : 1U) | (raw ? RawRecording : 0U);
-        native.BeginRecording(flags, interval);
-        intervalFlags = flags;
-        recordingFlags = flags & 3;
-        native.RecordingRefused = rejected;
-        if (text) textRecord = publish;
-        else terminalRecord = publish;
-    }
-
     internal void EndPart(TerminalOutput? text, int owner, int interval, bool abort)
     {
         native.EndPart(intervalFlags, owner, interval, abort, text?.RecordingProjection ?? default, terminalRecord);

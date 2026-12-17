@@ -157,7 +157,7 @@ internal static class NativeTerminalContracts
         var quota = new ResourceQuota(32 * 1024 * 1024, collectOnPressure: false);
         using var display = new NativeTerminalCore(80, 24, 1000, 1, quota);
         display.SetRecordingThreshold(511);
-        display.BeginRecording(1, 1);
+        display.BeginPart(null, 1, 1);
         var output = new List<byte>();
         string letters = new string('A', 511) + "B";
         string setup = "\r\uFEFF" + string.Concat(Enumerable.Repeat("\u001bE", 24)) + letters;

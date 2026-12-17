@@ -6,8 +6,9 @@ status: superseded by ADR-0007
 
 Superseded for the target architecture on 2026-11-16 by
 [ADR 0007](0007-complete-terminal-processing-in-rust.md), at the user's request.
-The decision below records the earlier adoption and still describes the current
-partial implementation; the complete Rust replacement has not been implemented.
+The handoff below describes the earlier partial implementation. The
+[cutover](https://github.com/TabTty/TabTty/commit/c2291df4f12d3606f3daa00ca464fee6f890a934)
+removed the managed terminal and its selection switch on 2026-11-17.
 
 Accepted on 2026-11-15 after the user requested production adoption of the Rust
 terminal-core experiment. UTF-8 decoding, normal-screen editing, retained rows,

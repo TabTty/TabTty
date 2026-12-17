@@ -301,7 +301,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         if (sizeof(EffectsView) != 72 || sizeof(CellView) != 32 || sizeof(RowView) != 88 ||
             sizeof(SnapshotView) != 48 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
-            sizeof(NativeSshMux.Channels) != 36 || Native.AbiVersion() != 49)
+            sizeof(NativeSshMux.Channels) != 36 || Native.AbiVersion() != 50)
             throw new TerminalEngineException();
         this.quota = quota;
         // Admission precedes native allocation; unused temporary allowance is released
@@ -373,12 +373,6 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         Check(Native.BeginPart(handle, text?.handle.DangerousGetHandle() ?? 0, flags, checked((uint)interval)), "begin recording part");
         ReconcileMemoryCharge();
         text?.ReconcileMemoryCharge();
-    }
-
-    internal void BeginRecording(uint flags, int epoch)
-    {
-        Check(Native.BeginRecording(handle, flags, checked((uint)epoch)), "begin recording");
-        ReconcileMemoryCharge();
     }
 
     internal Action<int, byte[]>? RawSink { get; set; }
@@ -660,7 +654,10 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             var rows = new TerminalSnapshot(result, (snapshot.Flags & 4) != 0, snapshot.CursorRow,
                 snapshot.CursorColumn, snapshot.Columns, snapshot.ScreenRows, snapshot.ScreenStart,
                 (snapshot.Flags & 1) != 0, (TerminalCursorShape)snapshot.CursorShape,
-                (snapshot.Flags & 2) != 0, DecodeMouseMode(snapshot.MouseTracking, snapshot.MouseGeneration), admittedCopies: copies);
+                (snapshot.Flags & 2) != 0, DecodeMouseMode(snapshot.MouseTracking, snapshot.MouseGeneration), admittedCopies: copies)
+            {
+                LayoutEpoch = LayoutEpoch
+            };
             GC.KeepAlive(handle);
             resultSnapshot = rows;
             return true;
@@ -1006,8 +1003,6 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             uint abort, out EffectsView effects, out EffectsView textEffects);
         [DllImport(Library, EntryPoint = "tc_part_begin", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int BeginPart(CoreHandle display, nint text, uint flags, uint interval);
-        [DllImport(Library, EntryPoint = "tc_begin_recording", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int BeginRecording(CoreHandle handle, uint flags, uint interval);
         [DllImport(Library, EntryPoint = "tc_receive_plan", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ReceivePlan(CoreHandle handle, nint projection, uint receiveFlags, uint source,
             byte* data, uint length, uint flags, byte* raw, uint workspace, out ReceivePlan plan);

@@ -22,6 +22,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     private Dictionary<long, int>? indices;
     private Dictionary<long, int>? logicalIndices;
     public bool IsAlternateScreen { get; }
+    internal long LayoutEpoch { get; init; }
     public int Count => rows.Length;
     public string this[int index] => rows[index].Text;
     public int CursorRow { get; }

@@ -28,10 +28,11 @@ impl Session {
     }
 
     fn encoded(page: u32) -> Self {
+        let display = Handle::encoded(page);
         let text = Handle::encoded(page);
         assert_eq!(unsafe { tc_receive_only(text.0) }, 0);
-        assert_eq!(unsafe { tc_begin_recording(text.0, 2, 1) }, 0);
-        Self { display: Handle::encoded(page), text }
+        assert_eq!(unsafe { tc_part_begin(display.0, text.0, 0, 1) }, 0);
+        Self { display, text }
     }
 
     fn receive(&self, bytes: &[u8], expected: &[u8]) {
@@ -57,9 +58,11 @@ impl Session {
     }
 
     fn cutoff(&self, expected: &[u8]) {
+        let mut display = MaybeUninit::uninit();
         let mut out = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_cutoff_recording(self.text.0, 2, 2, 0, out.as_mut_ptr()), 0);
+            assert_eq!(tc_part_end(self.display.0, self.text.0, 0, 1, 2, 0,
+                display.as_mut_ptr(), out.as_mut_ptr()), 0);
             Self::check(out.assume_init(), expected);
         }
     }
@@ -211,11 +214,7 @@ fn literal_marker_prefix_is_escaped_and_a_partial_prefix_finishes_once() {
     session.flush();
     session.receive(b"[[BS]]!!", b"!![[!![[]]!!BS]]");
     session.flush();
-    let mut out = MaybeUninit::uninit();
-    unsafe {
-        assert_eq!(tc_cutoff_recording(session.text.0, 2, 2, 0, out.as_mut_ptr()), 0);
-        Session::check(out.assume_init(), b"!![[FRG:hex=2121]]!!");
-    }
+    session.cutoff(b"!![[FRG:hex=2121]]!!");
     session.flush_with_flags(0);
     session.flush_with_flags(0);
 }
@@ -277,7 +276,7 @@ fn text_acceptance_examples_preserve_each_operation_boundary() {
                 Eof(expected) => session.eof(expected),
                 Stop(expected) => { session.cutoff(expected); flags = 0; }
                 Resume => {
-                    assert_eq!(unsafe { tc_begin_recording(session.text.0, 2, 3) }, 0);
+                    assert_eq!(unsafe { tc_part_begin(session.display.0, session.text.0, 0, 3) }, 0);
                     flags = 2;
                 }
             }

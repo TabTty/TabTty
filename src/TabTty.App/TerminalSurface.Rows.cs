@@ -5,12 +5,22 @@ namespace TabTty.App;
 
 internal sealed partial class TerminalSurface
 {
-    private sealed record CachedRow(long Revision, DrawingGroup Body, ResourceReservation Charge,
+    private readonly ContainerVisual rowLayer = new();
+    private readonly DrawingVisual cursorLayer = new();
+    private sealed record CachedRow(long Revision, DrawingVisual Body, ResourceReservation Charge,
         TerminalHighlightSpan[] Highlights);
     private readonly Dictionary<long, CachedRow> rowDrawings = [];
 
+    private void ClearLayers()
+    {
+        renderedSnapshotVersion = -1;
+        rowLayer.Children.Clear();
+        using (cursorLayer.RenderOpen()) { }
+    }
+
     private void ClearRowDrawings()
     {
+        ClearLayers();
         foreach (var entry in rowDrawings.Values) entry.Charge.Dispose();
         rowDrawings.Clear();
     }
@@ -82,7 +92,7 @@ internal sealed partial class TerminalSurface
     private ResourceReservation? ReserveRow(TerminalSnapshot view, int row)
     {
         // Include the cell drawing, transform and brush even if their own
-        // caches later evict them while this frozen row still refers to them.
+        // caches later evict them while this visual still refers to them.
         long charge = 4096L + view.GetCells(row).Length * 10240L + view[row].Length * 32L +
             highlights.GetValueOrDefault(row).Length * 128L;
         try { return ApplicationResources.LayoutCache.Reserve(charge); }
