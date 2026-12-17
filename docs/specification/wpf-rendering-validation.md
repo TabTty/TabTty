@@ -215,7 +215,9 @@ foreach ($mode in 'equal','one-busy') {
 The local run used cached JavaScript sources for the SSH peer at the same
 version and a new disposable fixture key. Keep keys and captures local.
 The JSON reports identify the packaged application DLL in `packageSha256`.
-The ZIP has its own digest above. To check the packaged reports offline,
+The ZIP has its own digest above. Keep each JSON file alongside its
+`.counts` and `.counts.inputs` files for the per-session payload and
+input checks. To check the packaged reports offline,
 run from the final checkout containing this document.
 
 ```powershell
