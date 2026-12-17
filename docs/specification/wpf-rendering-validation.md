@@ -150,6 +150,19 @@ Windows x64 desktop, Consolas, the .NET 10 SDK with WPF, Visual Studio C++
 x64 build tools with the desktop CRT and Windows SDK, native Windows Perl,
 the Rust MSVC toolchain, PowerShell 7.4 or newer, and Node 24 with npm.
 
+We verified the published final checkout independently. All 391 files in
+the source, tests, build tools, targets and solution matched the tested
+checkout after line-ending normalization. For this second build we used
+the OpenSSL and bcrypt outputs built from the identical sources in the
+comparison checkout. The fresh Rust and Release builds and the ordinary
+rendering checks passed.
+
+This host required a shorter process PATH so MSBuild could find Windows
+PowerShell. Its nested shell also failed to resolve `Get-FileHash`. We
+included the Windows PowerShell system modules in the process module path
+and ran the terminal build script directly before building the solution.
+The same explicit step can be used before the archived comparison build.
+
 For the archived comparison, check out
 `4d525f54cacf9db53b2149ea39784bc3e32f926b` and follow the
 [original instructions](https://github.com/TabTty/TabTty/blob/4d525f54cacf9db53b2149ea39784bc3e32f926b/docs/specification/wpf-rendering-validation.md#reproduce-on-windows).
@@ -174,6 +187,8 @@ For the final package, run these commands in a clean checkout of the
 
 ```powershell
 ./eng/Prepare-Native.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./eng/Build-TerminalCore.ps1 -Configuration Release
+if ($LASTEXITCODE) { throw 'Rust bundle verification failed' }
 dotnet build TabTty.slnx -c Release
 $release = 'artifacts/TabTty-win-x64'
 ./eng/Publish.ps1 -OutputDirectory $release
