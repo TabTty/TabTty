@@ -1,0 +1,37 @@
+{
+  "receivers": 4,
+  "completed": true,
+  "failure": null,
+  "digest": "F5DA2E9FE22BF6C87651BE480311211ADDDE718C2B2A6F2E6B3985E6B493301F",
+  "terminalDigest": "1A36DD6BB5EB1E62BC40708B647DD43063DE13BCDAF1885CC15D849E27F9A685",
+  "bytesPerReceiver": 3314821,
+  "peakPrivate": 304529408,
+  "peakWorkingSet": 396070912,
+  "phases": [
+    {
+      "name": "visible_seed",
+      "peakPrivate": 301613056,
+      "peakWorkingSet": 378249216
+    },
+    {
+      "name": "unselected_receive",
+      "peakPrivate": 304529408,
+      "peakWorkingSet": 388923392
+    },
+    {
+      "name": "minimized_receive",
+      "peakPrivate": 304529408,
+      "peakWorkingSet": 388890624
+    },
+    {
+      "name": "eof_and_drain",
+      "peakPrivate": 295661568,
+      "peakWorkingSet": 384221184
+    },
+    {
+      "name": "restoration",
+      "peakPrivate": 298745856,
+      "peakWorkingSet": 396070912
+    }
+  ]
+}
