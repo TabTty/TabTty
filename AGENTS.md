@@ -12,6 +12,18 @@ Before profile, window/tab lifecycle, or receive-logging design, read
 constraints in `docs/drafts/future-macro-design.md` without implementing a macro
 runtime in the initial release.
 
+## Verification responsibilities
+
+When implementing fixes or improvements, use short, targeted tests to check
+their effects. Leave long-running formal acceptance tests, including the
+30-minute workload runs, to the reviewer. Report short-run results separately
+from formal acceptance results.
+
+When addressing review feedback, include optional maintainability improvements
+alongside required fixes. For each finding, check related code paths and tests
+for similar problems without waiting for a separate request. Fix any related
+problems you find and verify the fixes with short, targeted tests.
+
 ## Language
 
 Use English by default for repository content, including documentation, code
