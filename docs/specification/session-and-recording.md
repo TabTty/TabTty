@@ -1,57 +1,43 @@
 # Session, input, and recording contract
 
-The [Rust session validation report](rust-session-validation.md) identifies
-the candidate, measured behavior and outstanding device and release checks.
+[日本語](session-and-recording-ja-jp.md) · [Session validation](rust-session-validation.md)
 
-> Accepted logging update, 2026-12-10: [Text](text-log-format.md) records the
-> receive stream with printable control markers. [Terminal](terminal-log-format.md)
-> records unwritten normal-screen content and whole alternate-screen snapshots
-> in UTF-16 LE with BOM, including enabled local echo. LF, orderly stop and
-> alternate entry drain all pending normal content. Qualifying retirement and
-> a count above the enabled threshold use the last window-height physical rows
-> of combined scrollback and normal-screen content at the current terminal width.
-> If all unwritten content lies inside this bottom-aligned viewport, emit it all.
-> Otherwise emit unwritten content that retires or lies outside the viewport and
-> keep unwritten survivors inside it pending. Actual pane scrolling has no effect.
-> Alternate exit/stop saves the whole alternate display.
-> Historical edited-row Text rules below are neither the new Text oracle nor
-> automatically Terminal requirements. Both new contracts are settled but not
-> implemented or validated by this documentation change.
+The [Rust session](../adr/0006-order-session-operations-in-rust.md) orders
+transport events, input, terminal operations and recording boundaries. C#
+owns the profile snapshot, permissions, recording files, cross-tab coordination
+and presentation. [Tab and window closure](tab-and-window-closure.md) coordinates
+the lifetime of these resources.
 
-The [connection migration](https://github.com/TabTty/TabTty/issues/294)
-assigns the transport, terminal semantics and per-session operation order to
-Rust. C# owns recording files and their actual I/O, user authorization,
-cross-tab coordination and WPF. The Begin/Cutoff/Abort recording-interface design, including
-activation failure, repeated operations, cancellation, and stale-owner rules,
-is confirmed through Q5. Parser rule sharing is confirmed through Q8. The
-[closure design](tab-and-window-closure.md) records accepted Q9-Q11 and Q13,
-including automatic closure's alignment with explicit closure. Q12a accepts
-ordinary same-target transfer completion without restarting a close confirmation;
-Q12b accepts a later window-close request joining an existing tab closure and
-handling the remaining tabs with required confirmation, without duplicate work
-or a user retry. Q14 accepts the exceptional changed-target outcome and confirms
-candidate 3's final shared understanding. All three designs are ready for
-separately requested implementation; this review performed no implementation,
-prototyping, or runtime validation.
+## Recording formats
 
-Specification baseline, 2026-11-10. This document completes internal ordering
-under the accepted interview decisions; it does not authorize implementation.
-Read with `../drafts/connection-profiles-issue.md` and
-`../drafts/receive-logging-issue.md`. Their user-visible policies remain binding.
+A profile selects any subset of the three formats. All are off by default.
+A connection started without recording cannot enable it midway. A recording
+part covers the same interval for every selected file.
+
+| Format | Contents | Encoding and filename | Enabled local echo |
+| --- | --- | --- | --- |
+| [Raw](#receive-and-display-operations) | Original terminal payload in receive order | Unmodified bytes, `.raw.tttylog` | Excluded |
+| [Text](text-log-format.md) | Received characters, literal TAB/CR/LF and printable operation markers | UTF-8 without an added BOM, `.log` | Excluded |
+| [Terminal](terminal-log-format.md) | Surviving unwritten normal-screen content and whole alternate-screen snapshots | UTF-16 LE with a BOM on new or empty files, `.term.tttylog` | Included |
+
+[ADR 0012](../adr/0012-record-payload-text-and-display-results.md) explains
+the three sources. Remote echo is received payload. Manual input displayed
+locally or echoed by the peer can expose secrets in the corresponding logs.
+Application diagnostics, authentication exchanges and SFTP data are outside
+the terminal payload.
 
 ## Ownership and lifecycle
 
 One application coordinator owns windows, registrations, the selected vault,
 and admission budgets. One session owns its immutable connection snapshot,
 transport, receive sources, terminal models, input queue, and recording group.
-A terminal tab represents that owner through one or more same-session panes,
-under accepted Q165/Q170/Q172 (2026-11-13). Additional panes do not create new
+A terminal tab represents that owner through one or more same-session panes.
+Additional panes do not create new
 transports, receive pipelines, input owners, or recording groups. Broadcast
 input addresses a selected tab's session once, irrespective of its pane count.
-Moving the tab never transfers transport or file ownership. The remaining
-split-view interactions are consolidated in
-[broadcast and split views](broadcast-and-split-views.md), confirmed in Q199.
-The decision history is tracked in `../drafts/broadcast-and-split-issue.md`.
+Moving the tab preserves transport and file ownership. See
+[broadcast and split views](broadcast-and-split-views.md).
+
 Every connection attempt has a unique generation. Reconnect creates a fresh
 generation and terminal state and opens a new recording part when enabled.
 Late results carry their original generation and can only release original resources.
@@ -80,13 +66,10 @@ Independent sessions are scheduled fairly.
 
 ### Terminal-payload transport ownership
 
-Q4-Q6 of the
-[whole-codebase architecture interview](../drafts/whole-codebase-architecture-deepening.md#2-terminal-payload-transport-ownership)
-confirm named complete Start, Send prepared input, Apply committed geometry and
-Disconnect operations. Bind one typed, awaited receive consumer and access to
-current committed geometry before transport I/O. The transport does not construct
-or depend on a concrete `TerminalSession`, and callers do not perform a public
-read/acknowledge recipe. Operation names remain illustrative.
+Start, send prepared input, apply committed geometry and disconnect each
+have a single entry point. Bind the receive consumer and current geometry
+before transport I/O. Await each delivery without exposing the transport's
+acknowledgement steps to the caller.
 
 The Rust transport owns protocol framing/negotiation, startup, wire representation
 of geometry, and readiness, negotiated-echo, receive-EOF and closure facts. The
@@ -95,8 +78,8 @@ received payload, recording boundaries, local echo and committed geometry.
 Rust owns character encoding, VT interpretation,
 terminal state, reflow and recorded content. Telnet IAC/NVT conversion is framing;
 negotiated remote echo is an ordered fact combined with session local-echo policy.
-SFTP and transport-specific actions retain dedicated operations. Existing
-authentication, host-trust and secret owners remain unchanged.
+SFTP and transport-specific actions have dedicated operations. The application
+owns [credential and host-trust decisions](transports-and-authentication.md).
 
 Prepare the session and selected recordings before startup. Process legitimate
 early SSH output before PTY/shell readiness, preserving source and receive order;
@@ -157,7 +140,7 @@ output, report incomplete capture and settle pending ownership without false
 consumption credit. Recording-only failure preserves valid terminal effects
 and replies. Part preparation or first payload write failure ends the connection
 under the [recording lifecycle](#recording-state-and-boundaries). Other recording
-failures preserve a healthy transport. Candidate 1's recording owner independently
+failures preserve a healthy transport. The recording owner independently
 retains finalization, drain, continued-waiting and explicit-loss decisions;
 transport release does not claim recording or retained-output release.
 
@@ -170,17 +153,12 @@ Protocol progress remains independent of that consumer. Channel release does
 not change this section's session/Rust/recording ownership or terminal close
 grace, and does not release upper-owner resources by implication.
 
-This design is ready for separately requested implementation, under the accepted
-[complete-operation contract](../drafts/whole-codebase-architecture-deepening.md#complete-operation-contract-accepted-in-q6)
-and [verification plan](../drafts/whole-codebase-architecture-deepening.md#candidate-2-verification-plan).
-Verify the ordinary interface with real session ordering/Rust and controlled
-I/O/time adapters, retaining independent protocol vectors and real peer/device
-integration. The review performed no implementation, prototyping or runtime
-validation; the verification plan is required future work.
+Verify session ordering with controlled I/O and clocks, independent protocol
+vectors, real peers and physical devices. See [session validation](rust-session-validation.md).
 
 ## Receive and display operations
 
-For [Raw](https://github.com/TabTty/TabTty/issues/299), the Rust session
+For Raw, the Rust session
 determines which original bytes belong to the active recording interval
 in the same ordered operation that accepts the terminal payload. This happens
 after protocol processing and before character decoding. Preserve SSH terminal
@@ -199,23 +177,23 @@ without adding headers, source markers or separators.
 
 Each SSH source owns a decoder, VT parser, charset state, last printable
 character, and initial UTF-8-signature state. Telnet/serial have one source.
-Retain partial units across chunks. Resolve a completed source operation before
-merging it with local echo: for example REP becomes the repeated source text.
+Keep partial units across chunks. During display execution, REP repeats
+that source's last printable character, even if another source or local echo
+has updated the screen in the meantime.
 Embedded executable C0 operations receive their own execution ordinal and are
 removed from the eventual completed-sequence representation.
 
-The source-operation resolution above describes display execution, not Text
-serialization. Text retains the original REP/other control and argument spelling,
-before execution, clipping or alias normalization. Apply local echo to the
-combined display only; do not strip it from a merged string to derive Text.
-Text is a receive stream, not the edited receive-only model's row contents.
+Text preserves received operations and their arguments before execution,
+clipping or normalization. For example, `ESC [ 0 0 5 b` gives the single
+marker `!![[REP:005]]!!`. Local echo contributes only to the display and
+its Terminal recording.
 
 Text uses Raw's byte-level interval eligibility, including eligible suffixes of
 units that began before resume. Retain source parser/decoder context through
 pauses, but represent only eligible fragments. Embedded independently recorded
 controls and interleaved sources preserve original order without duplicate bytes;
 see [boundary rules](text-log-format.md#recording-boundaries-and-ordering).
-The old whole-unit eligibility rule is not the new Text contract. Terminal's
+Terminal's
 [interval and snapshot rules](terminal-log-format.md) attach normal-screen
 eligibility to the moment a display operation takes effect. Source decoding and
 parsing continue through pauses. If an operation completes after resume, capture
@@ -224,200 +202,21 @@ a base received while paused. Other content written only while paused remains
 ineligible. An alternate snapshot after resume includes the whole current
 screen, including paused edits. Exit while paused settles it without output.
 
-## Normal Text identities and versions
+### Display capture
 
-> Historical contract, superseded for Text on 2026-12-10. This section, through
-> the next top-level heading, preserves the old edited-row design and its review
-> evidence. Do not implement it as the new Text format or silently transfer it
-> to Terminal. Use [the receive-stream contract](text-log-format.md) instead.
+On the normal screen, LF, orderly stop and alternate-screen entry drain all
+eligible unwritten content. When unwritten content leaves retention or the
+unwritten-cell count exceeds the configured positive threshold, use the
+bottom window of the shared grid. If all pending content is inside it, drain
+all of it. Otherwise emit pending portions outside the window and any retiring
+portions, keeping the surviving inside portions pending. Scrolling a pane
+never changes this reference. The threshold defaults to 10,240 cells and
+zero disables that trigger. See [capture boundaries](terminal-log-format.md#normal-screen-capture-boundaries-and-scope).
 
-The shared grapheme contract retains the first 256 Unicode scalars of each
-stored spelling and continues processing longer graphemes. Normal-screen Text
-therefore records the receive-only projection's retained edited spelling;
-omitted continuations are absent. Alternate-screen Text and Terminal continue
-to receive their original eligible scalar/operation streams, and Raw retains
-eligible original payload bytes. One source or grid tail reaching its storage
-guard must not skip another projection, recording eligibility or source break
-state. REP uses its source-local retained spelling. Normal bounded omission
-does not fail the session/recording or set an incomplete status; actual I/O and
-resource failures retain their existing policies. See the
-[shared grapheme rules](terminal-and-encodings.md).
-
-Retained rows carry stable content anchors and soft-wrap links. Reflow changes
-row layout, not content identity. Each surviving span records its text revision,
-recording-interval provenance, explicit-space/tab origin, and whether that
-revision has already been submitted. Metadata is charged to the session budget.
-Keep this information only while its content remains retained; do not keep an
-unbounded set of every line ever seen.
-
-Received LF finalizes the eligible logical line being left, including surviving
-soft-wrap continuations. An immediately preceding CR from the same receive
-source gives a CRLF boundary; another operation from that source breaks that
-pair, while local echo and another source cannot complete it. Chunk boundaries
-do not break a pair. CR itself edits the cursor without finalizing. VT, FF,
-IND, NEL, RI, cursor addressing, local wrapping, and UI scrolling add no log LF.
-
-Serialize cells in logical content order, joining soft wraps without separators.
-Keep explicit received spaces, including trailing ones; omit unused/erased tail
-cells. Emit a tracked TAB only if its final span still equals ordinary eight-
-column tab expansion from that serialized column and hides no surviving text.
-Otherwise emit its final spaces/text. Never infer TAB from unrelated spaces.
-Keep clusters whole. A genuine received empty-line boundary records its newline;
-an erasure alone does not create a blank record.
-
-After submission, mark exactly those content revisions and that boundary as
-recorded. A new LF on a distinct new empty line is distinct output. Revisiting
-unchanged finalized content does not resubmit its old boundary. A later actual
-text edit creates an unrecorded revision; its next finalization appends the
-updated surviving line, never edits a previous file region. Rewriting identical
-cells without changing content does not create another text revision.
-
-Before quota/scroll retirement, serialize eligible unrecorded spans about to
-leave all retention, without LF, then mark/remove those spans. Later finalization
-submits only the remaining unrecorded continuation plus its genuine boundary.
-No retirement record is made merely when a row enters scrollback. Explicit
-erase/delete/overwrite/insertion truncation removes unfinished content without
-a pre-edit snapshot. This includes ED2/ED3 adaptations. A replacement in a
-surviving already-recorded portion can produce a later revised snapshot; no
-attempt is made to reconstruct a shell command or rewrite the earlier prefix.
-
-On a non-newline flush, visit eligible dirty retained content top to bottom,
-without synthetic separators or already-recorded versions. Cursor addressing
-can thus produce an imperfect transcript, as accepted in Q150. A logger does
-not interpret prompts, shell escapes, cursor movement, or local Enter as
-command acceptance.
-
-### Text recording when a logical line is split
-
-An edit revises the logical output line that contains the edited text at the
-time of the edit. If a later row operation breaks a soft-wrap link, each
-surviving part inherits the pending revision and can be submitted independently.
-An edit made after the split revises only the part containing that edit.
-The split preserves any spans already submitted for the current revision.
-
-Track the received line ending separately from the body. A part that retains
-its previously finalized end in the same revision keeps the end recorded.
-The new end created by a split has no recorded line ending. A non-newline flush
-submits pending body bytes and leaves a new ending available for the next
-received LF or CRLF. An empty row inserted between the parts is independent
-of both.
-
-If an edit made before the split is fully undone before any part of its
-revision has been submitted, the matching parts regain their recorded body
-coverage. Input or a newline on the independent blank does not submit the
-split revision. If a part has already submitted bytes of that revision,
-including at retirement, the append-only rule applies. Restoring the other
-part to its earlier spelling leaves that part's updated body due. Restoring
-the body leaves the first newline on the new upper end due if that end has
-not yet been submitted.
-
-A second split passes the pending revision of the part being split to
-each surviving part. This also applies when the edited cell that gave
-rise to the revision is now in scrollback, separated from the visible
-parts by inserted rows. For example, if edited A is in scrollback and
-joined BC is still due, splitting BC leaves A, B and C due. Receiving
-CRLF on C then submits C and its ending, and a flush still submits A and B.
-Conversely, if both bodies and the original ending were already submitted
-when B and C were separated, B has a new ending and C keeps its recorded ending.
-
-For the same source, byte order and intervening terminal operations,
-dividing a receive into calls preserves the concatenated Text output
-and the bytes still due at each CRLF, retirement or flush. If an
-unsubmitted edit is fully undone before another edit begins, its effect
-on the submitted revision ends at the undo, even when both edits arrive
-in one call.
-
-For successive erases with no intervening write, submission or layout
-change, erasing the same cells together, in pieces, or repeatedly gives
-the same body and ending state. Include the complete glyph when the
-requested range touches either half of a wide glyph. Preserve the
-surviving tab slots and explicit spaces. A surviving format mark keeps
-its position relative to those bytes. By itself a zero-width mark on a
-continuation does not require the erased preceding row to contribute
-padding. A surviving visible glyph on that continuation can still
-require spaces to preserve its column.
-
-Associate each required gap with the surviving item whose received position
-requires it. A character explicitly written at a logical column retains the
-spaces needed to reach that column. A character carried through reflow does
-not acquire a neighbour's temporary position merely by sharing its display
-row. For example, let `K` occupy logical column 68. An explicitly positioned
-`X` at column 81 retains the twelve spaces between `K` and `X`. An unpositioned
-`Y` which follows `K` in the recorded body remains adjacent to `K` after a
-temporary input beyond `Y` is removed. This remains true whether a reflow
-boundary falls immediately before or after `K`. If the temporary input was
-submitted, submit the restored body; otherwise restoration alone emits
-nothing. Do not transfer the gap owned by `K` to `Y`.
-
-The position constraint also determines where the spaces occur in the body,
-not only the final column. If the recorded body is `Q    KY` and a positioned
-`~` is written immediately after the displayed `Y` at column 10, the revised
-body is `Q    K  Y~`, not `Q    KY  ~`. While `~` survives, retain those two
-spaces before `Y` across width changes. Erasing `~` before submission restores
-`Q    KY` without output; after submission, erasing it submits that restored
-body. Resizing alone after either submission emits no body bytes.
-
-The column rule does not recreate consumed tab slots. A glyph replacing a
-tracked tab slot stays in the surviving tab-content sequence. For example,
-replace the last of seven tab slots with `K`, then erase the other six:
-the suffix is `KY`, with no tab-derived spaces. A separately positioned
-`X` outside that tab still retains its own required gap. Marks and tabs
-beside an unpositioned suffix do not transfer a neighbouring glyph's gap
-to that suffix.
-
-A finalized complete replacement submits only its own new revision. For
-example, record `AAAABBBBCC` and its ending, edit the first A to z, and split
-the three bodies. Replacing CC with vv and receiving `vv\r\n` leaves the
-original comparisons of the upper and middle bodies available. Restoring
-z to A then leaves no body due. The new upper and middle endings each emit
-CRLF once; revisiting the recorded lower ending emits nothing. In contrast,
-receiving `vC\r\n` submits one inherited C: restoring A then leaves
-`AAAABBBB` due. Retiring or deleting an unrelated independent line cannot
-change either decision.
-
-Apply the complete-replacement rule to every submission trigger: a body-only
-flush, LF or CRLF, and retirement from retention. Determine whether the actual
-submitted range contains inherited cells, rather than treating the trigger or
-the historical logical-line identifier as evidence of shared submission.
-A line separated before the edit is independent of that edit even if both
-lines originally came from one received logical line.
-
-When one received LF both finalizes the departing logical line and removes a
-different line from retention, submit the departing body and received ending
-first, then the other line's due retirement bytes. For example, put pending
-`A` and `B` on rows 2 and 3 with scroll margins 2–3. CRLF on row 3 emits
-`B\r\nA`; the following two flushes emit nothing. The retirement does not add
-another line ending.
-
-Reflow that retains all content preserves the pending body spans, the origin
-of spaces and the submitted state of each ending. A width round trip followed
-by CRLF on the same logical end or by a flush must give the same bytes at
-each operation as omitting that round trip. After a flush submits all pending
-body bytes, another flush without intervening input or edits emits zero bytes.
-
-Use a four-column normal screen with at least four rows, Text recording active
-throughout and enough retention to avoid eviction. Insert one empty row at
-row 2 with IL. The upper part is then on row 1 and the lower part on row 3.
-The insertion emits zero bytes. Each result column starts a fresh run from
-the indicated preparation. In the CRLF columns, position the cursor on the
-named part. The arrow separates the bytes emitted by CRLF from those emitted
-by the immediately following flush. `0` means zero bytes.
-
-| Preparation | Direct flush | Upper CRLF → flush | Lower CRLF → flush |
-| --- | --- | --- | --- |
-| Record `AAAABBBB\r\n`, replace the first `A` with `X`, then insert the row | `XAAABBBB` | `XAAA\r\n` → `BBBB` | `BBBB\r\n` → `XAAA` |
-| Record `AAAABBBB\r\n`, insert the row, then replace the first `A` with `X` | `XAAA` | `XAAA\r\n` → 0 | 0 → `XAAA` |
-| Receive `AAAA`, flush `AAAA` without a newline, then receive `BBBB` with the cursor still at the pending wrap. Insert the row | `BBBB` | `\r\n` → `BBBB` | `BBBB\r\n` → 0 |
-
-After each run, a second flush emits zero bytes. Returning to the same
-unchanged part and repeating its CRLF also emits zero bytes. After a direct
-flush in the first or third case, the first CRLF on either part emits only
-`\r\n`. In the second case the lower part retains its recorded end, so CRLF
-there still emits zero bytes.
-
-In a separate run from each preparation, receiving `q\r\n` on the inserted
-row emits exactly `q\r\n`. The following flush produces the direct-flush
-value for that preparation.
+If UTF-8 `C3` arrives while paused and `A9 0A` arrives after resume,
+Raw gets `A9 0A` and Text gets `!![[FRG:hex=A9]]!!` followed by LF. On an
+empty normal screen Terminal gets `é` and LF (`E9 00 0A 00` before accounting
+for the file BOM). The display decoder retains the leading byte across pause.
 
 ## Initial recording preparation
 
@@ -440,7 +239,7 @@ two minutes awaiting approval leaves 18 seconds. While the decision is pending,
 another preparation can use the released slot. If reacquiring a slot takes
 five seconds, 13 seconds remain for rechecking and opening the files. Also hold
 the slots past expiry and verify that releasing one cannot start the expired
-attempt. [Preparation deadlines](../drafts/profile-file-preparation-proposals.md#q158-visible-cancellable-preparation-with-two-fixed-deadlines)
+attempt. See [preparation deadlines](file-preparation.md).
 
 ## Recording state and boundaries
 
@@ -454,7 +253,7 @@ write it fails the start. Writing the BOM alone does not complete the first
 payload write. Failure on that payload is a start failure even if the BOM
 succeeded, whether both are written together or separately. On append to a
 nonempty file the first payload of the new part follows the same rule.
-See the [recording rules](../drafts/receive-logging-issue.md#log-filename-template-redesign).
+See the [recording rules](../drafts/receive-logging-issue.md#log-filename-templates).
 
 The log collision policy applies each time a recording part opens. All three
 policies create missing files. If a selected filename exists, `error` (the
@@ -478,7 +277,7 @@ The C# writer owns queue admission, writes, drain, flush and actual release.
 The interval can end while the writer still holds
 its files. Wait for that release before activating a part that requires those
 files. If preparation succeeds but the interval can no longer start, close
-the prepared part. See [#183](https://github.com/TabTty/TabTty/issues/183).
+the prepared part.
 
 When a part fails, the recording lifecycle identifies the connection attempt and
 failed part at the time of failure. When recording resumes after that failure,
@@ -500,12 +299,9 @@ tab owns presentation and acknowledgement under the
 | Receive EOF | Finalize eligible source tails exactly once under the Text boundary rules, preserving incomplete bytes as FRG; flush accepted work but retain part/session ownership until close/pause. |
 | Close | Establish final receive cutoff, cancel unsent input, finalize once, then perform bounded transport and log cleanup independently. |
 
-Text's [operation table and boundary rules](text-log-format.md) apply on both
-screens. Preserve received CR and LF, and record formatting, queries and string
-payloads as markers without executing them in the file. There is no alternate
-Text CR-to-LF conversion. Terminal's old canonical VT operation stream is
-superseded by its display-result purpose; do not implement that old stream as
-the new Text or assume it satisfies the new Terminal requirement.
+The [Text operation table](text-log-format.md) applies on both screens.
+Preserve received CR and LF. Represent formatting, queries and string
+payloads as printable markers.
 
 ## Writers and failures
 
@@ -561,15 +357,10 @@ old I/O consumes the cleanup allowance. Close-with-loss abandons unissued work
 and requests cancellation of issued work; only actual completion releases its
 buffers. Continue-waiting on close overrides automatic stall abandonment.
 
-Q1-Q3 of the
-[whole-codebase architecture interview](../drafts/whole-codebase-architecture-deepening.md#1-session-log-finalization-and-waiting-ownership)
-confirm one C# recording module owning complete named operations for Pause,
-receive completion, disconnect completion and explicit close, plus existing
-resume/retry behavior. Rust owns content and terminal cutoffs. Closure presents
-the five-second choice and forwards decisions to the same recording owner.
-Callers receive bounded results/status and read-only actual-release observation,
-without an operation lease or cleanup recipe. Names in the interview are
-illustrative rather than finalized types.
+One C# recording owner coordinates Pause, Resume, Retry, receive completion,
+disconnect and explicit close. Rust supplies the ordered cutoff and contents.
+The close coordinator forwards the user's wait or loss decision to that
+recording owner. Callers can observe completion and actual release separately.
 
 An accepted explicit close protects its pending recording work before any
 long-running drain or prompt wait; Continue waiting keeps that protection.
@@ -580,12 +371,6 @@ is pending. Overlapping intents share admitted work and once-only finalization;
 observation cancellation does not stop owned work. EOF retains its distinct
 directional meaning and part/session ownership. Existing resource admission and
 cleanup adoption remain with their established owners.
-
-This refinement is design-ready with the interview's complete-operation
-verification matrix. Tests must exercise the ordinary interface using actual
-Rust semantics and controlled file/time adapters, preserving real-file, WPF
-and transport integration checks. The interview executed no new runtime tests
-and authorizes no implementation or prototyping.
 
 Opening a multi-format part is not a filesystem transaction. On a partial open
 failure, close successful handles, report failure, and leave any created empty
@@ -620,13 +405,6 @@ underlying work and its cleanup finish.
 | Cancel initial preparation during a directory read with more entries still to scan. Hold the read pending, then let it return. Repeat during the recheck after a name is claimed. | While the read is pending the preparation slot remains occupied. When control returns, the worker stops before reading another entry or opening a log. Cleanup releases any claim and the slot. Existing logs retain their contents and the cancelled attempt never starts transport. |
 
 ## Clipboard paste
-
-Accepted whole-codebase architecture Q24-Q27, clarified on 2026-11-18, combine
-original Q26's shared-budget ownership with the retained configurable 512 MiB
-source maximum and confirmation above 1 KiB. The old 1 MiB encoded-payload cap
-and Q28-Q29's independent aggregate policy are superseded.
-These are specification decisions; candidate 6's final Q23 review was accepted
-on 2026-11-18. This consolidation does not authorize implementation or runtime testing.
 
 Capture one immutable Unicode clipboard text and the application-wide
 `maxPasteTextBytes` setting when the operation starts; share the actual source
@@ -730,7 +508,7 @@ percentage or separate aggregate setting is added. Source and late/cancelled
 resources stay charged until actual release. Resulting local-echo state and
 later terminal mutations still require their existing terminal-state admission.
 
-## Input ordering and future callers
+## Input ordering
 
 For ordinary keys and committed text, including IME commits, the terminal
 session owns encoding, ordered submission and local echo of definitely
@@ -754,14 +532,13 @@ Numeric keypad Enter sends the profile's CR, LF or CRLF mapping and echoes
 CRLF when echo is enabled. In application keypad mode, send `ESC O M`
 without echo. Resolve the mode at the session's actual send turn. Preserve
 the existing Enter, Backspace and Tab mappings and native special-key encoding.
-See [#182](https://github.com/TabTty/TabTty/issues/182).
 
 Use one session entry point for ordinary keyboard input from the desktop,
 tests and workload measurements. It accepts committed text, Enter, Backspace,
 Tab, special keys and Ctrl letters (A through Z). A successful send completes
 after transport submission completes and the session applies any local echo
-due. Retire the six public methods that also return screen rows. Measure send
-latency through the ordinary input entry point.
+due. Measure send latency at this entry point, independently of snapshot
+capture.
 
 The desktop reads the screen during normal rendering. Callers that need rows
 request them separately with `GetOutputAsync`. The rows describe the screen at
@@ -811,11 +588,9 @@ to complete the final unit. Map progress through Alt and transport framing
 including Telnet IAC expansion. Framing contributes no text to echo. Keep
 whole-input preflight and bound boundary storage to the current paste chunk or
 ordinary input unit. Compare large-paste peak memory and short-send allocations
-with the same inputs before and after these changes.
-See [#186](https://github.com/TabTty/TabTty/issues/186) and
-[#187](https://github.com/TabTty/TabTty/issues/187).
+across equivalent workloads.
 
-For ordinary input and paste, the C# transport reports how many terminal
+For ordinary input and paste, the transport reports how many terminal
 payload bytes it definitely submitted, using the framing applied to that
 write. Keep this count separate from the delivery outcome. On a successful
 ordinary write the count is the full payload length. Allocate no progress
@@ -832,12 +607,11 @@ are definite and local echo shows `Aÿ`. A lone first half of an escaped
 Preserve that uncertainty and never replay the suffix. Verify both failure
 positions, and check allocations for successful short writes.
 
-Expose these lifecycle/send/receive operations independently of WPF views.
-Future observers must not consume data away from the terminal/logger or depend
-on rendered frames. Preserve credential references and a replaceable naming
-policy. Do not add a macro runtime, speculative API, or replay store now.
+Session operations are independent of WPF. Receive observers see ordered
+output without consuming it away from the terminal or recorder and without
+waiting for a rendered frame. See [macro integration](../drafts/future-macro-design.md).
 
-## Required verification after authorization
+## Verification
 
 For Raw alone and all three formats together, compare the bytes supplied by
 Rust at the adapter and the saved bytes of each part against the same independent
@@ -860,7 +634,7 @@ the bottom-aligned viewport, followed by an edit of the protected text. With
 unwritten `A` above that range and `B` inside it, retirement of `A` emits only
 `A`, even when a pane is scrolled up to show it. When all pending text lies
 in the bottom-aligned viewport, exceeding the threshold emits it all.
-Include valid input beyond the former 1 MiB cap, source-maximum and 1 KiB
+Include valid input larger than 1 MiB, source-maximum and 1 KiB
 confirmation boundaries, settings changes during preview,
 huge-line/grapheme preview and exact send, Stop inside short/long graphemes,
 both-screen Terminal recording from retained spellings, Raw/Text and outbound
@@ -868,4 +642,3 @@ text independent of display storage omission,
 shared versus copied paste storage, application/target capacity pressure, reserved closure
 under pressure and delayed actual release. Full broadcast preflight must reject
 a final-target failure or deadline expiry without sending any start marker.
-No such implementation tests have run.

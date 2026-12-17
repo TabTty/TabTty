@@ -1,12 +1,6 @@
 # Profiles, settings, paths, and window ownership
 
-Specification baseline, 2026-11-10. Completes the internal contracts under
-Q109-Q116/Q155-Q158. The [profile trust specification](profile-trust.md)
-supersedes the original activation rules. It specifies a future implementation.
-The File Explorer and editor decisions accepted on 2026-11-16 supersede the
-earlier profile-editor tab and terminal-only activation descriptions.
-The [settings maintenance specification](settings-maintenance.md) defines the
-current backup, recovery and trust-store design.
+[日本語](persistence-and-windows-ja-jp.md) · [Profile trust](profile-trust.md) · [Settings maintenance](settings-maintenance.md)
 
 ## Common JSON rules
 
@@ -16,14 +10,13 @@ BOM; accept one initial UTF-8 BOM on these user-editable JSON files. Reject
 invalid UTF-8, duplicate properties, duplicate IDs where uniqueness is required,
 comments, trailing non-whitespace, unsupported schema versions/required features,
 wrong types, missing required fields, and unknown enum values. No automatic
-load-time repair with new-profile defaults. Nullable fields explicitly contain
-null; inheritance is explicit rather than inferred from omission.
+load-time repair with new-profile defaults. The field tables distinguish
+explicit null from omission. Optional logging fields inherit defaults when
+blank or absent.
 
-Each root also has `requiredFeatures`, an array of unique strings, empty for
-v1. Reject unknown required features. Preserve unknown optional properties at
-each object level as bounded JSON when saving the same supported version;
-never execute them or downgrade a newer schema. Field order is not significant;
-array order is significant. Pretty-printing need not preserve whitespace.
+Each root has `requiredFeatures: []`. The reader accepts one format.
+Preserve unknown optional properties as bounded data, subject to the
+store-specific rules below. Field order is insignificant. Array order matters.
 
 Structural checks and resource/type bounds apply on every load. Detailed
 settings consistency, regex validity, and configuration guidance apply on every
@@ -32,13 +25,13 @@ time, before preparing the log or starting the transport. A permitted
 connection also checks port availability, supported limits, credentials and
 file access.
 
-## Profile v1 fields
+## Connection profile fields
 
-Macro-enabled builds accept the optional root object `postConnectionMacro` with
+A profile accepts the optional root object `postConnectionMacro` with
 integer `version: 1` and string `source`. The string contains the editable
 statement body. An omitted object or a blank body leaves an ordinary connection.
 The editor removes the object when the body is cleared. Its normal save, discard
-and validation behavior applies to the new page. See
+and validation behavior applies to this page. See
 [post-connection macros](#post-connection-macros).
 
 All fields in this table are emitted by the editor and required unless stated
@@ -46,22 +39,22 @@ otherwise. Defaults describe newly created profiles, not missing-field repair.
 
 | Object | Fields and interpretation |
 | --- | --- |
-| Root | `schemaVersion`, `requiredFeatures`, `profileId`, optional `groupName`, `connection`, `terminal`, `logging`. The retired `displayName` property is unsupported. |
+| Root | `schemaVersion`, `requiredFeatures`, `profileId`, optional `groupName` and `postConnectionMacro`, `connection`, `terminal`, `logging`. The profile name comes from the filename. A `displayName` property has no effect. |
 | connection | `type`: `ssh`, `telnet`, or `serial`; `waitSeconds`: 30, allowed 1-300; exactly the applicable transport fields below |
 | SSH | `host`, `port`: 22, `username`, `authentication`, `liveness` |
 | authentication | `methods`: one or two distinct values in priority order from `publicKey` and `password`, initially `[password]`; `allowKeyboardInteractive`: boolean, initially true; `privateKey` and `password`: null or credential reference; request unsaved input during authentication when needed |
 | Credential reference | A string containing the exact entry name in the selected vault, such as `"privateKey": "Production SSH key"`. The field determines the kind. |
-| liveness | `enabled`: false; `intervalSeconds`: 30, range 1-3600; `unansweredWindows`: 3, fixed in v1 |
+| liveness | `enabled`: false; `intervalSeconds`: 30, range 1-3600; `unansweredWindows`: 3, fixed |
 | Telnet | `host`, `port`: 23, `initiateBinary`: false; no username, credential, or login-matching fields |
 | Serial | `portName`, `baudRate`: 9600, `dataBits`: 8 (7/8), `parity`: `none` (`odd/even/mark/space`), `stopBits`: 1 (1/2), `flowControl`: `none` (`xonXoff/rtsCts/dsrDtr`), `dtr`: true, `rts`: true |
 | terminal | `advertisedType`: `xterm`; `receiveEncoding`: `utf-8`; `sameEncoding`: true; `transmitEncoding`: `utf-8`; `jis`; `ambiguousWidth`: 1 (1/2); `enter`; `backspace`; `localEcho`; `font`; `retainedRows`; `highlightSetId`: null or UUID |
-| jis | `kanjiIn`: `B` (`@/B`); `kanjiOut`: `B` (`B/J`); both are retained in existing files as inert fields. `receiveKana`: `eightBit` (`eightBit/soSi`); `transmitKana`: `eightBit` (`eightBit/soSi`); applicability is fixed by the codec contract |
+| jis | `kanjiIn` defaults to `B` (`@` or `B`) and `kanjiOut` to `B` (`B` or `J`). Both are validated but have no effect on conversion. `receiveKana` and `transmitKana` default to `eightBit` and also accept `soSi`. See [encoding rules](terminal-and-encodings.md). |
 | font | `mode`: `inherit` or `override`; `family`: null when inherited, otherwise requested installed-font name; `sizePoints`: null when inherited, otherwise 6-72 |
 | retainedRows | `mode`: `inherit` or `override`; `value`: null when inherited, otherwise integer 100-100000 |
-| logging | `raw`: false, `text`: false, `terminal`: false, `directory`: `Logs`. Optional `collision` accepts `error` (default), `overwrite`, or `append`. |
+| logging | `raw`, `text` and `terminal` default to false. Optional strings `directory` and `filenameTemplate` inherit on omission or blank input. A new profile stores an empty `directory`. Optional `collision` accepts `error` (default), `overwrite` or `append`. |
 
 The optional JSON integer `logging.terminalUnwrittenCellThreshold` defaults to
-10,240 when omitted, including in existing v1 profiles. Zero disables this
+10,240 when omitted. Zero disables this
 Terminal capture trigger. A positive value enables it when the total unwritten
 cell count exceeds the configured value. Reject negative, fractional and
 non-numeric values. Preserve an explicit zero on save. An unrelated edit can
@@ -149,8 +142,7 @@ editable. If neither method is public-key authentication, an empty reference
 is valid. The editor can still open existing profiles with an empty reference.
 
 `enter` is `cr` (SSH/serial default), `lf`, or `crlf` (Telnet default).
-`backspace` is `del` (SSH/Telnet default) or `bs` (serial default), as accepted
-in `../drafts/terminal-interaction-issue.md`. `localEcho` is `off` for SSH,
+`backspace` is `del` (SSH/Telnet default) or `bs` (serial default). `localEcho` is `off` for SSH,
 `followRemote` or `off` for Telnet (default followRemote), and `off` or `on` for
 serial (default off). Inapplicable stored terminal fields remain inert and
 editable only when relevant. With sameEncoding=true the effective transmit
@@ -158,7 +150,7 @@ encoding equals receiveEncoding; keep the explicit saved transmit selection for
 later use rather than interpreting it as a live override.
 
 Encoding IDs: `utf-8`, `cp932`, `euc-jp`, `jis`, `cp949`, `cp936`, `cp950`,
-`koi8-r`, lowercase `cp` plus the accepted OEM/Windows number, or `iso-8859-`
+`koi8-r`, lowercase `cp` plus a supported OEM/Windows number, or `iso-8859-`
 plus one of 1-11, 13-15. These are the 47 supported identities.
 Profile IDs are content identifiers, distinct from local registration identity.
 
@@ -225,8 +217,6 @@ operand still reports the missing expression. Completing it in
 
 ## Connecting multiple profiles
 
-Implementation is tracked in [issue #83](https://github.com/TabTty/TabTty/issues/83).
-
 In the **[+]** menu, show the number of profiles beside each named group,
 for example **Production (5) ▸**. Clicking the group name or pressing Enter
 on it opens every profile in the group immediately, without a separate group
@@ -269,7 +259,7 @@ direction, and the selected registration IDs that are still visible. If saving a
 explicit edit moves the only selected profile while its list is displayed,
 a group-filtered list follows that row to its new group. Creating a profile
 still selects and scrolls to the new registration, switching groups or clearing
-a search when needed to show it. See [#200](https://github.com/TabTty/TabTty/issues/200).
+a search when needed to show it.
 
 An open **[+]** menu keeps the displayed connection targets, group counts
 and order until it closes. Registrations that join a group while it is open
@@ -414,16 +404,13 @@ for creation.
 | style | Nullable `foreground`/`background` as `#RRGGBB`; nullable booleans `bold` and `underline`; null inherits terminal attributes, never a lower-priority rule |
 | profile-catalog.json | `registrations`. |
 | state.json | `lastWindow` and optional `recordingMappings` for local log drive confirmations. Local to this PC and excluded from backup and restore. |
-| registration | Independent `registrationId`, normalized opened location in `path`, optional `name`, `favorite`, nullable UTC `lastUsed`; missing status is observed locally |
+| registration | Independent `registrationId`, normalized opened location in `path`, optional `groupName`, `favorite`, nullable UTC `lastUsed`. Missing status is observed locally. |
 | lastWindow | Normal bounds in DIPs, monitor identity/work-area/DPI observations, maximized flag; never restore minimized |
 | Protected trust files | Three independent Windows-protected stores for profile trust, macro trust and SSH host keys. The [transport contract](transports-and-authentication.md#destination-and-host-records) defines the host records. |
 
 Store one path per registration. The catalog opens the file at `path` and
-derives its list name from the filename without the `.ttty` extension. New
-registrations omit `displayPath`. If present, preserve it under the common
-rule for unknown optional properties. An in-app rename updates only `path`
-for the file location. Normal loading and recovery accept an otherwise valid
-registration with no `displayPath`. After an in-app rename and restart,
+derives its list name from the filename without the `.ttty` extension. An
+in-app rename updates only `path` for the location. After a rename and restart,
 verify the registration ID, favorite and last-used time before reconnecting.
 Opening the editor from the new list name must open the renamed file.
 
@@ -448,20 +435,21 @@ changes only the theme updates the appearance and preserves the list's group,
 search, sort order and visible selection. External edits to a profile file
 appear through the usual detail reads, such as when the list is opened again.
 
-Preserve omitted optional fields and unknown optional properties at every
-object level when saving a supported version. For example, an omitted **Copy**
-shortcut uses the default binding. Saving a theme change leaves the shortcut
-omitted. Explicitly disabling **Copy** records that choice and preserves the
-other shortcut properties, including unknown ones. Continue to perform
-documented save-time migrations such as the legacy log filename options.
+Saving a supported file preserves unknown optional properties and leaves
+unedited optional fields absent when they were omitted. For example, an omitted
+**Copy** shortcut uses its default binding. Saving a theme change leaves the
+shortcut omitted. Explicitly disabling **Copy** records that choice and
+preserves every other shortcut property. Registrations come from the catalog,
+profile approvals from the protected trust store and the selected vault path
+from application settings.
 
-Clarified whole-codebase architecture Q26 retains `maxPasteTextBytes` as an
-application-wide user setting independent of connection profiles, alongside
+`maxPasteTextBytes` is an application-wide setting independent of profiles.
+It uses
 shared immutable source storage in the existing resource budgets. It measures
 one paste's actual selected Unicode text before target encoding at two bytes
 per UTF-16 code unit, including unchanged CR/LF but excluding the terminating
-NUL, allocation padding, metadata and other clipboard formats. Older supported
-files without this optional field resolve to 536,870,912 bytes. Accept a positive
+NUL, allocation padding, metadata and other clipboard formats. Omission
+selects 536,870,912 bytes. Accept a positive
 finite whole-byte integer with checked representation; zero, negative,
 fractional or overflowing values are invalid, not an unlimited sentinel. Unit
 presentation must not silently round the saved byte value. Use existing validated
@@ -473,10 +461,8 @@ capture, preview and send operations retain the limit captured at their start;
 lowering it cannot truncate or cancel those operations. Cancel or failed save
 changes no effective value. Text within the configured limit still requires
 ordinary validation and [resource admission](resources-and-validation.md).
-Q28-Q29's independent aggregate policy is superseded: add no aggregate-limit or
-memory-percentage field/control. Paste delays/Remember remain application-run-only
-as below. Candidate 6's final Q23 review was accepted on 2026-11-18; this
-documentation change implements no file migration.
+The application budget also applies. Paste delays and their Remember
+checkbox last only for the application run.
 
 Language/theme/bell and saved rule content apply live after successful save.
 
@@ -499,17 +485,18 @@ baseline and Save and Discard availability stay intact. The SSH editor derives
 second-method choices from the first method. A language change preserves both
 selections and their credential fields. Changing the first method recomputes
 the second method's choices, retaining whether a second method was enabled.
-See [#201](https://github.com/TabTty/TabTty/issues/201).
 
-Application logging defaults are stored as the optional strings
-`defaultLogDirectory`, `defaultLogFilenameTemplate`, and
-`defaultMacroLogFilenameTemplate` in `settings.json`. Legacy filename component
-booleans migrate to text templates on save. The profile editor offers **If a log
-file already exists** with **Error**, **Overwrite**, and **Append**. It saves
-the selection in `logging.collision`. An omitted field means `error`. The
-former `logging.allowOverwrite` Boolean has no effect. A macro can override
-the policy for its connection through `logCollision`.
-[Recording naming policy](../drafts/receive-logging-issue.md#log-filename-template-redesign)
+Application logging defaults are the optional strings `defaultLogDirectory`,
+`defaultLogFilenameTemplate` and `defaultMacroLogFilenameTemplate`. Omitted
+or blank templates use `<cpname>_<datetime:yyyy-MM-dd>_<serial:0,4>` for
+profile connections and `<macroname>-<cpname>_<datetime:yyyy-MM-dd>_<serial:0,4>`
+for standalone macros. A blank directory at every level resolves to `Logs`
+beside the opened profile.
+
+The profile editor offers **Error**, **Overwrite** and **Append** under
+**If a log file already exists**. The `logging.collision` field defaults to
+`error`. A macro can override the policy through `logCollision`. See
+[recording names and destinations](../drafts/receive-logging-issue.md#log-filename-templates).
 
 The auto-close preference applies to subsequent ordinary disconnections and
 cancelled reconnects after saving. Label it **Automatically close tabs on
@@ -517,12 +504,14 @@ normal disconnection**. Use this help text: “This also applies when you
 cancel a reconnect. If a connection fails, times out, or ends with a
 communication error, its tab stays open so you can see the cause.” Persist the
 selection under the existing `autoCloseDisconnectedTabs` key.
-Broadcast scope is captured at Start under Q181, while Q187's broadened
-ordinary Stop command follows the saved global preference immediately. Q197
-resets selection to all-selected when the scope mode changes; its next-Start
-timing is confirmed in Q199. Never persist active
+Capture the broadcast scope at Start. Stop uses the saved global preference
+immediately. A change of scope resets targets to all selected at the next Start.
+Never persist active
 broadcast modes, target checks, per-window first-use/pending-reset state, or
 split layouts. See [broadcast and split views](broadcast-and-split-views.md).
+
+### Connection outcomes
+
 The terminal tab owns the outcome of its current connection attempt. Opening a
 new tab starts an initial connection. Choosing Reconnect in an existing tab
 starts a reconnect, including after a failed initial attempt. A disconnected
@@ -587,8 +576,7 @@ A live connection or an ongoing
 attempt, including one waiting for authentication or other user input, stays
 open. Settings tabs, editors, and other windows stay open. With no eligible
 tabs the command is disabled.
-Accepted architecture Q10, amended on 2026-11-16, makes both this user-invoked
-bulk command and automatic disconnected-tab removal close the affected tabs'
+Both the bulk command and automatic removal close the affected tabs'
 associated transfer windows under the same cleanup/reporting policy as explicit
 tab/window closure. Already disconnected targets have no connection warning;
 existing necessary cleanup, reporting, and wait/loss choices still apply.
@@ -601,9 +589,9 @@ split groups retains its layout. The new-tab button remains available.
 Font/retention defaults and profile-resolved values are captured at next
 connection. Store selected values such as `system`, not only resolved OS values.
 Keep paste delays/remember checkbox, temporary zoom/echo, unlock state, and tab
-contents out of all persistent stores. Translations are locale resources with
-stable identifiers, initially English/Japanese; system language uses Windows
-display-language preference order with English fallback. Theme follows the
+contents out of all persistent stores. English and Japanese resources use the same
+stable identifiers. System language follows the Windows display-language
+preference order and falls back to English. Theme follows the
 Windows app preference live and affects only surrounding UI.
 Active window borders follow the Windows setting for accent colors on title
 bars and window borders.
@@ -627,8 +615,7 @@ offer a temporary read-only mode. An unusable host-key store ends the SSH attemp
 key approval. Validate ZIP entries with the corresponding ordinary format
 reader before publishing restored data. Preserve each store's publication and
 recovery rules. [Settings maintenance](settings-maintenance.md)
-See [#184](https://github.com/TabTty/TabTty/issues/184) and
-[Microsoft's `File.Exists` behavior](https://learn.microsoft.com/en-us/dotnet/api/system.io.file.exists).
+See [Microsoft's `File.Exists` behavior](https://learn.microsoft.com/en-us/dotnet/api/system.io.file.exists).
 
 ## Opening locations and registration
 
@@ -644,9 +631,7 @@ existing file. New saves and imports use the currently configured folder.
 The profile name is the opened file's name without the `.ttty` extension.
 Use it in the editor, registration list, connection menu, terminal tab and
 profile-name placeholders in log filenames. Capture it when a connection
-starts and keep it for that connection. The revised pre-release format derives
-the name from the path and omits `displayName`. There is no migration from
-pre-release profile or catalog data.
+starts and keep it for that connection.
 
 Open external profiles in place until the user chooses to import. Resolve the
 log directory relative to the profile's opening directory. Accept ordinary absolute DOS/UNC paths and
@@ -684,7 +669,6 @@ to **Import and connect** at the registered destination. An unregistered
 attempt skips the usage save. Verify that neither the main state file nor its
 backup is created or modified, including modification times. Pending publication
 and temporary read-only state still govern writes.
-See [#178](https://github.com/TabTty/TabTty/issues/178).
 
 Saving a changed name in the editor renames the file within its current
 directory, including when editing an external file. A registered rename
@@ -909,7 +893,7 @@ The [paired profile-registration and trust update](profile-trust.md#trust-remova
 keeps its own durable evidence to resolve or undo a partial update. That
 evidence does not extend the lifetime of a general file operation.
 
-Set finite, versioned internal limits on operation records, owned bytes and
+Set finite internal limits on operation records, owned bytes and
 retained artifact count/bytes. Reserve capacity before admission/allocation;
 reject or defer new work without effects when full. One conflicting target has
 at most one potentially mutating/unresolved operation, apart from the explicit
@@ -920,24 +904,21 @@ user files and validated `.bak` files are distinct from transient/unresolved
 artifacts. Delete only files whose ownership is established, not a replacement
 at a reused candidate path. Retire only resolved, resource-free records; unknown
 or retired IDs cannot replay publication and completed history stays bounded.
-Existing preparation limits are not the entire commit/artifact budget. Fix exact
-new limits in internal policy at implementation start and test at/beyond them;
-no deadline can guarantee completion of unresponsive OS I/O.
-
-The [accepted 15-case verification plan](../drafts/whole-codebase-architecture-deepening.md#candidate-3-verification-plan)
-exercises the ordinary interface with real format/cryptographic validation,
-controlled filesystem/time adapters and real-file integration, including UNC
-only for formats supporting it. It is required future verification, not executed
-evidence. Q7-Q11 of that review establish implementation readiness for this
-design; implementation and prototyping still require a separate user request.
+Bound preparation, publication and artifact storage separately. Verify each
+limit at and above capacity using controlled filesystem and clock adapters,
+real format checks and real-file integration. Include UNC only for supported
+formats. A deadline cannot guarantee completion of unresponsive OS I/O.
 
 ## Windows, activation, and modal order
 
 One Windows-user application instance of `TabTty.exe` owns terminal and
-standalone editor windows. Use an authenticated same-user local activation
-channel with bounded operation kinds and paths for the profile and vault
-actions, and generation-checked dispatch. Reject invalid operation/path
-combinations. An invalid Edit request must never fall through to connection.
+standalone editor windows. The authenticated local channel carries a
+length-prefixed UTF-8 JSON object with one `Requests` array. The body is at
+most 1 MiB. An empty array activates the application. Each of up to 64 entries
+requires an absolute `Path`, a string array `Arguments` and a boolean `Edit`.
+Only macros can take arguments. Editing is limited to profiles and vaults.
+A vault must be the sole target. Reject unknown, missing or duplicate fields and
+invalid combinations before dispatch. A malformed edit request cannot connect.
 Before forwarding or accepting file paths or arguments, both processes verify
 the installed TabTty peer and match its user, logon SID, Windows session,
 elevation state and mandatory integrity SID. A mismatch or an unreadable token
@@ -949,7 +930,7 @@ deadlines. Route profile connection requests to the last active surviving
 terminal window, restoring it if minimized. Create a terminal window when none
 exists and exit is uncommitted. Reserve tabs in the order received before
 asynchronous loading. Apply the connection decision to each file and continue
-preparation only for a permitted connection. Display its failure in its own tab. Q158's separate
+preparation only for a permitted connection. Display its failure in its own tab. Separate
 profile and log 30-second deadlines begin when their respective stages run.
 Standalone editors do not take part in last-active terminal routing.
 
@@ -973,10 +954,9 @@ the source placement, order and selection. Remove an empty source window only
 after a successful insertion. A transfer guard prevents last-window
 exit between hosts. File activation/close/transfer commits run in coordinator
 order. Each session has one containing terminal tab. Multiple panes
-inside the same tab are views of that session, not additional tab/group owners
-(accepted Q165/Q170/Q172, 2026-11-13). Close confirmation cancellation resumes
+inside the same tab are views of that session. Cancelling a close resumes
 deferred opens. Committed final exit rejects new opens and cancels pending
-requests, without a hidden tray run. See [#203](https://github.com/TabTty/TabTty/issues/203).
+requests, without a hidden tray run.
 
 Keep the identity of the tab when scheduling tab-specific work. At delivery,
 use that tab's current committed window and group. For example, if a terminal
@@ -1073,13 +1053,13 @@ an ineligible area inside TabTty clears the preview and keeps the original
 placement. If the previewed destination disappears before commit, report the
 failed move and keep the tab in its source.
 
-Verify these cases with the mouse. [Implementation issue #148](https://github.com/TabTty/TabTty/issues/148)
+Verify these cases with the mouse.
 
 | Gesture | Expected result |
 | --- | --- |
 | Drag B past C in A B C, then back before A. | The bar shows A C B, then B A C, before release. Release gives B A C. Repeating the drag and pressing Escape keeps that starting order. |
 | Drag the only tab in a window between D and E in another window. | D and E make room before release. The source stays open until insertion succeeds. The same tab and session appear between D and E. |
-| Drag across Explorer, pause over a folder, then enter an empty TabTty group on a second monitor. Repeat and release over the folder instead. | Explorer gives no drop feedback in either run. The first release places the tab in the empty group. The second opens one detached window near the release point and leaves the folder untouched. |
+| Drag across Explorer, pause over a folder, then enter an empty TabTty group on a second monitor. Repeat and release over the folder instead. | Explorer gives no drop feedback in either run. Dropping in the empty group moves the tab there. Dropping over the folder opens a detached window near the release point and leaves the folder untouched. |
 
 ### Scrolling an overflowing tab bar
 
@@ -1380,12 +1360,15 @@ final-exit rules. No hidden lifetime or session-recording timeout is introduced.
 | Open an empty or missing vault via Explorer, or archive a valid vault in its editor | The empty or missing target produces an error. Successful archive shows the new location and closes its editor after acknowledgment. |
 | With vault A selected, restore vault B in its standalone editor, then archive B from that editor | Restore refreshes the editor at B's path. Archive displays B's verified destination and closes that editor after acknowledgment. A stays selected and its file is untouched. |
 
-Verify later: all save/recovery outcomes, unknown fields, duplicate IDs/keys,
-same-ID copies, missing/removable profiles, relative paths through links, case-
-sensitive folders, modal activation, last-tab transfer/close races, minimized
-activation, and monitor/DPI removal. No such runtime validation has run.
+Include save and recovery outcomes, unknown fields, duplicate IDs and keys,
+same-ID copies, missing or removable profiles, relative paths through links,
+case-sensitive folders, modal activation, last-tab transfer and close races,
+minimized windows and monitor or DPI changes in the
+[desktop checks](desktop-acceptance-inventory.md).
 
-Primary basis: [Windows paths](https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats),
+### Windows references
+
+[Windows paths](https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats),
 [case-sensitive directories](https://learn.microsoft.com/en-us/windows/wsl/case-sensitivity),
 [final-path limitations](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew),
 [replacement outcomes](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew),

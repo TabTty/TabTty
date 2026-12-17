@@ -1,11 +1,12 @@
 # Connection profile trust validation
 
-Validation recorded on 2026-11-19 for [TabTty #68](https://github.com/TabTty/TabTty/issues/68)
-and its eight implementation tasks. See [Connection profile registration and trust](profile-trust.md).
-The 2026-11-23 import and reconnect decisions postdate this evidence. See
-the [current acceptance cases](profile-trust.md#acceptance-cases).
+Use the [connection matrix](profile-trust.md#connection-decisions) and
+[acceptance cases](profile-trust.md#acceptance-cases) with an isolated test
+account. Build the [Release solution](implementation-readiness.md#build-on-windows).
+Run the App test executable with `--profile-trust`, `--macro-profile-connect`
+and `--post-connection-macro` separately.
 
-## Passed
+## Coverage
 
 | Check | Coverage |
 | --- | --- |
@@ -17,13 +18,21 @@ the [current acceptance cases](profile-trust.md#acceptance-cases).
 | Loopback SSH fixture | SFTP batch copying and transfer-window close |
 | Packaged MCP smoke test | Separate attachments, discovery, GUI activation, and failure reporting when the GUI is absent |
 
-## Not run
+For import, compare the copied bytes and effective location with the
+reviewed source. Exercise name conflicts, registration failure, repeated
+opening and reconnect after a move, edit or unregistration. For a profile
+with an automatic macro, verify that the complete body is reviewed before
+approval. Check that approving a standalone macro does not by itself authorize
+a profile. When removing trust, delay a pending answer and confirm it cannot
+restore the removed record.
 
-| Check | Missing environment |
-| --- | --- |
-| Open and exchange data through a real COM port after profile approval | The Windows host exposed zero COM ports. The Core suite exercised serial settings and the missing-port outcome. |
-| Approve a profile read from a live SMB test share and exercise logging across two SMB drive targets | The non-administrator test session had no dedicated test share or mapped SMB drive. The suite exercised source-read cancellation and a real local drive reassignment. |
+## External checks
 
-The Windows API contracts were checked against the Microsoft documentation for
+Use real COM hardware for bidirectional transfer after profile approval.
+Use a disposable SMB share for network source consent and two targets for
+drive reassignment. Fail the remap while the connection decision is pending,
+at open and on resume. Keep these checks distinct from the local drive fixture.
+
+See the Microsoft references for
 [WNetGetConnectionW](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetconnectionw)
 and [CredDeleteW](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-creddeletew).

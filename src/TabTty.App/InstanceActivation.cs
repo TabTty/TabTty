@@ -71,7 +71,7 @@ internal sealed record InstanceLaunch(string Path, string[] Arguments, bool Edit
 internal sealed class InstanceActivation : IDisposable
 {
     private const int MaximumMessage = 1024 * 1024;
-    internal const string MacroRequestsProperty = "MacroTrustRequestsV2";
+    private sealed record Request(string Path, string[] Arguments, bool Edit);
     private readonly Mutex mutex;
     private readonly CancellationTokenSource stop = new();
 
@@ -145,42 +145,32 @@ internal sealed class InstanceActivation : IDisposable
 
     internal static InstanceLaunch[]? DecodeRequests(ReadOnlyMemory<byte> message)
     {
-        using var document = JsonDocument.Parse(message, new JsonDocumentOptions { MaxDepth = 8 });
-        JsonElement root = document.RootElement;
-        bool macroEnvelope = root.ValueKind == JsonValueKind.Object &&
-            root.TryGetProperty(MacroRequestsProperty, out _);
-        InstanceLaunch[]? launches = null;
-        if (macroEnvelope && root.TryGetProperty(MacroRequestsProperty, out var macros) &&
-            macros.ValueKind == JsonValueKind.Array && macros.GetArrayLength() is > 0 and <= InstanceLaunch.MaximumPending)
+        try
         {
-            launches = macros.Deserialize<InstanceLaunch[]>();
+            using var document = JsonDocument.Parse(message,
+                new JsonDocumentOptions { MaxDepth = 8, AllowDuplicateProperties = false });
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || root.GetPropertyCount() != 1 ||
+                !root.TryGetProperty("Requests", out var requests) || requests.ValueKind != JsonValueKind.Array ||
+                requests.GetArrayLength() > InstanceLaunch.MaximumPending) return null;
+
+            var launches = new InstanceLaunch[requests.GetArrayLength()];
+            int index = 0;
+            foreach (var item in requests.EnumerateArray())
+            {
+                if (item.Deserialize<Request>(JsonSerializerOptions.Strict) is not { } request) return null;
+                launches[index++] = new InstanceLaunch(request.Path, request.Arguments, request.Edit);
+            }
+            return InstanceLaunch.Valid(launches) ? launches : null;
         }
-        else if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("EditorRequests", out var editors) &&
-            editors.ValueKind == JsonValueKind.Array && editors.GetArrayLength() is > 0 and <= InstanceLaunch.MaximumPending)
-        {
-            launches = editors.Deserialize<InstanceLaunch[]>();
-            if (launches?.Any(launch => launch is not null && !launch.Edit && !launch.IsVault) == true)
-                launches = null;
-        }
-        else if (root.ValueKind == JsonValueKind.Array && root.GetArrayLength() <= InstanceLaunch.MaximumPending)
-        {
-            launches = root.GetArrayLength() == 0 || root[0].ValueKind == JsonValueKind.String
-                ? root.Deserialize<string[]>()?.Select(path => new InstanceLaunch(path, [])).ToArray()
-                : root.Deserialize<InstanceLaunch[]>();
-        }
-        return launches is not null && InstanceLaunch.Valid(launches) &&
-            launches.Any(launch => launch.IsMacro) == macroEnvelope ? launches : null;
+        catch (JsonException) { return null; }
     }
 
-    internal static byte[] EncodeRequests(InstanceLaunch[] paths)
-    {
-        // Older receivers must reject operations for which their behavior differs.
-        if (paths.Any(path => path.IsMacro))
-            return JsonSerializer.SerializeToUtf8Bytes(new { MacroTrustRequestsV2 = paths });
-        if (paths.Any(path => path.Edit || path.IsVault))
-            return JsonSerializer.SerializeToUtf8Bytes(new { EditorRequests = paths });
-        return JsonSerializer.SerializeToUtf8Bytes(paths.Select(path => path.Path).ToArray());
-    }
+    internal static byte[] EncodeRequests(InstanceLaunch[] launches) =>
+        JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Requests = launches.Select(launch => new Request(launch.Path, launch.Arguments, launch.Edit))
+        });
 
     public void Dispose()
     {

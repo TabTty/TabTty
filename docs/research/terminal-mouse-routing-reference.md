@@ -1,8 +1,7 @@
 # Terminal mouse routing in Tera Term and RLogin
 
-Reviewed 2026-11-24 for the TabTty specification discussion. Findings come
-from the manuals and tagged sources for Tera Term 5.7.1 and RLogin 2.32.0.
-The review used source inspection only. [Tera Term release](https://github.com/TeraTermProject/teraterm/releases/tag/v5.7.1),
+This comparison uses the manuals and tagged sources for Tera Term 5.7.1
+and RLogin 2.32.0. See the [Tera Term release](https://github.com/TeraTermProject/teraterm/releases/tag/v5.7.1) and
 [RLogin release](https://github.com/kmiya-culti/RLogin/releases/tag/2.32.0).
 
 ## Selection and mouse buttons
@@ -37,23 +36,10 @@ interprets them as keyboard input. Local scrolling changes the terminal view.
   [window dispatch](https://github.com/kmiya-culti/RLogin/blob/2.32.0/RLogin/RLogin.cpp#L2945-L2973),
   [wheel settings](https://kmiya-culti.github.io/RLogin/#MOUSEOPT).
 
-## Options considered for TabTty
+## TabTty routing
 
-The earlier Q73 assigned plain gestures to the application while tracking
-is active, with Shift selecting local handling. Giving plain left-drag to
-local selection and Shift+drag to the application would reverse this priority.
-Consuming Shift for routing would let Vim or tmux receive an ordinary drag.
-Forwarding the Shift bit would give the application a modified drag.
-[Q73](terminal-interaction-issue.md#confirmed-remote-mouse-routing-q73-accepted),
-[TabTty mouse reports](../specification/terminal-and-encodings.md#keyboard-and-mouse).
-
-For a wheel gesture on the alternate screen, the open choices concern the
-reported event and its fallback. With wheel-capable tracking, TabTty could
-send a wheel report with either Shift state. Without it, Up/Down would be a
-separate keyboard mapping. XTerm provides a direct precedent for this second
-choice through its alternate-scroll mode. Vim and tmux may act differently
-on a wheel report and a cursor key. [XTerm wheel protocol](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Wheel-mice),
-[tmux wheel routing examples](https://github.com/tmux/tmux/wiki/Recipes#send-up-and-down-keys-for-the-mouse-wheel).
-
-The subsequent decision uses a per-connection menu action in TabTty to switch
-clicks, drags, and the wheel together. [Current mouse routing contract](../specification/terminal-and-encodings.md#keyboard-and-mouse).
+A connection sends eligible events to the host when tracking is active.
+The tab context menu switches all its panes between local and host input.
+Shift is a report modifier. The choice resets on reconnect. See
+[Keyboard and mouse](../specification/terminal-and-encodings.md#keyboard-and-mouse)
+for matching releases, modes, coordinate limits and local scrolling.

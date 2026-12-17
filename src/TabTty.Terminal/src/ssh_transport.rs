@@ -441,7 +441,7 @@ pub unsafe extern "C" fn tc_ssh_exchange_parts(
     .flatten()
     .map_or(-1, |n| n as i32)
 }
-// ABI 25. A zero-length event acknowledges the requested adapter action.
+// A zero-length event acknowledges the requested adapter action.
 // Packet events are accepted only when the exchange requested a read.
 #[no_mangle]
 pub extern "C" fn tc_ssh_rekey_due(elapsed_ms: i64, packet_limit: i32) -> i32 {

@@ -1,52 +1,15 @@
-# Complete Rust terminal module design
+# Rust terminal core
 
-> Recording semantics update, 2026-12-10: the [Text receive-log
-> contract](text-log-format.md) supersedes edited-row Text/whole-unit logging
-> eligibility assumptions in this design. Preserve source spellings before
-> display normalization; Text is not serialized from edited screen rows.
-> ADR 0007's Rust semantics / C# file-lifecycle allocation is unchanged.
-> The [Terminal contract](terminal-log-format.md) now defines incremental normal
-> content and final alternate-screen snapshots. This is documentation only,
-> not implementation or validation of either new recording format.
-
-Architecture direction accepted on 2026-11-16 in
-[ADR 0007](../adr/0007-complete-terminal-processing-in-rust.md).
-The [implementation status](implementation-status.md) records the implemented
-ownership boundary and the validation results. The recording-interface design is
-confirmed through Q5. Q6-Q8 confirm shared interpretation rules with separate
-admission and execution walks and their verification contract. The
-[closure design](tab-and-window-closure.md) records Q9's ownership scope,
-amended Q10's common transfer-window closure policy for explicit, bulk, and
-automatic tab removal, Q11's named complete operations, and Q13's failure
-results and ownership after a caller stops waiting. Accepted Q12a preserves an
-open close confirmation when an ordinary transfer completes for the same target.
-Accepted Q12b lets a later window-close request join an existing tab closure and
-handle the other tabs with any required confirmation, without duplicate work or
-requiring the user to retry. Q14 in the
-[architecture interview](../drafts/terminal-architecture-deepening.md) accepts
-the exceptional changed-target outcome and confirms candidate 3's final shared
-understanding. All three designs are ready for separately requested implementation.
-
-On 2026-11-18, Q20-Q22 and Q24-Q27 of the separate
-[whole-codebase interview](../drafts/whole-codebase-architecture-deepening.md)
-accepted the shared-grapheme ownership/interface, pinned emoji recognition,
-bounded stored spelling and revised paste policies. The user's restored Q26
-original shared-budget policy supersedes the later independent Q28-Q29 branch
-for accounting only. The configurable 512 MiB default source cap and
-confirmation for CR/LF or source size above 1 KiB remain accepted.
-The accepted decisions are consolidated below.
-Candidate 6's final Q23 review was accepted on 2026-11-18. This records specification work,
-not implementation or runtime verification of those amendments.
+[日本語](native-terminal-core-ja-jp.md) · [Session ownership](../adr/0006-order-session-operations-in-rust.md) · [Terminal state](../adr/0007-complete-terminal-processing-in-rust.md) · [Recording](../adr/0012-record-payload-text-and-display-results.md)
 
 ## Scope and ownership
 
-The table gives the target allocation for the
-[connection migration](https://github.com/TabTty/TabTty/issues/294).
-Descriptions below of C# submitting terminal events in session order document
-the earlier terminal-only integration. In the target design the Rust session
-orders those events, including the cutoff for each recording interval.
+The Rust session orders terminal operations from connection setup to the
+final receive cutoff. The terminal model remains available for browsing in
+a retained disconnected tab. C# owns authorization, file operations and
+presentation. Its adapters pass the results to the originating session.
 
-The [codec decision record](../drafts/terminal-codec-consultation.md) records
+The [codec reference](../drafts/terminal-codec-consultation.md) records
 47 supported encodings. Use Win32 strict conversion and Windows ICU for the
 designated identities. Windows ICU supplies the Japanese JIS shift sequences
 and repertoires. Rust owns integration, source separation, VT framing,
@@ -73,14 +36,12 @@ terminal state unchanged and publishes no terminal effects. If it fails during
 Execute after admission, stop at the point of failure. Earlier changes from
 that execution have no rollback guarantee, and the batch is never replayed.
 
-Complete the existing [terminal and encoding](terminal-and-encodings.md),
-[session and recording](session-and-recording.md), and
-[history observation](ai-history-observation.md) contracts in Rust. Their
-accepted behavior remains authoritative. Complete coverage means those
-contracts, including their deliberate exclusions, rather than every xterm/VT
-extension. The SSH allocation in ADR 0001 and the tab identity in ADR 0002 remain.
+The [terminal and encoding](terminal-and-encodings.md),
+[session and recording](session-and-recording.md) and
+[history observation](ai-history-observation.md) contracts define the
+supported controls, encodings and observations.
 
-| Responsibility | Owner in the target design |
+| Responsibility | Owner |
 | --- | --- |
 | All 47 receive/transmit encodings, independent source state, exact-send and malformed-unit behavior | Rust terminal module calling the approved converters |
 | VT parsing, charset/rendition/modes, normal/alternate screens, Unicode clusters/width, retained rows, reflow and anchor/revision metadata | Rust terminal module |
@@ -91,8 +52,8 @@ extension. The SSH allocation in ADR 0001 and the tab identity in ADR 0002 remai
 | Saved profile, input permissions, broadcast recipients and cross-tab coordination | C# application |
 | Per-attempt transport, generation isolation, ordered input and replies, receive, geometry, recording boundaries, EOF and disconnect | Rust session |
 | Selected formats, recording groups and parts, file preparation, bounded writer admission for all formats, disk writes, flush and actual file release | C# recording modules |
-| AI counterpart permissions, external handles/expiry, JSON/frame sizing, ordered publication | Existing C# AI collaboration module |
-| WPF windows/panes, fonts/rendering, IME and native mouse capture, UIA presentation, visual highlighting and view navigation | Existing C# presentation modules |
+| AI counterpart permissions, external handles/expiry, JSON/frame sizing, ordered publication | C# AI collaboration module |
+| WPF windows/panes, fonts/rendering, IME and native mouse capture, UIA presentation, visual highlighting and view navigation | C# presentation modules |
 
 The Rust session orders terminal events and owns the authoritative state for
 the lifetime of the terminal. C# may hold owned immutable snapshots and presentation
@@ -105,8 +66,7 @@ echo. Both use the same source decoding and VT interpretation rules.
 
 The Rust session applies each receive, resize and receive-EOF event once.
 Rust updates the display and delivers eligible recording output under the
-selected format contracts. Only the display generates replies. Apply these three
-operations together when moving coordination into Rust. Verify that a cursor
+selected format contracts. Only the display generates replies. Verify that a cursor
 position query produces one reply and that EOF flushes an eligible Text tail
 once. Enabling Text must preserve the same display and cursor as disabling it.
 
@@ -174,24 +134,17 @@ stored-character offset 4. Check the position of `D` after reflow and after
 the first physical row leaves history. After an explicit CRLF the next line
 has a new ID and starts at zero in both units.
 
-## Coverage that replaces managed execution
+## Terminal operations
 
-| Current managed route | Required native behavior |
-| --- | --- |
-| Legacy encoding at model creation | Every supported encoding starts in Rust, including independent DATA/stderr partials, JIS/kana states and strict transmit preflight |
-| Resize after reception | Reflow normal/parked output with retained row/logical anchors, recording provenance, wide clusters and retirement semantics intact |
-| Alternate screen and additional controls | Implement the complete contracted screen/mode/control behavior, including per-source REP, scrolling regions, tabs, save/restore, reset, replies and input modes |
-| Recording start/pause/resume/retry/EOF | Apply eligible interval transitions and native recording-position continuity without replacing the terminal model |
-| AI screen/history access | Produce bounded immutable observations and opaque validation metadata directly from the authoritative Rust model |
-| Observer attachment | Expose ordered bounded results without selecting another terminal implementation; preserve future macro constraints |
-| Snapshot/effect size or quota pressure | Apply bounded native preparation and the existing explicit resource policy; resource pressure never selects C# |
-| Missing/mismatched native binary or diagnostic managed selection | Report packaging failure; production has no managed-terminal mode |
+Receive and transmit use the session's selected encodings. Each SSH source
+keeps separate incomplete units and JIS state. Resize reflows normal content
+even when the alternate screen is active. Preserve row anchors, wide clusters
+and recording state through reflow. Switching screens, attaching an observer
+or pausing recording leaves the Rust session in place.
 
-Unknown well-framed controls outside the product contract are consumed/ignored
-as specified. A control that the contract supports but Rust has not implemented
-is a replacement-readiness defect, not a new product exclusion or a reason to
-hand off. Do not silently reduce encodings, retained content, logging formats,
-source independence, or observation features to meet this design.
+Consume unsupported well-formed controls according to the terminal contract.
+The [resource policy](resources-and-validation.md) defines the scope of each
+failure. Report missing or incompatible terminal binaries explicitly.
 
 ## Ordering, effects, and the interface
 
@@ -203,12 +156,8 @@ SSH/SFTP protocol bytes remain
 outside terminal parsing and session logs. File writers, network waits, WPF
 dispatch, and JSON serialization stay outside terminal mutation work.
 
-The ordinary interface carries terminal intentions and returns bounded owned
-results. Its implementation hides parsing, projection state, position tracking,
-and consistency metadata. It must not expose a callback-wiring recipe, mutable
-rows, or a caller-controlled Rust/C# choice. Accepted Q4 selects the named
-recording operations below. Native ABI layout and implementation-specific
-ownership types remain implementation design details.
+The adapter exposes terminal operations with bounded, owned results.
+Parsing, mutable rows, recording state and validation metadata stay private.
 
 Native admission validates the complete requested operation and reserves its
 bounded peak state/effect charge before mutation. Bounded batching must keep
@@ -234,18 +183,14 @@ Use one Rust rule authority for joining, cell width, drawing-aid eligibility and
 scalar/grapheme/UTF-16/UTF-8 measures under the
 [pinned terminal policy](terminal-and-encodings.md#pinned-emoji-recognition).
 C# retains authority, broadcast coordination and recording-file I/O.
-Rust orders each target's authorized submissions. WPF retains shaping and presentation. Neither runtime Unicode
-categories in C# nor font shaping decide terminal semantics. No managed fallback,
-swappable Unicode provider or new third-party crate is introduced.
+Rust orders each target's authorized submissions. WPF shapes and draws the
+result using the cell widths and cluster boundaries supplied by Rust.
 
-Q21 selects named complete operations with owned immutable unit plans at the
-existing terminal/input/observation seam. Complete paste analysis works without
+The adapter supplies immutable unit plans. Paste analysis works without
 a live terminal model, but still belongs to an admitted input/preview operation
 with charged storage. The ordinary caller requests complete analysis, sending
 or observation; it does not drive a scalar loop, cursor protocol, internal page
 iterator or a native-reservation recipe. The managed adapter hides those steps.
-This supplies depth through complete obligations, locality for shared rules and
-leverage across existing consumers rather than a second public Unicode workflow.
 
 Use the same bounded Rust scan for paste confirmation with or without
 cancellation. In one pass over each page, validate UTF-16 and allowed controls,
@@ -286,7 +231,7 @@ state and actual paste work/copies in the application-wide 4 GiB envelope.
 Each target uses the existing 2 MiB/256-unit input-work allowance, shared with
 its other input rather than an additional paste pool; the entire shared source
 is not charged again to that allowance. The per-session 2 GiB terminal-state
-sublimit and local-echo state admission remain. Q27 permits Stop at the next
+sublimit and local-echo state admission apply. Stop acts at the next
 complete scalar or required larger indivisible codec/control unit, even inside
 a grapheme, while keeping CRLF indivisible. Internal chunk completion is neither
 a completed grapheme count nor an additional pacing delay.
@@ -330,26 +275,23 @@ and applicable Unicode license notices. Missing, corrupt or incompatible native
 code/data fails packaging/initialization explicitly; session-free analysis uses
 the same checks. No runtime download or OS-data substitution is permitted.
 
-Future verification uses the official pinned GraphemeBreakTest corpus plus
-independent specified width/placement/content expectations through the ordinary
-interface. The former managed heuristic, generated lookup itself and a displayed
-combined glyph are not independent oracles. Cover every relevant byte/scalar/page
+Use the pinned GraphemeBreakTest corpus and independent width, placement
+and content expectations through the ordinary interface. Cover every byte, scalar and page
 split, invalid final input, source/projection isolation, authoritative observation
 lifetime, 255/256/257 and much longer continuations, exact outbound input and Stop.
 Include heart + VS16 + 254 acute accents + VS15: omitted scalar 257 cannot shrink
 stored width; with 253 accents the retained VS15 at 256 does shrink it. Include
 woman + 254 acute accents + ZWJ + laptop + grinning face: the omitted laptop must
-advance break state so grinning face begins a new stored span. These are required
-future observations, not executed conformance tests or measured performance.
+advance break state so grinning face begins a new stored span.
 
-## Shared interpretation rules (accepted Q6)
+## Shared interpretation rules
 
 Concentrate source-side incremental receive decoding, BOM/charset handling,
 VT framing, parameter interpretation, completed-unit classification, parser
 limits, and continuation rules in one Rust module. Admission and execution
 use the same definitions rather than separate support lists or independently
 implemented decoder/parser state machines. Cover all contracted encodings
-and controls under ADR 0007, not only the current partial implementation.
+and controls defined by the terminal contract.
 
 Shared rules do not merge source states or forbid isolated preview state.
 Preserve DATA/stderr independence, source-local last-printable/REP meaning,
@@ -374,7 +316,7 @@ to bound resource needs. Execute applies it to the current screen state. For
 scrolling region. Text retains the request as `!![[IL:3]]!!`. Terminal
 reflects the actual display edit at its applicable capture boundary.
 
-### Shared admission and execution walks (accepted Q7)
+### Shared admission and execution walks
 
 Use one private interpretation interface with Estimate and Execute consumers.
 For a valid operation, first walk the input with isolated source state and a
@@ -392,8 +334,7 @@ or effect-draining obligation is exposed to the ordinary caller.
 Estimate emits no native effects and does not change live source, projection,
 or recording state. Its state-dependent checks use the actual read-only basis
 with bounded charged preview changes, shared screen-transition definitions,
-or conservative upper bounds where sufficient. Do not create a second screen
-engine to replace the removed second parser. Count-only estimates must not
+or conservative upper bounds where sufficient. Estimates must not
 miss cluster, mode/reset, or recording-provenance consequences. A whole-screen
 clone is not assumed; preview memory is accounted before growth.
 
@@ -401,8 +342,8 @@ Keep input and the relevant source/configuration/projection/recording/geometry,
 pending-effect, and capacity basis valid through execution. If hidden phases
 allow relevant changes, validate again before mutation; discard stale work and
 re-prepare. Any private cache validates exact input and the current allowance,
-not just a display/content revision. The historical 1024-byte cache layout is
-not required. Invalidation may add walks beyond the normal two.
+including the active geometry and recording state. Invalidation may require
+another walk.
 Track held reservations and expected accounting changes explicitly. Revalidate
 using the current operation's existing reservation without charging it twice
 or invalidating preparation solely because its own reservation was granted.
@@ -420,17 +361,8 @@ without native prefix effects. Once execution starts, cancelling a wait does
 not roll it back or abandon delivery/cleanup. Unexpected execution failure
 after successful admission is not an ordinary resource rejection with a
 rollback guarantee; follow the affected-session policy without replay.
-Recording-only refusal continues to follow Q5, preserving valid terminal
+Recording-only refusal preserves valid terminal
 updates and unrelated effects. Preview never changes live recording eligibility.
-
-This choice removes duplicate interpretation definitions while retaining the
-admission/execution structure. It does not establish a speed or memory advantage
-without measurement. Independent expected outputs and functional/overload/
-performance checks remain required. Q8 of the
-[architecture interview](../drafts/terminal-architecture-deepening.md) confirms
-candidate 2's complete design and verification contract.
-Private type layouts and native ABI details are implementation design work;
-neither implementation nor prototyping is authorized.
 
 ## Recording and observation continuity
 
@@ -448,23 +380,26 @@ transport startup. Part preparation (including its Terminal BOM) or first
 payload write failure fails the connection. Later write failures leave a
 healthy transport usable. See the [recording lifecycle](session-and-recording.md)
 and [terminal-state failure policy](resources-and-validation.md).
-Under accepted Q3, if preparation succeeds for only some projections, the new
+If preparation succeeds for only some projections, the new
 interval remains inactive for every selected format. The recording module owns
 that group outcome and actual file cleanup; the terminal module cleans up its
 attachment and eligibility state without caller-managed repair. The recording
 owner handles the applicable connection outcome. Previously written bytes
 remain in the file.
 
-### Recording operation interface (accepted Q4)
+### Recording operation interface
 
-The C# recording module uses three named operations through the managed terminal
-adapter. The names specify terminal meanings, not a new native ABI.
+[TerminalRecordings](../../src/TabTty.Core/TerminalRecordings.cs) coordinates
+the display and the optional receive-only Text state through the
+[native interface](../../src/TabTty.Terminal/src/lib.rs). Raw selection uses
+`tc_receive_plan` before display and Text admission. Local echo reaches only
+the display. A single part number binds each output to the correct writer.
 
-| Operation | Terminal meaning | C# use |
+| Operation | Native entry | Effect |
 | --- | --- | --- |
-| `BeginRecording(projections)` | Begin one new eligible interval across all selected Rust projections, with internal cleanup on activation failure | Start/resume/retry after preparing every selected file and writer admission |
-| `CutoffRecording()` | Submit eligible tails once and end recording eligibility using the orderly cutoff rules | Pause/finalization, followed by actual writer completion, flush, and close |
-| `AbortRecording()` | End recording eligibility and discard unissued recording-only pending state without normal tail submission | Recording admission or writer failure |
+| Begin | `tc_part_begin` | Check the selected projections and activate one interval after preparing all files. |
+| Cutoff | `tc_part_end` with `abort = 0` | Deliver eligible tails once and end the interval. The writer drains, flushes and closes the files. |
+| Abort | `tc_part_end` with `abort = 1` | Discard unsubmitted recording state after a failure. Preserve terminal updates and replies. |
 
 The fixed connection snapshot selects the formats. Begin, Cutoff and Abort
 apply to all selected formats, including Raw when it is the only selection.
@@ -479,8 +414,7 @@ content already finalized at EOF.
 
 The adapter owns bounded immutable native results, their ordered delivery for
 Raw, Text and Terminal, release, and recording-failure cleanup. For Raw, Rust
-supplies the actual bytes. An interval ID alone leaves C# to select bytes
-from the receive buffer and cannot satisfy this contract. The adapter manages
+supplies the actual bytes and part identity. The adapter manages
 result draining, callback cleanup and interval identity internally and returns
 the outcome to its caller. A stable internal output seam supplies production writer
 admission or a controlled test capture/rejection adapter. Synchronous admission
@@ -493,15 +427,14 @@ module owns the complete file operation and waits for accepted writer work
 outside the session mutation guard. It must not transfer that completion or
 cleanup obligation to the UI or another recording caller.
 
-Accepted Q5 completes this interface contract:
+The following rules apply to each transition.
 
 - Outcomes distinguish applied, already inactive/no change, and rejected
   operations, and report resulting terminal-side recording activity, terminal
   usability, and any failure reason. Native activity covers every selected
   format, including Raw. C# reports the group outcome and actual file completion.
 - Begin while already active is rejected before mutation, preserving the
-  existing interval and pending recording state. Q3 applies to preparation
-  failure for a valid new interval. C# handles an already-recording public
+  existing interval and pending recording state. C# handles an already-recording public
   Resume as a no-op without calling Begin.
 - Inactive Cutoff/Abort completes without output, interval increments, or
   decoder/parser/position changes. A connection with recording disabled cannot
@@ -541,12 +474,9 @@ and publishing later without revalidation would break that contract. The
 internal transition is bounded and synchronous; external callers do not manage
 the terminal gate or raw validation callbacks. MCP/permission policy stays in C#.
 
-Future receive observers consume ordered results independently of rendering,
-without stealing data from the terminal/logger. Preserve
-[future macro constraints](../drafts/future-macro-design.md); this redesign adds
-no macro runtime to the initial release. Shared codec use by SFTP must retain
-its existing filename rules and strictness without adding a managed codec
-callback to terminal processing.
+[Macro receive observers](../drafts/future-macro-design.md) consume ordered
+output independently of rendering and recording. SFTP filenames have their
+own strict decoding rules.
 
 ## Windows x64 terminal distribution
 
@@ -560,57 +490,50 @@ files in the publish directory before creating the ZIP. The bundle requires six 
 - `Rust-LICENSE-MIT.txt`, `Rust-LICENSE-APACHE.txt`, and `Rust-COPYRIGHT.txt`
 - `Unicode-Data-LICENSE.txt`
 
-For the Windows x64 Release ZIP, read `terminal-build.json` from the publish
+For the Windows x64 application ZIP and the VSIX analysis server, read
+`terminal-build.json` from the corresponding Release publish
 directory. Require `target` to equal `x86_64-pc-windows-msvc`, `configuration`
 to equal `Release`, and `librarySha256` to match the SHA-256 computed from the
-DLL in that directory. Report a missing file by name and stop ZIP creation.
-An unreadable record, absent required field, or mismatch also stops ZIP creation. Debug builds
-remain available for development.
+DLL in that directory. Report missing files by name. Missing files, unreadable
+records, missing required fields and mismatches prevent packaging.
+Developers can also build the application in Debug mode.
 
-## Verification and replacement readiness
+Before MSBuild embeds the build record in `TabTty.Core.dll`, it verifies the
+DLL digest and the exact set of paths and SHA-256 values for `Cargo.toml`,
+`Cargo.lock` and the files under the crate's `src/`. This check also applies
+to incremental builds and `SkipTerminalCoreBuild=true`. Build record keys
+are case-sensitive and duplicate keys are invalid. The publisher verifies
+the DLL hash against both the external and embedded records. At application
+startup the native loader checks structure sizes and compares the app-local
+DLL with the embedded SHA-256. Keep the DLL open for reading through the
+load and share the verified handle across all Rust imports. Substituting a DLL
+and a matching external record must still fail. Check the pairing in fresh
+processes using `TabTty.Core.Tests.dll --native-bundle`. Run
+[the prebuilt bundle checks](../../eng/Test-TerminalBundle.ps1) with
+`-Directory artifacts/terminal-win-x64/Release` after a Release build to
+verify stale inputs, incorrect field names and duplicate keys are rejected.
 
-Use the production terminal interface with the real Rust implementation, plus
-controlled I/O/publication adapters where effects vary. The interface is the
-test surface. Existing real file, transport, WPF, UIA, and publication checks
-remain necessary. Test-only C# comparisons can preserve a migration reference;
-independent specified expected output also remains required.
+## Verification
 
-Replace tests of the obsolete managed-handoff export with production snapshots,
-history reads, recording effects and follow-up input. Check exact Text receive
+Use the production interface with controlled I/O and publication adapters as
+well as real file, transport, WPF and UIA checks. Test snapshots, retained
+history, recording effects and subsequent input. Compare Text receive
 markers and Terminal display captures against their independent format examples,
 including fragmented UTF-8, interleaved SSH stderr and REP. Check parser recovery
 after CSI and OSC limit rejection and surviving grapheme and UTF-16 offsets
 after scrollback retirement. Preserve ABI and preparation-invalidation tests.
-Once these checks cover the observable effects, retire the test-only exporter,
-its types and buffers. Live reflow and observation keep their own data.
-See [#179](https://github.com/TabTty/TabTty/issues/179).
 
 | Verification group | Required observations |
 | --- | --- |
 | Windows x64 terminal distribution | Remove each required file in turn from a prepared bundle and verify the publish precheck names it. Repeat in the publish directory before archiving. A complete Release bundle passes. A Debug DLL with its matching Debug record, a record for a different target, and a DLL hash mismatch each prevent ZIP creation. |
-| Native-only execution | Every supported creation/operation/encoding remains Rust; zero managed starts, handoffs, fallback calls or mutable managed replicas, including fault and pressure paths |
+| Terminal ownership | All supported operations and encodings use Rust throughout the session, including failure and pressure paths. |
 | Encoding and input | All 47 identities, chunk splits/malformed input, independent sources, Windows/ICU mappings, strict rejected sends, terminal keys/mouse, paste closure and accepted local echo |
 | Shared interpretation | Independent expected state/replies/recording bytes; full command spelling, partial and EOF behavior, embedded controls once, parser limits and numeric overflow; no authoritative native state/effect change on admission rejection |
 | Terminal state | Contracted control/mode combinations, full-screen use, reflow/retirement, alternate parked output, reset, Unicode clusters, snapshots and retained disconnected tabs |
-| Recording lifecycle | All format selections, every old/new part's complete bytes, partial units at pause/resume, literal-prefix and TAB boundaries, alternate transitions, EOF, failure/retry, repeated/invalid operations, cancellation before/after activation, stale writer failure, and valid non-recording effects despite recording rejection |
+| Recording lifecycle | All format selections, complete bytes of every part, partial units at pause/resume, literal-prefix and TAB boundaries, alternate transitions, EOF, failure/retry, repeated/invalid operations, cancellation before/after activation, stale writer failure, and valid non-recording effects despite recording rejection |
 | Observation | Screen/history/search with native state, edit-then-restore, eviction, Unicode offset units, permission/cancellation/expiry and queue-rejection races |
 | Ownership and overload | Pre-mutation rejection, bounded working/results memory, delayed native-result disposal, stale generation completion and actual I/O cleanup |
-| Performance and presentation | Existing responsiveness, retention and recording workloads, now also crossing resize/alternate-screen/recording/observation paths; real WPF frames and memory peaks |
+| Performance and presentation | Responsiveness, retention and recording during resize, alternate-screen use and observation, including WPF rendering and peak memory. |
 
-Historical 2026-11-15 results demonstrate the partial implementation only.
-Re-run the relevant acceptance workloads after the complete replacement;
-neither functional parity nor Rust residency alone proves the response target
-or whole-process memory outcome. Preserve failed/overload results as evidence.
-
-After implementation is separately authorized, migrate against a frozen test
-reference, complete feature/encoding coverage, run cross-feature and integration
-checks, then remove production managed selection/handoff and verify packaging.
-The dependency policy continues to permit Rust and its standard library under
-ADR 0007; this design introduces no third-party crate. The recording-interface
-design and shared-walk parser design are confirmed. Closure scope, named
-complete operations, and failure/abandoned-wait rules are accepted, together with
-Q12a's confirmation-progress and Q12b's joined tab/window-closure rules. Q14
-accepts the exceptional changed-target outcome and completes final confirmation.
-All three designs are ready for separately requested implementation. This review
-performed no implementation, prototyping, or runtime validation; current source
-still implements the earlier partial Rust design.
+See [session validation](rust-session-validation.md) and [application verification](implementation-status.md)
+for the scope and limits of measured results.

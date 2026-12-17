@@ -1,51 +1,30 @@
-# Macro budgets and acceptance cases: accepted contract
+# Macro budgets and acceptance cases
 
-Drafted under Q69 and confirmed in final review on 2026-11-14. Read the
-[behavior](macro-specification.md) and [language/API](macro-language.md) contracts.
-Values below are accepted initial engineering
-guards, not measured capacity, completed tests or implementation authorization.
-Q70-Q77 were accepted in full on 2026-11-14; their cases are now required.
-The 2026-11-20 shared macro constants decisions Q78–Q88 add launch budgets
-and acceptance cases M62–M73.
-The 2026-11-26 review adopts one v1 format for all macro trust decisions.
-The existing terminal, input, log, SFTP and AI budgets remain separate
-and binding; macro admission cannot borrow their reserved capacity silently.
+[Execution and trust](macro-specification.md) · [Language and API](macro-language.md) · [VS Code](../specification/macro-editor.md)
 
-## Confirmed primary testing seam
+The limits below apply to macro admission. The terminal, input, recording,
+SFTP and AI budgets remain independent. A limit specifies what to test.
+Measurements must identify the build and workload.
 
-Use one primary feature seam: starting and controlling a macro run through the
-same application-facing run entry point used by Run Macro/file activation.
-Supply source, constants and profile files and ordinary arguments, drive received payload and
-user Pause/Resume/Stop/dialog responses, and observe outgoing terminal data,
-run state/results, dialog/window requests, profile-registration effects and
-recording files. Assert observable outcomes and ordering, not parser node shapes,
-interpreter instruction names, private fields or internal mock call counts.
+## Testing a run
 
-Reuse the existing terminal-session transport seam and real session/decoder/
-recording behavior. Prior art includes saved-profile loopback connection/data
-tests, exact Raw payload checks, recording-resume tests that reject backfill,
-and the existing paused-send wire used for queue admission/continuation tests.
-Use the application's existing shared-unlock and window/input tests for focused
-UI integration. Keep parser/type/regex work exercised by scripts through the run
-entry point where possible, instead of adding independent test-only APIs to
-every language component.
+Use the same application entry points as **Run Macro** and file activation.
+Supply source, constants and profile files and ordinary arguments. Drive
+received payload, Pause, Resume, Stop and dialog responses. Observe outgoing
+data, state, source locations, window requests, profile registrations and
+recorded bytes.
 
-At that single macro-host boundary, provide controllable time, transport outcomes
-and user-interaction completions for deterministic timeout/pause/failure races.
-Reuse existing services behind it; do not introduce a parallel fake implementation
-of terminal decoding or vault semantics. Add a small set of real-peer and WPF
-integration checks for protocol/OS behavior that cannot be established by the
-controlled host. These supplement the primary seam rather than replacing the
-feature contract with private-unit assertions.
-
-The user confirmed this seam plan with the complete specification on 2026-11-14,
-satisfying the invoked to-spec skill. It does not authorize implementation or testing code. The
-matrix below describes the observable contract to verify once implementation is
-explicitly requested.
+Use the [run fixtures](../../tests/TabTty.Core.Tests/MacroContracts.cs) to
+control time, send outcomes and user interactions. Exercise session decoding
+and recording with loopback transports, including partial sends and data
+arriving during connection. Use [launch tests](../../tests/TabTty.App.Tests/MacroLaunch.cs)
+and [post-connection tests](../../tests/TabTty.Core.Tests/PostConnectionMacros.cs)
+for the corresponding paths. Use independent peers and desktop tests for
+operating-system and protocol behavior.
 
 ## Admission and accounting
 
-| Resource | Accepted initial bound |
+| Resource | Limit |
 | --- | --- |
 | Source file | 1 MiB encoded bytes; 1,048,576 decoded UTF-16 units; reject oversized source before unbounded allocation |
 | Constants declarations | Up to 16 per macro. Each alias counts, including a second alias for the same file. |
@@ -105,8 +84,8 @@ catch, keeping a healthy terminal available. Do not put the runtime into an
 allocation/retry/catch loop after exhausting its own ability to execute safely.
 Fatal process OOM is not promised recoverable.
 
-Receive-history exhaustion is the explicit exception: use the accepted bounded
-tail/Continue/End recovery, with accepted Q71/Q73 rules. Do not terminate
+Receive-history exhaustion keeps a bounded recent tail. Offer Continue and
+End when an unread range is lost. Do not terminate
 the run automatically just because history reached its cap. New text can cause
 continued eviction while the user decides; terminal/logging continue under their
 own independent budgets. Do not apply loss recovery by silently increasing a cap
@@ -155,20 +134,19 @@ before committing; the first candidate searched is not automatically the winner.
 Any evaluation error means the wait failed without consuming history; candidate
 order cannot hide a zero-length or timeout error merely to manufacture success.
 
-Subject/floor behavior follows accepted Q72. Preserve a committed result in a
-bounded immutable object while a hold prevents delivery. Under Q74, discard
+Keep the original line as the subject and enforce the cursor floor. Store a
+committed result in a bounded immutable object during a hold. Discard
 uncommitted work when the pause or cursor generation changes. At finite expiry, freeze
 the last eligible receive ordinal and evaluate data admitted by that cutoff
 before committing timeout; later arrivals are ineligible for that wait. Timeout
 may therefore be reported after its nominal deadline while bounded matching
 finishes; it is not an output-arrival grace period. Pause-before-expiry freezes
 remaining local budget; pause after a committed timeout cannot resurrect it.
-Use a test clock and explicit coordinator events for these rules, not timing
-assumptions in later tests. This implements the accepted Q74 contract.
+Use a test clock and explicit coordinator events to exercise these rules.
 
 ## Log names and file preparation
 
-Apply the shared [recording contract](receive-logging-issue.md#log-filename-template-redesign)
+Apply the shared [recording contract](receive-logging-issue.md#log-filename-templates)
 to macro `Connect`. With a fixed name, verify that `error` preserves existing
 files and fails the connection before transport, `overwrite` replaces the
 contents and `append` preserves the original bytes and adds the new recording
@@ -180,12 +158,10 @@ and retry, use the policy captured at connection start and verify the shared
 recording start failure rule. Preserve the source `FileName` and `BaseName`
 values when sanitizing substitutions in the filename template.
 
-## Acceptance matrix for later authorized implementation
+## Acceptance matrix
 
-All rows are required planned checks, not executed results. Q70-Q77 markers
-identify accepted decisions rather than conditional alternatives. Existing SSH,
-vault, terminal and recording tests remain required; these cases add macro
-observable behavior without replacing them.
+Run these cases alongside SSH, vault, terminal and recording checks. Each
+row describes an expected result.
 
 M51–M61 use macros with zero constants declarations. Each source and argument
 pair in those cases therefore has an empty ordered list of constants files.
@@ -212,24 +188,24 @@ M62 and M68–M73 also exercise the same v1 decision format with declarations.
 | M15 | Early SSH prompt before Connect completes | First wait sees it; no observer-after-connect race |
 | M16 | Tab moves while active/paused/dialog-waiting | Same run/session/history; window operations resolve current host; no reconnect |
 | M17 | Profile saved password fails, corrected manual auth succeeds, or public-key auth succeeds | Default password-send still uses the captured configured entry; no authentication-value cache |
-| M18 | In-app entry update/delete, profile edit, selected-vault switch, external stale detection | Q61 current-value and fixed-reference behavior; no hidden old-vault/name fallback |
+| M18 | In-app entry update/delete, profile edit, selected-vault switch, external stale detection | current-value and fixed-reference behavior; no hidden old-vault/name fallback |
 | M19 | No profile password; wrong kind; explicit reference on Telnet/serial; cancelled shared unlock | Missing/typed errors; ordinary unlock; no guessed password/master-key/key-passphrase use |
 | M20 | Pause between secret retrieval and send commitment; Stop during secret send | Discard unused plaintext/reacquire on Resume; no indefinite prepared secret; cleanup and no secret local echo |
 | M21 | Remote echoes a submitted password | Output/logs preserve remote data under existing modes; no false redaction guarantee; no application-generated secret echo |
 | M22 | Write/WriteLine with existing LF, CR, TAB, ESC/Ctrl+C, stateful codec and unencodable final character | Exact logical text and one appended Enter; whole preflight prevents prefix on rejection |
 | M23 | Pause/Stop during a slow long send | Pause requested until current send ends; no next operation; Stop cancels unsent safely without replay |
-| M24 | Partial/uncertain write vs known zero-payload rejection | Q76: forced macro end versus catchable failure; no silent duplicate command |
+| M24 | Partial/uncertain write vs known zero-payload rejection | forced macro end versus catchable failure; no silent duplicate command |
 | M25 | Normal CRLF split across chunks, lone CR, TAB, BS, ANSI, REP, malformed-receive fragments | Exact filtered-line rules; no display reconstruction or sequence-generated text |
 | M26 | Independent SSH DATA/stderr partial units, interleaved source-local CRLF and EOF | No cross-decoding; DATA `x<CR>`, stderr `y`, DATA `<LF>` leaves `y` unfinished; existing finalization order |
 | M27 | Completed-line vs prompt substring, multiple candidates at different/same positions | Earliest line/position/candidate rules; no cross-line matches |
 | M28 | `$`, lookahead and greedy pattern succeeds on growing prompt | Committed result never expands/retracts; scheduling dependency documented |
 | M29 | Empty literal, actual zero-length regex, positive match with empty groups | Correct validation/error; no success-without-consumption loop |
 | M30 | Captures under a repeated/named group; result retained after history consumption | Correct snapshot order/names/indices; bounded copies independent of future receive |
-| M31 | Consumed `abc` before `def`; explicit boundary mid-line | Q72: line anchors/context retain original subject; match body starts at/after floor |
+| M31 | Consumed `abc` before `def`; explicit boundary mid-line | line anchors/context retain original subject; match body starts at/after floor |
 | M32 | History/line/count cap while Running, paused and dialog-waiting | One incident, bounded recent tail, continued receiver/logger, no auto disconnect/termination |
-| M33 | Loss within one line, delimiter after loss, final prompt without LF | Q73: skip truncated line until delimiter; visibly explain missed prompt possibility |
-| M34 | Continue followed immediately by another overflow; UserPause and recording failure also present | Q71: cutoff-specific acknowledgement, new incident, independent holds and no command replay |
-| M35 | Finite timer expires around receive/pause/result admission | Q74: cutoff input and committed-result rules; no late-input revival |
+| M33 | Loss within one line, delimiter after loss, final prompt without LF | skip truncated line until delimiter; visibly explain missed prompt possibility |
+| M34 | Continue followed immediately by another overflow; UserPause and recording failure also present | cutoff-specific acknowledgement, new incident, independent holds and no command replay |
+| M35 | Finite timer expires around receive/pause/result admission | cutoff input and committed-result rules; no late-input revival |
 | M35a | Receive `ready` without a delimiter. Start `WaitLine(Literal("ready"), 50)`. Once the wait is armed, advance the test clock by 60 ms, pause, receive LF, then resume. Keep the input open, catch the timeout and issue two more waits for the same pattern, each with a zero timeout. | The first wait reports `WaitTimeout` because the cutoff contains an unfinished line. The second matches `ready`. The third reports `WaitTimeout` because the second wait consumed through the match end. |
 | M36 | Indefinite wait and Sleep/finite wait while system clock/timezone changes | Only local remaining budgets freeze; elapsed monotonic; Instant offset snapshot stable |
 | M37 | Receive EOF with retained match, final fragment and no match, including zero-timeout | Match if eligible; prompt-only final fragment; EndOfInput takes precedence over timeout; no fake newline |
@@ -239,16 +215,16 @@ M62 and M68–M73 also exercise the same v1 decision format with declarations.
 | M40a | Queue `MinimizeWindow()` in A and accept Pause before the UI applies it. Process the UI queue, then move the run's tab to B. Repeat with Stop in place of Resume. | Both windows stay visible while paused. On Resume, only B minimizes, once, after any decision pending in B is answered. With Stop, both windows stay visible. Stopping after a completed minimization leaves the window minimized. |
 | M40b | Run `MinimizeWindow(); return;` with a sibling tab's OK-only macro question open. Repeat with only the Operation reports window open, and with the question in a different host. | The sibling question holds minimization until answered. Stopping the requesting run discards the pending change and the sibling can still answer. In the other two cases the run minimizes its host and completes without an acknowledgement. |
 | M40c | With a sibling question holding minimization, pause the requesting run. Manually minimize its current host, restore it, answer the question, then resume the run. Repeat with the host left minimized. | In the first case the host stays restored while paused and minimizes again on Resume. In the second it stays minimized. In both cases the run applies its pending request once after Resume and proceeds to the next statement. |
-| M41 | Pause during Connect/trust/unlock; Stop one of multiple unlock waiters | Q70: current attempt can finish; continuation held; other waiters/unlock state preserved |
-| M42 | Close before Connect, during connected execution and while already paused | Q75: one combined confirmation, close-review hold, cancellation preserves unrelated holds; tab movement not closure |
+| M41 | Pause during Connect/trust/unlock; Stop one of multiple unlock waiters | current attempt can finish; continuation held; other waiters/unlock state preserved |
+| M42 | Close before Connect, during connected execution and while already paused | one combined confirmation, close-review hold, cancellation preserves unrelated holds; tab movement not closure |
 | M43 | Manual recording Pause vs recording failure; Retry while history loss remains | Deliberate pause independent; failure holds macro; no backfill; explicit Resume cannot acknowledge loss |
 | M44 | Macro input ownership with broadcast checked targets and frozen operations | Preserve ordinary checks/exclude new eligibility; no mutation of frozen recipients; restore later eligibility only |
-| M45 | AI read-only sharing starts/ends on macro tab; AI attempts control while paused | Apply accepted AI-specific OFF/disabled rule; no automatic control grant on macro Stop |
+| M45 | AI read-only sharing starts/ends on macro tab; AI attempts control while paused | Sharing clears and disables the broadcast check. Control stays unavailable until the run ends and the user grants it. on macro Stop |
 | M46 | Macro ends while healthy SFTP work runs; actual disconnect/tab close | Independent transfer survives macro end; normal disconnect/close cancels it |
 | M47 | Concurrent runs using a serial template, illegal basename characters, empty name, fixed-name collision, partial group failure | Serial allocation yields distinct grouped names. Fixed names follow the effective collision policy. Group failures and retry outcomes are visible. Names omit secrets and invocation arguments. |
 | M48 | EN/JA/system UI and Light/Dark/system changes during run | Stable script identifiers/semantics, localized state/errors, readable accessible controls |
 | M49 | Repeated stop/restart while regex/host work remains in flight | Old work remains charged and cannot write into new run; new admission bounded |
-| M50 | Telnet/serial first password send and remote echo | Q77: the persistent nonblocking notice requires no per-send confirmation. Profile trust was checked at connection time. |
+| M50 | Telnet/serial first password send and remote echo | the persistent nonblocking notice requires no per-send confirmation. Profile trust was checked at connection time. |
 | M51 | An unseen source and argument pair is opened through the picker, Explorer, CLI or a forwarded request | Review shows the full source digest, inspectable snapshot, path and unambiguous arguments. Cancel is the default. Closing or cancelling creates no run, tab or decision. Run once starts one run and the next launch asks again. |
 | M52 | Always allow, sign out and back in, then open an identical copy from another directory through another entry point | The same ordered arguments reuse the macro allow. New arguments require review. The run sees its actual location and arguments. A different profile selected by a relative path is checked against its own location and version, with the ordinary host-key and vault checks. |
 | M53 | Keep the arguments fixed and replace a file at the same path, change just its BOM or line endings, or replace it while a review is open | Each unseen pair requires review. An approved run executes the bytes displayed for that review. Restoring the original bytes and arguments reuses their decision. |
@@ -274,16 +250,12 @@ M62 and M68–M73 also exercise the same v1 decision format with declarations.
 | M72 | Allow one constants version and block another for the same macro and arguments. Inspect the review, delete the files, and look up those arguments in Settings. | Review shows each alias, resolved path and captured contents. Settings distinguishes the two versions and can forget either decision by itself. Recreating the corresponding files gives review for the forgotten version and honors the decision for the other. |
 | M73 | Save v1 decisions for macros with zero, one and multiple declarations. Fail a write, then reset the decisions from another window while a constants review is open. | The failed write stops that launch. Reset clears the saved v1 decisions and invalidates the pending review. A stale confirmation cannot recreate a decision or start a run. Subsequent launches ask again. Records omit source text, paths, argument values and constants values. |
 
-## Macro refactoring acceptance
+## Editor and runtime checks
 
-These checks cover the decisions accepted on 2026-11-26 for macro-enabled
-builds and the 2026-12-02 follow-up. Use M56, M62 and M73 for the eighth
-decision on trust storage. The follow-up covers recovery of an unresolved
-macro trust save (M56a), function calls in the table below and receive waits
-at a deadline (M35a).
-Development-build records require no migration or compatibility fixtures.
+M35a covers waits at the deadline. M56, M56a, M62 and M73 cover the trust
+record and reinspection of unresolved saves.
 
-| Change | Verification |
+| Area | Verification |
 | --- | --- |
 | Local declarations | Use `long Next(long value) { value++; return value; }`. In two sibling blocks, declare `long value = 2;` and `long value = 8;` respectively. Each block displays the result of `Next(value)` followed by its own `value`. Expect `3/2` and `9/8`. Go to Definition on `value++` reaches the parameter, and each call argument leads to its own block's declaration. |
 | Loop-local lifetimes | Start a `for` counter at zero and run two iterations. Each time, declare `List<long> row = [i];`. On the first iteration, assign `row` to an outer variable and use `continue;`. On the second, append to the new row. After the loop, the saved list still contains only `0`. |
@@ -299,17 +271,14 @@ Development-build records require no migration or compatibility fixtures.
 
 ## Macro syntax acceptance
 
-The following additional cases cover the [macro syntax specification](https://github.com/TabTty/TabTty/issues/103).
-They define acceptance in the macro-enabled build.
-
-| Issue | Author action and observation |
+| Language feature | Author action and observation |
 | --- | --- |
-| [#104](https://github.com/TabTty/TabTty/issues/104) | Admit an old completed `OK`. Start `WriteLine("status", markReceiveBoundary: true)`, admit a fresh identical line while submission is in progress, then start `WaitLine(Literal("OK"), 0)`. Only the fresh line satisfies it. A proven zero-byte rejection leaves the old line eligible in a subsequent catch; an uncertain partial send ends the run with no retry. Exercise a prompt and an ordinary startup-history wait. Both checkers accept the Boolean option and flag a string value at that argument. Editor completion offers the option. |
-| [#105](https://github.com/TabTty/TabTty/issues/105) | Run the IsReady helper in the [rethrow example](macro-language.md#rethrowing-a-caught-error) with a timeout and with EndOfInput. Verify the outer catch and the uncaught display use the original wait location. Inside nested catches verify the inner error, then the outer one after the inner catch completes. Both checkers accept a returning/rethrowing helper and reject a bare throw in an unused helper outside its own catch. |
-| [#106](https://github.com/TabTty/TabTty/issues/106) | Exercise the [recording option table](macro-language.md#connection-recording-options) with a fixed filename. Cover all three explicit policies, a policy-only call, blank naming fields, each nonblank override on its own, and an override equal to the profile value. Confirm the inherited or explicit policy through the files and the connection outcome. Both the launch checker and VS Code flag `allowLogOverwrite` or a misspelling as unknown, a duplicate at its second name and a Boolean `logCollision` at its value. Completion offers each unused option with its string type. At execution, pass `"append"` as a literal and through a variable. Pass an unsupported string, a blank, `"Append"` and `"append "` as literals and computed values. Each invalid value raises catchable `InvalidArgument` before any recording file opens or transport starts. |
-| [#107](https://github.com/TabTty/TabTty/issues/107) | Run the [named waits](macro-language.md#named-wait-alternatives) with the same two distinct prompts before and after prepending a third candidate. Both original branches retain their names. Use two matches at the same start to select the first label, then swap them and check the new winner. Check unfinished versus completed lines. At launch and in VS Code underline the second name in `[ok: Literal("a"), ok: Literal("b")]` as DuplicateAlternative. |
-| [#108](https://github.com/TabTty/TabTty/issues/108) | With two index helpers that each record one call, run `rows[Outer()][Inner()] += 3;` and observe the changed element through its original alias. Check outer then inner evaluation, invalid outer with no inner/RHS call, and invalid inner with no write. Each bounds error identifies its own bracket. Both checkers reject string writes, fresh result receivers and incompatible RHS types, including in unused functions. Compare writes to Macro.Args, a saved copy of capture text and the original match. |
-| [#109](https://github.com/TabTty/TabTty/issues/109) | Exercise M09 through launch validation, VS Code diagnostics and session submission, including an ordinary directive path and its verbatim counterpart. |
+| Receive boundary | Admit an old completed `OK`. Start `WriteLine("status", markReceiveBoundary: true)`, admit a fresh identical line while submission is in progress, then start `WaitLine(Literal("OK"), 0)`. Only the fresh line satisfies it. A proven zero-byte rejection leaves the old line eligible in a subsequent catch; an uncertain partial send ends the run with no retry. Exercise a prompt and an ordinary startup-history wait. Both checkers accept the Boolean option and flag a string value at that argument. Editor completion offers the option. |
+| Rethrowing errors | Run the IsReady helper in the [rethrow example](macro-language.md#rethrowing-a-caught-error) with a timeout and with EndOfInput. Verify the outer catch and the uncaught display use the original wait location. Inside nested catches verify the inner error, then the outer one after the inner catch completes. Both checkers accept a returning/rethrowing helper and reject a bare throw in an unused helper outside its own catch. |
+| Recording options | Exercise the [recording option table](macro-language.md#connection-recording-options) with a fixed filename. Cover all three explicit policies, a policy-only call, blank naming fields, each nonblank override on its own, and an override equal to the profile value. Confirm the inherited or explicit policy through the files and the connection outcome. Both the launch checker and VS Code flag `allowLogOverwrite` or a misspelling as unknown, a duplicate at its second name and a Boolean `logCollision` at its value. Completion offers each unused option with its string type. At execution, pass `"append"` as a literal and through a variable. Pass an unsupported string, a blank, `"Append"` and `"append "` as literals and computed values. Each invalid value raises catchable `InvalidArgument` before any recording file opens or transport starts. |
+| Named alternatives | Run the [named waits](macro-language.md#named-wait-alternatives) with the same two distinct prompts before and after prepending a third candidate. Both original branches retain their names. Use two matches at the same start to select the first label, then swap them and check the new winner. Check unfinished versus completed lines. At launch and in VS Code underline the second name in `[ok: Literal("a"), ok: Literal("b")]` as DuplicateAlternative. |
+| List element assignment | With two index helpers that each record one call, run `rows[Outer()][Inner()] += 3;` and observe the changed element through its original alias. Check outer then inner evaluation, invalid outer with no inner/RHS call, and invalid inner with no write. Each bounds error identifies its own bracket. Both checkers reject string writes, fresh result receivers and incompatible RHS types, including in unused functions. Compare writes to Macro.Args, a saved copy of capture text and the original match. |
+| String escapes | Exercise M09 through launch validation, VS Code diagnostics and session submission, including an ordinary directive path and its verbatim counterpart. |
 
 ## Editor acceptance
 
@@ -321,10 +290,8 @@ its diagnostic and is visible in VS Code after the declaration, with its explici
 type or unknown for an inferred type. It is outside its own initializer's scope.
 Exercise parameters, sibling blocks, loop initializers, catch variables and
 unfinished calls. The profile editor filters visible locals by the expected
-argument type. See [#192](https://github.com/TabTty/TabTty/issues/192).
-
-The existing VS Code extension's completion benchmark and decision on reducing
-analysis passes are recorded in [the #197 measurements](macro-completion-latency.md).
+argument type. See [completion latency](macro-completion-latency.md) for
+the VS Code measurement method and results.
 
 ## Performance and responsiveness validation plan
 
@@ -343,54 +310,16 @@ quiescence for pure loops, time held by regex/host work, send cleanup and remote
 effects separately. A UI acknowledgement target is not a promise of wire-level
 Stop completion, instantaneous regex interruption or stopping a remote command.
 Report maximum/tail delays as well as p95; resolve unexplained stalls before
-claiming readiness. Initial values must be tested, not silently relaxed.
+claiming readiness. Verify each configured bound.
 
 For each resource bound, exercise just-below/exact/just-above cases, failure
 before effects, ownership after cancellation, and unaffected sessions. Verify
 actual memory/work against the accounting model, including abandoned work,
 regex engine allocations and secrets across managed/native boundaries.
-After implementation is explicitly requested, use deterministic transcript,
-clock, send, vault and recording fault seams for these cases, plus end-to-end
-validation against independent SSH/Telnet/serial peers. This document itself
-does not implement those seams or run a prototype.
-
-## Decision traceability
-
-| Accepted decisions | Draft coverage |
-| --- | --- |
-| Q1-Q4, Q10-Q11, Q23-Q25, Q35-Q37, Q47-Q51, Q62-Q64 | Behavior purpose/loading; language grammar/types/functions/errors; M01-M11, M38, M49 |
-| Q5-Q7, Q12, Q26, Q38, Q59-Q61 | Connection/path/credential contracts, metadata and credential API; M12-M19 |
-| Q8, Q19, Q32-Q34, Q57, Q66 | Recording failure/intentional pause, bounded-history recovery, names; M14, M32-M34, M43, M47 |
-| Q9, Q20-Q22, Q27-Q28, Q42-Q44, Q54-Q55, Q67 | Receive filtering/history/waits/EOF, regex and matching budgets; M15, M25-M38 |
-| Q13-Q16, Q29-Q31, Q41, Q45-Q46, Q53, Q58, Q65 | Run/input/window lifecycle, safe sending, integration; M16, M20-M24, M38-M46 |
-| Q17, Q39-Q40, Q48-Q49, Q52, Q56, Q68 | Date/numeric/string/argument/dialog APIs and invariant semantics; M06-M09, M36, M39-M40, M48 |
-| Q18, Q51, Q69 | Error model and routine draft authority; acceptance matrix and final review gates |
-| Q78–Q88 | Shared macro constants in version 1, full-file validation, per-launch snapshots, execution review and individual decisions for each version in Settings. M62–M73. |
-
-Accepted Q70-Q77 refine the corresponding lifecycle, receive and secret-send
-behaviors in M41-M50. Every runtime matrix row is a future verification requirement,
-not evidence that a macro implementation or test suite exists.
-
-## Final review and handoff gates
-
-Draft checks performed on 2026-11-14: independent read-only language, receive
-and lifecycle consistency reviews; corrections for cancellation examples,
-factory error timing, current local echo, partial-log handle cleanup, aggregate
-matching work and emergency capacity; local-link/anchor/code-fence/control-byte
-checks across the eight affected documents. The original 50 acceptance IDs are unique,
-and Q70-Q77 have since been accepted in full. These are document checks only. No macro
-implementation, runtime test, benchmark or security-validation result is claimed.
-
-Completed on 2026-11-14: Q1-Q77 reconciliation; language/API/budget and
-cross-feature checks; final user confirmation of the complete specification and
-primary testing seam. The specification is ready for implementation handoff and
-published as [issue #3](https://github.com/TabTty/TabTty/issues/3) with
-ready-for-agent; the published body and label were verified against the local
-publication document. Keep initial-release scope unchanged unless
-explicitly amended, and wait for a separate implementation request.
-
-At implementation start and before release, recheck affected primary security
-and platform guidance and perform the required runtime/security validation.
+Use deterministic transcripts, clocks and controlled send, vault and recording
+failures alongside end-to-end checks with independent SSH, Telnet and serial peers.
+Check current security and platform guidance when the affected behavior or its
+dependencies change and before release.
 
 ## Primary references and deliberate language choices
 
@@ -408,7 +337,3 @@ and platform guidance and perform the required runtime/security validation.
   and the repository's authentication/vault contracts retain short plaintext
   use lifetimes. A reusable profile reference does not imply a reusable plaintext
   authentication cache or guaranteed erasure of every process/OS copy.
-
-These references were checked during the interview on 2026-11-14. The explicit
-TabTty grammar, budgets and failure outcomes are accepted product choices,
-not claims that Microsoft/OWASP mandates this macro design.

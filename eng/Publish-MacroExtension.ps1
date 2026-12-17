@@ -11,8 +11,10 @@ $extension = Join-Path $OutputDirectory 'extension'
 $server = Join-Path $extension 'server'
 New-Item -ItemType Directory -Path $extension -Force | Out-Null
 Copy-Item -Path (Join-Path $repository 'vscode/tabtty-macro/*') -Destination $extension -Recurse
-& dotnet publish (Join-Path $repository 'src/TabTty.MacroEditor/TabTty.MacroEditor.csproj') -c Release -r win-x64 --self-contained true -p:SkipTerminalCoreBuild=true -p:NuGetAudit=false -o $server
+& dotnet publish (Join-Path $repository 'src/TabTty.MacroEditor/TabTty.MacroEditor.csproj') -c Release -r win-x64 --self-contained true -p:RequireBundledTerminalCore=true -p:NuGetAudit=false -o $server
 if ($LASTEXITCODE -ne 0) { throw 'Macro analysis server publish failed.' }
+. (Join-Path $PSScriptRoot 'TerminalBundle.ps1')
+Confirm-TerminalBundle $server Release -CheckManaged
 $sdk = Split-Path (Get-Command dotnet).Source -Parent
 Copy-Item -LiteralPath (Join-Path $sdk 'LICENSE.txt') -Destination (Join-Path $server 'dotnet-LICENSE.txt')
 $assets = Get-Content -LiteralPath (Join-Path $repository 'src/TabTty.MacroEditor/obj/project.assets.json') -Raw | ConvertFrom-Json

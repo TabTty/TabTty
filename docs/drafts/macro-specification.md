@@ -1,26 +1,6 @@
-# Terminal automation macros: accepted specification
+# Terminal automation macros
 
-Published as [GitHub issue #3](https://github.com/TabTty/TabTty/issues/3)
-with ready-for-agent on 2026-11-14. The [published body](macro-github-issue.md)
-contains the confirmed specification and testing decisions.
-
-The 2026-11-19 revision specifies remembered macro trust. The 2026-11-20
-revision incorporates [Q78–Q88 on shared macro constants](macro-issue.md#shared-macro-constants-follow-up)
-for the macro-enabled release.
-
-Final review confirmed on 2026-11-14. Product decisions Q1-Q77 in the
-[interview](macro-issue.md) are accepted, including all Q70-Q77 recommendations.
-Q69 authorizes drafting routine language, API, resource and validation details.
-Those details and the primary testing seam are confirmed for implementation
-handoff. This contract applies to macro-enabled builds beyond the initial release.
-See the [implementation status](../specification/implementation-status.md) for verification.
-
-Read with the [language and API](macro-language.md) and
-[budgets and acceptance cases](macro-validation.md). Those documents form one
-accepted contract. The interview preserves decision history; this document describes the
-resulting behavior. Initial session, authentication, vault, terminal, logging,
-broadcast, AI and SFTP contracts continue to apply except for the explicitly
-identified future-macro adaptations below.
+[Language and API](macro-language.md) · [Budgets and checks](macro-validation.md) · [Session integration](future-macro-design.md)
 
 ## Purpose and boundaries
 
@@ -30,8 +10,8 @@ strings, loop and branch, observe received text, send text/passwords, wait,
 obtain time/source/argument information, ask the user for ordinary input or a
 decision, and minimize/restore its current host window.
 
-Use a TabTty-owned interpreter with whole-source checking and explicit runtime
-pause/Stop checkpoints (Q62, ADR 0004). The language is C#-style, not full C#.
+The [TabTty interpreter](../adr/0004-defined-macro-language-with-csharp-style-control-flow.md)
+checks the whole source and observes Pause and Stop at runtime checkpoints.
 It does not expose arbitrary .NET members, local files, processes, network
 clients, clipboard access, custom classes, source imports, user threads/tasks,
 or AI/SFTP control. The application reads explicitly declared files of
@@ -39,20 +19,39 @@ non-secret, read-only shared macro constants during launch. Required profile
 reads, vault retrieval and session recording are also application operations.
 No untrusted-code sandbox or safety of arbitrary remote commands is promised.
 
-Execution is attended: a visible application hosts each run and normal host-key,
-vault-unlock and authentication interactions remain available. No headless mode,
-secret command-line arguments or automatic host-trust acceptance is introduced.
-One invocation creates a distinct run; repeated launches never attach to an
-existing terminal or share script variables. A run has at most one connection
-attempt. A second `Connect` is a recoverable `ConnectionAlreadyAttempted` error,
-including after failure; restart the macro to start another attempt.
+Each standalone invocation has its own variables, visible tab and at most one
+connection attempt. A second `Connect` raises `ConnectionAlreadyAttempted`,
+even after a failed first attempt. The user can respond to host-key, vault
+and authentication prompts during connection. Arguments are ordinary visible text.
 
-## Macro refactoring decisions
+## Post-connection macros
 
-The following decisions apply to macro-enabled builds. Start with profile
-save validation, where the number of full checks is directly observable.
-The [acceptance cases](macro-validation.md#macro-refactoring-acceptance)
-cover the editing and execution paths.
+The `postConnectionMacro` object is optional. When present, it requires
+`version` equal to `1` and a `source` string. Omitting the object or providing
+an empty or whitespace-only string disables the macro. A missing `source`
+field makes the profile invalid. The body starts with a statement or comment
+on line 1. The profile editor checks the body before
+saving. Each attempt checks the approved body before connecting and runs it once
+in that tab when the terminal is ready. Reconnect uses the newly reviewed
+profile snapshot.
+
+The [embedded language](../../src/TabTty.Core/PostConnectionMacro.cs) supports
+local declarations, blocks, `if` branches, `Literal`, `Regex`, `WaitPrompt`,
+`WaitAnyPrompt`, `WriteLine` and `WritePasswordLine`. Waits require a timeout.
+The profile supplies the connection and logging settings. Keep `#tttym 1`,
+`#constants`, `Connect` and general-purpose control flow in standalone files.
+See the [profile example](../../README.md#post-connection-macros).
+
+When a standalone macro calls `Connect`, the embedded body runs before the call
+returns. Both phases share a receive cursor. The caller can match unread text
+after the last embedded match. Stop, timeout or execution failure in that body
+ends both phases. The tab reports the source position. A healthy connection
+returns to manual input after pending sends finish.
+
+## Editor and runtime responsibilities
+
+The [editor and runtime checks](macro-validation.md#editor-and-runtime-checks)
+cover these boundaries.
 
 1. **Profile save validation.** An open profile editor keeps its most recent
    strict result for the exact post-connection source text and language
@@ -92,9 +91,8 @@ cover the editing and execution paths.
    VS Code extension. Each editor uses its selected language and presents
    its own fixes. For example, both explain that `WriteLine` is reserved
    when used as a variable name.
-8. **Macro trust decisions.** Use the [single v1 record format](#macro-trust-record-v1)
-   for every declaration count. A development-build allow or block requires
-   a fresh decision when the user next launches that combination.
+8. **Macro trust.** Use the same [record format](#macro-trust-record) for
+   every declaration count, including zero.
 
 ## Loading, launch and source identity
 
@@ -113,18 +111,16 @@ argument, not an undocumented shell command line. File activation supplies an
 empty argument list. No command-line execution-result protocol, exit-status
 automation or detached/background execution is promised.
 
-Resolve a relative launch source against the invoking process's captured working
-directory before forwarding activation to an existing instance. Forward its
-absolute path and parsed arguments, not a shell command. Existing activation
-routing selects the most recently active surviving terminal window, creating
-one if needed. Existing blocking application modals retain their bounded FIFO
-activation behavior; macro dialogs do not become application-wide modals.
+Resolve a relative source against the invoking process's captured working
+directory. The [local activation channel](../specification/persistence-and-windows.md#windows-activation-and-modal-order)
+carries the absolute path and parsed argument array. The most recently active
+surviving terminal window handles the request. Create one if needed. Blocking
+application modals queue activations in arrival order. A macro dialog belongs
+to its host and allows work in other tabs.
 
 The receiving window applies the same macro trust decision to the file picker,
-Explorer, command-line startup and forwarded requests. Forward macro requests
-only between instances of the same user and integrity level. Use an envelope
-version that receivers without this policy reject. The receiver captures the
-source and its declared constants files and computes their identity itself.
+Explorer, command-line startup and forwarded requests. It captures the source
+and its declared constants files and computes their identity locally.
 
 The file picker authorizes reading the selected file. For an external request,
 TabTty may read an ordinary local file to identify it. Before any operation that
@@ -174,7 +170,7 @@ updated snapshot for all its aliases. Reuse an invalid-file parse result and
 report it at each affected directive. An unknown editor byte length leaves
 that part of the total unknown and preserves any excess already proved by the
 known sizes. Check the 1 MiB and 4,096-definition limits across distinct files.
-See [#195](https://github.com/TabTty/TabTty/issues/195) and
+See
 [admission and accounting](macro-validation.md#admission-and-accounting).
 
 Capture each distinct normalized absolute dependency path once per launch.
@@ -266,7 +262,7 @@ content, hide navigation controls. The localized content-field accessible name
 conveys the content label and current and total pages once, including page 1 of 1.
 Each dialog owns its captured input, budget and actions. Inspecting a later page
 uses the same captured content even if a file is edited or deleted. Verify actual
-screen-reader output in English and Japanese. See [#194](https://github.com/TabTty/TabTty/issues/194).
+screen-reader output in English and Japanese.
 
 Capture the final, validated argument list before looking up the decision. The
 picker can combine review and argument editing. An edit invalidates the review
@@ -282,7 +278,6 @@ arguments without saving a decision. **Cancel** or closing the review ends the
 request without saving. **Always allow** saves the decision before starting this
 run. **Always block** saves it before ending the request. A failed save creates
 no tab or run. TabTty accepts decision changes only through its local UI.
-See [#196](https://github.com/TabTty/TabTty/issues/196).
 
 In Settings, group decisions by source digest. Within a group, display each
 decision and its fingerprint. Show the constants version digest for records
@@ -305,7 +300,7 @@ combination. An expired review cannot admit a run or recreate a record. Ask
 the user to reopen the macro. Admitted runs and connections continue. Profile
 trust and profile registrations retain their own lifetimes.
 
-#### Macro trust record v1
+#### Macro trust record
 
 Use SHA-256 over the concatenated fields in the orders below. Tags are exact
 ASCII bytes. Each digest occupies 32 raw bytes. Encode counts and lengths as
@@ -322,10 +317,8 @@ adding a BOM.
    captured source digest, the constants version digest and the argument
    encoding. Both allow and block use this fingerprint.
 
-The record version is independent of the `#tttym 1` language header. A macro
-whose only previous decision came from a development build requires a fresh
-review, whether that decision was allow or block. Cancel is the default.
-Reading or migrating development-build records is outside the release scope.
+The record version is independent of the `#tttym 1` language header. A missing
+decision prompts for review with **Cancel** selected.
 
 Store one record per fingerprint in the separate Windows-protected macro
 trust file defined by [Settings maintenance](../specification/settings-maintenance.md#separate-stores-and-local-recovery).
@@ -335,7 +328,7 @@ source digest, fingerprint and constants version digest in that order.
 Verify the record length, version, decision value and all digests before
 using the decision for a launch. Keep paths, source text, constants file
 contents, argument values and passwords out of the record. Lookup, listing,
-individual removal and reset cover the v1 records. Trust survives sign-out.
+individual removal and reset operate on these records. Trust survives sign-out.
 Copying a macro, settings, profile or portable vault to another PC does not
 transfer its approval. Windows protects this store for the current user and PC.
 Software running as that user
@@ -412,10 +405,9 @@ and later unread output. Stop or any error in the embedded body ends both
 phases and reports the embedded location. A caller catch cannot resume that
 run. A healthy terminal remains usable manually after send cleanup. A blank
 body lets `Connect` return at transport readiness.
-See [#189](https://github.com/TabTty/TabTty/issues/189).
 
 The optional [named connection recording options](macro-language.md#connection-recording-options)
-follow `profilePath`. See the [recording contract](receive-logging-issue.md#log-filename-template-redesign)
+follow `profilePath`. See the [recording contract](receive-logging-issue.md#log-filename-templates)
 for resolution and overwrite rules. All selected files open before transport
 startup. A preparation error fails `Connect` immediately. A recording start
 failure detected on the connected terminal disconnects the session, including
@@ -451,7 +443,7 @@ generate no local echo, including their appended ending. Stop cancels unsent
 input at safe existing character/codec boundaries without synthesizing Ctrl+C,
 Escape, newline, exit or disconnect solely because a healthy run ended. A script
 may explicitly send a control character; that is a separate script operation.
-Pause lets an already-started logical send finish (Q30), showing Pause requested
+Pause lets an already-started logical send finish, showing Pause requested
 until then; Stop/Disconnect remain available. Release input ownership only after
 necessary send cleanup, not before a second writer can safely operate.
 
@@ -499,7 +491,7 @@ introduced. Remote echo can expose sent secrets in terminal output, recordings
 and explicitly shared AI output; the feature does not redact remote data or
 modify Raw logging. Before the first explicit-reference password submission over
 Telnet/serial in a run, show a persistent nonblocking notice that the transport
-provides no TabTty encryption and remote echo may be recorded/shared (Q77).
+provides no TabTty encryption and remote echo may be recorded/shared.
 Keep Stop available. The profile trust decision takes place at connection time.
 The password notice requires no per-send approval.
 
@@ -557,8 +549,8 @@ wait/timeout does not silently consume text. `MarkReceiveBoundary()` advances
 the match-start floor to the currently admitted tail before a later send. It
 does not guarantee that future text was caused by that command, clear the
 terminal/logs, or remove required parser state. Keep the original intact receive
-line as the regex subject and restrict match start to the cursor/boundary floor
-(Q72). Consuming `abc` in `abcdef` does not make `^def` match; `(?<=abc)def`
+line as the regex subject and restrict match start to the cursor/boundary floor.
+Consuming `abc` in `abcdef` does not make `^def` match. `(?<=abc)def`
 can match. Retained lookbehind context remains available, but neither a match
 body before the floor nor context across a history gap is permitted.
 
@@ -566,7 +558,7 @@ body before the floor nor context across a history gap is permitted.
 immediately before submission. Successful submission commits that floor,
 including when a fresh reply arrived before the send completed. Known
 zero-payload rejection preserves the previous floor; uncertain delivery
-ends the run under Q76. See [send and receive ordering](macro-language.md#starting-a-receive-window-at-submission).
+ends the run. See [send and receive ordering](macro-language.md#starting-a-receive-window-at-submission).
 
 For an alternative wait, inspect eligible unconsumed lines in receive order,
 then select the earliest match start within the earliest matching line, then
@@ -627,14 +619,13 @@ reports loss. A retained line keeps its complete regex subject, even after its
 cursor advances. In `abcdef` with the first three characters consumed, `^def`
 fails and `(?<=abc)def` can match. A send boundary after `prefix` still permits
 the next wait to match `OK` received during the send using `prefix` as context.
-See [#191](https://github.com/TabTty/TabTty/issues/191).
 
 Continue acknowledges loss and rechecks retained unconsumed history for a pending
 wait; End permanently stops the run. Never concatenate across a gap, treat a
 truncated line as an intact line, replay a command, or clear unrelated holds.
 Continue acknowledges losses through its coordinator cutoff; later new loss is
-a new incident (Q71). Skip a truncated line through its next actual delimiter
-in both wait modes (Q73). Its retained suffix is not a searchable new subject.
+a new incident. Skip a truncated line through its next actual delimiter
+in both wait modes. Its retained suffix is not a searchable new subject.
 Explain that this can miss a final newline-free prompt. A huge line is a macro-history problem,
 not by itself a reason to disconnect a healthy terminal or stop its logger.
 
@@ -654,19 +645,19 @@ deadlines and OTP expiry cannot be frozen. Resume never replays a completed or
 partially sent operation. An already-started Connect and its necessary
 trust/authentication/unlock interactions may finish while continuation is held;
 answering those dialogs may send authentication data. Stop cancels only this
-run's attempt/waiter, preserving other shared-unlock users (Q70).
+run's attempt/waiter, preserving other shared-unlock users.
 
 Keep UserPause, RecordingFailure/RecordingReady and HistoryLoss independent.
 Successful recording Retry changes Failure to Ready. Explicit Resume clears
 UserPause and Ready, never unresolved recording failure or unacknowledged loss.
 Continue clears only its acknowledged history incident; execution proceeds only
-when no hold remains (Q71).
+when no hold remains.
 
 Preserve committed matches/results/timeouts through pause, but Stop invalidates
 undelivered results. Discard uncommitted worker results after pause/cursor
 generation changes and re-evaluate on Resume. At expiry, evaluate a frozen
 cutoff of input admitted before the deadline. Later input cannot rescue it;
-pause freezes only the remaining unsettled local budget (Q74).
+pause freezes only the remaining unsettled local budget.
 
 The macro run orders pause, resume and stop and supplies the clock that counts
 active time. For both completed-line waits and prompt waits, the receive wait
@@ -683,7 +674,7 @@ An uncaught error ends the macro with source location and a non-secret reason.
 User Stop, disconnect and alternate-screen termination bypass catch. A known
 zero-payload send rejection is catchable; possible partial or uncertain delivery
 permanently ends the macro without automatic replay, preserving a healthy
-session after required cleanup (Q76). Show the
+session after required cleanup. Show the
 reason and cancel pending dialogs/unsent work without returning a fabricated
 normal result. No automatic retry or restart follows. A healthy connected tab
 survives success, Stop and ordinary failure. A macro that finishes before making
@@ -735,18 +726,17 @@ An explicit `RestoreWindow()` targets the run's current
 host and restores its prior normal or maximized state if it is minimized.
 Otherwise it leaves the window as it is.
 
-Include active runs in the existing combined close confirmation even before
-connection. Hold new macro operations at their safe boundary during review;
-started sends finish and Q70 governs started connection attempts. Cancel close
-releases only the close-review hold. Confirm close stops the run and follows
-ordinary connection/SFTP cleanup. Moving a tab requires no close confirmation
-(Q75).
+Include active runs in the combined close confirmation even before connecting.
+Hold new operations at their safe boundary during review. Started sends and
+connection attempts can finish. Cancelling the close releases only this hold.
+Confirming it stops the run and starts ordinary connection and SFTP cleanup.
+Moving a tab requires no close confirmation.
 
 ## Recording and other features
 
 Use profile-selected recording formats. The macro default base name begins with
 the captured macro basename and profile display name joined by a hyphen. Use
-the shared [recording contract](receive-logging-issue.md#log-filename-template-redesign)
+the shared [recording contract](receive-logging-issue.md#log-filename-templates)
 for destinations, template expansion, suffixes, and start failures. Templates
 expand explicit naming data such as the macro basename and connection profile
 name.
@@ -771,44 +761,19 @@ finishes after accepted Stop can restore recording on a healthy terminal. The
 run remains stopped and submits no further input. On recovery, update the status
 bar for the matching recording part and preserve a newer disconnect or unrelated
 error. Acknowledging the recording failure leaves the run's holds in place.
-See the [notification policy](../specification/notification-policy.md) and
-[#190](https://github.com/TabTty/TabTty/issues/190).
+See the [notification policy](../specification/notification-policy.md).
 
 Macro ownership preserves broadcast checks but excludes the session from newly
 captured eligible recipients; other eligible selected sessions still receive.
 Show unavailable counts. Never modify an already frozen recipient set. On macro
 end, normal eligibility applies to later operations only.
 
-Apply the later [AI collaboration contract](../specification/ai-collaboration.md)
-independently: read-only sharing of a macro-owned session is possible, but AI
-control is unavailable while executing/paused. Starting AI sharing is forbidden
-for checked targets of active broadcast. Permitted AI sharing turns that tab's
-check OFF/disabled and leaves it OFF after sharing ends. This AI rule supersedes
-check retention only for AI-shared tabs; it is not a change to ordinary macro
-eligibility. Macro Stop never grants AI control automatically.
+[AI sharing](../specification/ai-collaboration.md) can be read-only during a
+macro. A running or paused macro prevents a grant of AI control. A checked
+target of active broadcast cannot start sharing. Sharing clears and disables
+the broadcast check. Ending sharing leaves the check off. Stopping a macro
+does not grant AI control.
 
 Macro Stop/success leaves independent SFTP work on a healthy session running.
 Confirmed disconnect/tab close ends it under the SFTP contract. No macro SFTP
-API, AI-launch API or simulated desktop operation is introduced.
-
-## Accepted final product decisions: Q70-Q77
-
-The user accepted all eight recommendations on 2026-11-14. They are incorporated
-above and are required by the acceptance matrix, not conditional alternatives.
-
-| Question | Accepted rule and reason |
-| --- | --- |
-| Q70: Pause during connection/authentication | Let an already-started connection attempt and its necessary host-trust/auth/unlock interactions reach a result while the macro continuation is held. Accepting such a dialog may still send authentication data. Do not start the next macro operation until resumed. Stop cancels this run's attempt/waiter and never cancels another run's shared unlock need. Do not retain an entered plaintext secret merely to wait for Resume. This preserves ordinary remote deadlines and avoids restarting authentication on Resume. |
-| Q71: Multiple holds and repeated overflow | Keep UserPause, RecordingFailure/RecordingReady and HistoryLoss independent. Recording Retry success changes failure to ready; explicit macro Resume clears UserPause and a ready recording hold, never an unresolved recording failure or unacknowledged gap. Continue acknowledges losses through its coordinator cutoff and clears only that history incident; a later new loss is a new incident. Continue may resume only if no other hold remains. |
-| Q72: Regex context after consumption/boundary | Keep the intact original receive line as the subject and restrict match start to the unconsumed/boundary floor. After consuming `abc` in `abcdef`, `^def` does not match but `(?<=abc)def` can. MarkReceiveBoundary advances the start floor without redefining line start or forbidding retained lookbehind context. No match body may begin before the floor; no context may cross a history gap. |
-| Q73: Truncated line after history loss | Skip an affected line through its next actual delimiter for both prompt and completed-line matching. Retain its recent suffix only for loss reporting/accounting; do not search it as a new intact subject. This is simple and avoids false anchors/lookbehind, but can miss a final newline-free prompt; display that limitation with Continue/End. |
-| Q74: Match/deadline/pause races | Preserve an already committed match/result or timeout through pause; Stop invalidates any undelivered result. Discard uncommitted worker results when the operation's pause/cursor generation changes and re-evaluate retained input on Resume. A deadline settled before pause is not revived by later input. At a deadline, evaluate a frozen cutoff of data admitted before expiry before declaring timeout. Receive after expiry cannot rescue it; local remaining budget freezes when pause is admitted. |
-| Q75: Closing a run before connection | Include an active macro in the existing combined close confirmation even before a transport exists, with one confirmation per affected close scope. While reviewing the close, hold new macro operations at the ordinary safe boundary; started sends finish, and Q70 governs a started connection. Cancel close releases only the close-review hold. Confirm close permanently stops the run and follows existing connection/SFTP cleanup. Do not prompt when merely moving a tab. |
-| Q76: Partial or uncertain transmission failure | A known zero-payload rejection is catchable. Once a send may have delivered a prefix, end the macro with a clear uncertain-delivery result and do not allow catch to replay/continue automatically. Preserve a healthy session after necessary cleanup; actual transport failure still disconnects under its normal rule. |
-| Q77: Unencrypted terminal password notice | Before the first explicit-reference password submission over Telnet/serial in a run, display a persistent nonblocking notice that this transport provides no TabTty encryption and remote echo may be recorded/shared. The notice adds no per-send approval. Profile trust follows the connection contract above. Keep Stop available and document the risk at the password APIs. SSH remote echo can also be recorded; SSH encryption is not a log-redaction promise. |
-
-The final review confirmed this contract, its language/API and budgets, and the
-primary application-facing run testing seam on 2026-11-14. The specification is
-ready for implementation handoff and published with ready-for-agent as issue #3.
-Initial-release inclusion and implementation still require explicit
-authorization; neither is inferred from approving this specification.
+API, AI-launch API or simulated desktop operation is available.

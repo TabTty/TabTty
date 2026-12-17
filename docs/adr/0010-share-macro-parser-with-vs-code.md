@@ -1,3 +1,7 @@
+---
+status: accepted
+---
+
 # Share the macro parser with the VS Code extension
 
 TabTty and its VS Code extension use the same lexer and parser source for

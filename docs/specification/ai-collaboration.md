@@ -1,26 +1,14 @@
-# AI collaboration: terminal and application contract
+# AI collaboration in the application and terminal
 
-Technical design prepared 2026-11-14 under the user's delegation in Q35.
-Product decisions Q1-Q35 in the [interview](../drafts/ai-terminal-collaboration-issue.md)
-are accepted. Numeric guards and interface details below are delegated design
-choices, not measured results. The user confirmed the testing boundary and
-publication of the synthesized specification as
-[GitHub issue #2](https://github.com/TabTty/TabTty/issues/2), labelled
-`ready-for-agent`. Implementation and measured validation results are recorded
-in [implementation status](implementation-status.md#ai-collaboration-validation-2026-11-14).
-This feature has its own release validation gate.
+TabTty shares existing sessions through its [local MCP bridge](../adr/0005-expose-existing-terminal-sessions-over-local-mcp.md).
+The user grants read access and input control separately for each attachment.
 
 Read with [transport and access](ai-collaboration-transport.md),
 [validation plan](ai-collaboration-validation.md),
 [ADR 0005](../adr/0005-expose-existing-terminal-sessions-over-local-mcp.md),
 [terminal](terminal-and-encodings.md), [session/input](session-and-recording.md),
-and [broadcast/splits](broadcast-and-split-views.md). Existing behavior takes
-precedence except for the explicitly accepted AI exclusions below.
-
-Architecture follow-up Q12-Q20 is accepted and consolidated in the
-[retained-history observation module design](ai-history-observation.md), including
-the final shared-understanding review. It refines history/search ownership and
-publication; it does not claim that the current implementation has been refactored.
+[broadcast and splits](broadcast-and-split-views.md) and
+[retained-history observation](ai-history-observation.md).
 
 ## Responsibility and interface
 
@@ -51,7 +39,7 @@ flowchart LR
     Bridge <-->|Private local pipe| GUI[TabTty collaboration authority]
     Human[Person] -->|Share / grant / take over| GUI
     GUI <-->|Observe / ordered input| Session[Existing terminal session]
-    Session <-->|Same connection| Peer[Shell / top / vim]
+    Session <-->|Same connection| Peer[Shell or full-screen application]
 ```
 
 Terminal models, connections, recording, credential access, and clipboard
@@ -154,8 +142,8 @@ these are validation targets, not a claimed stop latency on a serial wire.
 ## Broadcast and macro interactions
 
 Use one atomic coordinator transition for AI sharing, broadcast selection/mode
-changes, and tab moves. Q28 amends AI-participating tabs only; all other tabs
-retain the existing broadcast contract.
+changes and tab moves. Apply the table below to AI-shared tabs. Other tabs
+follow the [broadcast contract](broadcast-and-split-views.md).
 
 | Operation | AI-shared tab rule |
 | --- | --- |
@@ -312,7 +300,7 @@ Capture from the session's combined display model, including permitted local ech
 independently of painting, pane focus, and scrollback browsing. Return grid size,
 normal/alternate selection, cursor row/column/visibility/style, and the effective
 keypad/cursor-key, mouse/report-format and bracketed-paste modes. Report the source
-explicitly. This is not semantic knowledge of Vim mode or shell command completion.
+explicitly. The observation does not identify an editor mode or establish shell command completion.
 
 Rows contain positioned grapheme clusters with `column`, `width`, literal `text`,
 and run-length rendition attributes (foreground/background, bold/faint/italic/
@@ -358,7 +346,7 @@ snapshot captured during a send cannot authorize its successor after completion.
 Require a fresh read-state observation after each completed send even if text did
 not change; wait metadata cannot substitute for that screen observation. This
 discourages unobserved command chains without denying one intentional multiline
-paste. Cleanup from Q23 is exempt from stale-action checks. Observation expiry
+paste. Cleanup on revocation is exempt from stale-action checks. Observation expiry
 requires re-observation, not loss of an otherwise valid idle control grant.
 
 Read-state pages for one bounded region use one immutable capture and declare its
@@ -542,12 +530,8 @@ the existing session failure policy.
 | Input | AI input UTF-8 text capped at 256 KiB before target encoding; one AI send in flight. Target-specific paste work and ordinary input share the existing 2 MiB/256-unit per-session input allowance and existing closure reservations. One shared paste original/common work and actual target work fit the shared 4 GiB application envelope; no fixed finalized encoded-paste cap or additional paste allowance |
 | AI transient work | 64 MiB app-wide queued/copy/serialized/history/search work in addition to the separately charged 64 MiB snapshot budget; transport's 8 MiB per-counterpart payload budget is a subset, not an extra 64 MiB pool; count actual managed/native ownership |
 
-Accepted whole-codebase architecture Q20-Q22/Q24-Q27, including Q26 shared-budget
-accounting and its retained source-size/confirmation requirements, changes the
-common paste and stored-span
-mechanics. Candidate 6's final Q23 review was accepted on 2026-11-18.
-AI-supplied `paste.text`
-still has the 256 KiB UTF-8 request cap, does not access the clipboard and does
+AI-supplied `paste.text` has a 256 KiB UTF-8 request cap. It bypasses
+the clipboard and does
 not show the human clipboard confirmation. The human configurable source maximum
 (default 512 MiB) and confirmation for CR/LF or source size above 1,024 bytes
 do not apply to AI-supplied text or replace its 256 KiB UTF-8 request cap. A long
@@ -670,11 +654,7 @@ operation kinds/outcomes and timing, never terminal text, input, search queries,
 handoff reasons, credentials, or complete MCP frames. Output itself may contain
 secrets; no general redaction or prompt-injection immunity is promised.
 
-## Implementation and delivery gates
+## Verification
 
-The product frontier is settled through Q35. This contract and its companions
-complete the delegated design; no new dependency-policy exception or initial-
-release change is selected. The user confirmed the testing boundary, asked
-to publish the consolidated specification, and subsequently authorized
-implementation. Use the validation plan to track protocol, Windows, offline,
-host/model, performance, and failure evidence before delivery.
+Use the [validation plan](ai-collaboration-validation.md) to track protocol,
+Windows, offline operation, host integration, performance and failures.

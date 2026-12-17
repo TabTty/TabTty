@@ -1,9 +1,8 @@
 # RLogin grapheme and long-cluster reference
 
-Research date: 2026-11-18. Scope: the Windows terminal **RLogin by
-kmiya-culti**, not the Unix `rlogin` command. This is a static primary-source
-review for TabTty's specification discussion. No RLogin executable, prototype,
-or runtime test was run, and no RLogin source is adopted as a dependency.
+This source comparison covers the Windows terminal RLogin by kmiya-culti.
+For TabTty see [stored spelling](../specification/terminal-and-encodings.md#bounded-stored-spelling-and-complete-stream-segmentation)
+and [clipboard paste](../specification/session-and-recording.md#clipboard-paste).
 
 ## Verified reference
 
@@ -17,7 +16,7 @@ the research date. [Official site](https://kmiya-culti.github.io/RLogin/),
 [tag API](https://api.github.com/repos/kmiya-culti/RLogin/git/ref/tags/2.31.9),
 [release API](https://api.github.com/repos/kmiya-culti/RLogin/releases/tags/2.31.9).
 
-## Answer to the overflow concern
+## Overflow behavior
 
 **Observed in source:** RLogin bounds the text attached to a terminal cell much
 more tightly than 256 Unicode scalars. `MAXCHARSIZE` is 16, and the append guard
@@ -104,7 +103,7 @@ line-edit modes, and every chunking permutation were not runtime-verified.
   [character/control recording](https://github.com/kmiya-culti/RLogin/blob/66506599f3baa9f1e916b1268a8a659738dbb30a/RLogin/TextRam.cpp#L8565-L8606),
   [raw recording](https://github.com/kmiya-culti/RLogin/blob/66506599f3baa9f1e916b1268a8a659738dbb30a/RLogin/RLoginDoc.cpp#L2213-L2220).
 
-## Limited paste observation and TabTty implications
+## Paste
 
 The inspected `SendPasteText` and `SendBracketedPaste` routines do not contain
 a 1 MiB rejection. They build the text/buffer and can open a confirmation dialog
@@ -113,12 +112,3 @@ depending on options. **500 is a confirmation threshold, not a maximum.**
 Clipboard acquisition, edit-control capacity, allocation limits, and transport
 queues were not audited end to end, so this does not establish an unlimited
 paste capability. [Inspected paste routines](https://github.com/kmiya-culti/RLogin/blob/66506599f3baa9f1e916b1268a8a659738dbb30a/RLogin/RLoginView.cpp#L3533-L3597).
-
-For TabTty, this evidence supports discussing **connection continuity separately
-from cell-storage/rendering capacity**. It does not justify adopting RLogin's
-silent loss, its exact 15-unit bound, its grouping rules, or its dependency set.
-Preserving full logical text while bounding rendering work would be a separate
-TabTty design, not verified RLogin behavior. Any proposed replacement for
-TabTty's 256-scalar receive limit or 1 MiB paste limit still needs an explicit
-product decision covering retained text, copy, recording, memory, and progress.
-This note changes no accepted contract and authorizes no implementation.

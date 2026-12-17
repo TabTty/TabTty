@@ -118,7 +118,7 @@ Moving the last tab to another window closes the source window.
 
 ## Macros
 
-In a build that includes macros, choose **File → Run macro** and select a trusted
+Choose **File → Run macro** and select a trusted
 `.tttym` file. Add each ordinary argument as a separate entry. You can also run
 `TabTty.exe --macro "C:\ops\check.tttym" -- "argument with spaces"` or associate
 `.tttym` with TabTty through Windows Open With. File association supplies no
@@ -164,7 +164,7 @@ lost, the tab offers a choice to continue or stop. To send a saved password,
 pass its exact vault entry name to `WritePassword` or `WritePasswordLine`.
 Right-click a password entry and choose **Copy macro reference** in vault management
 to copy the quoted name. See the
-[macro language reference](docs/drafts/macro-language.md).
+[macro language reference](https://github.com/TabTty/TabTty/blob/main/docs/drafts/macro-language.md).
 
 ### Post-connection macros
 
@@ -211,7 +211,7 @@ if (reply.AlternativeName == "password")
 
 For Linux `sudo -i`, use the same conditional pattern with the user's shell prompt, the sudo password prompt, and the root prompt. On SSH, `WritePasswordLine()` uses the profile's saved password reference. An explicit name selects a separate vault password. Telnet and COM require an explicit name and display the unencrypted-transport notice before a password send.
 
-The body uses the [macro language](docs/drafts/macro-language.md) subset for line sends, prompt waits with timeouts, local declarations and `if` branches. It starts at line 1 with a statement or comment. Connection settings and shared constants are available in external macros.
+The body uses the [macro language](https://github.com/TabTty/TabTty/blob/main/docs/drafts/macro-language.md) subset for line sends, prompt waits with timeouts, local declarations and `if` branches. It starts at line 1 with a statement or comment. Connection settings and shared constants are available in external macros.
 
 An external macro's `Connect` returns after the post-connection macro succeeds.
 The caller shares its receive cursor, so it can match unread text after the
@@ -244,7 +244,7 @@ selection to all connection tabs in that scope. An active broadcast continues
 using its current scope until stopped. While the all-window preference is saved,
 **Stop Broadcast** ends broadcasts in every window.
 
-A multiline paste asks once for confirmation and lists each recipient's destination and tab name. During
+A paste that needs confirmation lists each recipient’s destination and tab name in one prompt. During
 paste or a remote mouse drag, the recipients stay fixed. **Stop Paste** ends the
 remaining paste across all recipients. If sending fails, read the upper-right
 report for each recipient's outcome before deciding whether to send again.
@@ -356,30 +356,30 @@ safe replacement support.
 
 ## Recording and terminal input
 
-Choose the recording formats and directory in the profile before connecting.
-Relative directories resolve from the profile file's opening location. The
-current build writes the following formats.
+Select any combination of formats in the profile before connecting. Leave
+all three unchecked to disable recording for the connection. A relative
+profile directory for logs starts at the folder containing the opened profile.
 
-- Raw stores received terminal payload bytes in `.raw.tttylog` files.
-- Text stores the receive-only display transcript in `.log` files. Received LF
-  finalizes a logical line. CR and BS edits are reflected, and local screen
-  wrapping adds no newline. Alternate-screen output uses a simpler transcript.
-- Terminal stores UTF-8 resolved display operations, including local echo,
-  in `.term.tttylog` files.
+| Choose | File | What it saves |
+| --- | --- | --- |
+| [Raw](https://github.com/TabTty/TabTty/blob/main/docs/specification/session-and-recording.md#receive-and-display-operations) | `.raw.tttylog` | Received terminal bytes after protocol processing, including controls and malformed sequences. |
+| [Text](https://github.com/TabTty/TabTty/blob/main/docs/specification/text-log-format.md) | `.log` | Characters and controls in receive order, in UTF-8 without an added BOM. TAB, CR and LF pass through. Other controls use markers such as `!![[SGR:31]]!!` for red text. |
+| [Terminal](https://github.com/TabTty/TabTty/blob/main/docs/specification/terminal-log-format.md) | `.term.tttylog` | Display results in UTF-16 LE with a BOM. The normal screen contributes surviving unwritten content. The alternate screen contributes its full contents on exit or orderly recording stop. |
 
-The next Text and Terminal formats are specified and await implementation.
-Text will preserve received text and controls in order, including color and
-formatting as `!![[...]]!!` markers, in UTF-8 without an added BOM. Terminal
-will write unwritten normal-screen content and final alternate-screen snapshots,
-including enabled local echo, in UTF-16 LE with a BOM. [Text format](docs/specification/text-log-format.md) · [Terminal format](docs/specification/terminal-log-format.md)
+Raw and Text exclude local echo. Terminal includes it when enabled. Text
+returned by the peer can appear in every format, including echoed passwords.
 
-Pause finishes a part. Resume opens a new part using the connection's filename
-template and collision policy. Recording failures are visible. Retry uses a new part and never
-replays uncertain writes. A slow close offers continued waiting or explicit
-close with possible loss of pending log data.
+Pause finishes the current part for all selected formats while reception
+continues. Resume opens another part using the connection's filename template
+and collision policy. Failure to prepare a part or write a format's first
+payload prevents connection or disconnects the session. A later write failure
+stops the group and leaves the connection usable. Retry starts a new part
+without replaying uncertain writes. A slow close offers continued waiting or
+explicit close with possible loss of pending data.
 
-Multiline paste shows a preview and separate character/line delays from 0 to
-10,000 ms. Remembering delays applies across windows for that application run.
+Paste shows a preview for text containing CR or LF or exceeding 1 KiB in
+UTF-16. Set the character and line delays separately from 0 to 10,000 ms.
+Remembering delays applies across windows for that application run.
 Stop Paste preserves completed input boundaries and finishes an active bracketed
 paste wrapper when the connection remains usable. The initial defaults are zero
 delay with remembering disabled.
@@ -450,3 +450,5 @@ file. Deleting a profile file requests the Windows Recycle Bin.
 TabTty sends no telemetry and provides no automatic updater.
 Updates replace the extracted application folder while
 profile, vault and application data remain in their chosen locations.
+
+[Architecture and specifications](https://github.com/TabTty/TabTty/blob/main/docs/README.md)

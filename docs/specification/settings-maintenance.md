@@ -1,10 +1,10 @@
 # Settings maintenance and ZIP backup
 
-Accepted on 2026-11-28. [日本語](settings-maintenance-ja-jp.md)
+[日本語](settings-maintenance-ja-jp.md)
 
 ## Maintenance tab
 
-Place **Maintenance** alongside **Settings** in **Tools** in the hamburger menu. Open a separate **Maintenance** tab in the invoking window or select it if already open in that window. Remove the maintenance category from Settings and the SSH host-key management entry from the hamburger menu.
+Place **Maintenance** alongside **Settings** in **Tools** in the hamburger menu. Open a separate **Maintenance** tab in the invoking window or select it if already open in that window.
 
 In the Maintenance tab, place each row's buttons side by side in the order shown. Use English and Japanese resources for the labels.
 
@@ -16,13 +16,13 @@ In the Maintenance tab, place each row's buttons side by side in the order shown
 | SSH host keys | **Manage** |
 | Manage application settings | **Back up**, **Restore**, **Verify backup**, **Recreate with defaults** |
 
-The macro row applies to macro-enabled builds. Remove the **Recover application files** tab and its standalone `.bak` and `.json` restore action. Use Windows file pickers and a separate window for selecting restore items, owned by the main window hosting the Maintenance tab. Maintenance reads saved settings without committing the Settings draft.
+Use Windows file pickers and a separate window for selecting restore items, owned by the main window hosting the Maintenance tab. Maintenance reads saved settings without committing the Settings draft.
 
 ### Windows file types
 
 In the unpackaged distribution, **Register** creates or refreshes the existing integration for the current Windows user. **Unregister** removes the TabTty-owned association candidates, verbs, icons and application entries covered by the existing uninstall helper. Preserve other applications' shared values and the Windows default-app choice. Notify the shell if registration changes. Both commands show completion, no change or failure in an owned dialog, including the extent of any partial change.
 
-The association candidates are `.ttty` and `.tttykey`, plus `.tttym` in macro-enabled builds. Apply icon-only registration to `.tttylog`. Unregistration also covers any existing TabTty registration for macros.
+The association candidates are `.ttty`, `.tttykey` and `.tttym`. Apply icon-only registration to `.tttylog`. Unregistration also covers any existing TabTty registration for macros.
 
 [Explorer and editors](persistence-and-windows.md#file-explorer-and-editors) · [Windows file types](https://learn.microsoft.com/en-us/windows/win32/shell/fa-file-types) · [Windows app defaults](https://learn.microsoft.com/en-us/windows/apps/develop/windows-integration/default-apps-platform)
 
@@ -53,9 +53,20 @@ The association candidates are `.ttty` and `.tttykey`, plus `.tttym` in macro-en
 
 Exclude profile trust, macro trust, SSH host keys, the vault file, all `state.json` data, logs, prior `.bak` files and outstanding work artifacts. Record a store that has never been created as having no data. An existing corrupt or unreadable input fails the backup. Identify the affected item and avoid publishing an incomplete archive as a completed ZIP. Show the destination after verifying the saved ZIP.
 
-Use a versioned manifest that records item availability, entry names, lengths, digests and the mapping from registrations to archived profiles. Apply the existing per-format validation limits plus bounded archive member counts and expanded sizes. Reject unexpected entry names, including absolute and parent-relative names and duplicate destinations. The application determines actual restore paths.
+The [archive reader and writer](../../src/TabTty.App/SettingsArchive.cs)
+use `manifest.json` with `version` equal to `1`, an `entries` array and
+`excludedRegistrations`. Each entry records the item category, a profile
+name when applicable, the length and a SHA-256 digest. Array position
+determines the ZIP member name, starting at `entries/00000`. Reject
+unexpected or duplicate members, mismatched lengths or digests and
+invalid item contents. Each registration must map to one included profile
+by filename. The application determines the restore destinations.
 
-**Verify backup** selects a ZIP and checks the manifest, entry integrity, supported versions and file readability without writing application data. Show the outcome in a dialog. **Restore** runs the same validation before writing.
+The manifest limit is 8 MiB. The total expanded data limit is 256 MiB,
+with at most 10,004 ZIP members including the manifest. Each item also
+has its ordinary format limits.
+
+**Verify backup** selects a ZIP and checks the manifest, entry integrity, the format of each item and file readability without writing application data. Show the outcome in a dialog. **Restore** runs the same validation before writing.
 
 ## Restore from ZIP
 
@@ -75,7 +86,7 @@ Support restoration on the same PC and on another PC. After selecting a ZIP, ope
 
 ## Separate stores and local recovery
 
-Store registration data in `profile-catalog.json`. Keep the vault selection path in `settings.json`. The pre-release formats and development macro-trust records in Windows Credential Manager require no migration.
+Store registration data in `profile-catalog.json`. Keep the vault selection path in `settings.json`.
 
 `state.json` contains the common format fields `schemaVersion` and `requiredFeatures` and the following local state.
 

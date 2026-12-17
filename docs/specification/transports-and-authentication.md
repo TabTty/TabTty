@@ -1,11 +1,9 @@
 # Transport and authentication contracts
 
-Specification baseline, 2026-11-10, with the shared SSH channel contract accepted
-in Q17-Q19 on 2026-11-18. The accepted SSH/OpenSSL ADR and Q131-Q143/Q161 remain
-authoritative. Exact algorithm names/order remain in
-`../drafts/ssh-transport-policy-proposals.md`; this document completes framing,
-state, identity, and resource contracts without adding weak fallback modes.
-See [implementation status](implementation-status.md) for runtime evidence.
+The [SSH boundary](../adr/0001-own-ssh-client-with-openssl.md) assigns
+protocol handling to TabTty and cryptography to OpenSSL. See the
+[algorithm policy](ssh-algorithms.md) for names
+and order and [session checks](rust-session-validation.md) for verification.
 
 ## Destination and host records
 
@@ -124,8 +122,7 @@ obsolete secrets. Compression is none in both directions.
 Apply the profile trust decision before using the captured SSH destination,
 account or credential reference. After the connection is permitted, verify
 the host key before retrieving credentials from the selected vault. Explorer's
-Edit action opens the profile for inspection. The connection-time trust
-decision is specified for a future implementation. [Profile trust](profile-trust.md)
+Edit action opens the profile for inspection. See [profile trust](profile-trust.md).
 
 Show this notice in the profile editor's **Password authentication** field and
 in the saved-password picker. Explain SSH host keys in the dialogs for first
@@ -139,7 +136,7 @@ approval and changed keys.
 The captured connection profile supplies the SSH username for every user
 authentication request, including `none`, partial success, and method fallback.
 Selecting a vault entry changes only the credential reference.
-[Profile fields](persistence-and-windows.md#profile-v1-fields)
+[Profile fields](persistence-and-windows.md#connection-profile-fields)
 
 After host key verification and before the first SSH user authentication request,
 resolve enabled saved references by exact name and expected kind in the selected
@@ -222,9 +219,9 @@ unanswered interactive request. These limits do not count each prompt as a
 failed attempt and do not add an authentication response timeout. Exhaustion
 fails clearly; visible cancellation is always available.
 
-Password-change-required is a valid but initially unsupported server flow:
-explain it and allow another configured method or cancellation; do not add a
-password-change UI or silently resubmit an old password. Keyboard-interactive
+TabTty recognizes a password change request but cannot change the password.
+Explain the request and allow another configured method or cancellation.
+Do not silently resubmit the old password. Keyboard-interactive
 never auto-fills a stored password based on prompt text or echo flags. SSH
 passwords/responses use protocol UTF-8 without terminal-codec conversion.
 Retain secret ownership only for the accepted authentication lifetime.
@@ -252,7 +249,7 @@ Open one session channel for the interactive terminal at startup, request PTY
 then shell with want-reply=true. Become Connected only after both succeed,
 preceding delivery settles successfully, and the attempt remains current and unstopped.
 No exec/no-PTY fallback, automatic startup command, environment forwarding,
-forwarding, or agent. The initial-release scope now includes on-demand
+forwarding, or agent. Open on-demand
 [SFTP file transfer](file-transfer.md) on a separate subsystem
 channel within the tab's authenticated connection under
 [ADR 0003](../adr/0003-reuse-the-tabs-ssh-connection-for-sftp.md). The contract
@@ -291,19 +288,17 @@ drain has its own ownership and wait choice. Reconnect is explicit and fresh.
 
 ### Shared SSH channel ownership
 
-Q17-Q19 of the [architecture interview](../drafts/whole-codebase-architecture-deepening.md#5-shared-ssh-channel-invariants)
-accept a shared SSH channel module behind the existing
+The terminal and SFTP share SSH channel management behind the
 [terminal transport interface](session-and-recording.md#terminal-payload-transport-ownership).
 It applies within one authenticated connection generation under ADR 0001 and
 ADR 0003. Reconnect creates a fresh generation; old callbacks, effects and
-charges remain with their original owners until actual settlement. This is a
-design-ready contract, not implementation authorization or runtime evidence.
+charges remain with their original owners until actual settlement.
 
 | Owner | Responsibility |
 | --- | --- |
 | Shared channel module | Local/peer ID pair and generation; open/state validation; independent windows and packet limits; ordered DATA/extended DATA; request-reply FIFO; directional EOF/CLOSE; operation outcomes and actual release. |
 | Connection owner | Collision-free identity allocation, registration and routing coordinated with channel retirement; one packet reader and serialized writer; fair bounded scheduling; global-request replies, rekey, liveness and connection failure. |
-| Terminal transport/session | PTY then shell, committed geometry, readiness and exit facts; candidate 2's input/echo policy, Rust processing and recording admission. |
+| Terminal transport/session | PTY then shell, committed geometry, readiness and exit facts; terminal input and local echo, Rust processing and recording admission. |
 | SFTP owner | Subsystem then INIT/version, frame parsing, SFTP request IDs and legal reply reordering, file-operation outcomes and recovery under the [transfer contract](file-transfer.md#ssh-and-sftp-channel). |
 
 Use named complete operations with an awaited ordered consumer and a finite,
@@ -395,7 +390,7 @@ position, not all future output. Terminal startup binds before opening, sends
 PTY using current committed geometry, then shell after PTY success. Readiness
 requires shell success, successful prior delivery and the current unstopped
 attempt. Startup failure/stop preserves safe early output and original-generation
-draining under candidate 2. SFTP callbacks cannot wait on subsystem success,
+draining for that session. SFTP callbacks cannot wait on subsystem success,
 INIT/version completion, a whole future frame or another request reply.
 
 The finite peer-request policy recognizes bounded terminal exit-status/signal
@@ -423,7 +418,7 @@ commitment permits exactly four bytes before local completion, and consumption
 while it is outstanding contributes once to the next grant. Closing SFTP with
 a grant queued preserves terminal reception. A terminal-side send failure
 follows the existing connection failure path.
-See [#180](https://github.com/TabTty/TabTty/issues/180) and
+See
 [RFC 4254 §5.2](https://www.rfc-editor.org/rfc/rfc4254#section-5.2).
 
 Terminal credit eligibility follows Rust processing, separately accounted
@@ -441,16 +436,15 @@ stderr, checked uint32 arithmetic, 1 MiB receive windows and 32 KiB channel-data
 limits. Transport packet limits independently include framing overhead. This is
 an explicit interoperability choice differing from
 [verified EID 3878](https://www.rfc-editor.org/errata/eid3878), whose correction
-includes the SSH string length field. The 2026-11-18 review found payload-only
-stream accounting in [OpenSSH channels.c](https://raw.githubusercontent.com/openssh/openssh-portable/master/channels.c)
-(OpenBSD revision 1.478, 2026-10-30) and the pinned
-[OpenSSH 10.2p1 source](https://raw.githubusercontent.com/openssh/openssh-portable/V_10_2_P1/channels.c);
+includes the SSH string length field. For stream data,
+[OpenSSH 10.2p1](https://raw.githubusercontent.com/openssh/openssh-portable/V_10_2_P1/channels.c)
+counts payload bytes alone. In that implementation
 the four-byte addition applies to its datagram form. The
 [RFC Editor's informative errata rendering](https://www.rfc-editor.org/rfc/inline-errata/rfc4254.html)
 was used to inspect the correction. Do not add four bytes or negotiate a heuristic
 accounting mode. This choice adopts no OpenSSH code and expands no dependency
-exception. Recheck guidance at implementation start and before release; independent
-vectors and real-peer interoperability must verify the choice.
+exception. Check the guidance when changing this behavior and before release.
+Verify the accounting with independent vectors and real peers.
 
 #### Closure, failure and bounded ownership
 
@@ -500,19 +494,15 @@ Tiny/zero-byte traffic and repeated stops cannot create unlimited records. Reser
 control/close capacity before opening without promising infinite request-flood
 handling; reject new local work or apply the existing affected-resource failure
 policy on exhaustion. Never stall the common reader on an application consumer.
-Concrete new metadata limits, buffer form, registry strategy and instrumentation
-are engineering choices to fix and validate at implementation start; they do not
-justify synthetic release or a finite-completion promise for stuck external I/O.
+Retain the charges until resources are released. External I/O has no guaranteed
+completion time.
 
-#### Future shared-channel verification
+#### Shared-channel verification
 
-The accepted [27-case plan](../drafts/whole-codebase-architecture-deepening.md#candidate-5-verification-plan)
-uses these ordinary operations and observations with controlled internal peer,
-I/O and time adapters, the real terminal/session/Rust and SFTP/file-operation
-owners, independent protocol/cryptographic vectors and real peers. This is future
-evidence, not tests executed by the specification work. Replace helper tests only
-after equivalent behavior is covered at this seam; retain independent framing
-and cryptographic coverage.
+Exercise these 27 cases using controlled peers, I/O and clocks together
+with the Rust session, terminal, SFTP and file-operation owners. Use independent
+framing and cryptographic vectors and repeat interoperability checks with
+real peers.
 
 | Case | Required evidence |
 | --- | --- |
@@ -570,7 +560,7 @@ On accepted TTYPE SEND reply with the captured terminal type; NAWS sends current
 16-bit columns/rows and escapes IAC even inside subnegotiation. Consume complete
 bounded unknown subnegotiations without text leakage. Recognize NOP/GA/AYT/
 BRK/IP/AO/EC/EL/DM as protocol commands, never received text or implicit local
-editing; the initial UI sends only accepted AYT and BREAK actions. Malformed
+editing; the UI sends only accepted AYT and BREAK actions. Malformed
 IAC/SB framing or subnegotiation beyond 64 KiB fails the affected connection.
 TCP fragmentation does not reset option, subnegotiation, or pending-CR state.
 
@@ -604,23 +594,22 @@ and takes the paste-failure disconnect path. Echo only complete confirmed
 units. Skip the remaining input, codec suffix and closing paste marker. A
 full 1,024-byte write followed by a full 976-byte write completes a 2,000-byte
 paste. TCP retains its ordinary progress on a positive short write.
-See [#185](https://github.com/TabTty/TabTty/issues/185) and
+See
 [Win32 `WriteFile`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile).
 
-## Evidence and later verification
+## References and verification
 
 Normative SSH field encodings/message legality come from RFC 4251/4252/4253/4254,
 4256, 5656, 8308, 8332, 8731, 9142, and 10042, plus OpenSSH's EtM/GCM protocol
-description and the pinned strict-KEX draft. The exact selected names remain
-subject to the already required implementation-start/release security recheck.
-The accepted limits above are TabTty choices, not universal RFC maxima.
+description and the pinned strict-KEX draft. Check the negotiated names when changing
+these algorithms and before release. The limits above apply to TabTty.
 
-Verify later: independent primitive/wire vectors, all allowed algorithm pairs,
+Verify independent primitive and wire vectors, all allowed algorithm pairs,
 modern OpenSSH and a supported non-strict peer, malformed packets, EXT_INFO at
 maximum size, initial/simultaneous rekey, host replacement, MFA rounds, stderr
 interleaving/EOF, low-window behavior, Telnet option-loop/CR/IAC fragment cases,
 and serial busy/unplug/handshake/overrun. Independent SSH/security review is a
-release gate. No such testing or review is claimed by this document.
+release gate.
 
 Verify that the SSH username stays editable with saved references configured
 and keeps its value when those references change. Connect with two profiles

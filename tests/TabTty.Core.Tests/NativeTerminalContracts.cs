@@ -1,10 +1,14 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 using TabTty.Core;
 
 internal static class NativeTerminalContracts
 {
     internal static void Run()
     {
+        CheckBundle();
         RejectedOperationPublishesNothingAndOwnedSnapshotSurvives();
         RefusedCreationDoesNotStartAManagedTerminal();
         RefusedSnapshotKeepsTheNativeTerminal();
@@ -21,6 +25,57 @@ internal static class NativeTerminalContracts
         PastePreviewCarriesStateAcrossBoundedPages();
         ObserversSeeOnlyNewInput();
         LegacyEncodingsUseNativeModels();
+    }
+
+    internal static void CheckBundle()
+    {
+        using var folder = new TemporaryDirectory();
+        string host = Environment.ProcessPath!;
+        bool useDotnet = Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase);
+        const string runner = "TabTty.Core.Tests";
+        foreach (string file in new[] { runner + ".dll", runner + ".deps.json", runner + ".runtimeconfig.json",
+            "TabTty.Core.dll", "terminal-build.json" })
+            File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(folder.Path, file));
+        if (!useDotnet)
+        {
+            string copy = Path.Combine(folder.Path, runner + ".exe");
+            File.Copy(host, copy);
+            host = copy;
+        }
+
+        Probe(TerminalEngineException.Unavailable);
+        const string library = "tabtty_terminal.dll";
+        string path = Path.Combine(folder.Path, library);
+        File.Copy(Path.Combine(AppContext.BaseDirectory, library), path);
+        Probe(null);
+
+        // A PE overlay changes the file identity but leaves all exports callable.
+        using (var stream = File.Open(path, FileMode.Append)) stream.WriteByte(42);
+        string metadata = Path.Combine(folder.Path, "terminal-build.json");
+        var manifest = JsonNode.Parse(File.ReadAllText(metadata))!;
+        manifest["librarySha256"] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+        File.WriteAllText(metadata, manifest.ToJsonString());
+        Probe(TerminalEngineException.AbiMismatch);
+
+        void Probe(string? error)
+        {
+            var start = new ProcessStartInfo(host) { WorkingDirectory = folder.Path, UseShellExecute = false,
+                RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true };
+            if (useDotnet) start.ArgumentList.Add(Path.Combine(folder.Path, runner + ".dll"));
+            start.ArgumentList.Add("--native-bundle-probe");
+            using var process = Process.Start(start)!;
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(15_000))
+            {
+                process.Kill();
+                process.WaitForExit();
+                throw new InvalidOperationException("Terminal bundle check timed out.");
+            }
+            if (process.ExitCode != (error is null ? 0 : 1) || stderr.Result.Trim() != (error ?? "") ||
+                stdout.Result.Trim() != (error is null ? "PASS NativeBundleProbe" : ""))
+                throw new InvalidOperationException($"Expected {error ?? "success"} from terminal startup. Got {process.ExitCode}: {stderr.Result}{stdout.Result}");
+        }
     }
 
     private static void SnapshotPositionsPreserveZeroWidthText()

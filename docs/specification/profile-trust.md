@@ -1,9 +1,8 @@
 # Connection profile registration and trust
 
-Specification for implementation, 2026-11-19. [日本語](profile-trust-ja-jp.md).
-This replaces the earlier Q112 decision to trust every opened profile. It
-applies to SSH, Telnet and serial profiles. The macro rules apply in builds
-with macro support.
+[日本語](profile-trust-ja-jp.md) · [Acceptance checks](profile-trust-validation.md)
+
+Apply the same profile trust rules to SSH, Telnet and serial connections.
 
 ## Connection decisions
 
@@ -82,17 +81,15 @@ Scope trust to the interpretation that includes the executable body, so a
 trust record for the same bytes interpreted as inert cannot authorize execution.
 The ordinary verified-save and trust-location rules apply.
 
-Scope a trusted version to the current Windows user on this PC, the normalized
-opened location, SHA-256 of the exact file bytes and the version of the rules
-that interpret security-relevant settings. Use the existing Windows location
-comparison rules. Keep trust outside the profile
-and vault. Trusting a new version replaces the location's previous approval.
-A copy at a different location requires its own decision.
-[Profile location rules](persistence-and-windows.md)
-
-After upgrade, a prior approval that included the resolved recording
-destination is reviewed once using the file-only trust check. Recording
-preparation establishes its own drive mapping history.
+Scope approval to the current Windows user on this PC and the normalized
+[opened location](persistence-and-windows.md#opening-locations-and-registration).
+[ConnectionProfile.TrustVersion](../../src/TabTty.Core/ConnectionProfile.cs)
+binds the SHA-256 of the exact file bytes to a content category. `1:` identifies
+a profile without a nonblank post-connection macro and `2:` identifies one
+with executable content. [ProfileState](../../src/TabTty.App/ProfileState.cs)
+stores one approval per location outside the profile and vault. Approving a
+different revision replaces the recorded approval for that location. A copy
+at another location requires its own decision.
 
 Before asking, show the file location, protocol, destination and port or serial
 port, SSH account and authentication methods, any credential references, and
@@ -113,7 +110,7 @@ destination, resolving the terminal host, opening a port or using a credential.
 Resolve and check the effective log destination during recording preparation.
 Ask before using a changed drive mapping, and record that approval separately
 from profile trust. Use the captured mapping throughout the recording session.
-See [the recording contract](../drafts/receive-logging-issue.md#log-filename-template-redesign).
+See [the recording contract](../drafts/receive-logging-issue.md#log-filename-templates).
 Keep SSH host-key
 checks and vault unlock in their normal order. For an inactive tab that needs
 a trust decision, present the review dialog identifying the tab and destination
@@ -133,7 +130,7 @@ stores, see [Settings maintenance](settings-maintenance.md).
 
 | Category | Individual or bulk scope | Next use |
 | --- | --- | --- |
-| Macro trust | One [v1 macro allow or block record](../drafts/macro-specification.md#macro-trust-record-v1), or all such records for this user on this PC | Apply the initial macro review on the next affected launch |
+| Macro trust | One [macro allow or block record](../drafts/macro-specification.md#macro-trust-record), or all such records for this user on this PC | Apply the initial macro review on the next affected launch |
 | Connection profile trust | The remembered version for one location, or all versions for this user on this PC. Include unregistered locations. | Apply the connection table on the next affected attempt. Keep the profile list, favorites and usage history. |
 
 Neither command removes the other kind of trust, SSH host keys or vault data.

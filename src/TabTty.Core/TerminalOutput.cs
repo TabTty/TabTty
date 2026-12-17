@@ -7,7 +7,7 @@ internal enum TerminalEngineFailure { Unavailable, AbiMismatch }
 internal sealed class TerminalEngineException : InvalidOperationException
 {
     internal const string Unavailable = "The native terminal engine is missing or incompatible with this application.";
-    internal const string AbiMismatch = "The native terminal ABI does not match this application.";
+    internal const string AbiMismatch = "The native terminal engine does not match this application.";
     internal TerminalEngineFailure Kind { get; }
     internal TerminalEngineException() : base(AbiMismatch) => Kind = TerminalEngineFailure.AbiMismatch;
     internal TerminalEngineException(Exception cause) : base(Unavailable, cause) => Kind = TerminalEngineFailure.Unavailable;

@@ -295,14 +295,18 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         }
     }
 
-    internal NativeTerminalCore(int columns, int rows, int retainedRows, int ambiguousWidth, ResourceQuota quota,
-        uint receivePage = 0, bool receiveSevenBitKana = false)
+    internal static void VerifyLayout()
     {
         if (sizeof(EffectsView) != 72 || sizeof(CellView) != 32 || sizeof(RowView) != 88 ||
             sizeof(SnapshotView) != 48 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
-            sizeof(NativeSshMux.Channels) != 36 || Native.AbiVersion() != 50)
+            sizeof(NativeSshMux.Channels) != 36)
             throw new TerminalEngineException();
+    }
+
+    internal NativeTerminalCore(int columns, int rows, int retainedRows, int ambiguousWidth, ResourceQuota quota,
+        uint receivePage = 0, bool receiveSevenBitKana = false)
+    {
         this.quota = quota;
         // Admission precedes native allocation; unused temporary allowance is released
         // after each operation while the native engine keeps its own hard byte limit.
@@ -955,8 +959,6 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         internal static extern int CreateRequired(int columns, int rows, int retained, int ambiguous, uint page, out ulong required);
         [DllImport(Library, EntryPoint = "tc_set_limit", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int SetLimit(CoreHandle handle, ulong allowance);
-        [DllImport(Library, EntryPoint = "tc_abi_version", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern uint AbiVersion();
         [DllImport(Library, EntryPoint = "tc_encode_utf8", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int EncodeUtf8(char* input, uint length, byte* output, uint capacity, out uint required);
         [DllImport(Library, EntryPoint = "tc_encode_legacy", CallingConvention = CallingConvention.Cdecl)]

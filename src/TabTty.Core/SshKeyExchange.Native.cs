@@ -5,7 +5,7 @@ namespace TabTty.Core;
 
 internal sealed partial class SshKeyExchange
 {
-    // ABI 25. The Rust exchange owns ordering, strict KEX, the guessed
+    // The Rust exchange owns ordering, strict KEX, the guessed
     // packet and the two independent NEWKEYS boundaries. The adapter
     // acknowledges each requested action only after it has succeeded.
     [StructLayout(LayoutKind.Sequential)]

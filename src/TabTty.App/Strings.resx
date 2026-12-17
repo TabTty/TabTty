@@ -101,8 +101,8 @@
   <data name="TimedOut" xml:space="preserve"><value>The connection attempt timed out.</value></data>
   <data name="RecordedLogs" xml:space="preserve"><value>Logs to record</value></data>
   <data name="RecordRaw" xml:space="preserve"><value>Received bytes (Raw)</value></data>
-  <data name="RecordText" xml:space="preserve"><value>Received display (Text)</value></data>
-  <data name="RecordTerminal" xml:space="preserve"><value>Display operations (Terminal)</value></data>
+  <data name="RecordText" xml:space="preserve"><value>Received text and control markers (Text)</value></data>
+  <data name="RecordTerminal" xml:space="preserve"><value>Displayed output (Terminal)</value></data>
   <data name="PauseRecording" xml:space="preserve"><value>Pause recording</value></data>
   <data name="ResumeRecording" xml:space="preserve"><value>Resume recording</value></data>
   <data name="RecordingPaused" xml:space="preserve"><value>Recording paused.</value></data>
@@ -943,7 +943,7 @@ The AI app can send keys and multiple lines of commands without asking again, us
   <data name="RecordingQueueLimit" xml:space="preserve"><value>The recording queue reached its limit.</value></data>
   <data name="RecordingApplicationLimit" xml:space="preserve"><value>The application recording budget reached its limit.</value></data>
   <data name="TerminalEngineUnavailable" xml:space="preserve"><value>The native terminal engine is missing or incompatible with this application.</value></data>
-  <data name="TerminalEngineAbiMismatch" xml:space="preserve"><value>The native terminal ABI does not match this application.</value></data>
+  <data name="TerminalEngineAbiMismatch" xml:space="preserve"><value>The native terminal engine does not match this application.</value></data>
   <data name="RecordingFilesInUse" xml:space="preserve"><value>The previous recording part is still closing its files. Try again after the files close.</value></data>
   <data name="RecordingFlushTimedOut" xml:space="preserve"><value>Flushing the log file timed out.</value></data>
   <data name="RecordingCloseTimedOut" xml:space="preserve"><value>Recording file close timed out.</value></data>

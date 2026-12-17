@@ -1,46 +1,14 @@
 # Text receive-log format
 
-Accepted on 2026-12-10 after the Q1-Q19 interview and the user's final
-shared-understanding confirmation. This is the normative Text contract.
-[Japanese translation](text-log-format-ja-jp.md).
+[日本語](text-log-format-ja-jp.md) · [Recording formats](../adr/0012-record-payload-text-and-display-results.md)
 
-This change is documentation only. Implementation and prototyping have not
-been authorized. The conversion table supplies concrete spellings for the
-accepted rules; it does not claim that current DLLs implement this format.
+Text records the received characters and operations on both screens in
+arrival order. A received BS remains visible as `!![[BS]]!!` even when the
+next character overwrites the preceding one. Use [Terminal](terminal-log-format.md)
+to capture the displayed result.
 
-## Mode roles and precedence
-
-| Mode | Content | Semantic recording timing |
-| --- | --- | --- |
-| Raw | Original eligible received terminal-payload bytes, including controls and invalid/incomplete input; no local echo | Receive order, with byte-level interval eligibility |
-| Text | Decoded received characters and readable representations of received controls, including colors and formatting; no local echo | Receive order; no edited-line finalization or screen snapshot |
-| Terminal | Surviving unwritten normal content and whole final alternate-screen snapshots, including enabled local echo (UTF-16 LE with BOM) | On the normal screen, LF, retirement of unwritten content beyond retention, cell threshold exceeded, stop or alternate entry. On the alternate screen, exit or stop |
-
-Moving from the visible page into retained scrollback is not retirement.
-LF, orderly stop and alternate entry drain unwritten history and active-screen
-content. Under the [Terminal contract](terminal-log-format.md), a qualifying
-retirement and a count strictly above the enabled threshold use the same rule.
-Consider the viewport that would show the bottom of combined scrollback and
-normal-screen content: the last window-height physical rows at the current
-terminal width. If all unwritten content lies in that range, emit it all.
-Otherwise emit unwritten content that retires or lies outside the range and
-keep unwritten survivors inside it pending. Actual pane scrolling has no effect.
-Alternate exit/stop captures the whole current screen while recording.
-Exit while stopped settles the region without output. Ordinary file flush does
-not capture screen content.
-
-This document supersedes conflicting Text rules in
-[session and recording](session-and-recording.md),
-[receive logging](../drafts/receive-logging-issue.md),
-[connection profiles](../drafts/connection-profiles-issue.md), and
-[external effects](../drafts/terminal-external-effects-proposals.md).
-In particular, Text no longer records edited rows, suppresses already-recorded
-row revisions, excludes mixed lines on resume, normalizes standalone CR to LF,
-omits formatting/OSC metadata, or requires a whole control to originate in one
-recording interval. Normal and alternate screens use the same Text rules.
-
-Raw's payload boundary, file ownership, naming, encoding selection, I/O failure
-reporting and interval cutoffs are unchanged. Raw/Text exclude local echo,
+[Raw and Text](session-and-recording.md#receive-and-display-operations)
+share the same byte-level eligibility. Both exclude local echo,
 locally generated diagnostics, authentication/protocol exchanges and SFTP data.
 Remote echo is received data. Text is UTF-8 without a writer-added BOM;
 an uninterrupted initial UTF-8 signature is consumed by the source decoder,
@@ -55,7 +23,7 @@ byte-for-byte Raw, a screen dump, or a replay guarantee.
 
 An operation marker is `!![[NAME]]!!` or `!![[NAME:arguments]]!!`.
 `NAME` consists of two or three uppercase ASCII letters. The delimiters are
-literal printable ASCII. US is no longer a delimiter.
+literal printable ASCII.
 
 Ordinary decoded characters are emitted in receive order. TAB, CR and LF are
 preserved exactly, including standalone CR and LF and CRLF across receives.
@@ -153,7 +121,7 @@ CAN/SUB cancelling a sequence follows its FRG and is emitted once as CAN/SUB.
 
 For example, save-position CSI s is `!![[CSI:"s"]]!!`, cursor style CSI 5 SP q
 is `!![[CSI:"5 q"]]!!`, and soft reset is `!![[CSI:"!p"]]!!`.
-The generic form keeps long standard names within the agreed two/three-letter
+The generic form keeps long standard names within the two/three-letter
 NAME rule without collapsing distinct source spellings. It does not turn an
 unrecognized private prefix into a known operation.
 
@@ -268,23 +236,9 @@ This does not mean a flush must emit an incomplete unit. For every example,
 assert each receive/boundary output as well as concatenation and the final two
 flushes; do not discard preparation output. Exercise all byte splits, empty
 receives, long payloads, prefix/suffix collisions, source interleaving, pause
-inside strings/UTF sequences, and EOF/close races. Compare against independent
-expected bytes, not another path through the same formatter or an older DLL.
+inside strings/UTF sequences, and EOF/close races. Compare the bytes
+against expectations derived independently from the tables.
 
-For Text, a received overwrite followed by its inverse remains two received
-operations: do not expect 0 merely because the screen returned to its prior
-state. Local resize alone yields no Text bytes; received erase/ICH/DCH commands
-remain recorded even if they affect no cells. Old edited-row matrices are
-historical evidence, not the oracle for the new Text mode.
-
-## Readiness
-
-The Text behavioral contract and conversion table are ready for separately
-authorized implementation. This documentation update performs no runtime
-validation and changes no DLL. Under [ADR 0007](../adr/0007-complete-terminal-processing-in-rust.md),
-Rust applies the same recording intervals to Raw and Text, delivering the
-original bytes for Raw and the converted stream for Text. C# manages the
-recording group and saves each selected format to its file. The separate
-[Terminal contract](terminal-log-format.md) is also settled but unimplemented. Existing
-ABI/test success and issue closure must not be reinterpreted as acceptance of
-this unimplemented format.
+An overwrite and its inverse remain two received operations. A local resize
+alone yields no Text bytes. Received erase, ICH and DCH commands remain
+recorded even when they affect no cells. See the [recording checks](../drafts/recording-implementation-verification.md).

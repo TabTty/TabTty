@@ -1,19 +1,17 @@
-# Raw・Text・Terminal 記録の実装者への引き継ぎ
+# Raw・Text・Terminal の実装と検証
 
-新形式の仕様と受け入れ条件は確定した。実装は別途依頼を受けて開始する。親 Issue の完了判定には、新仕様に対する実行結果が必要になる。[#271](https://github.com/TabTty/TabTty/issues/271)・[English](recording-implementation-handoff.md)
+[English](recording-implementation-handoff.md) · [3 形式の設計判断](../adr/0012-record-payload-text-and-display-results.md)
 
 ## 処理の入口と担当
 
-| 担当 | 実装する振る舞い | 現行コードの入口 |
+| 担当 | 役割 | 現行コードの入口 |
 | --- | --- | --- |
-| Rust セッションと Raw | 全形式の記録境界と受信を順序付ける。プロトコル処理後、文字デコード前に Raw の対象バイトを確定し、マネージドアダプター経由で元バイトを受信順に渡す。リモートエコーを含み、ローカルエコーを除く。 | [ネイティブ ABI](../../src/TabTty.Terminal/src/lib.rs)・[TerminalRecordings.cs](../../src/TabTty.Core/TerminalRecordings.cs)・[#299](https://github.com/TabTty/TabTty/issues/299) |
+| Rust セッションと Raw | 全形式の記録境界と受信を順序付ける。プロトコル処理後、文字デコード前に Raw の対象バイトを確定し、マネージドアダプター経由で元バイトを受信順に渡す。リモートエコーを含み、ローカルエコーを除く。 | [ネイティブ ABI](../../src/TabTty.Terminal/src/lib.rs)・[TerminalRecordings.cs](../../src/TabTty.Core/TerminalRecordings.cs) |
 | Rust の Text | Raw と同じ受信範囲から、受信文字と制御操作を順に UTF-8 化する。受信元ごとの復号・解析状態と、どのバイトが記録区間に属するかを追跡する。 | [ネイティブ ABI](../../src/TabTty.Terminal/src/lib.rs)・[Text 操作変換表](../specification/text-log-format-ja-jp.md) |
 | Rust の Terminal | 通常画面の書き込み・消去・移動・退役と、代替画面の切り替えを、実際に画面へ適用した時点で扱う。有効なローカルエコーを含める。 | [画面モデル](../../src/TabTty.Terminal/src/model.rs)・[履歴](../../src/TabTty.Terminal/src/history.rs)・[リフロー](../../src/TabTty.Terminal/src/reflow.rs) |
 | C# のプロファイルとファイル | 接続時に設定と記録形式を確定し、記録パートを準備する。Rust の出力を対応するパートの書き込みキューに入れ、Terminal の BOM、書き込み・永続化・クローズ・失敗・再試行を受け持つ。 | [RecordingSettings.cs](../../src/TabTty.Core/RecordingSettings.cs)・[RecordingLifecycle.cs](../../src/TabTty.Core/RecordingLifecycle.cs)・[SessionRecording.cs](../../src/TabTty.Core/SessionRecording.cs)・[セッションと記録](../specification/session-and-recording-ja-jp.md) |
 
-既存の編集済み行の比較と VT 操作列は旧形式の実装である。テストを移行するときは、受信順序・資源上限・ファイルの所有権など引き続き必要な検査を残し、出力の期待値は各形式の正式仕様から求める。以下は推奨する着手順であり、内部のデータ構造は固定しない。[責務分担の ADR](../adr/0007-complete-terminal-processing-in-rust.md)
-
-現行コードをたどる起点は `TerminalRecordings.Receive` と Rust の `tc_feed`。旧 Text の行出力は `flush_normal_text`・`record_line_feed`・`retire`、旧 Terminal の操作出力は `operation_scalar`・`operation_bytes` にある。プロファイルの保存項目と接続時設定への引き渡しも併せて確認する。[プロファイル](../../src/TabTty.Core/ConnectionProfile.cs)
+[プロファイル](../../src/TabTty.Core/ConnectionProfile.cs)から接続開始時に記録設定を確定する。`tc_part_begin` と `tc_part_end` が表示用モデルと任意の Text 受信用モデルの記録境界を揃える。`tc_receive_plan` は表示処理の前に、対象の Raw バイト列にパート番号を付ける。
 
 ## 1. 受信バイトから Text を作る
 
@@ -45,8 +43,8 @@ TAB・CR・LF はそのまま出す。色・書式・カーソル操作・REP �
 - 正常な区間終了で対象末尾を一度だけ出す。書き込み・記録受付の失敗時には未提出分を中止し、不完全な記録として扱う。受け付け済みのバイトとディスクへの永続化を区別し、Pause・EOF・Close が重なっても末尾を再提出しない。[記録のライフサイクル](../specification/session-and-recording-ja-jp.md)
 - たとえば Raw の初回本文が成功し、発行済みの Text の初回本文が保留中に記録キューが満杯になれば、その時点で記録は停止し、接続は維持する。期限内にその Text 書き込みが失敗したら、元のパートの初回本文失敗として切断する。成功したら接続を維持する。どちらの結果でもそのパートは不完全なままとする。
 
-## 完了時に提出する検証結果
+## 検証項目
 
-1. 公開 ABI で Text 21例、Terminal 基本57例・閾値20例の期待バイト列を照合する。準備中の最初の出力から各操作、最後の無入力の通常フラッシュ2回まで、0バイトの段階も記録する。期待値は仕様から独立に組み立てる。
+1. 公開 ABI で Text 21例、Terminal 基本57例・追加42例の期待バイト列を照合する。準備中の最初の出力から各操作、最後の無入力の通常フラッシュ2回まで、0バイトの段階も記録する。期待値は仕様から独立に組み立てる。
 2. ファイル統合で記録 Off と3形式の全7組み合わせ、BOM と本文のバイト列、新規・空・空でない追記先、形式別の初回本文と後続の障害、停止・再開と再試行を検証する。[デスクトップ受け入れ項目13](../specification/desktop-acceptance-inventory-ja-jp.md)
-3. 正しさと性能の結果を分け、大きな保持履歴での小さな編集、退役、リフローについて訪問量・確保量と所要時間を記録する。旧 DLL は性能比較に使えても、新形式の正しさは上記の期待バイト列で判定する。[レビュアーへの引き継ぎ](text-log-format-reviewer-handoff-ja-jp.md)
+3. 正しさと性能を分け、大きな保持履歴での小さな編集、退役、リフローについて訪問量・確保量と所要時間を記録する。[レビュー手順](text-log-format-reviewer-handoff-ja-jp.md)

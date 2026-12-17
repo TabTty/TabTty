@@ -331,7 +331,7 @@ pub extern "C" fn tc_write_complete(
     }
 }
 
-// ABI 25. A caller serializes these short transitions, never file or wire I/O.
+// A caller serializes these short transitions, never file or wire I/O.
 #[repr(C)]
 #[derive(Default)]
 pub struct Session {

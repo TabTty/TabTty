@@ -1,7 +1,7 @@
 TabTty Rust terminal core
 
 The Rust terminal model owns source decoding, VT execution, screen buffers,
-retained history, input-mode encoding, and Text and Terminal recording effects.
+retained history, input encoding and the effects for all three log formats.
 DATA and stderr have separate decoder and parser state. Local echo uses UTF-8.
 The supported legacy mappings use Win32 or Windows ICU. JIS designations and
 character conversion use Windows ICU.
@@ -30,9 +30,11 @@ Resource admission
 C ABI
 
 The library is tabtty_terminal.dll with the cdecl calling convention.
-See eng/TerminalBundle.props for the required ABI and src/ for the exported
-functions and repr(C) layouts. The .NET adapter checks the ABI and layouts
-when opening a terminal.
+See src/ for exports and repr(C) layouts and eng/TerminalBundle.props for the
+required files. TabTty.Core.dll embeds the terminal build record. The loader
+checks the structure sizes and SHA-256 of the app-local DLL before loading it.
+The application checks the pairing at startup. All Rust imports share the
+verified handle.
 
 tc_part_begin and tc_part_end coordinate the display and receive-only
 models. The end request identifies the part that owns the recording.
@@ -48,7 +50,8 @@ Operation numbers for tc_preflight
 
 Source numbers are 0 for DATA, 1 for stderr, and 2 for local echo. Feed flags
 use bits 0 and 1 for Terminal and Text recording and bit 2 for the receive
-observer. The reply queue count starts at bit 8.
+observer. Part operations use bit 0 for Terminal, bit 3 for Raw and a separate
+receive-only model for Text. The feed reply queue count starts at bit 8.
 
 A model's caller serializes operations. Effect, snapshot, and history row views
 borrow native data. The adapter finishes reading or copies those views while

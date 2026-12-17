@@ -1,20 +1,12 @@
 # Resource accounting, acceptance, and delivery gates
 
-Specification baseline, 2026-11-10. These are initial engineering guards under
-accepted Q124/Q146-Q148/Q159-Q160, not measured capacity claims. No benchmark,
-runtime test, prototype, dependency installation, or release has occurred.
+The budgets below govern admission and failure handling. For measured
+workloads, tested configurations and outstanding checks, see
+[implementation status](implementation-status.md).
 
-The accepted whole-codebase architecture Q20-Q22/Q24-Q27 decisions, including
-Q26 shared-budget accounting together with its retained per-paste size and
-confirmation requirements, amend grapheme retention and
-paste admission below. The later standalone paste-budget proposals are
-superseded. Candidate 6's final Q23 shared-understanding review was accepted on
-2026-11-18. These are design contracts, not evidence of implementation or measured
-capacity.
+## Internal budgets
 
-## Initial internal budgets
-
-| Resource | Initial bound/accounting |
+| Resource | Bound and accounting |
 | --- | --- |
 | Terminal grid | 2-1024 columns, 1-512 active rows, additionally active rows <= captured retained-row limit; excess viewport area is unused rather than increasing retention |
 | Retained rows | Accepted 100-100000, default 5000, normal active plus scrollback per model; no early eviction to satisfy another budget |
@@ -28,7 +20,7 @@ capacity.
 | Shared paste source | One immutable original and common analysis/preview ownership in the 4 GiB application envelope; physical sharing counts once, real copies and overlap count separately |
 | Clipboard paste admission | Configurable per-paste source maximum, default 512 MiB of actual UTF-16 text bytes before target encoding; exclude terminating NUL, allocation padding and other clipboard formats; no separate encoded-payload cap. Valid in-limit text confirms for CR/LF or source size >1,024 bytes |
 | Automatic replies | 64 KiB and 128 queued replies per session, charged to input budget; no insertion inside an active paste |
-| Log payload | Accepted 8 MiB per recording group across all formats, 4096 items, 256 MiB application; queued/staged/in-flight/failed-owned data remains charged |
+| Log payload | A Rust recording buffer admits up to 256 KiB per effect. Writer queues share 8 MiB and 4,096 items per part across all formats and 256 MiB application-wide. Charge staged, in-flight and failed data while owned. |
 | Log I/O | One outstanding write per file, at most 128 application-wide; at most one failed/cancelled prior part group per session, 32 application-wide; retry waits/fails visibly when unavailable |
 | File preparation | Four concurrent preparations application-wide; at most eight cancelled-but-incomplete preparations; no repeated new worker per cancellation |
 | Activation queue | 64 pending file opens; capacity error on new excess, no existing session closure |
@@ -60,17 +52,14 @@ Long grapheme continuations follow the bounded retention policy; reaching the
 256-scalar stored prefix alone is not such a failure. Observations preserve the
 authoritative stored spans rather than re-segmenting concatenated prefixes.
 
-Except for the explicitly configurable per-paste source maximum, the table is
-versioned internal policy, not new settings UI. Later measured
-adjustments may tune engineering budgets while preserving accepted features and
-failure semantics; reducing promised scope/retention or the acceptance target
-requires an explicit specification decision.
+The user can configure the per-paste source maximum. Treat the other
+engineering limits as internal policy. When tuning them, preserve the
+specified retention, feature coverage, failure behavior and acceptance targets.
 
 ## Shared paste storage and existing input work
 
-The restored original Q26 policy broadens the existing 4 GiB application
-accounting envelope to cover terminal state and owned paste data together.
-The per-session 2 GiB terminal-state limit remains unchanged. Keep one immutable
+The 4 GiB application limit covers terminal state and owned paste data
+together. Each session also has a 2 GiB terminal-state limit. Keep one immutable
 paste original and common analysis/plan/index/preview ownership at application
 scope; targets refer to that storage rather than each retaining a full copy.
 Do not charge the whole original again to every target's input allowance.
@@ -93,8 +82,8 @@ An external clipboard provider may render before the size is known and is not
 promised immediately cancellable. Retain bounded ownership of late results;
 repeated cancellation must not spawn detached workers. Preview provides access
 to the entire immutable text through bounded scalar-safe pages, without one
-full-text visual copy or an unbounded per-grapheme index. Replace the former
-1 MiB encoded-payload rejection with the configurable clipboard-source maximum,
+full-text visual copy or an unbounded per-grapheme index. The per-paste limit
+applies to clipboard source data. Its configurable maximum has a
 default 512 MiB (536,870,912 bytes). Measure actual UTF-16 text at two bytes per
 code unit before target encoding, excluding terminating NUL, allocation padding
 and other clipboard formats; count actual CR/LF without normalization. Capture
@@ -161,8 +150,9 @@ switching tabs or scrolling, evaluate the visible area without waiting for that
 idle period. Automatic scrolling that follows output uses the same idle timing.
 One queued revision per line/set is sufficient; supersede old unstarted work, discard stale results
 by session/content/set revision, and retain no history of superseded matches.
-Keep accepted 100 rules, 4096 pattern units, 65536 line units, 4096 enumerated
-matches, 50 ms search timeout, and approximately 20 ms cooperative work slice.
+Allow at most 100 rules, 4,096 UTF-16 units per pattern, 65,536 per line
+and 4,096 enumerated matches per line. Use a 50 ms regex timeout and
+approximately 20 ms per cooperative work slice.
 Overlong/dense lines receive no partial overlay.
 
 The terminal tab owns the active highlight rule set revision and the rules
@@ -189,7 +179,7 @@ turns highlighting off. If a selected set cannot be found, the tab shows a
 nonfatal missing-set warning and the panes display the underlying terminal
 attributes. The localized missing-set warning takes precedence over the
 suspension status and updates on a display-language change. Resume from the
-tab refreshes all panes. See [#199](https://github.com/TabTty/TabTty/issues/199).
+tab refreshes all panes.
 
 When a rule is suspended, remove its styling from all panes immediately.
 If the remaining rules already establish the correct style for a range, draw it
@@ -263,7 +253,7 @@ the neighboring cells' styles intact.
 Using comparable long histories and pane positions, record process CPU time,
 time to reveal the nearest match and time to finish the count before and after
 separating the operations. Preserve the existing resource limits and report any
-extra work from scanning history twice. See [#204](https://github.com/TabTty/TabTty/issues/204).
+extra work from scanning history twice.
 
 Within the tab's shared cache of 10,000 match ranges, give matches visible in
 its panes priority over offscreen matches. A pane can navigate to and outline
@@ -277,7 +267,7 @@ listing and plan metadata, and local provider calls. Bulk transfer work shares
 the authenticated transport with the terminal channel and must preserve its
 interactive response targets and the terminal and recording budgets above.
 
-## Background receive efficiency objective, 2026-11-14
+## Background receive efficiency objective
 
 For the additional 1-6 receiving-tab workload, improve sustained receiving in
 non-selected tabs and minimized windows while keeping whole-process memory
@@ -287,11 +277,9 @@ visible-history seeding, hidden reception, EOF/log drain and restoration.
 Use decimal GB (1,000,000,000 bytes) and state whether peaks exceed that reference;
 do not substitute terminal accounting charges or a headless core measurement.
 
-This is an additional workload-specific optimization objective, not an enforced
-process cap or a replacement for the internal admission budgets and the existing
-20-session acceptance workload. Do not reduce retention or discard output to
-meet it. The first C# measurements and remaining memory gap are recorded in
-[implementation status](implementation-status.md#c-background-receive-optimization-2026-11-14).
+Treat 1 GB as a measurement target for this workload. The internal admission
+budgets and the 20-session acceptance workload apply independently. Keep
+retention and output intact. See [WPF measurements](wpf-rendering-validation.md).
 
 ## Deterministic performance workload
 
@@ -317,7 +305,7 @@ backslash escapes name actual CR/LF/ESC bytes (not literal backslashes).
 Replace only the named `dddd`/`F` placeholders; all other spaces/characters are
 literal. Repeat without varying/random content. No delay is
 inserted within a logical line, but transport chunk splits cycle 1/7/64/4096
-bytes without changing the byte stream. The later fixture generator must save
+bytes without changing the byte stream. Save
 the resulting payload digest and exact encoded cycle with the test report.
 
 Use ten simple patterns per session: `INFO`, `WARN`, `ERROR`, `code=[0-9]+`,
@@ -337,7 +325,8 @@ In overload cases measure Cancel/Disconnect acceptance p95 <=250 ms, without
 claiming transport/file completion within that time. Record queue peaks,
 resource refusals, missed output, log state, actual memory, CPU, and storage.
 Missed targets are failures to resolve, not permission to drop output or relax
-criteria silently. No results exist yet.
+criteria silently. The [20-session measurements](wpf-rendering-validation.md#formal-acceptance)
+apply to the package built from `cef8a9fc`. Evaluate each candidate separately.
 
 Exercise the same terminal response targets with concurrent SFTP upload and
 download. Include transfer stalls and rekey on a shared connection. Check Raw
@@ -348,7 +337,7 @@ usage separately. See [SFTP acceptance cases](file-transfer.md#acceptance-cases)
 
 The [desktop and device acceptance inventory](desktop-acceptance-inventory.md) tracks the outstanding product-wide checks from initial development onward. It maps each workflow to a pass observation, the required environment and any assistance needed from the user.
 
-| Area | Required coverage after implementation authorization |
+| Area | Required checks |
 | --- | --- |
 | Deployment | Clean supported Windows 11 x64 with no additional runtime installation; bundled native dependencies; absence of optional fonts/device drivers handled as specified |
 | Localization/theme | English/Japanese/system language including fallback; live saved theme changes and OS app-preference changes; terminal fixed defaults and ANSI/highlight composition |
@@ -360,15 +349,15 @@ The [desktop and device acceptance inventory](desktop-acceptance-inventory.md) t
 | Close a tab with cached results during search | Exercise pending navigation and pending aggregation. The retained-result reservation returns on tab removal without waiting for garbage collection. Late results cannot restore highlights or move a pane. Each running operation releases its worker slot and temporary workspace when it exits. |
 | Search highlights in split panes | Show early and late output in separate panes with more than 10,000 matches across the tab and only a few visible in each pane. Both visible sets receive highlights within the shared cap. Navigate to an uncached match and verify its outline. Compare exactly 10,000 matches with 10,001 to check the count indicator. |
 | Windows | Double-click ordering, modal queue/cancel, shared unlock, last-tab detach/merge, closure racing activation, per-monitor DPI/removal, disconnected retained output |
-| Terminal/encoding | Every supported control family and reset; Tera Term reference vectors and declared differences; every codec identity; all relevant byte splits; malformed prefixes; JIS/kana/extensions; combining/emoji/right-edge edits/reflow |
+| Terminal/encoding | Every supported control family and reset; every codec identity; all relevant byte splits; malformed prefixes; JIS/kana/extensions; combining/emoji/right-edge edits/reflow |
 | Input | All key/mouse modes, per-connection mouse routing, IME once-only commit, strict whole-unit rejects, preview/control filtering, pacing bounds/remember lifetime, Stop/rekey/disconnect, replies after paste |
 | Shared grapheme contract | Pinned independent Unicode vectors; 255/256/257 and longer continuations with complete incoming break state, retained-prefix width and authoritative spans; original outgoing text versus bounded display; independent REP/grid/recording tails |
 | Paste admission | One physically shared original; actual copies/capture overlap inside the shared 4 GiB envelope; existing target 2 MiB/256-unit competition with ordinary input; configured source maximum and 1,024-byte/CR-LF confirmation boundaries, in-flight setting capture and bounded full-text preview; reserved send/Stop/closure capacity and actual release; original 30-second broadcast deadline and final preflight expiry check before any send |
 | Logging | Exercise Off and all seven format combinations. Compare eligible received bytes for Raw, the [Text conversion examples](text-log-format.md) and the [Terminal capture and threshold examples](terminal-log-format.md) with independent expected bytes at every operation through two ordinary flushes. Cover receive splits, pause/resume, local echo, soft wraps, CR/LF/BS/TAB, history retirement, threshold boundaries, alternate screens, BOM and first payload failure, and EOF/close. Repeat with panes browsing different history rows. |
 | Terminal retirement and threshold capture | At the same window size and pending cell count, test two layouts for each trigger. Put all unwritten content in the window showing the latest position, then put one unwritten portion above that window. Verify the initial bytes and the next capture after editing the portion left inside. Scrolling a pane up must produce the same sequence as following the latest output. |
-| SFTP | [File transfer acceptance cases](file-transfer.md#acceptance-cases), including an independent OpenSSH server, inactive-tab targeting, cross-pane drag-and-drop, recursive file operations, safe overwrite and cancellation, and terminal/Raw isolation under load |
+| SFTP | [File transfer acceptance cases](file-transfer.md#acceptance-cases), including an independent SSH/SFTP server, inactive-tab targeting, cross-pane drag-and-drop, recursive file operations, safe overwrite and cancellation, and terminal/Raw isolation under load |
 | Storage faults | Partial/late/failed writes, disk full/disconnected share, stalled flush, five-second close choice, retry without replay, initial-file timeout, maximum abandoned-I/O admission |
-| Security | Known-answer crypto vectors; key validation/import envelopes and Q161; host-change rejection/replacement; MFA/banners; malformed protocol/KDF/container inputs; vault copy/restore/password-change/conflict; owned-secret cleanup |
+| Security | Known-answer crypto vectors; key validation, import envelopes and strict UTF-8 passphrase encoding; host-change rejection/replacement; MFA/banners; malformed protocol/KDF/container inputs; vault copy/restore/password-change/conflict; owned-secret cleanup |
 | Accessibility | Keyboard-only create/edit/connect/search/copy/paste/move/close; Narrator retained text/selection/caret in EN/JA, no per-line forced announcement; native dialogs and focus recovery |
 | Capacity | Baseline above; 100/5000/100000 rows in appropriate single-session cases, 2/120/1024 columns, bursts, inactive/disconnected tabs, many windows, continuous resize, slow disk, regex timeout, serial overrun, hard-limit failure |
 
@@ -396,11 +385,12 @@ same prerequisite reports `NOT RUN` and the suite continues.
 
 ## Implementation and release gates
 
-The initial foundation is C#/WPF/.NET 10 LTS, self-contained x64 ZIP distribution,
-with official Microsoft and OpenSSL libraries plus the scoped bcrypt_pbkdf
-exception. Use OpenSSL 3.5 LTS at a supported security servicing version; pin
-all native binaries/source/data hashes and license notices at implementation
-start. Bundle required redistributable/native dependencies so a clean supported
+Ship a self-contained Windows x64 ZIP with the .NET 10 WPF application and
+the [Rust session and terminal core](native-terminal-core.md). Include the
+Rust standard library notices, Microsoft components, OpenSSL 3.5 LTS at a
+supported servicing level and the narrowly scoped OpenSSH/OpenBSD private-key
+import code. Pin the native source, binary and data hashes and license notices.
+Bundle required redistributables and native dependencies so a clean supported
 PC needs no separate installation. Prefer native calls through a narrow owned
 adapter; do not load crypto providers/libraries from the working directory or
 an uncontrolled search path.
@@ -411,36 +401,23 @@ delivery must also be supported by Microsoft and the selected .NET version.
 API availability and product support lifetime are different checks. ARM64 is
 optional and requires its own matching native binaries/tests if shipped.
 
-Implement in vertical stages after explicit authorization: pure session/codec/
-terminal/recording contracts with deterministic tests; WPF profile/settings/tab
-and accessibility integration; Telnet/serial; crypto/vault and independent key
-vectors; SSH transport/auth/channel; then cross-feature fault/performance work.
-The stages are sequencing guidance, not reductions of initial-release scope.
-Freeze serializer constants against these versioned formats before writing user
-files; discrepancies require contract correction, never silent incompatible v1.
+Verify [standalone macro launch](../drafts/macro-specification.md),
+shared constants, profile approval, post-connection execution, cancellation
+and input ownership with the [macro acceptance matrix](../drafts/macro-validation.md).
 
-Before initial ZIP release: pass the acceptance matrix, complete independent
-review of custom SSH/vault/native-secret handling, verify clean-PC deployment,
-record dependency/OS support versions, and prepare a reproducible package and
-servicing process. ZIP updates are explicit manual folder replacement with
-user data outside program files; refuse destructive downgrade of newer stores.
-No application updater, automatic upload/telemetry, crash secret dump, or macro
-runtime is introduced. Security advisories/dependency updates require reviewed
-rebuilds and regression validation; bundled runtimes do not service themselves.
+Before releasing the ZIP, pass the acceptance matrix, complete independent
+review of SSH, vault and native secret handling, verify clean-PC deployment,
+record dependency and OS support, and reproduce the package. ZIP updates use
+manual folder replacement with user data outside program files. Refuse to
+overwrite unsupported stores. Exclude automatic updates, automatic upload,
+telemetry and crash dumps containing secrets. Review and regression-test
+rebuilds for security advisories and runtime or dependency updates.
 Before creating the ZIP, require the native build record to identify the pinned
 OpenSSL source version and SHA-256. Compare its two output digests against the
 packaged OpenSSL DLL and private-key import helper. A missing build record or
 a mismatch stops packaging. The build record comes from the trusted build
 environment and accompanies the ZIP contents.
 
-Before later Store release: finalize publisher/package identity/signing,
+For Store distribution, verify publisher and package identity, signing,
 association declarations, packaged data resolution, ZIP-to-MSIX transfer,
-uninstall retention, and certification. Keep storage/activation behind logical
-owners so packaging does not require changing sessions or file identities.
-No Store publication is authorized by specification or initial ZIP readiness.
-
-Implementation readiness means the product decisions, observable contracts,
-initial budgets, and validation plan are recorded with no unanswered decision
-blocking development. It does not mean code exists, benchmarks pass, independent
-review has happened, or the product is release-ready. Starting development still
-requires the user's explicit request.
+uninstall retention and certification separately.

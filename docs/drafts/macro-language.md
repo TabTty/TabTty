@@ -1,14 +1,10 @@
-# Macro language and API, version 1: accepted contract
+# Macro language and API
 
-Drafted under accepted Q69 and confirmed in the consolidated final review on
-2026-11-14, including routine language and API details. Read the
-[behavior contract](macro-specification.md) and [validation](macro-validation.md).
-Q78–Q88 extend version 1 with [shared macro constants](#shared-macro-constants).
-The six [syntax acceptance cases](macro-validation.md#macro-syntax-acceptance)
-from [#103](https://github.com/TabTty/TabTty/issues/103) specify the next
-macro-enabled implementation.
-The examples describe the language for macro-enabled builds. See the
-[implementation status](../specification/implementation-status.md) for verification.
+This reference describes standalone `.tttym` files with the `#tttym 1` directive.
+A [post-connection body](macro-specification.md#post-connection-macros) uses a
+subset of this language without a directive.
+
+[日本語版](macro-language-ja-jp.md) · [Execution](macro-specification.md) · [Syntax checks](macro-validation.md#macro-syntax-acceptance) · [VS Code](../specification/macro-editor.md)
 
 ## File shape and checking
 
@@ -21,7 +17,7 @@ unsupported version, or a malformed comment is a source error.
 The directive spelling is `#tttym`, one ASCII space and a decimal number
 in ASCII digits, with no leading zero except in `0`. A well-formed leading
 `#tttym 2` declares an unsupported version. Both `# tttym 2` and
-`#tttym 01` are malformed. See the [editor's version directive rules](macro-issue.md#version-directive-completion).
+`#tttym 01` are malformed. See the [editor's version directive rules](../specification/macro-editor.md#version-directive-completion).
 BOM handling is outside this grammar. Preserve literal string contents while
 counting CRLF/CR/LF source positions as specified in the main contract.
 
@@ -35,8 +31,7 @@ falls through to CLR types, reflection, assemblies or operating-system APIs.
 
 Names are case-sensitive ASCII identifiers `[A-Za-z_][A-Za-z0-9_]*`. Comments and
 strings support Unicode. Keywords, builtin type names and builtin function names
-are reserved. This initial identifier rule is deliberately smaller than C#'s
-full Unicode identifier grammar. No escaped `@identifier`, namespaces, using,
+are reserved. No escaped `@identifier`, namespaces, using,
 attributes, preprocessing, generics defined by users, classes, lambdas, async,
 await, tasks, goto, switch, do/while, exceptions defined by users or finally.
 
@@ -145,8 +140,7 @@ with a first element.
 
 ## Shared macro constants
 
-A macro declares each constants file on its own line. A version-1 reader that
-predates this extension rejects the unknown directive before execution. Write
+A macro declares each constants file on its own line. Write
 the alias and a literal path, separated by spaces or tabs. Use an ordinary or
 verbatim macro string on that line. For example, `#constants Site @"C:\Ops\site.tttyc"`
 preserves the backslashes in a Windows path. After the literal, allow spaces or
@@ -322,8 +316,7 @@ zero. Division/remainder by either signed zero double or zero long is an error.
 Mixed arithmetic and comparison promote long to double, accepting rounding.
 Long/long comparisons are exact; for example,
 `9007199254740993 == 9007199254740992.0` is true after promotion, while comparing
-those two integer literals as long is false. This follows accepted Q47's
-precision tradeoff rather than introducing exact decimal arithmetic.
+those two integer literals as long is false. Promotion to double can lose precision.
 
 Every double result must be finite. Finite underflow to zero is permitted;
 NaN/infinity results fail. `+0.0` and `-0.0` compare equal. Explicit double-to-long
@@ -363,8 +356,8 @@ expressions obey the same type/member rules and evaluate left-to-right. Permit
 string, bool, long, double, Instant and listed enum values. Use lowercase bool,
 decimal long, round-trip double, ISO Instant and stable enum identifiers, all
 independent of UI culture. No generic object/credential/list/error interpolation.
-Alignment and `:format` interpolation syntax are deferred; use `FormatNumber`
-or `FormatTime` explicitly inside an ordinary interpolation expression.
+Use `FormatNumber` or `FormatTime` explicitly inside an interpolation expression.
+The grammar excludes alignment and `:format` interpolation syntax.
 
 The lexer passes the parser an ordered sequence of typed parts for an
 interpolated string. Each part holds literal text or the tokens of an embedded expression.
@@ -398,7 +391,6 @@ either operation can fill the fourth slot with its existing 96-byte reservation.
 If growth exceeds the available memory budget, stop with `MemoryLimit` before
 changing contents, revision or reservation. The separate 65,536-element ceiling
 retains its catchable `PayloadLimit`. Rejected mutations keep the old revision.
-See [#193](https://github.com/TabTty/TabTty/issues/193).
 
 Builtin value types are `Instant`, `WaitPattern`, `WaitMatch`,
 `CaptureGroup`, `DialogResult`, `MacroError`, `ErrorCode`,
@@ -443,7 +435,7 @@ changes. Strings remain immutable, even when reached through a list.
 | `MacroError` | `ErrorCode Code`, `string Message`, `long Line`, `long Column` |
 
 WaitMatch.Index/Length and successful group indices refer to the original
-receive-line subject at match time under accepted Q72. AlternativeName is the
+receive-line subject at match time. AlternativeName is the
 winning label for a multi-pattern wait and the empty string for a single
 pattern. Regex Groups contains group 0 and numbered groups in
 numeric order, with the .NET name (numeric string for unnamed groups). An
@@ -596,7 +588,7 @@ selected filename already exists, `"error"` fails recording startup,
 `"overwrite"` replaces the file's contents and `"append"` writes at its end.
 A missing file is created in all three modes. A template containing `<serial:start,width>`
 continues to allocate the next available serial under every policy.
-The [recording contract](receive-logging-issue.md#log-filename-template-redesign)
+The [recording contract](receive-logging-issue.md#log-filename-templates)
 governs active writers, grouped formats, resume and retry.
 
 Complete source checking precedes profile access, connection and recording.
@@ -786,14 +778,14 @@ Regex/Literal factory arguments are values: literal and dynamic patterns alike
 are checked when the factory executes and report catchable InvalidPattern or
 InvalidArgument. Do not pre-evaluate one literal factory and change catchability.
 Ordinary well-typed value failures such as `1 / 0` are likewise catchable when
-evaluated. Under accepted Q76, a send failure proven to have submitted no payload
+evaluated. A send failure proven to have submitted no payload
 uses OperationUnavailable unless a more specific listed error applies.
 
 User Stop, disconnect, alternate-screen entry and an exhausted interpreter
 hard-state budget terminate outside catch. Recording/history holds are coordinated
-states, not exceptions. Partial/uncertain send failure follows accepted Q76;
-there is no generic retrying catch added by the runtime. Error UI/Message must
-not include managed secrets, sent text, argument values or capture contents.
+states. Partial or uncertain delivery ends the run without automatic retry.
+Keep managed secrets, sent text, argument values and captures out of the
+error UI and `Message`.
 
 ## Readable example
 

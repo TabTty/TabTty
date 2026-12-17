@@ -1,32 +1,13 @@
-# Initial terminal and encoding contract
+# Terminal operations and encodings
 
-> Logging update, 2026-12-10: the [Text receive-log contract](text-log-format.md)
-> governs recording independently of display execution below. Controls ignored
-> by the display can still be recorded; formatting is retained, REP stays an
-> operation, and partial/invalid input uses explicit markers. Historical Text
-> edited-row/omission references below do not override that contract.
-> The [Terminal log](terminal-log-format.md) uses the retained display spelling
-> on both screens and applies the capture rules for the active screen.
+The [Rust terminal core](native-terminal-core.md) owns decoding, display
+execution and input encoding for [47 encodings](../drafts/terminal-codec-consultation.md).
 
-Implementation allocation update, 2026-11-16: the
-[complete Rust terminal design](native-terminal-core.md) implements the
-behavior below without managed fallback, including all supported encodings
-and input modes. See the [implementation status](implementation-status.md)
-for current validation.
-
-Specification baseline, 2026-11-10. Completes the reference-based choices under
-Q103/Q117-Q128/Q144-Q145/Q149-Q154. Tera Term 5.7.1 is the behavior reference;
-explicit TabTty adaptations below and prior user decisions take precedence.
-This is neither implemented compatibility nor a claim of every xterm feature.
-
-The shared-grapheme decisions accepted on 2026-11-18 in Q20-Q22 and Q24-Q27 of
-the [whole-codebase interview](../drafts/whole-codebase-architecture-deepening.md)
-amend the Unicode and input-capacity contract below. The restored original Q26
-shared-budget policy supersedes the later independent Q28-Q29 accounting branch;
-the configurable 512 MiB default source cap and confirmation for CR/LF or
-source size above 1 KiB remain.
-Candidate 6's final Q23 review was accepted on 2026-11-18. These amendments record
-design decisions, not new implementation or runtime validation.
+[Raw](session-and-recording.md#receive-and-display-operations) preserves
+terminal payload bytes. [Text](text-log-format.md) records decoded receive
+operations, including formatting and controls that have no visible effect.
+[Terminal](terminal-log-format.md) records the display result on the normal
+and alternate screens. Display execution alone cannot determine Text output.
 
 ## Terminal operations
 
@@ -38,7 +19,7 @@ insert/LNM off, application cursor/keypad off, normal screen, mouse off, bracket
 paste off, fixed white foreground/black background, and visible blinking block
 cursor. Default tab stops are columns 9, 17, 25, and so on (one-based).
 
-| Family | Initial supported operations |
+| Family | Supported operations |
 | --- | --- |
 | C0 | NUL ignored; BEL visual app policy; BS moves left without erase; HT moves to next stop; LF/VT/FF move down (LNM adds return); CR returns; SO/SI invoke the applicable charset/kana state; CAN/SUB cancel an unfinished escape |
 | ESC | `7/8` save/restore cursor, rendition, origin/wrap and charset state; `D/E/M` IND/NEL/RI; `H` set tab; `=/ >` application/numeric keypad; `c` RIS |
@@ -64,8 +45,9 @@ printed as text. Over-limit parser work follows explicit resource failure.
 ED2 erases the active page without first scrolling it into history. ED3 erases
 history only, preserving active page/cursor/margins. IND keeps its column even
 under LNM. Neither LNM nor RIS rewrites profile Enter/encoding settings,
-disconnects transport, restarts logs, or changes the app theme. Text erasure
-follows Q149; movement/reset does not manufacture logged LF. DECCOLM, outer-window
+disconnects transport, restarts logs, or changes the app theme. Text records
+erase operations as markers. Movement and reset do not insert LF into Text.
+DECCOLM, outer-window
 commands, remote title/icon/clipboard changes, images, and hyperlink activation
 are excluded. Consume OSC 0/1/2/8/52 without those external effects; OSC 8 labels
 remain ordinary subsequent text. OSC's terminating BEL does not ring the bell.
@@ -85,7 +67,7 @@ underline/color-space variants are ignored, without changing stored text.
 Conceal affects rendering, not secret redaction. Highlight styling is visual
 only and follows selection > search > first matching rule > terminal rendition.
 
-Use the xterm-style 16-entry palette in order:
+The 16 palette entries, in index order, are
 `000000 CD0000 00CD00 CDCD00 0000EE CD00CD 00CDCD E5E5E5`
 `7F7F7F FF0000 00FF00 FFFF00 5C5CFF FF00FF 00FFFF FFFFFF`.
 Indices 16-231 use the six-level RGB cube 0/95/135/175/215/255, and 232-255
@@ -108,10 +90,10 @@ focus loss and the effective glyph decorations and concealment under a block.
 
 Pin Unicode 17.0.0, UAX29 revision 47, UAX11 revision 44, Emoji 17/UTS51 revision
 29 for segmentation/width data. Do not derive cell width from fonts or whichever
-Unicode data happens to ship in the OS. Initially render through a TabTty-owned
-WPF control with TextFormatter/DrawingContext and installed font fallback;
-renderer changes cannot alter this cell contract. No web renderer or third-party
-terminal control is introduced.
+Unicode data happens to ship in the OS. The [WPF surface](../../src/TabTty.App/TerminalSurface.cs)
+reuses unchanged rows. It draws eligible [ASCII runs](../../src/TabTty.App/TerminalSurface.Ascii.cs)
+with `GlyphRun` and shapes individual cell text with `FormattedText`.
+Font fallback leaves the grid widths determined by Rust intact.
 
 | Case | Cell/content rule |
 | --- | --- |
@@ -119,7 +101,7 @@ terminal control is introduced.
 | Recognized emoji sequence | Two cells for the pinned repertoire defined below; VS15 in the retained spelling selects the ordinary text-width rule |
 | Combining/variation/joiner continuation | Extend the preceding eligible cluster without normalizing text; chunk boundaries do not end clusters |
 | Isolated mark | One cell with a dotted-circle rendering aid; stored/copied/logged content excludes the synthetic dotted circle |
-| Interior/repeated U+FEFF | Preserve in content/copy/logs as a zero-width format; only Q126's first complete UTF-8 signature per source is consumed |
+| Interior/repeated U+FEFF | Preserve in content/copy/logs as a zero-width format; consume a complete UTF-8 signature only at the start of each source |
 | Unrecognized grapheme/ZWJ sequence | Retain scalars subject to the stored-prefix guard below and use the ordinary maximum-base rule; no promise of one combined glyph |
 | Legacy decoded text | Same Unicode width policy after exact mapping; no extra hidden locale/OS byte-width override |
 | Wide cluster at last column | With wrap, move the complete cluster to the next row; without wrap, reserve the last two cells by moving its start left one column; never store half a cluster |
@@ -227,7 +209,7 @@ key event so it cannot send another Enter. Follow caret position/DPI for the
 candidate UI. Tab switching, disconnect, and focus movement to another terminal
 pane (including within the same tab) cancel uncommitted composition and send
 nothing. Menu/dialog focus changes use Windows IME semantics, without generating
-an extra commit or inventing remote input. Q184/Q195 give each pane independent
+an extra commit or inventing remote input. Each pane has independent
 scrolling, selection, and search navigation over the shared terminal model;
 query/case and temporary zoom remain tab-shared. See the
 [split-view contract](broadcast-and-split-views.md).
@@ -271,7 +253,7 @@ for a short phrase alongside the explicit failure of a full-document read.
 
 ## Keyboard and mouse
 
-Use Tera Term's shipped IBMKEYB.CNF baseline: normal arrows CSI A/B/C/D,
+Normal arrow keys send CSI A/B/C/D,
 application arrows SS3 A/B/C/D; Home/End CSI 1~/4~; Insert/Delete/PgUp/PgDn
 CSI 2~/3~/5~/6~; Shift+Tab CSI Z; F1-F4 SS3 P/Q/R/S; F5-F12 CSI
 15~/17~/18~/19~/20~/21~/23~/24~. Numeric keypad sends ordinary characters;
@@ -280,12 +262,14 @@ M for Enter, j/k/m/o for multiply/plus/minus/divide. Plain Tab sends HT;
 Escape sends ESC. Printable input follows the selected strict transmit codec.
 Ctrl letters use ordinary ASCII C0 mappings; Alt printable input uses an ESC
 prefix, except AltGr/IME text remains printable. Modified navigation/function
-keys use xterm CSI parameter 1 + Shift(1)+Alt(2)+Ctrl(4); do not enable modifyOtherKeys
-or enhanced keyboard protocols initially. Accepted local commands take priority.
+keys use CSI parameter 1 + Shift(1) + Alt(2) + Ctrl(4). Local commands take
+priority. The terminal does not enable modifyOtherKeys or enhanced keyboard protocols.
 
-Enter/Backspace and local shortcuts retain Q88 and the interaction draft's
-protocol defaults; fixed SSH echo Off and temporary Telnet/serial behavior
-remain. Ctrl+Shift+C/V are local copy/paste; Ctrl+C/V remain remote input.
+Enter defaults to CR for SSH and serial and CRLF for Telnet. Backspace
+defaults to DEL for SSH and Telnet and BS for serial. Local echo is off for
+SSH. Telnet follows the remote echo option by default and can disable local
+echo. Serial defaults to off and also supports on.
+Ctrl+Shift+C/V are local copy/paste. Ctrl+C/V remain remote input.
 Each connection defaults to sending eligible mouse input when the host requests
 tracking. While the host requests tracking, the tab context menu offers one action to switch
 between **Use the mouse in TabTty** and **Send mouse input to the host**. The
@@ -311,7 +295,7 @@ bits 4/8/16, motion 32, wheel 64/65. Coalesce motion within one cell. Shift is
 a mouse report modifier. Preserve matching releases for presses already sent
 when routing changes. Cancel a remote gesture on protocol mode or generation
 change and send releases only within the matching mode and generation.
-Pixel, urxvt, and UTF-8-coordinate extensions are unsupported.
+Reports use cell coordinates in the classic or SGR format.
 
 Single-session, broadcast and AI input share one rule for in-grid coordinates.
 Skip a press, motion or wheel event if the target's format cannot represent its
@@ -345,8 +329,8 @@ character, including U+FF5E as A1 C1 and U+2460 as AD A1.
 JIS uses ICU's Japanese ISO-2022 converters. Each direction's kana setting
 selects ICU version 3 for SO/SI or version 4 for eight-bit kana. ICU owns
 Roman and Kanji designations, repertoire selection, and transmit closure.
-Saved `kanjiIn` and `kanjiOut` values are read for profile compatibility and
-have no effect on transmission. The JIS codec keeps receive state independent
+Profiles require `kanjiIn` and `kanjiOut`. Neither value affects conversion.
+The JIS codec keeps receive state independent
 per source across chunks. TabTty routes VT controls to the terminal parser.
 The CP932 receive SO/SI option remains a terminal wire interpretation that
 routes the invoked kana bytes to the CP932 converter.
@@ -364,14 +348,14 @@ encoder state. No automatic encoding detection or UTF-16 is introduced.
 
 ## Verification and sources
 
-After authorization, verify control aliases/reset-state tables, less/top/vim,
+Verify aliases and resets, full-screen paging, live updates and editing,
 all codec chunk splits, malformed-to-C0 resynchronization, exact Roman four-
 character round trips, extension duplicates, unsupported repertoires, emoji/
 combining/edge edits/reflow, all key/mouse modes, IME once-only commit, and
-Narrator workflows in English/Japanese. No such runtime verification has run.
+Narrator workflows in English and Japanese. See [verification status](implementation-status.md).
 
-Source facts and explicit differences are in `../drafts/technical-contract-review.md`.
-Mapping/segmentation references:
+The [codec reference](../drafts/terminal-codec-consultation.md) describes
+the mapping policy. Sources for conversion and segmentation include
 [Windows ICU](https://learn.microsoft.com/en-us/windows/win32/intl/international-components-for-unicode--icu-),
 [RFC 1468](https://www.rfc-editor.org/rfc/rfc1468.html),
 [Microsoft CP932 map](https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS/CP932.TXT),

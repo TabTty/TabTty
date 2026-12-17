@@ -1,12 +1,15 @@
+---
+status: accepted
+---
+
 # Separate log destination confirmation from profile trust
 
-Application defaults and macro connection arguments can change the effective
-log destination while the connection profile stays identical. Remember profile
-trust by normalized file location and the SHA-256 of the exact profile bytes so
-one approved profile version can serve those connections. Recording preparation
-checks the resolved destination and asks for separate approval when a previously
-confirmed drive mapping has changed. This preserves review of redirected log
-output. A recording start failure blocks transport startup or closes an already
-established connection, including on resume or retry.
+Application defaults and macro arguments can change the log destination
+without changing the profile. Bind [profile trust](../specification/profile-trust.md)
+to the normalized location and exact file contents. Resolve the destination
+independently and ask for approval when a confirmed drive mapping changes.
 
-[Log filename template redesign](../drafts/receive-logging-issue.md#log-filename-template-redesign)
+This keeps redirected output subject to review even on an already trusted
+connection. Declining the new mapping fails [recording preparation](../specification/session-and-recording.md#initial-recording-preparation).
+A required recording that cannot start prevents connection or ends the
+established session, including on resume or retry.

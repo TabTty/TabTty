@@ -1,24 +1,10 @@
-# File-operation module design
+# File operations and ownership
 
-Status: design accepted and ready for implementation, 2026-11-14. Architecture
-interview Q1-Q11, including the final shared-understanding review, are accepted.
-Implementation and prototyping require a separate explicit user request.
-No implementation tests were run for this consolidation.
-
-The file-transfer design review on 2026-11-28 settled how the module retains
-retry results, tracks temporary file creation and cleanup, verifies remote
-reads and reports progress, and resumes mutations after both panes refresh.
-All four changes are ready for implementation.
-
-On 2026-11-29 the review settled how the module handles loss of a shared
-ancestor directory, reports children discovered during folder retries, and
-checks destination names before writing. These decisions are ready for implementation.
-
-The [architecture interview](../drafts/architecture-deepening.md) records the
-decisions and alternatives. The [SFTP file-transfer contract](file-transfer.md)
-continues to define file behavior, confirmation choices, path handling, limits,
-and transport requirements. This document defines responsibility and lifetime
-for those behaviors, including Q8-Q10's admission and retention decisions.
+[FileOperations](../../src/TabTty.Core/FileOperations.cs) controls admission,
+confirmation and cancellation. [TransferBatch](../../src/TabTty.Core/TransferBatch.cs)
+executes batches. [FileTransferWindow](../../src/TabTty.App/FileTransferWindow.cs)
+presents progress and results. See the [SFTP contract](file-transfer.md) for
+path rules, transport limits and file behavior.
 
 ## Responsibility and seams
 
@@ -50,24 +36,20 @@ the size used by the progress display. See [Reading a remote file](file-transfer
 | Browsing, selection, path/name input, drag validity, dialogs, localized display | Transfer window and presentation adapter |
 | Admission, captured request, preflight, confirmation validity, execution, cancellation, results, retry selection, transfer history | File-operation module |
 | Windows operations, source/destination attributes and identity checks, file data, native recycling, low-level completion facts | Production I/O adapter, reusing the useful `TransferFiles` knowledge |
-| SFTP framing, request replies, channel identity, transport flow control and close | Existing SFTP/SSH implementation |
+| SFTP framing, request replies, channel identity, transport flow control and close | SFTP client and shared SSH channel |
 | Outstanding-I/O ownership and shared resource/serialization lifetime across windows | Application-wide I/O management, without references to UI controls |
 | Scripted I/O completion, failure, target mutation, and delayed completion | Controlled test adapter |
 
-The external seam exposes file operations and observable results rather than
-recursive algorithms or mutable execution state. This gives callers leverage
-through a deep interface and concentrates policy changes and verification for
-locality. Deleting the existing I/O knowledge would spread complexity back to
-callers; it remains behind the internal seam.
+The window issues operations and observes results. Recursive traversal,
+I/O state and the recording of cleanup outcomes stay inside the module.
 
 ## Operation interface
 
-Use named copy, move, delete, rename, and folder-creation operations with opaque,
-module-owned operation identity. Exact C# names and internal decomposition are
-implementation choices. The interface also supports observing read-only state,
-answering confirmation requests, requesting cancellation, retrying eligible
-failed transfer items, Undo, Redo, and closing the operation context after a
-close decision. A deletion request specifies recycling with confirmed fallback
+`Copy`, `Move`, `Delete`, `Rename` and `Create` admit one operation at a
+time. The module exposes running, retry and history state, requests decisions
+through callbacks and accepts cancellation. The caller can retry eligible
+transfer failures, undo and redo supported actions, and close the operation
+context after a close decision. A deletion request specifies recycling with confirmed fallback
 or direct permanent deletion, as selected by the command and pane.
 
 An operation request captures its selected entries and destination/name as
@@ -120,11 +102,11 @@ into Windows. Determine whether two paths name the same directory or lie in
 the same tree from provider facts before admitting a same-directory duplicate
 or a directory paste. Reject a directory paste into itself or a descendant.
 
-The module decides admission. A disabled button is a presentation of that
-decision, not its enforcement. Reject a start when the connection is unavailable,
-another operation is active, Q8/Q10 block mutations, or required capacity is
-unavailable. Rejected starts do not clear the latest results. Preserve the
-existing immediate-admission model without adding a queue of future operations.
+The module rejects a start if the connection is unavailable, work is active,
+outstanding I/O still owns the connection's operation slot, a required pane
+refresh is missing or capacity is exhausted. The window reflects this state
+by disabling commands. Rejection preserves the latest results. There is no
+queue of future operations.
 
 Read-only state identifies the owning module and operation and describes
 admission, progress, pending confirmation, per-item results, availability of
@@ -367,7 +349,7 @@ named operations, observation, answers, and cancellation used by the window.
 | During a transfer, an ordinary result is displaced and an unconfirmed cleanup is recorded | At the next display update, the list shows the retained entries in occurrence order, including the temporary path, with one omission notice at the end. Subsequent results appear above that notice. |
 | Reserving space for a temporary path displaces an ordinary entry and the write then waits | On the next display update the displaced row is gone and the omission notice is visible, even while the next file outcome is still pending. |
 | One transfer batch reports twelve unconfirmed temporary-file cleanups and one unknown final rename | Closing by either route shows counts of twelve and one, ten entries initially, and access to all thirteen results before dismissal. |
-| Provider finishes after cancellation | Q8 admission remains blocked and resources remain owned until actual retirement. |
+| Provider finishes after cancellation | The operation retains its resources and blocks new mutations until the provider finishes. |
 | A local read starts before outstanding I/O retires and displays afterward. The remote read starts after retirement and displays successfully. | Further mutations remain blocked until a qualifying local read is displayed. The remote result can count while it remains current in this window. |
 | After I/O retires, the local pane displays its listing and the remote read fails. The user refreshes the remote pane or corrects its path and presses Enter. | While the remote read is pending, the local listing and selection stay visible and mutations remain blocked. Displaying the qualifying remote result satisfies the listing requirement without rereading the local pane. |
 | A newer unknown outcome occurs between two successful pane reads, or the user closes and reopens the transfer window between them. | The two results cannot satisfy admission together. Both current listings must qualify for the latest unknown outcome in the open window. |
@@ -383,20 +365,6 @@ rekey, refusal, and terminal responsiveness; retain Windows tests for recycling,
 identity/no-follow behavior, replacement, and dialog integration. The test
 adapter establishes policy behavior, not those platform/protocol guarantees.
 
-During later implementation, move existing policy assertions onto this shared
-interface and preserve their observable guarantees. Keep integration checks that
-cover different behavior; avoid duplicating tests solely for private helper
-methods. Recheck the existing resource and release gates before delivery.
-
-## Readiness
-
-The [interview's source-review findings](../drafts/architecture-deepening.md#contract-discrepancy-to-preserve-in-implementation-preparation)
-identify the old-window reconnect path, premature mutation-serialization release,
-and display/retry lifetime mismatch that later implementation must address.
-They are not executed reproductions or fixes in this documentation work.
-
-Q11 confirms this consolidated design and establishes implementation readiness
-for this architecture candidate. The user requested continuing to candidate 2,
-retained-terminal-buffer observation. Implementation still requires an explicit
-user request. ADR 0001 and ADR 0003 remain unchanged; no macro
-runtime, new SSH connection strategy, or additional dependency is introduced.
+[File-operation tests](../../tests/TabTty.App.Tests/FileOperationsTests.cs)
+cover operation policy. [Window-close tests](../../tests/TabTty.App.Tests/TransferWindowClose.cs)
+exercise the boundary between the owner and its window.

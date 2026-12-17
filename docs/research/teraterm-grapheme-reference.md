@@ -1,8 +1,8 @@
 # Tera Term grapheme and long-input reference
 
-Reviewed 2026-11-18 for TabTty's specification discussion. This is a
-source-reading report, not an implementation decision or runtime validation.
-No Tera Term code, dependency, or runtime is adopted.
+This comparison covers source behavior. See TabTty's
+[stored spelling](../specification/terminal-and-encodings.md#bounded-stored-spelling-and-complete-stream-segmentation)
+and [clipboard paste](../specification/session-and-recording.md#clipboard-paste) rules.
 
 ## Reference and evidence boundary
 
@@ -115,13 +115,3 @@ not a promise of unlimited paste or a review of every clipboard/dialog/OS
 constraint. [Clipboard path](https://github.com/TeraTermProject/teraterm/blob/v5.7.1/teraterm/teraterm/clipboar.c#L198-L321),
 [send storage](https://github.com/TeraTermProject/teraterm/blob/v5.7.1/teraterm/teraterm/sendmem.cpp#L568-L591),
 [send chunk selection](https://github.com/TeraTermProject/teraterm/blob/v5.7.1/teraterm/teraterm/sendmem.cpp#L387-L457).
-
-## Implication for the pending TabTty discussion
-
-This reference does not justify adopting a 256-scalar disconnect policy or a
-1 MiB paste rejection threshold. Its retained-text loss should also not be
-silently copied. The specification discussion should distinguish original
-received content, retained content, rendering limits, send admission, and
-actual resource failure. Whether TabTty changes any existing contract remains
-a separate decision; this report authorizes no implementation and establishes
-no new implementation readiness claim.

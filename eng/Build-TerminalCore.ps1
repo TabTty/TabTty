@@ -1,19 +1,21 @@
+#Requires -Version 7.4
 param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [switch]$VerifyOnly
 )
 $ErrorActionPreference = 'Stop'
-function Get-TerminalSourceHash([string]$Path) {
-    $stream = [IO.File]::OpenRead($Path)
-    $algorithm = [Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '') }
-    finally { $algorithm.Dispose(); $stream.Dispose() }
-}
+. (Join-Path $PSScriptRoot 'TerminalBundle.ps1')
 $repository = Split-Path $PSScriptRoot -Parent
 if (-not $OutputDirectory) {
     $OutputDirectory = Join-Path $repository "artifacts/terminal-win-x64/$Configuration"
 }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+if ($VerifyOnly) {
+    Confirm-TerminalBundle $OutputDirectory $Configuration
+    return
+}
+$sources = @(Get-TerminalSources)
 $crate = Join-Path $repository 'src/TabTty.Terminal'
 $targetDirectory = Join-Path $repository 'artifacts/terminal-rust-build'
 $target = 'x86_64-pc-windows-msvc'
@@ -64,21 +66,13 @@ try {
     foreach ($license in @('LICENSE-MIT', 'LICENSE-APACHE', 'COPYRIGHT')) {
         Copy-Item -LiteralPath (Join-Path $sysroot "share/doc/rust/$license") -Destination (Join-Path $OutputDirectory "Rust-$license.txt")
     }
-    $sourceFiles = @(Get-Item -LiteralPath (Join-Path $crate 'Cargo.toml'), (Join-Path $crate 'Cargo.lock'))
-    $sourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $crate 'src') -File -Recurse)
-    $sources = @($sourceFiles | Sort-Object FullName | ForEach-Object {
-        [ordered]@{ path = $_.FullName.Substring($crate.Length + 1).Replace('\', '/'); sha256 = Get-TerminalSourceHash $_.FullName }
-    })
-    . (Join-Path $PSScriptRoot 'TerminalBundle.ps1')
     [ordered]@{
-        schemaVersion = 1
-        abiVersion = Get-TerminalBundleAbiVersion
         target = $target
         configuration = $Configuration
         rustc = (& rustc --version --verbose) -join [Environment]::NewLine
         cargo = (& cargo --version)
         rustFlags = $env:RUSTFLAGS
-        librarySha256 = Get-TerminalSourceHash (Join-Path $OutputDirectory 'tabtty_terminal.dll')
+        librarySha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $OutputDirectory 'tabtty_terminal.dll')).Hash
         sources = $sources
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'terminal-build.json') -Encoding utf8
     # Cargo and license copies preserve old source timestamps. Mark the completed

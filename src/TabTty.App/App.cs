@@ -51,18 +51,11 @@ public sealed class App : Application
     internal KeyboardShortcuts Shortcuts { get; private set; } = KeyboardShortcuts.Defaults;
     internal RecordingDefaults LogDefaults => ReadLogDefaults(settings);
 
-    private static RecordingDefaults ReadLogDefaults(JsonObject state)
-    {
-        bool date = state["logNameIncludeDate"]?.GetValue<bool>() ?? true;
-        bool time = date && state["logNameIncludeTime"]?.GetValue<bool>() == true;
-        bool microseconds = time && state["logNameIncludeMicroseconds"]?.GetValue<bool>() == true;
-        string dateFormat = date ? "_<datetime:yyyy-MM-dd" +
-            (time ? "_HH-mm-ss" + (microseconds ? "-ffffff" : "") : "") + ">" : "";
-        string suffix = dateFormat + (state["logNameIncludeSequence"]?.GetValue<bool>() != false ? "_<serial:0,4>" : "");
-        return new(state["defaultLogDirectory"]?.GetValue<string>() ?? "",
-            state["defaultLogFilenameTemplate"]?.GetValue<string>() ?? RecordingDefaults.ProfileName + suffix,
-            state["defaultMacroLogFilenameTemplate"]?.GetValue<string>() ?? RecordingDefaults.MacroAndProfileName + suffix);
-    }
+    private static RecordingDefaults ReadLogDefaults(JsonObject state) => new(
+        state["defaultLogDirectory"]?.GetValue<string>() ?? RecordingDefaults.BuiltIn.Directory,
+        state["defaultLogFilenameTemplate"]?.GetValue<string>() ?? RecordingDefaults.BuiltIn.ProfileTemplate,
+        state["defaultMacroLogFilenameTemplate"]?.GetValue<string>() ?? RecordingDefaults.BuiltIn.MacroTemplate);
+
     internal BroadcastInput Broadcast { get; }
     internal WindowStatusReports StatusReports { get; } = new();
     internal AiCollaboration Ai { get; }
@@ -169,7 +162,7 @@ public sealed class App : Application
         var app = new App();
         app.Startup += (_, _) =>
         {
-            app.Start(paths);
+            if (!app.Start(paths)) return;
             app.Ai.Listen();
             activation.Listen(pathsToOpen => app.Dispatcher.InvokeAsync(() => app.Activate(pathsToOpen)).Task);
         };
@@ -201,7 +194,7 @@ public sealed class App : Application
         if (File.Exists(settingsPath)) settings = ReadSettings(settingsPath, out settingsOriginal);
     }
 
-    private void Start(InstanceLaunch[] paths)
+    private bool Start(InstanceLaunch[] paths)
     {
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
         try
@@ -216,15 +209,23 @@ public sealed class App : Application
                     MessageBoxImage.Warning, MessageBoxResult.No, acceptKey: "UseTemporaryDefaults") != MessageBoxResult.Yes)
             {
                 Shutdown();
-                return;
+                return false;
             }
 
             settingsReadOnly = true;
         }
 
         ApplySettings();
-        if (!LocalState.Initialize() || !ProfileState.Initialize() || !Highlights.Initialize()) { Shutdown(); return; }
+        try { NativeDependencies.EnsureTerminalLoaded(); }
+        catch (TerminalEngineException error)
+        {
+            ThemedMessageBox.Show(TerminalTab.FailureDetail(error), "TabTty", icon: MessageBoxImage.Error);
+            Shutdown();
+            return false;
+        }
+        if (!LocalState.Initialize() || !ProfileState.Initialize() || !Highlights.Initialize()) { Shutdown(); return false; }
         OpenInitialWindows(paths);
+        return true;
     }
 
     internal void OpenInitialWindows(InstanceLaunch[] paths)
@@ -429,7 +430,6 @@ public sealed class App : Application
             if (candidate[KeyboardShortcuts.SettingsKey] is not JsonObject stored)
                 candidate[KeyboardShortcuts.SettingsKey] = stored = new JsonObject();
             foreach (var (action, choice) in shortcuts) stored[action.ToString()] = choice;
-            candidate.Remove("tabFocusKey");
         }
         if (edits.PasteMaximum is { } maximum)
         {
@@ -451,14 +451,6 @@ public sealed class App : Application
             candidate["credentialVaultPath"] = vaultPath;
         if (edits.ProfileDirectory is { } profileSaveDirectory)
             candidate["profileSaveDirectory"] = NormalizeProfileSaveDirectory(profileSaveDirectory);
-        string[] legacyFlags = ["logNameIncludeDate", "logNameIncludeTime", "logNameIncludeMicroseconds", "logNameIncludeSequence"];
-        if (legacyFlags.Any(candidate.ContainsKey))
-        {
-            var legacy = ReadLogDefaults(candidate);
-            candidate["defaultLogFilenameTemplate"] ??= legacy.ProfileTemplate;
-            candidate["defaultMacroLogFilenameTemplate"] ??= legacy.MacroTemplate;
-            foreach (string flag in legacyFlags) candidate.Remove(flag);
-        }
         if (edits.LogDirectory is { } logDirectory) candidate["defaultLogDirectory"] = logDirectory;
         if (edits.LogTemplate is { } logTemplate) candidate["defaultLogFilenameTemplate"] = logTemplate;
         if (edits.MacroLogTemplate is { } macroLogTemplate) candidate["defaultMacroLogFilenameTemplate"] = macroLogTemplate;
@@ -607,8 +599,6 @@ public sealed class App : Application
                  maximum <= 0)) ||
             (parsed.ContainsKey("broadcastAcrossWindows") &&
                 (parsed["broadcastAcrossWindows"] is not JsonValue broadcast || !broadcast.TryGetValue<bool>(out _))) ||
-            !IsOptionalBoolean("logNameIncludeDate") || !IsOptionalBoolean("logNameIncludeTime") ||
-            !IsOptionalBoolean("logNameIncludeMicroseconds") || !IsOptionalBoolean("logNameIncludeSequence") ||
             !IsOptionalLogText("defaultLogDirectory", 32760) ||
             !IsOptionalLogText("defaultLogFilenameTemplate", RecordingNameTemplate.MaximumLength) ||
             !IsOptionalLogText("defaultMacroLogFilenameTemplate", RecordingNameTemplate.MaximumLength) ||
@@ -631,8 +621,6 @@ public sealed class App : Application
         }
         return parsed;
 
-        bool IsOptionalBoolean(string key) => !parsed.ContainsKey(key) ||
-            parsed[key] is JsonValue value && value.TryGetValue<bool>(out _);
         bool IsOptionalLogText(string key, int maximum) => !parsed.ContainsKey(key) ||
             parsed[key] is JsonValue value && value.TryGetValue<string>(out string? text) &&
             text is not null && text.Length <= maximum && !text.Contains('\0');

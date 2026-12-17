@@ -1,12 +1,7 @@
 # Broadcast-input operation module design
 
-Status: design accepted and ready for implementation, 2026-11-14. Architecture
-Q21-Q27, including final shared understanding, are accepted. This document
-defines the proposed restructuring and its verification requirements. It reports
-no implemented refactor or executed tests.
-
-The [architecture interview](../drafts/architecture-deepening.md) records the
-decisions and alternatives. Read with the
+[BroadcastInput](../../src/TabTty.App/BroadcastInput.cs) owns a broadcast
+operation from target capture through completion. See the
 [broadcast/split contract](broadcast-and-split-views.md),
 [AI collaboration contract](ai-collaboration.md),
 [session/input contract](session-and-recording.md), and
@@ -52,15 +47,13 @@ deleting it would spread recipient and ordering policy back into callers.
 
 ## Named operation interface
 
-Use named paste, native-input, and complete terminal-tab move intentions, plus
-the existing mode, selection, and ordinary-input commands. Exact names and
-internal C# decomposition are implementation choices. Illustrative calls are:
-
-```csharp
-await broadcast.PasteAsync(sourcePane, immutableClipboardText);
-broadcast.ReleaseRemoteButton(observedNativeRelease);
-await broadcast.MoveTerminalTabAsync(tab, chosenDestination);
-```
+[BroadcastInput](../../src/TabTty.App/BroadcastInput.cs) handles input
+routing for the active window or application. `PasteAsync` takes prepared
+text and `PasteFromClipboardAsync` captures it through a callback.
+`StartMouse` records the source, capture and route. `RouteMouseAsync`
+uses that route until `StopMouse` removes the matching capture.
+`MoveTerminalTab` runs the placement callback and reports placement
+and gesture cancellation separately.
 
 Callers receive admission/outcome values and immutable state. They never acquire
 mutable Mode/Operation objects, cancellation sources, or an obligation to pair
@@ -75,11 +68,11 @@ updates without a registration gap. Progress may coalesce, but completion and
 cleanup state must remain observable. Detaching an observer only removes that
 view. Rendering failure does not complete or cancel an unrelated operation.
 
-Typed outcomes distinguish inactive broadcast, no eligible recipients, busy or
-invalid source, cancellation, and completed/failed delivery. Only an initial
-inactive-broadcast decision permits the existing single-session path. Active
-broadcast with zero recipients, rejection, or failure never falls back to sending
-to the source. Preserve a gesture's initial routing decision across mode changes.
+`Send` returns `null` for inactive broadcast. Paste reports `Inactive`,
+`Stopped` or `Submitted`. Only an initial inactive decision permits the
+single-session path. Active broadcast with zero recipients, rejection or
+failure never falls back to sending to the source. Preserve a gesture's
+initial routing decision across mode changes.
 
 ## Admission, preparation, and preview
 
@@ -223,8 +216,8 @@ correctness; native validation remains necessary.
 
 ## Ownership, closure, and bounded resources
 
-Restored whole-codebase architecture Q26 broadens the existing 4 GiB application
-[accounting envelope](resources-and-validation.md) to terminal state plus shared
+The shared 4 GiB [application budget](resources-and-validation.md) covers
+terminal state,
 paste source/common analysis, capture/preview, target metadata and real private
 work/copies. Keep the 2 GiB per-session terminal-state bound. Target-private
 conversion, preflight, queued/in-flight work and result metadata share the existing
@@ -235,7 +228,7 @@ separately until actual release, including inert late resources. Reject/defer
 new work under existing capacity rules and the original deadline; partial
 reservations cannot create a multi-session lock wait cycle. Held remaining
 send/closure capacity is not available to new work. No independent paste pool,
-aggregate setting or available-memory percentage is added; Q28-Q29 are superseded.
+aggregate setting or available-memory percentage applies.
 Keep existing broadcast preparation/non-paste deadlines and profile
 paste-write timing. Progress bookkeeping is bounded to owned operations and
 targets; this design does not create a persistent operation-history store.
@@ -259,25 +252,17 @@ result/detail surface. UI observation is not required to release ownership.
 Late callbacks with no remaining authority may finish disposing their own
 resources without reviving the completed operation.
 
-## Migration and verification
+## Verification
 
-Move broadcast preview orchestration, validity checks, progress ownership, and
-completion out of TerminalTab's manual BeginPaste/PasteAsync/EndPaste sequence.
-Retire the broadcast preview's contribution to caller-side busy flags such as
-reviewingPaste when Q24 invalidates that preview. An inert dialog or callback
-that has not returned must not block a replacement paste or an otherwise
-eligible AI grant. Preserve independent single-session preview, IME, native
-capture, pending sends, and real preflight reservation checks.
-Remove caller access to mutable mode/operation state and cached gesture-mode
-selection. Replace MainWindow's manual broadcast capture lifetime pairing with
-the named move intention and placement adapter. Preserve ordinary single-session
-input, native source classification, layout policy, and the existing Core writer.
+Cancel a pending broadcast preview and immediately start a replacement paste
+or grant AI control when otherwise eligible. An inert dialog or late callback
+must not retain input authority. Check independent single-session preview,
+IME, capture, pending sends and actual preflight reservations.
 
 Production and tests exercise the complete operation interface using the real
 TerminalSession with the controlled wire. Controlled confirmation, scheduling,
 capture, and placement adapters make delayed answers and handoff ordering
-deterministic. Replace superseded tests that construct the private lifecycle
-manually with this coverage. Keep complementary WPF integration and native
+deterministic. Include WPF integration and native
 Windows capture/drag-and-drop/DPI/IME/accessibility checks.
 
 | Case | Required observable result |
@@ -294,12 +279,3 @@ Windows capture/drag-and-drop/DPI/IME/accessibility checks.
 | B10: host retirement | Last-tab transfer, source movement, and capture uncertainty retain ownership until handoff/cancellation decision and safe native retirement; ongoing wire cleanup remains tracked. |
 | B11: AI coordination | Preserve ordered sharing/selection/move/grant exclusions and unchecked-source ownership. After preview-only cancellation, an inert callback alone cannot block an otherwise eligible grant; independent input/IME/capture/preflight ownership still blocks it. |
 | B12: observers and resources | View detachment, late dialog callbacks, coalesced progress, and closed/moved hosts cannot lose cleanup ownership or mutate replacement state; budgets remain bounded. |
-
-Independent source/document consistency review found no material design branch
-beyond final confirmation. It clarified the cancelled preview's legacy busy
-flags and B02/B11 coverage; this follows accepted Q24 without a new decision.
-
-These are future checks, not results. Source review does not establish native
-handoff correctness, measured responsiveness, or passing tests. Q27 confirms
-the final shared understanding. No design branch remains open; this candidate
-is ready for implementation as a design, and the user requested ticket preparation.

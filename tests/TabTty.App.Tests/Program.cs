@@ -25,6 +25,13 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args is ["--activation"])
+        {
+            try { CheckForwardedRequests(); }
+            catch (InvalidOperationException error) { Console.Error.WriteLine(error.Message); return 1; }
+            Console.WriteLine("PASS activation requests");
+            return 0;
+        }
         if (args is ["--transfer-window-close", _])
             System.Globalization.CultureInfo.CurrentUICulture = System.Globalization.CultureInfo.GetCultureInfo("de-DE");
         if (args is ["--macro-cloud-provider", var syncRoot])
@@ -58,7 +65,10 @@ internal static partial class Program
                   "defaultRetainedRows": 5000,
                   "keyboardShortcuts": { "futureShortcut": { "key": "F7" } },
                   "futureSettings": { "enabled": true },
+                  "tabFocusKey": "F8",
                   "logNameIncludeDate": false,
+                  "logNameIncludeTime": true,
+                  "logNameIncludeMicroseconds": true,
                   "logNameIncludeSequence": false
                 }
                 """);
@@ -475,6 +485,8 @@ internal static partial class Program
     private static async Task CheckSettingsDraftAsync(App app, string path)
     {
         app.ReadSavedSettings();
+        if (app.LogDefaults != RecordingDefaults.BuiltIn)
+            throw new InvalidOperationException("Unrecognized fields changed the default recording templates.");
         byte[] before = await File.ReadAllBytesAsync(path);
         int revision = app.SettingsRevision;
         try
@@ -497,8 +509,12 @@ internal static partial class Program
                 !shortcuts.TryGetProperty("futureShortcut", out _) ||
                 root.GetProperty("defaultTerminalFont").GetProperty("futureFont").GetInt32() != 1 ||
                 !root.GetProperty("futureSettings").GetProperty("enabled").GetBoolean() ||
-                root.TryGetProperty("logNameIncludeDate", out _) ||
-                !root.TryGetProperty("defaultLogFilenameTemplate", out _))
+                root.GetProperty("logNameIncludeDate").GetBoolean() ||
+                !root.GetProperty("logNameIncludeTime").GetBoolean() ||
+                !root.GetProperty("logNameIncludeMicroseconds").GetBoolean() ||
+                root.GetProperty("logNameIncludeSequence").GetBoolean() ||
+                root.TryGetProperty("defaultLogFilenameTemplate", out _) ||
+                root.TryGetProperty("defaultMacroLogFilenameTemplate", out _))
                 throw new InvalidOperationException("An unrelated save lost unknown settings or changed an omitted shortcut.");
         }
 
@@ -517,9 +533,22 @@ internal static partial class Program
         using var disabled = System.Text.Json.JsonDocument.Parse(await File.ReadAllBytesAsync(path));
         var persisted = disabled.RootElement.GetProperty("keyboardShortcuts");
         if (app.Shortcuts[ShortcutAction.Copy] is not null ||
+            disabled.RootElement.GetProperty("tabFocusKey").GetString() != "F8" ||
             persisted.GetProperty("Copy").ValueKind != System.Text.Json.JsonValueKind.Null ||
             !persisted.TryGetProperty("futureShortcut", out _))
             throw new InvalidOperationException("Explicitly disabling Copy was not preserved independently.");
+
+        LocalState.Change(state =>
+        {
+            state["registrations"] = 1;
+            state["profileTrust"] = 2;
+            state["selectedVaultPath"] = 3;
+        });
+        LocalState.Change(state => state["lastWindow"] = null);
+        var state = LocalState.Read();
+        if (state["registrations"]?.GetValue<int>() != 1 || state["profileTrust"]?.GetValue<int>() != 2 ||
+            state["selectedVaultPath"]?.GetValue<int>() != 3 || app.VaultPath != App.DefaultVaultPath)
+            throw new InvalidOperationException("Unrecognized local state was interpreted or removed.");
     }
 
     private static async Task SftpBatchCopiesFolderTrees(int port, string root)

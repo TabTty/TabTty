@@ -1,14 +1,8 @@
 # Terminal display-result log
 
-The 2026-12-10 recording contract was clarified on 2026-12-11. Normal-screen
-retirement and threshold capture select content by its actual location.
-The alternate screen uses whole-screen snapshots.
+[日本語](terminal-log-format-ja-jp.md) · [Recording formats](../adr/0012-record-payload-text-and-display-results.md)
 
-[Japanese translation](terminal-log-format-ja-jp.md).
-This is a specification change only; implementation and prototyping are not
-authorized by this document.
-
-## Purpose and precedence
+## Display results
 
 Terminal is an append-only plain-text record of display results, including
 enabled local echo. On the normal screen it records surviving, not-yet-written
@@ -18,17 +12,10 @@ not intermediate updates. It is not a screen-replay format. Already-written
 bytes never change; later normal-screen fragments need not reproduce the
 current whole screen.
 
-Raw remains original received terminal-payload bytes. [Text](text-log-format.md)
-remains the receive-only stream with readable control markers. Neither includes
-local echo. Terminal uses display editing rather than Text's operation markers;
-colors and formatting are not serialized.
-
-This contract supersedes the earlier Terminal VT-operation stream and the
-intermediate proposals to compare recorded whole-line revisions, recognize
-complete undo, or submit only the LF target line. Historical edited-row Text
-tests are not automatically Terminal requirements. Profile/file ownership,
-resource bounds and failure handling in [session and recording](session-and-recording.md)
-remain in force. This does not close Issue #271 or establish current DLL conformance.
+Use UTF-16 LE with a BOM on a new or empty file. Only the displayed text
+is serialized. Colors and formatting affect presentation. The [session
+contract](session-and-recording.md) defines file ownership, resource bounds
+and failures.
 
 ## Written and unwritten normal-screen content
 
@@ -430,18 +417,10 @@ payload bytes.
 | S41 | Write e at column 1 on a 3-column alternate screen, widen to 4, receive U+0301 and erase column 1 with ECH. Repeat with は and U+3099 | Both scalars belong to one grapheme. Exit or stop emits zero bytes. As a control, write AB at width 2 and widen to 3. The cursor is on B, so U+0301 occupies column 2 as an isolated mark. Erase A and stop: only U+0301 remains |
 | S42 | With four deferred cells on an independent row as in S17, receive 300 DCH or 300 ICH at its empty end. Then overwrite or shift pending text | The empty edits emit zero bytes and only the addressed row needs comparison. An edit that changes placement evaluates the threshold after the change. With an unused cell between A and BCD, DCH at that cell emits CRLF and ABCD; ICH there emits CRLF, A, two spaces and BCD |
 
-## Readiness and reviewer guidance
+## Verification
 
-The behavioral specification is settled and ready for separately requested
-implementation. No implementation, prototype, executable test, build, DLL
-replacement or performance measurement accompanies this documentation change.
-ADR 0007's Rust semantics/C# file-lifecycle division remains unchanged.
-
-Rebaseline old tests explicitly: whole-line revision equality, restoring a
-recorded spelling, and remembered line-ending receipts are not the new oracle.
-On the normal screen, same-spelling writes produce new content; mere moves do
-not; every eligible LF is output. Alternate-screen LF is only a display update;
-exit/stop saves the whole final screen. Append-only incremental fragments can intentionally look unlike
-the full current display. Retain historical failure evidence, but do not count
-old ABI totals as acceptance of this new contract. Issue closure requires a
-separately authorized implementation and validation against these rules.
+Check the bytes at each boundary, including empty results. On the normal
+screen, writing the same character again creates pending content, moving it
+preserves its written state and every eligible LF adds a line ending. On the
+alternate screen, LF updates the display and the next exit or orderly stop
+captures the whole screen. See [recording checks](../drafts/recording-implementation-verification.md).

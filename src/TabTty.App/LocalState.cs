@@ -99,9 +99,6 @@ internal static class LocalState
             state["requiredFeatures"] is not JsonArray { Count: 0 } || !state.ContainsKey("lastWindow"))
             throw new InvalidDataException(App.Text("LocalStateInvalid"));
         WindowPlacement.Validate(state["lastWindow"]);
-        state.Remove("registrations");
-        state.Remove("profileTrust");
-        state.Remove("selectedVaultPath");
         if (state.ContainsKey("recordingMappings"))
         {
             if (state["recordingMappings"] is not JsonObject mappings)

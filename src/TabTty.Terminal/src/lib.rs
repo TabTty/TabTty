@@ -235,11 +235,6 @@ fn run<F: FnOnce() -> Result<(), i32>>(f: F) -> i32 {
     }
 }
 #[no_mangle]
-pub extern "C" fn tc_abi_version() -> u32 {
-    50
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn tc_analyze_paste_page(
     text: *const u16,
     length: u32,

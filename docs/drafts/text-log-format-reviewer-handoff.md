@@ -1,29 +1,20 @@
-# Reviewer handoff: Raw, Text and Terminal logging
+# Reviewing Raw, Text and Terminal logging
 
-The recording specification and acceptance criteria are settled. The new
-formats are ready for separately requested implementation. Implementation and
-runtime verification are pending. Keep the parent issue open until the
-implementation meets the current criteria. [Issue #271](https://github.com/TabTty/TabTty/issues/271) · [Japanese handoff](text-log-format-reviewer-handoff-ja-jp.md)
+[Japanese](text-log-format-reviewer-handoff-ja-jp.md) · [Data flow](recording-implementation-handoff.md) · [Test suites](recording-implementation-verification.md)
 
-## Authoritative review baseline
-
-See the [implementer handoff](recording-implementation-handoff.md) for ownership, current entry points and the suggested implementation order.
-
-Use the [Text contract and operation table](../specification/text-log-format.md)
-and [Terminal contract and exact-output cases](../specification/terminal-log-format.md).
-The [session/file lifecycle](../specification/session-and-recording.md) and
-[profile settings](connection-profiles-issue.md#confirmed-session-logging-workflow)
-remain applicable. The [decision record](receive-logging-issue.md) distinguishes
-accepted rules from superseded interviews.
+Use the [Text operation table](../specification/text-log-format.md),
+[Terminal output cases](../specification/terminal-log-format.md),
+[session lifecycle](../specification/session-and-recording.md) and
+[file rules](receive-logging-issue.md) together.
 
 | Mode | What it preserves | Local echo | Format |
 | --- | --- | --- | --- |
 | Raw | Original eligible received terminal-payload bytes, unchanged | Excluded | Original bytes |
 | Text | Decoded received text and readable representations of received controls, in receive order | Excluded | UTF-8 without a writer-added BOM |
-| Terminal, normal screen | Surviving unwritten content at each capture, not complete line revisions | Included when enabled | Append-only plain text, UTF-16 LE with BOM |
-| Terminal, alternate screen | Whole final screen at exit/stop, not intermediate operations or differences | Included when enabled | Same Terminal file/encoding |
+| Terminal, normal screen | Surviving unwritten content at each capture | Included when enabled | Append-only plain text, UTF-16 LE with BOM |
+| Terminal, alternate screen | Whole final screen at exit or orderly stop | Included when enabled | Same Terminal file/encoding |
 
-Remote echo is received data. Raw's transport payload boundary is unchanged;
+Remote echo is received data. Raw starts at terminal payload delivery. Thus
 authentication, transport protocol exchanges, SFTP and local diagnostics do not
 become received terminal data. Recording hidden control payloads in Text does
 not authorize executing their external effects.
@@ -32,17 +23,16 @@ not authorize executing their external effects.
 
 1. **Compare all three formats on the same input.** Start on an empty normal screen with room to avoid wrapping and no intermediate capture. Receive `KY<BS>X<BS>Y<CR><LF>`. Raw contains `4B 59 08 58 08 59 0D 0A`, Text contains `KY!![[BS]]!!X!![[BS]]!!Y\r\n`, and the Terminal payload is `KY\r\n`. Here `\r\n` denotes the actual line ending. Check the Terminal file BOM separately.
 2. **Hold the operation fixed and vary placement.** Compare T45/T46 for retirement and S10/S16 for threshold capture. Use the shared session grid at the latest position both for deciding when to emit everything and for identifying the inside content to defer. S20 checks that content selected both before retirement and after the threshold update appears once.
-3. **Check each operation's bytes after implementation.** The minimum coverage is 21 Text examples, 57 basic Terminal examples and 20 threshold examples. Derive expected bytes independently from the specification and compare every step from the first setup output through two final ordinary flushes. Check the BOM, failure on the first payload write and later write failures at the file boundary. [Desktop acceptance item 13](../specification/desktop-acceptance-inventory.md)
+3. **Check each operation's bytes at the ABI.** The minimum coverage is 21 Text examples, 57 basic Terminal examples and 42 additional Terminal examples. Derive expected bytes independently from the specification and compare every step from the first setup output through two final ordinary flushes. Check the BOM, failure on the first payload write and later write failures at the file boundary. [Desktop acceptance item 13](../specification/desktop-acceptance-inventory.md)
 4. **Report the first mismatch.** In the findings table, identify the specification case, initial state, operations, and expected and actual bytes at the first divergent step. In a separate matrix, vary the surrounding conditions and show where the same rule applies and where the expected output changes. Distinguish observed facts from hypotheses about recurring failures or ambiguities in the specification.
 
-## Text: receive-oriented, not edited-row recording
+## Text in receive order
 
 - Preserve ordinary TAB, CR and LF exactly on both screens; do not normalize
   standalone CR or wait for line completion. Color/style and cursor-appearance
-  controls are included, despite the earlier omission proposal.
+  controls are included.
 - Use printable `!![[NAME:arguments]]!!` markers. Escape a literal ordinary
   `!![[` as `!![[!![[]]!!`, without recursively escaping generated output.
-  US delimiters and the earlier semicolon-terminated notation are withdrawn.
 - Preserve received command identity and argument spelling, including omissions,
   zeroes, leading zeroes, aliases, private prefixes, intermediates and separators.
   REP remains a received operation; do not merge, cancel or expand operations.
@@ -151,8 +141,6 @@ Terminal file's BOM separately. An ordinary reflush after each case is `0`.
 | Receive progress `結果:10\r結果:20\n` before capture | `結果:20\n` |
 | Saved 結果:10; rewrite only 10 as 20; CRLF | `20\r\n` |
 
-These deliberately replace the earlier whole-line resubmission and target-first
-LF proposals. Incremental output need not resemble the complete current screen.
 
 ## Terminal alternate screen and recording intervals
 
@@ -200,7 +188,7 @@ on that first payload still fails startup and disconnects; later write failure
 after a successful payload stops recording and leaves the connection active.
 Existing file naming, collisions,
 recording parts, source/session ownership and failure handling remain in force.
-Do not rewrite or repair existing logs to fit the new formats.
+When appending, preserve existing bytes exactly.
 
 ## Normal-screen unwritten-cell threshold
 
@@ -231,33 +219,11 @@ not immediately or on resume of the current connection.
   resource limits. It is inactive while stopped and never applies to alternate
   screens.
 
-## Rebaseline prior findings and acceptance tests
-
-Do not copy old edited-row Text expectations into either new mode. Preserve the
-historical evidence and classify each requirement explicitly:
-
-| Prior expectation or test | New disposition |
-| --- | --- |
-| Text suppresses restored row content or emits an updated whole line | Replaced by received-operation serialization; derive Text bytes from the input |
-| Any edited Terminal row must be emitted in full | Replaced by content-level unwritten output on the normal screen |
-| Same-character writes or restored spelling must emit nothing | Replaced; writes are unwritten even if the spelling is unchanged |
-| A repeated LF at a recorded row must emit nothing | Replaced on the normal screen; each eligible LF is recorded |
-| Pure movement/reflow must not create output-worthy content | Retained as a Terminal requirement; written state follows content |
-| Pending erased characters must never appear later | Retained on the normal screen, unless an earlier actual capture already saved them |
-| Normal and alternate screens use identical capture rules | Replaced by incremental normal capture versus whole alternate snapshots |
-| Byte fidelity, source eligibility, bounded failures and correct file ownership | Retain the applicable Raw/Text and lifecycle contracts |
-
-A difference from an old DLL is not, by itself, a new-contract regression.
-Conversely, changing the oracle does not establish that a reported bug has been
-fixed. Issue #271 stays open until the implementation passes the acceptance
-criteria for the new formats.
-
-## Verification requested after implementation is authorized
+## Verification matrix
 
 Use the exact-output tables in the [Text contract](../specification/text-log-format.md)
 and the base and threshold tables in the [Terminal contract](../specification/terminal-log-format.md)
 as minimum documented oracles, then cross surrounding conditions.
-They are specification examples, not already-executed conformance tests.
 
 1. Assert every operation's exact output: setup, write, erase, move, resize,
    retirement, screen switch, pause/resume, LF, and two final ordinary flushes.
@@ -284,21 +250,6 @@ They are specification examples, not already-executed conformance tests.
    characters, tabs, zero-width content, multiple rows, chunking, subsequent LF,
    profile changes and alternate-screen exemption. Do not substitute byte counts.
 7. Keep resource and performance checks separate from output correctness.
-   A proposed cell-state scheme is not measured evidence of lower cost. Test
+   Test
    large retained histories, tab spans, distributed/repeated marks and repeated
    small edits; record work/allocation counts and timing separately where used.
-
-## Readiness and evidence limits
-
-The two new contracts are settled and ready for separately requested
-implementation. Under [ADR 0007](../adr/0007-complete-terminal-processing-in-rust.md),
-Rust orders recording boundaries and supplies the content of Raw, Text and
-Terminal. C# manages the recording group and saves that output to the matching
-files. Current source, candidate DLL hashes and previous
-ABI/test totals concern earlier contracts and are not proof of these formats.
-
-This work reorganizes documentation only. Documentation checks cover bilingual
-example literals, relative links and whitespace; they do not run terminal code,
-build DLLs or establish performance. The formal contracts take precedence if
-this summary is abbreviated; report actual ambiguities rather than silently
-reintroducing historical rules.

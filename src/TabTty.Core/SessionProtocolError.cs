@@ -1,7 +1,6 @@
 namespace TabTty.Core;
 
-// Keep InvalidDataException for stream consumers. The original diagnostic
-// also identifies failures restored from recording and earlier session text.
+// Keep the exception type for stream consumers and attach a stable code for localization.
 internal enum SessionProtocolError
 {
     TerminalReplyLimit,
@@ -107,19 +106,4 @@ internal static class SessionProtocolErrors
 
     internal static SessionProtocolError? Code(Exception error) =>
         error.Data[typeof(SessionProtocolError)] is SessionProtocolError code ? code : null;
-
-    // Compatibility for reports that retained only the original diagnostic.
-    internal static SessionProtocolError? FromDiagnostic(string? diagnostic)
-    {
-        if (diagnostic is null) return null;
-        foreach (var (code, description) in Descriptions)
-            if (diagnostic == description) return code;
-        return diagnostic switch
-        {
-            "Unexpected SSH authentication response." or "Unexpected SSH public-key approval." =>
-                SessionProtocolError.SshAuthenticationReply,
-            "Unexpected SSH channel message." => SessionProtocolError.SshChannelFrame,
-            _ => null,
-        };
-    }
 }

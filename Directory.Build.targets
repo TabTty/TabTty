@@ -12,13 +12,20 @@
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'TabTty.Core' and '$(OS)' == 'Windows_NT'">
     <TerminalCoreSource Include="$(MSBuildThisFileDirectory)src/TabTty.Terminal/src/**/*;$(MSBuildThisFileDirectory)src/TabTty.Terminal/Cargo.toml;$(MSBuildThisFileDirectory)src/TabTty.Terminal/Cargo.lock;$(MSBuildThisFileDirectory)eng/Build-TerminalCore.ps1;$(MSBuildThisFileDirectory)eng/TerminalBundle.props;$(MSBuildThisFileDirectory)eng/TerminalBundle.ps1;$(MSBuildThisFileDirectory)src/TabTty.Terminal/Unicode-Data-LICENSE.txt" />
     <TerminalBundleOutput Include="@(TerminalBundleFile->'$(TabTtyTerminalDirectory)/%(Identity)')" />
+    <!-- Pin the native build in the managed assembly, independently of loose files at runtime. -->
+    <EmbeddedResource Include="$(TabTtyTerminalDirectory)/terminal-build.json" LogicalName="TabTty.Terminal.Build" />
     <Content Include="@(TerminalBundleOutput)"
              Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
-  <Target Name="BuildTerminalCore" BeforeTargets="PrepareForBuild"
+  <Target Name="BuildTerminalCore"
           Condition="'$(MSBuildProjectName)' == 'TabTty.Core' and '$(OS)' == 'Windows_NT' and '$(SkipTerminalCoreBuild)' != 'true' and '$(DesignTimeBuild)' != 'true'"
           Inputs="@(TerminalCoreSource)" Outputs="@(TerminalBundleOutput)">
-    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)eng/Build-TerminalCore.ps1&quot; -Configuration &quot;$(Configuration)&quot; -OutputDirectory &quot;$(TabTtyTerminalDirectory)&quot;" />
+    <Exec Command="pwsh.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)eng/Build-TerminalCore.ps1&quot; -Configuration &quot;$(Configuration)&quot; -OutputDirectory &quot;$(TabTtyTerminalDirectory)&quot;" />
+  </Target>
+  <!-- Check prebuilt and incremental inputs before embedding the native build record. -->
+  <Target Name="VerifyTerminalCore" BeforeTargets="PrepareForBuild" DependsOnTargets="BuildTerminalCore"
+          Condition="'$(MSBuildProjectName)' == 'TabTty.Core' and '$(OS)' == 'Windows_NT' and '$(DesignTimeBuild)' != 'true'">
+    <Exec Command="pwsh.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)eng/Build-TerminalCore.ps1&quot; -Configuration &quot;$(Configuration)&quot; -OutputDirectory &quot;$(TabTtyTerminalDirectory)&quot; -VerifyOnly" />
   </Target>
   <ItemGroup Condition="'$(OpenSslNativeDirectory)' != '' and ('$(MSBuildProjectName)' == 'TabTty.App' or '$(MSBuildProjectName)' == 'TabTty.Core.Tests' or '$(MSBuildProjectName)' == 'TabTty.App.Tests')">
     <Content Include="$(OpenSslNativeDirectory)/libcrypto-3-x64.dll"

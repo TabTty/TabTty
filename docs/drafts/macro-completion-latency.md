@@ -1,13 +1,10 @@
 # VS Code completion latency with shared macro constants
 
-[Issue #197](https://github.com/TabTty/TabTty/issues/197), measured on 2026-11-25.
-
-Keep the two-pass analysis for now. With shared constants already open, the
+The benchmark measures the cost of two-pass analysis. With shared constants already open, the
 median increase over a same-length macro without constants was about 1 ms
 for a 32-declaration macro and 4 ms for a 512-declaration macro. The long
 fixture showed a consistent extra cost, and the median remained under 19 ms
-in every case on this warm workload. Repeat the measurement with realistic
-large workspaces or interactive latency reports before changing analysis.
+in every case on this warm workload. The measured build and inputs are identified below.
 
 ## Setup and measurement
 
@@ -61,7 +58,7 @@ the same round. Every short request returned 80 candidates and every long
 request returned 560.
 
 | Declarations | Dependency state | Analysis passes | File-read requests | Median | p95 | Max | Paired change |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 32 | None | 1 | 0 | 5.46 | 9.97 | 49.78 | — |
 | 32 | Open, unsaved | 2 | 0 | 6.45 | 34.38 | 47.56 | +0.97 |
 | 32 | Closed, saved | 2 | 1 | 6.55 | 14.16 | 27.53 | +1.15 |
@@ -77,12 +74,10 @@ latency conclusion. This is one machine with warm processes, one tiny local
 constants file and two aliases. It excludes UI painting, cold startup,
 concurrent diagnostics and heavily loaded or remote workspaces.
 
-If the cost warrants revisiting, consider reusing the parse result for the
-macro's exact document version and doing semantic analysis with one captured
-snapshot per normalized dependency. Bind every alias for that dependency to
-the same snapshot. Before publishing candidates, recheck the source version,
-workspace trust and the open document identity and version for every dependency.
-Discard stale candidates and repeat with the updated unsaved text if the buffer
-changes during the request. Preserve distinct files on case-sensitive paths.
-Keep the two-pass implementation until a separate optimization is accepted.
-See [#195](https://github.com/TabTty/TabTty/issues/195).
+## Snapshot checks
+
+The editor binds aliases for the same normalized dependency to one snapshot.
+Before presenting candidates it checks the document version, workspace trust
+and the identity and version of open dependencies. Exercise edits during
+analysis and distinct files on case-sensitive paths with the
+[editor fixtures](../../tests/TabTty.MacroEditor.Tests).

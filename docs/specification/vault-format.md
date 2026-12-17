@@ -1,30 +1,24 @@
 # Credential vault version 1 contract
 
-Specification baseline, 2026-11-10, completing Q107-Q108/Q135/Q161 within the
-accepted OpenSSL boundary. No cryptographic implementation or validation has
-run. Independent security review remains a release gate. This is a TabTty
-format, not a standardized or certified vault format.
+[日本語](vault-format-ja-jp.md) · [Credential handling](../drafts/credential-vault-issue.md)
 
-The complete management-operation contract incorporates architecture Q12-Q16,
-confirmed on 2026-11-18. Its design is ready for separately authorized
-implementation; the future verification specified below has not been executed
-as part of this design review.
+TabTty stores credentials in an encrypted, portable `.tttykey` file.
+The container, its authenticated payload and key derivation parameters form
+one format. Independent review of this format and its implementation is a
+release gate.
 
 ## Key hierarchy and master input
 
 Use Argon2id v1.3, memory 65,536 KiB, three passes, four lanes, salt 16 bytes,
 and output 32 bytes as the only v1 KDF profile. Lanes are serialized; execution
 thread count is not. No machine-dependent weakening or parameter guessing.
-Master input follows the accepted NFC then strict UTF-8 rule, 14-1024 Unicode
+Master input follows the NFC then strict UTF-8 rule, 14-1024 Unicode
 scalars for create/change, no trim/case fold/NFKC, invalid Unicode/control/line
 break rejection, confirmation twice. Unlock applies the same versioned rule.
 
-On 2026-11-12, TabTty lowered the minimum from 15 to 14 at the user's request.
-This is a product limit for deriving the encryption key of a portable file.
+The minimum applies to the key derivation input for a portable file.
 [NIST SP 800-63B-4's 15-character rule](https://pages.nist.gov/800-63-4/sp800-63b/authenticators/#password-verifiers)
-applies to centrally verified single-factor authentication. Earlier TabTty
-builds reject a 14-character master password. Existing vaults remain readable
-with their original passwords.
+addresses centrally verified single-factor authentication.
 
 The KEK wraps a randomly generated 32-byte root DEK using AES-256-GCM. Retain
 that root only while the application run remains unlocked; discard master/KEK
@@ -104,8 +98,7 @@ reliably distinguish a wrong password from altered/corrupt input.
 
 UTF-8 JSON without a BOM, one object, no duplicate properties or comments:
 `schemaVersion: 1`, `vaultId` (canonical UUID string), and `entries` (array).
-No unknown properties in this private v1 schema; future fields require a new
-supported schema/container rule. Array order is the user's entry order.
+Reject unknown properties. Array order is the user's entry order.
 
 Each entry has `kind` (`password` or `privateKey`), `name`, and exactly
 its applicable secret field: `passwordUtf8`
@@ -116,7 +109,7 @@ No source key path, source passphrase, remembered encoding, or opaque external
 file dependency is stored. The vault ID is generated independently of its
 entries and remains part of the container's authentication and recovery rules.
 
-Initial defensive limits, not measured capacity claims: N <= 16 MiB, whole file
+The following limits bound processing. N <= 16 MiB, whole file
 <= 16 MiB + 200 bytes, at most 1,024 entries, JSON depth <= 8, names <= 256
 Unicode scalars, password material <= 16 KiB, and canonical private-key DER
 <= 64 KiB. Enforce encoded and decoded lengths before Base64 allocation, then
@@ -127,16 +120,14 @@ rename. A reference resolves the exact name in the selected vault and checks
 the expected kind. Later operations resolve the current contents under that
 name, including after deletion and reuse or after changing the selected vault.
 
-The SSH username belongs to the connection profile. Vault entry creation,
-editing, and key import have no username field. A legacy entry with a
-`username` property fails payload validation. The pre-release format has no
-migration path for these files.
+The SSH username belongs to the connection profile. The vault accepts no
+`username` property in password or private-key entries.
 [SSH authentication](transports-and-authentication.md#authentication-and-user-facing-messages)
 
 ## Imported keys
 
-Keep Q134-Q135's exact key/envelope allowlist; no new format fallback. Source
-passphrases use strict UTF-8 only (Q161), with no normalization, added BOM/NUL,
+Accept only the [supported keys and envelopes](private-key-import.md).
+Source passphrases use strict UTF-8 only, with no normalization, added BOM/NUL,
 encoding selector, or alternate-encoding retry. Reject invalid Unicode/NUL;
 do not apply the master-password minimum to existing key input. Source files
 remain untouched. A successful import stores only canonical validated material.
@@ -145,15 +136,15 @@ Before native parsing, limit source size to 1 MiB, decoded object size to
 256 KiB, nesting to 16, PBKDF2 iterations to 1-10,000,000, bcrypt_pbkdf rounds
 to 1-1,024, and KDF salt to 1-64 bytes. Reject unknown cipher/KDF options and
 trailing extra key objects; permit only framing whitespace outside the one
-supported object. These are initial work limits, not standards maxima or exact
-execution-time guarantees. One expensive import/KDF operation runs at a time
+supported object. Work limits do not guarantee a completion time.
+One expensive import/KDF operation runs at a time
 outside UI/session workers; cancellation invalidates its result and preserves
 ownership until native completion. Do not force-free live native buffers.
 
 Check key type and size before expensive validation: Ed25519, exact supported
-named EC curves, or RSA 2048-8192 bits. Reject extra primes for the initial RSA
-import path. Perform supported public/private/pairwise validity checks and
-derive/compare public material. A check returning unsupported is not success:
+named EC curves, or two-prime RSA 2048-8192 bits. Perform supported public,
+private and pairwise validity checks and compare the derived public material.
+A check returning unsupported cannot establish validity. Either
 use the documented type-specific equivalent or reject the import. Invalid
 private/public consistency never becomes a vault entry. Do not log parser input,
 passphrases, decrypted ASN.1, or OpenSSL error data containing secrets.
@@ -176,7 +167,7 @@ strings. Do not cache all decrypted entries until exit. Clearing buffers is not
 a promise to erase every runtime/OS/dump copy. An external vault change blocks
 new retrieval and writes from the stale snapshot, while existing connections
 continue. A selected vault detected as stale remains blocked at that location
-until the next application run under Q108. An editor-only vault detected as
+until the next application run. An editor-only vault detected as
 stale can be freshly unlocked after its owner is released and the file reopened.
 This does not clear an independent partial/unresolved publication restriction
 from the application's own save. Reconciliation below concerns that save and
@@ -185,8 +176,8 @@ does not clear independent external-stale restrictions.
 Manual lock clears the selected vault's owned root through the same disposal
 path used on exit. External-stale restrictions survive disposal. An unresolved
 publication that still needs the unlocked owner must be reconciled before
-manual lock. The 2026-11-26 guidance check confirmed the existing owned-buffer
-cleanup approach. [Microsoft ZeroMemory](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.cryptographicoperations.zeromemory?view=net-10.0),
+manual lock. For owned-buffer cleanup, see
+[Microsoft ZeroMemory](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.cryptographicoperations.zeromemory?view=net-10.0),
 [OWASP handling secrets in memory](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html#25-handling-secrets-in-memory)
 
 A selection change transfers roles between owners after affected operations
@@ -204,7 +195,7 @@ for the basis of the editor-only lifetime.
 Use one owner and one writer at a time per vault file. Serialize its operations
 across management views, and publish verified commits to all consumers of that
 file. Prevent cooperating second writers using a lock independent of the file
-being replaced, as required by Q108. Capture target identity/digest at load,
+being replaced. Capture target identity/digest at load,
 recheck before commit, and refuse detected external changes. Write only
 encrypted same-directory candidates with restrictive user access, flush them,
 then replace target while retaining one previous valid encrypted backup. A new
@@ -285,9 +276,9 @@ The module owns those steps and committed metadata/revision publication.
 UI owners retain localized forms, controls, file pickers, confirmation/impact
 display, hosting and closure. Existing profile owners find known registered
 references and retain profile persistence; settings owners retain settings
-persistence. The public interface adds no generic command dispatcher,
-prepared-operation lifecycle or second secret owner. Plaintext export and an
-initial macro runtime remain excluded.
+persistence. The vault does not export plaintext. The macro operations
+[`WritePassword` and `WritePasswordLine`](../drafts/macro-language.md)
+resolve a password by reference and send it without exposing its value to the script.
 Selection/settings and window ordering follow
 [vault selection and operation hosting](persistence-and-windows.md#vault-selection-and-operation-hosting),
 including Busy rejection before settings save and coordination of every effective
@@ -437,7 +428,7 @@ references or names. Refuse a recognizable newer container version or v1 nonzero
 flags instead of treating it as corrupt empty input. A missing-target restore
 is explicit recovery, not the implicit empty initialization forbidden above.
 
-After external-stale detection, permit Q108's encrypted rescue copy when an
+After external-stale detection, permit an encrypted rescue copy when an
 authenticated encrypted snapshot remains available. Copy only that retained
 generation to a separately selected non-overwriting destination, identifying its
 generation and stale status. Do not trust unknown current bytes, retrieve
@@ -594,16 +585,13 @@ handoff; uncertain destinations and parked/candidate files remain charged.
 Retire only resolved records with no live resources. Unknown/retired IDs report
 that fact and cannot replay mutations. Never discard unresolved restrictions by
 TTL, memory pressure, context recreation or selection changes. Final user files
-do not justify discarding unresolved evidence. Fix concrete type names and new
-finite limits at implementation start and test the thresholds; existing file/KDF/
-import limits remain binding. No measured performance or finite completion
-deadline for native/OS I/O is promised.
+do not justify discarding unresolved evidence. Test file, KDF and import limits
+at their thresholds. Native and OS I/O have no guaranteed completion time.
 
 ## Verification gate
 
-The [accepted 23-case management-operation verification plan](../drafts/whole-codebase-architecture-deepening.md#candidate-4-verification-plan)
-is required future verification, not executed evidence. Exercise the ordinary
-named operations, observations, shared metadata and selected credential resolver
+Exercise management operations, observations, shared metadata and the
+selected credential resolver
 with real vault/OpenSSL behavior and independent known-answer/independently
 produced fixtures. A writer/reader round trip or mock vault alone is insufficient.
 Controlled internal filesystem, completion/time, interaction and profile/settings
@@ -612,18 +600,17 @@ handles, access rules, aliases and completion. Ownership instrumentation may
 observe release without recording secrets or replacing cryptography. Verify
 shared unlock/hosting, stale replies, role and selection races, native cleanup,
 initialization/archive/restore guards, partial publication, notification failure,
-reconciliation/reopen restrictions and all capacity thresholds. Q12-Q16 establish
-design readiness, not authorization to implement or a claim that these tests ran.
+reconciliation, reopen restrictions and all capacity thresholds.
 
 Verify that password and private-key entries can be created, edited, and reopened
-without a username. Verify that an authenticated payload with the legacy
+without a username. Verify that an authenticated payload with a
 `username` property is rejected.
 Verify duplicate-name rejection across kinds when adding, importing, renaming,
 and opening an authenticated vault. Verify that renaming leaves the old name
 unresolved, that a later same-name replacement resolves by name, and that an
 editing operation captured before the replacement still fails its revision check.
 
-After implementation authorization, verify Argon2/HKDF/GCM known-answer vectors,
+Verify Argon2/HKDF/GCM known-answer vectors,
 cross-PC unlock, every header field's AAD coverage, wrong password, truncation,
 duplicate/oversized JSON, all supported key envelopes, copy/restore/divergent
 saves, failed RNG, partial writes/replacement outcomes, cancellation, and memory

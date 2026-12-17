@@ -1,24 +1,9 @@
 # Broadcast input and split views
 
-Specification confirmed and ready for implementation, 2026-11-14. The user
-accepted the final shared-understanding review in Q199 of the
-[feature interview](../drafts/broadcast-and-split-issue.md), completing Q162-Q199.
-This includes Q197's all-selection reset and its next-Start timing under
-Q181/Q189. Implementation was requested after the specification was confirmed.
-See [implementation and validation status](implementation-status.md#broadcast-and-split-view-validation-2026-11-14)
-for the checks completed and remaining desktop acceptance work.
-
-Published as [GitHub issue #1](https://github.com/TabTty/TabTty/issues/1)
-with `ready-for-agent` after the user confirmed the testing seams: WPF
-application integration as the primary boundary, existing session/wire
-substitution for deterministic failure cases, and native Windows validation
-for IME/capture handoff. Publication does not authorize implementation.
-
-Architecture follow-up Q21-Q27 is accepted and consolidated in the
-[broadcast-input operation module design](broadcast-input-operations.md),
-including final shared understanding. The design is ready for implementation.
-It refines operation ownership and the caller interface; it does not report an
-implemented refactor.
+Use [broadcast operations](broadcast-input-operations.md) to capture
+recipients and manage input through completion. Each terminal tab owns one
+session regardless of pane count. See [ADR 0002](../adr/0002-two-level-splits-with-one-session-per-tab.md)
+and the [desktop checks](desktop-acceptance-inventory.md).
 
 ## Ownership and scope
 
@@ -40,8 +25,8 @@ nor targets. The setting controls the scope captured by the next Start:
 | Enabled | Start one application-wide mode after all old local modes have stopped. Ordinary Stop ends every active mode across windows, including old local modes. There is no separate Stop All command. |
 
 Saving the setting never changes an active mode's input scope or automatically
-restarts it. Q197 invalidates remembered selection when the saved scope changes;
-the reset applies at the next Start, not to an active mode or frozen operation.
+restarts it. A change to the saved scope invalidates remembered selection.
+The reset applies at the next Start, not to an active mode or frozen operation.
 Its changed Stop-command behavior applies immediately. Show the
 effective active scope separately from the next-start preference when they
 differ. Disable global Start until old local modes stop; do not silently merge
@@ -60,7 +45,7 @@ The first local Start in each window checks all its existing terminal tabs,
 including retained disconnected tabs. Later Starts with no intervening scope
 setting change restore the checks, including an intentionally empty selection,
 regardless of which tab invokes Start. Stop hides the checkboxes and preserves
-their values for this application run, subject to Q197's scope-change reset.
+their values for this application run, subject to the scope-change reset.
 Disconnect/reconnect in the same tab and same-window group moves preserve them.
 When a successful reconnect changes the transport, host and port, SSH account, or
 serial port, show the tab name and both destinations in the terminal tab's
@@ -81,12 +66,9 @@ Moving it back sets it ON again; there is no per-window remembered value for
 that tab. Cancellation/failure before transfer commit does not change checks.
 During a frozen operation, this reset affects subsequent operations only.
 
-Q197 replaces selection preservation across window-local/application-wide
-scope changes: reset all terminal-tab selections and start fully selected.
-There are no separate remembered selections for the two scope modes.
-
-Under accepted Q199, apply that reset at each affected scope's next Start under
-Q181, without changing active recipients under Q189:
+A change between local and application-wide scope clears the remembered
+selection. At the next Start for each affected scope, select every terminal
+tab. Leave active recipients and captured operations unchanged.
 
 | Transition | Selection on the next Start |
 | --- | --- |
@@ -185,10 +167,9 @@ data. Stop discards a late clipboard result. If a single-session paste is waitin
 for clipboard data or confirmation when broadcast starts, it cannot be sent
 through the newly active mode. Capture the configured source-size maximum at
 invocation and share the immutable source allocation across recipients.
-Accepted whole-codebase architecture Q24-Q27 retain the configurable 512 MiB
-default per-paste maximum measured as actual UTF-16 source-text bytes, captured
-at operation start, alongside original Q26's shared-budget policy. Q28-Q29's
-independent aggregate policy is superseded. Apply the same
+The maximum defaults to 512 MiB of actual UTF-16 source text. Charge
+shared storage to the [application budget](resources-and-validation.md).
+Apply the same
 [clipboard-paste contract](session-and-recording.md#clipboard-paste) as the
 single-session path. For otherwise valid text within the captured maximum, show one
 confirmation with the frozen target list and shared character/line pacing fields
@@ -311,7 +292,7 @@ these paths is an implementation gate, not a completed result.
 
 ## Moves, closure, and scope boundaries
 
-Q193 allows movement during an operation within its effective scope: between
+A tab may move within the effective scope of an operation, between
 any windows during global broadcast, and between groups in the same window
 during local broadcast. Moving a tab into or out of a local scope with an
 active frozen operation waits for completion/Stop. Check both affected windows;
@@ -348,13 +329,10 @@ eligible for the bulk command. An ongoing attempt, including one waiting for
 authentication, stays open. Normal disconnections follow the automatic-close
 preference in the [window contract](persistence-and-windows.md).
 
-Under architecture Q10, the bulk command and automatic disconnected-tab removal
-close the affected transfer windows as
-explicit tab/window closure does. The targets need no connection-ending
-warning. Existing cleanup, reporting, and wait/loss choices still apply.
-Disconnect or peer loss preserves transfer results when the terminal tab is retained. The
-[closure design](tab-and-window-closure.md) records these pending implementation
-changes.
+Bulk and automatic tab removal close each affected tab's transfer windows.
+No connection-ending warning is needed once a connection ends. Preserve
+cleanup, reporting and waiting or loss choices. A disconnect with the tab
+retained keeps transfer results available. See [closure](tab-and-window-closure.md).
 
 Closing tabs leaves the window and its tab groups open, including after manual,
 automatic, or bulk closure of the final tab. Moving the final tab to another
@@ -457,8 +435,7 @@ horizontal clipping with a wide character at the edge of a split pane.
 
 ## Minimum sizes and resource pressure
 
-Q196 delegates numeric usability guards to the engineering specification.
-Initial values: terminal drawing viewport at least 160 by 96 DIPs and enough
+The terminal drawing viewport requires at least 160 by 96 DIPs and enough
 space for two columns/one row at the effective font size; group shell at least
 240 by 160 DIPs and its actual tab/content chrome. Add applicable scrollbar,
 divider, and control sizes rather than hiding required controls. Each tree's
@@ -473,8 +450,8 @@ the tree and minimum allocations; provide scrolling over the resulting virtual
 layout extent. Clamp divider ratios to child minima. Layout-level scrolling
 changes which region is visible, not terminal dimensions. Recompute grids only
 when allocated tab content dimensions or shared font metrics actually change.
-Keep the documented outer-window minimum of 480 by 320 DIPs; the inspected
-520-wide implementation discrepancy is not an approved spec change.
+The outer window normally has a minimum size of 480 by 320 DIPs.
+Constrain placement to the available work area.
 
 Shared terminal buffers are charged once. Pane anchors and view/layout caches
 are charged to existing application budgets; adding panes cannot multiply the
@@ -522,9 +499,6 @@ side survives. A surviving subtree keeps the reservations for its own splits.
 Record runtime evidence in the implementation status document. Native Windows
 input and the multi-pane performance cases require their own verification.
 
-Architecture follow-up cases B01-B12 in the
-[operation module design](broadcast-input-operations.md#migration-and-verification)
-exercise the complete production operation interface, including preview
-cancellation, stale native events, actual cleanup ownership, and separate
-placement/gesture outcomes. Preserve the acceptance cases above and native
-Windows verification. These additions specify future checks, not executed results.
+Cases B01–B12 in the [operation checks](broadcast-input-operations.md#verification)
+cover preview cancellation, stale native events, cleanup ownership and distinct
+placement and gesture outcomes. Check native Windows behavior separately.

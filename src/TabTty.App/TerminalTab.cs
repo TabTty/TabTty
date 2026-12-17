@@ -1253,7 +1253,6 @@ internal sealed partial class TerminalTab : UserControl
         ReceiveConverterInitializationException.Description => Text("ReceiveConverterInitializationFailed"),
         TerminalEngineException.Unavailable => EngineDetail(TerminalEngineFailure.Unavailable),
         TerminalEngineException.AbiMismatch => EngineDetail(TerminalEngineFailure.AbiMismatch),
-        _ when SessionProtocolErrors.FromDiagnostic(message) is { } code => Text(code.ToString()),
         null => null,
         _ => RecordingDetail(RecordingFailure.Classify(message), message),
     };

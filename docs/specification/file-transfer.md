@@ -1,16 +1,10 @@
 # SFTP file transfer contract
 
-The [feature decisions Q1–Q36](../drafts/file-transfer-issue.md) define initial
-release behavior. [ADR 0003](../adr/0003-reuse-the-tabs-ssh-connection-for-sftp.md)
-defines transport ownership. The limits below are initial engineering guards
-to verify during implementation and load testing. See
-[implementation status](implementation-status.md#sftp-validation-2026-11-14)
-for executed checks and remaining release coverage.
-
-The ongoing [architecture deepening interview](../drafts/architecture-deepening.md)
-records accepted restructuring decisions for the file-operation module. The
-[consolidated module design](file-operations.md) is accepted through Q11 and
-ready for separately authorized implementation.
+SFTP uses a dedicated channel on the terminal tab's SSH connection.
+[ADR 0003](../adr/0003-reuse-the-tabs-ssh-connection-for-sftp.md) explains
+connection ownership. [File operations](file-operations.md) defines admission,
+cancellation, result retention and retry. See the [verification map](implementation-status.md)
+for the scope of the checks.
 
 ## Transfer window and operation ownership
 
@@ -106,16 +100,12 @@ tab is retained. When the user explicitly opens transfer after reconnect,
 replace the old disconnected view with the new generation. No outstanding work
 or prior selection is replayed.
 
-Under architecture Q10, **Close all disconnected tabs** and automatic
-disconnected-tab removal close the transfer windows associated with the tabs
-they remove, as explicit tab/window closure does. Under the [window contract](persistence-and-windows.md),
-the bulk command includes tabs marked with an exclamation mark on yellow after
-a failed or timed-out attempt or a communication error that ended an established
-connection. These tabs stay open for the user to read the reason. The targets
-need no connection-ending warning. Existing cleanup, reporting, and
-wait/loss choices still apply. Final exit follows the existing rule. The
-[closure design](tab-and-window-closure.md) records these not-yet-implemented
-changes and the unchanged actual-cleanup ownership.
+**Close all disconnected tabs** and automatic removal close associated
+transfer windows. The bulk command includes tabs marked with an exclamation
+mark on yellow after a failed or timed-out attempt or a communication error.
+These tabs stay open for inspection until explicitly closed. Disconnected tabs
+need no connection-ending warning. [Tab and window closure](tab-and-window-closure.md)
+defines cleanup, reporting, wait and loss choices and final exit.
 
 Open the local pane at the Windows Documents known folder and obtain the remote
 default directory using SFTP REALPATH of `.`. On an ordinary open, list each
@@ -167,7 +157,7 @@ The owning window's close confirmation lists affected active operations once.
 Closing the transfer window itself confirms cancellation if work is active.
 Explicit Disconnect or peer loss invalidates the connection generation and
 retains results if the terminal tab remains. Removing that tab, including
-automatic removal, closes its transfer windows under Q10. A confirmed terminal
+automatic removal, closes its transfer windows. A confirmed terminal
 tab/window close cancels associated work and closes its transfer windows.
 Final application exit follows the existing terminal-window exit rule. Capture
 any required close decision before close-induced cancellation of work.
@@ -207,9 +197,9 @@ control ahead of bulk traffic with bounded fair service for the transfer.
 
 ### SFTP channel lifetime and ownership
 
-Use the [shared SSH channel module](transports-and-authentication.md#shared-ssh-channel-ownership)
-accepted in Q17-Q19. Its named complete operations own channel open, request
-replies, notification/send submission, flow control, close and actual cleanup.
+The [shared SSH channel](transports-and-authentication.md#shared-ssh-channel-ownership)
+owns channel open, request replies, notification and data submission, flow
+control, close and actual cleanup.
 SFTP retains subsystem/INIT/version sequencing, framing, request-ID matching,
 file-operation meaning and diagnostics. Bind the incremental SFTP consumer and
 bounded peer-request rejection policy before channel open. Normal requests and
@@ -262,11 +252,10 @@ change the new slot, credit or results.
 
 Channel-owned release does not claim release of separately transferred parser
 storage/local file I/O or erase unknown file outcomes. Pending cancelled I/O
-still blocks new mutations under [file-operation cancellation](file-operations.md#confirmation-and-cancellation);
-a channel reopen or UI refresh does not bypass that guard. Existing window/tab
-close confirmations and ownership remain unchanged. Q19 confirms design readiness
-for separately requested implementation; the [27-case verification plan](../drafts/whole-codebase-architecture-deepening.md#candidate-5-verification-plan)
-is required future work, not executed evidence.
+still blocks new mutations under [file-operation cancellation](file-operations.md#confirmation-and-cancellation).
+Reopening a channel or refreshing the UI preserves that restriction. See
+[shared-channel verification](transports-and-authentication.md#shared-channel-verification)
+for checks that cover both terminal and SFTP traffic.
 
 ## Paths, names, and trees
 
@@ -445,7 +434,7 @@ overwrites and advertised `posix-rename@openssh.com` version `1` for approved
 remote overwrites. If the side cannot perform a safe replacement, fail the
 overwrite with the original destination preserved. Do not fall back to
 delete-then-rename, truncating the original, or writing across volumes. Use
-standard non-replacing rename for Q28. Report filesystem operation failures
+standard non-replacing rename for a user rename. Report filesystem operation failures
 using their actual outcomes and check both paths when completion is ambiguous.
 
 Keep comparable attributes established for the staged file by path and handle
@@ -500,7 +489,6 @@ unresolved temporary paths, and the plans required for eligible retries. A
 rejected admission keeps the previous results and retry information. Verify
 that interrupted traversal reports every item once, and that starting a retry
 with three results and one retryable failure processes only that file.
-See [#181](https://github.com/TabTty/TabTty/issues/181).
 
 ## Verifying a remote move destination
 
@@ -612,7 +600,7 @@ outstanding I/O retired. On reopening the transfer window for the same
 connection, the initial pair counts if it meets those conditions and no newer
 unknown outcome has occurred. Reads started too early, cancelled, superseded
 or failed leave the restriction in effect. Recheck eligibility before
-execution. See [#202](https://github.com/TabTty/TabTty/issues/202).
+execution.
 
 If only one pane fails to refresh, keep the qualifying listing and selection
 on the successful side. Refresh on the failed side rereads that pane only.
@@ -745,5 +733,10 @@ accepted interaction, error semantics, or terminal response targets.
   separate bounds and verify that late cancellations cannot affect a reopened
   channel or a new connection generation.
 
-Protocol and filesystem references are listed in the
-[feature decisions](../drafts/file-transfer-issue.md#primary-references).
+## Protocol and filesystem references
+
+- [RFC 4254, channels and SSH subsystem requests](https://www.rfc-editor.org/rfc/rfc4254.html#section-5)
+- [SFTP version 3 protocol draft](https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02)
+- [OpenSSH SFTP extensions](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL)
+- [Windows file naming rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
+- [Windows file operation and Recycle Bin options](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags#fofx_recycleondelete-0x00080000)

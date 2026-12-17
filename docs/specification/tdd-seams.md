@@ -1,33 +1,32 @@
-# TabTty TDD seams
+# TabTty test boundaries
 
-S1 was confirmed by the user's instruction to continue after its proposal.
+Exercise the operations used by application callers. Use independent bytes,
+snapshots and file observations as expected results. Keep focused checks
+separate from the [formal workloads](resources-and-validation.md).
 
 ## S1. Terminal output
 
-The terminal output module accepts received terminal payload bytes and their
-source. Callers can read a snapshot of the resulting terminal rows. The same
-interface is used by the session and by tests. See the
-[session and recording contract](session-and-recording.md).
+[TerminalOutput](../../src/TabTty.Core/TerminalOutput.cs) receives terminal
+payload bytes and their source. For example, receive `E3 81` and then `82`
+from one UTF-8 source. The first snapshot is empty and the second contains
+exactly `あ`. Check separate source state, graphemes, cell widths, VT changes
+and scrollback at the same boundary. Check protocol framing, recording files
+and WPF drawing separately.
 
-This seam catches errors in incremental decoding and visible terminal state.
-Network negotiation, log file writes, and WPF rendering need separate seams.
+Run the Core executable with `--native-bundle-probe` in a fresh process.
+A matching library must open a terminal. A missing or mismatched library
+must fail even if the external manifest matches the substituted library.
+This tests the application and native pairing. The package checker separately
+verifies all files, and UI tests check localized error presentation.
 
-The first test delivers the UTF-8 bytes `E3 81` and then `82` from the same
-source. The snapshot after the first chunk is empty and the snapshot after
-the second contains exactly `あ`. The test uses the terminal snapshot as the
-observable result and the literal character as its expected value.
+## Application requests and failures
 
-The tests exercise the same terminal output interface that session callers use.
+The App tests forward the requests parsed from the command line. Check
+argument order, paths, edit intent and rejection of malformed messages at
+the sender and receiver boundary. Real pipe peer checks require separate
+processes. Use `--macro-launch` for launch review and `--session-error-localization`
+for typed protocol and recording failures in both languages.
 
-The current implementation covers UTF-8 decoding, independent receive sources,
-initial UTF-8 signatures, receive EOF, and a fixed-size screen with retained
-scrollback. Tests exercise CR, LF, BS, HT, VT, FF, delayed wrap, row retirement,
-CUP/HVP, relative cursor movement, line erasure, screen and scrollback erasure,
-and removal of OSC/DCS payloads from the displayed text. Escape parser state
-is kept per receive source. The model currently measures columns in Unicode
-scalars. Cluster widths, further VT operations, legacy encodings, and recording
-are subsequent stages.
-
-Run the dependency-free .NET test executable with
-`dotnet run --project tests/TabTty.Core.Tests`. A failed check returns a
-nonzero exit code.
+Use the [Windows build](implementation-readiness.md#build-on-windows) and
+[session commands](rust-session-validation.md) to select a focused scenario.
+A failed check returns a nonzero exit code.

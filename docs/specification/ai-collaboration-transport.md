@@ -1,10 +1,7 @@
 # AI collaboration transport and local counterpart binding
 
-Technical contract, 2026-11-14, under accepted AI interview Q1-Q35. The user
-confirmed the testing boundary and requested publication of the synthesized
-specification as [GitHub issue #2](https://github.com/TabTty/TabTty/issues/2).
-The user subsequently authorized implementation. Product rules remain in the
-[interview](../drafts/ai-terminal-collaboration-issue.md) and
+The [local bridge](../../src/TabTty.McpBridge) binds a client connection to
+one application attachment under
 [ADR 0005](../adr/0005-expose-existing-terminal-sessions-over-local-mcp.md).
 The [collaboration contract](ai-collaboration.md) owns permissions, lifecycle,
 terminal operations, and results; see the [validation plan](ai-collaboration-validation.md).
@@ -141,10 +138,8 @@ grant control, access vault values, or restore an obsolete grant.
 
 ## MCP revisions and messages
 
-Implement two explicitly tested wire modes in the planned adapter: legacy
-`2025-11-25` and modern `2026-07-28`. This is a compatibility target, not evidence
-that any existing AI host has been tested. The public tool names/argument
-semantics are the same in both; era-specific envelopes remain separate.
+The adapter supports `2025-11-25` and `2026-07-28`. Both modes use the
+same public tool names and argument semantics. Each uses its own envelope.
 
 Legacy clients start with `initialize`; reply with `2025-11-25` and wait for
 `notifications/initialized` before tool use. An unsupported legacy proposal
@@ -179,9 +174,9 @@ is a separate internal mechanism.
 [Tool messages, schemas, and rate limiting](https://modelcontextprotocol.io/specification/2026-07-28/server/tools),
 [revision changes](https://modelcontextprotocol.io/specification/2026-07-28/changelog).
 
-Modern statelessness does not make a stdio process a chat identity. Explicit
-application handles name TabTty state; process binding is TabTty's deliberate
-local authorization restriction under Q31/Q32, not MCP conversation continuity.
+A stdio process identifies the attached counterpart. Explicit handles
+identify TabTty state. Authorization is scoped to the local process
+attachment. Multiple conversations can share an attachment.
 Advertise tools only: no resources, prompts, sampling, elicitation, subscriptions,
 background-task extension, or model calls. Implement each era's required base
 behavior and cancellation, with unsupported optional methods rejected normally.
@@ -201,7 +196,7 @@ These are initial engineering guards, not measured performance claims. They
 supplement the [tool contract](ai-collaboration.md) and existing resource
 budgets; no budget permits evicting terminal retention early.
 
-| Item | Planned bound and behavior |
+| Item | Limit and behavior |
 | --- | --- |
 | Public frame | 2 MiB total UTF-8 JSON bytes excluding LF; enforce incrementally before parsing or allocation growth |
 | Private frame | 2 MiB length-prefixed UTF-8 JSON body, checked before allocation. Reserved control traffic has a 16 KiB frame limit. The length is a fixed 4-byte little-endian unsigned integer |
@@ -256,14 +251,10 @@ uncertain input retains the tool contract's takeover/recovery behavior.
 
 ## Dependencies, diagnostics, and verification
 
-Choose a small TabTty-owned MCP adapter using Microsoft .NET BCL facilities
-such as `System.Text.Json`, `System.IO.Pipes`, safe process handles, cryptographic
-randomness, and narrowly scoped documented Win32 interop. The GUI authorization
-interface hides pipe transport and wire-era differences from session logic.
-The official C# MCP SDK is jointly maintained by Microsoft, Anthropic, and MCP;
-that description alone does not establish compliance with the repository's
-direct-dependency policy. This draft does not adopt it or request an exception.
-[Microsoft SDK provenance](https://learn.microsoft.com/en-us/dotnet/ai/get-started-mcp).
+TabTty implements the MCP adapter using `System.Text.Json`,
+`System.IO.Pipes`, safe process handles, cryptographic randomness and
+scoped Win32 calls. The GUI authorization interface isolates session logic
+from the pipe transport and the two wire formats.
 
 Stderr permits bounded event codes, version, time, and nonsecret failure category
 only; the host may capture it. Exclude request/result bodies, terminal content,
@@ -275,12 +266,10 @@ is promised. End sharing before sensitive terminal work when required.
 [Authentication policy](../drafts/authentication-issue.md),
 [OWASP logging exclusions](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude).
 
-Primary-source review occurred on 2026-11-14. No implementation, installation,
-runtime, offline, host/model interoperability, or security test was performed.
-Later validation must cover both MCP revisions; absent/closing GUI; different
+Validate both MCP revisions, an absent or closing GUI, different
 users/logons/elevations and distinct non-elevated integrity levels; remote pipe rejection; endpoint squatting/PID reuse;
 same-name counterparts; multiple chats sharing one counterpart; cross-counterpart
 handle rejection; cancellation and revocation races; malformed/oversize/slow
 frames; quiet inference versus process loss; stale grants after restart; and
 offline startup without network/package access. Recheck affected primary
-guidance and dependency versions at implementation start and before release.
+guidance and dependency versions when changing the integration and before release.

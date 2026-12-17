@@ -285,7 +285,7 @@ public sealed class ConnectionProfile
     }
 
     public Task SaveNewAsync(string path, CancellationToken cancellationToken = default) =>
-        SaveWithCompatibilityAsync(OpeningPath(path), null, cancellationToken);
+        SaveAndObserveAsync(OpeningPath(path), null, cancellationToken);
 
     internal ProfileSaveOperation BeginSaveNew(string path, Action<string, string, string?>? issue = null,
         Action<string>? validateStage = null) =>
@@ -297,7 +297,7 @@ public sealed class ConnectionProfile
     {
         if (sourcePath is null || sourceBytes is null)
             throw new InvalidOperationException("Load a saved profile before editing it.");
-        return SaveWithCompatibilityAsync(sourcePath, sourceBytes, cancellationToken);
+        return SaveAndObserveAsync(sourcePath, sourceBytes, cancellationToken);
     }
 
     internal ProfileSaveOperation BeginSaveEdit(Action<string, string, string?>? issue = null, Action<string>? validateStage = null)
@@ -334,7 +334,7 @@ public sealed class ConnectionProfile
         sourcePath = target;
     }
 
-    private async Task SaveWithCompatibilityAsync(string destination, byte[]? original, CancellationToken cancellationToken) =>
+    private async Task SaveAndObserveAsync(string destination, byte[]? original, CancellationToken cancellationToken) =>
         await BeginSave(destination, original, cancellationToken).ObserveAsync().ConfigureAwait(false);
 
     private ProfileSaveOperation BeginSave(string destination, byte[]? original, CancellationToken cancellationToken,
@@ -404,8 +404,6 @@ public sealed class ConnectionProfile
             _ = Integer(macro, "version", PostConnectionValidation.LanguageVersion, PostConnectionValidation.LanguageVersion);
             postConnectionSource = Field(macro, "source", JsonValueKind.String).GetString()!;
         }
-        if (root.TryGetProperty("displayName", out _))
-            throw new InvalidDataException("The retired displayName profile property is unsupported.");
         string? groupName = root.TryGetProperty("groupName", out var group) && group.ValueKind != JsonValueKind.Null
             ? NormalizeGroupName(Field(root, "groupName", JsonValueKind.String).GetString()) : null;
         var connection = Field(root, "connection", JsonValueKind.Object);

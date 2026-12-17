@@ -14,8 +14,53 @@ internal static partial class Program
         if (!condition) throw new InvalidOperationException(message);
     }
 
+    private static void CheckForwardedRequests()
+    {
+        string profile = Path.GetFullPath("one.ttty");
+        string vault = Path.GetFullPath("keys.tttykey");
+        string macro = Path.GetFullPath("script.tttym");
+        foreach (string[] args in new string[][]
+                 {
+                     [], [profile], [profile, macro], ["--edit", profile], [vault], ["--edit", vault],
+                     ["--macro", macro, "--", "", "a b", "一\n二", "--edit"]
+                 })
+        {
+            var expected = InstanceLaunch.Parse(args);
+            byte[] message = InstanceActivation.EncodeRequests(expected);
+            using var document = JsonDocument.Parse(message);
+            CheckMacroLaunch(document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("Requests", out var requests) &&
+                requests.GetArrayLength() == expected.Length, "Activation must use one Requests envelope.");
+            var actual = InstanceActivation.DecodeRequests(message);
+            CheckMacroLaunch(actual?.Length == expected.Length && actual.Zip(expected).All(pair =>
+                pair.First.Path == pair.Second.Path && pair.First.Edit == pair.Second.Edit &&
+                pair.First.Arguments.SequenceEqual(pair.Second.Arguments)), "Activation changed launch intent.");
+        }
+
+        var edit = new { Path = profile, Arguments = Array.Empty<string>(), Edit = true };
+        var run = new { Path = macro, Arguments = new[] { "a" }, Edit = false };
+        foreach (object invalid in new object[]
+                 {
+                     Array.Empty<string>(), new[] { profile }, new[] { edit },
+                     new { EditorRequests = new[] { edit } }, new { MacroTrustRequestsV2 = new[] { run } },
+                     new { Requests = new[] { edit }, Extra = true },
+                     new { Requests = new[] { new { Path = profile, edit.Arguments } } },
+                     new { Requests = new[] { new { edit.Path, edit.Edit } } },
+                     new { Requests = new[] { new { edit.Path, edit.Edit, edit.Arguments, Unknown = true } } },
+                     new { Requests = new[] { run with { Edit = true } } },
+                     new { Requests = new[] { run with { Path = profile } } },
+                     new { Requests = new[] { edit, edit with { Path = vault } } },
+                     new { Requests = Enumerable.Repeat(edit, InstanceLaunch.MaximumPending + 1) }
+                 })
+            CheckMacroLaunch(InstanceActivation.DecodeRequests(JsonSerializer.SerializeToUtf8Bytes(invalid)) is null,
+                "Activation accepted an invalid request.");
+        CheckMacroLaunch(InstanceActivation.DecodeRequests("""{"Requests":[],"Requests":[]}"""u8.ToArray()) is null,
+            "Activation accepted a duplicate Requests property.");
+    }
+
     private static async Task MacroLaunchAndDialog(App app, string directory)
     {
+        CheckForwardedRequests();
         string source = Path.Combine(directory, "dialog.tttym");
         const string program = """
             #tttym 1
@@ -33,11 +78,6 @@ internal static partial class Program
         CheckMacroLaunch(MacroLimits.CheckArguments(maximum) is { Code: "MacroArgumentTotalLimit", Excess: 1 } &&
             !InstanceLaunch.Valid([new InstanceLaunch(source, maximum)]), "Forwarding accepted the first aggregate excess.");
         File.WriteAllText(source, program);
-        using var forwarded = JsonDocument.Parse(InstanceActivation.EncodeRequests([launch]));
-        CheckMacroLaunch(forwarded.RootElement.ValueKind == JsonValueKind.Object &&
-            forwarded.RootElement.GetProperty(InstanceActivation.MacroRequestsProperty)[0].GetProperty("Arguments").GetArrayLength() == 5 &&
-            !forwarded.RootElement.TryGetProperty("MacroReviewRequests", out _) &&
-            !forwarded.RootElement.TryGetProperty("EditorRequests", out _), "An older receiver could accept the new macro envelope.");
         var window = app.CreateWindow(restorePlacement: false);
         window.Show();
         try

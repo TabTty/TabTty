@@ -1,17 +1,8 @@
 # Retained-history observation module design
 
-Implementation allocation update, 2026-11-16: follow the
-[complete Rust terminal design](native-terminal-core.md) for the authoritative
-model and terminal-side observation work. The accepted preparation/publication
-contract below remains binding. See the [implementation status](implementation-status.md)
-for the current allocation and validation.
-
-Status: design accepted and ready for implementation, 2026-11-14. Architecture
-Q12-Q20, including the final shared-understanding review, are accepted. This
-document consolidates design decisions and does not report an implemented
-refactor or executed tests.
-
-Read with the [architecture interview](../drafts/architecture-deepening.md),
+The [Rust terminal model](native-terminal-core.md) owns retained text,
+row anchors and proofs of content changes. C# prepares bounded results and
+rechecks authorization before publishing them. See the
 [AI collaboration contract](ai-collaboration.md),
 [transport contract](ai-collaboration-transport.md), and
 [validation plan](ai-collaboration-validation.md). ADR 0005's existing-session
@@ -103,7 +94,7 @@ capacity returns the existing resource error without publishing progress.
 Preparation, scanning, and repagination share the original per-call work budget;
 retrying does not restart that budget.
 
-Under accepted whole-codebase architecture Q20-Q22/Q25, observations use owned
+Observations use owned
 immutable text and the Rust model's authoritative stored spans from one capture,
 generation, projection and range. Retained spellings contain at most their first
 256 Unicode scalars; omitted continuations still advance incoming break state
@@ -112,8 +103,7 @@ prefixes, merge VT-separated spans or mix text with metadata from another
 capture. Ownership after mutation/disposal does not establish later live
 authority or consistency; existing content/retention validation still applies.
 See [the terminal contract](terminal-and-encodings.md) and
-[the native module](native-terminal-core.md). Candidate 6's final Q23 review was
-accepted on 2026-11-18; these are accepted design amendments, not runtime evidence.
+[the native module](native-terminal-core.md).
 
 Implementation capacity must fit the maximum retained stored span: 256 Unicode
 scalars, at most 1024 UTF-8 bytes. This is not a maximum incoming grapheme length
@@ -212,8 +202,6 @@ Optional AI metadata pressure expires that metadata or rejects new AI work; it
 must not evict terminal content, stall reception, or weaken verification.
 Unavailable proof metadata produces the existing explicit expiry/resource
 outcome. Do not claim exact historical loss when the needed metadata is gone.
-The exact aggregate index and numerical internal work caps are implementation
-choices within the existing resource limits and responsiveness acceptance gates.
 
 Cancellation signals work to stop but does not free memory still used by a
 worker or underlying I/O. The operation owns cleanup until disposal or an actual
@@ -223,33 +211,26 @@ sharing end, counterpart loss, and tab close invalidate affected handles and
 cancel pending work under the existing contract. No permission is restored by
 this design.
 
-## Migration and verification
+## History operations and verification
 
-Move retained-range validation into Rust first. Rust resolves both logical
-endpoints, checks the terminating hard line break when the range depends on it,
-and combines the partial first and last rows with any whole rows between them.
-C# can then drop its validation-specific row search and proof composition.
-At publication, validate the range and perform the C# permission checks and
-queue admission in the same ordered operation. Move page construction and
-literal search into Rust in a later step.
+[Rust](../../src/TabTty.Terminal/src/history.rs) resolves both endpoints,
+checks any required terminating hard line break, and combines proofs for
+partial and whole rows. It builds read pages and performs literal searches
+in bounded windows. [C#](../../src/TabTty.Core/NativeTerminalCore.History.cs)
+copies the fragments and matches into managed results. At publication,
+range verification, permission checks and queue admission form one ordered
+operation. Screen capture, change waits and input status retain their own
+capture lifetimes, layout epochs and input-completion watermarks.
 
-Verify the first step through an existing history range. Appending beyond its
-end or changing the wrap width preserves the range. Editing within it and
-restoring the original text yields `range_changed`. Retiring the requested
-content from scrollback yields `range_evicted`.
-
-Move history reading/search/continuation and their proof-building knowledge out
-of AiCollaboration.Observations into the terminal module. Preserve the useful
-real model, stable content anchors, and transport implementation. Generic
-observation helpers still needed by screen capture, change wait, or input state
-must not be removed merely because history stops using them. Preserve their
-capture lifetimes, layout epochs, and input-completion watermarks.
+Verify a previously obtained range. Appending beyond its end or changing
+the wrap width preserves the range. Editing within it and restoring the
+original text yields `range_changed`. Retiring the requested content from
+scrollback yields `range_evicted`.
 
 Use the same complete preparation/publication interface in production and tests
 with the real terminal model. Controlled publication, clock, and scheduling
 adapters make ordering observable; they do not substitute a fake terminal model.
-Replace obsolete tests of extracted history algorithms with tests at this
-interface. Retain distinct terminal, private-channel, Windows, and host checks.
+Check terminal, private-channel, Windows and host behavior separately.
 
 | Scenario | Required observation |
 | --- | --- |
@@ -265,9 +246,3 @@ interface. Retain distinct terminal, private-channel, Windows, and host checks.
 | Caller text limit smaller than one cluster | resource_limit without progress, splitting, or an empty-success loop. |
 | Gate contention, large history, slow queue, cancelled worker/I/O | Bounded attempts; accurate resource ownership; reception and reserved control paths remain responsive. |
 | Ordinary disconnect, reconnect, sharing end, tab close | Preserve only the retained access allowed by the existing lifetime contract. |
-
-These are future verification requirements. Source review does not establish
-latency, bounded allocation in the running implementation, or passing acceptance
-tests. Q20 confirms the final shared understanding. No design branch remains
-open for this candidate; implementation and runtime verification are separate
-work from this architecture review.

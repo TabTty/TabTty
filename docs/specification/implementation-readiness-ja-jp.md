@@ -1,87 +1,37 @@
-# TabTty 初期実装の準備状況
+# 仕様一覧とビルド
 
-## 2026-11-26 のマクロ設計
+[English](implementation-readiness.md) · [用語集](../../GLOSSARY.md) · [設計判断](../README.md) · [実装と検証の状況](implementation-status-ja-jp.md)
 
-マクロ対応ビルド向けの[8件の設計方針](../drafts/macro-specification.md#macro-refactoring-decisions)が確定し、実装に着手できる。最初の対象は、プロファイル保存時の接続後マクロの二重コンパイル。編集・実行に関する7件は[受け入れ条件](../drafts/macro-validation.md#macro-refactoring-acceptance)で、許可・ブロックを記憶する単一の v1 形式は同文書の M56・M62・M73 で確認する。実動作の検証は実装後に行う。
+## アプリの構成
 
-## 2026-11-25 のリファクタリング
+Windows 11 x64 向けの WPF アプリを自己完結型 ZIP で配布する。端末タブごとに保存した接続プロファイルを使用する。SSH、Telnet、シリアルのセッションは Rust ライブラリで処理し、暗号処理は OpenSSL が担当する。[ADR 0001](../adr/0001-own-ssh-client-with-openssl.md) と [ADR 0007](../adr/0007-complete-terminal-processing-in-rust.md) に依存範囲を定める。
 
-3つの親 Issue に、実装24件と調査1件がある。各実装 Issue に対象の操作、維持する挙動、受け入れ条件がそろっている。端末と永続化の計画は #178 から始める。#187 は #186 が用意する入力境界を使うため、#186 を先に実装する。それ以外の子 Issue は各計画内で独立して着手できる。
+単独実行のマクロファイル、共有定数、プロファイルごとの接続後マクロについては、[言語リファレンス](../drafts/macro-language-ja-jp.md)、[実行仕様](../drafts/macro-specification.md)、[セッションとの連携](../drafts/future-macro-design.md)を参照。
 
-| 計画 | 関連する仕様と結果 |
+## 仕様
+
+| 領域 | 仕様書 |
 | --- | --- |
-| [#177 端末、トランスポート、記録、永続化](https://github.com/TabTty/TabTty/issues/177) | [ローカルストアと利用履歴](persistence-and-windows-ja-jp.md)、[端末の観測](native-terminal-core-ja-jp.md)、[SSH クレジットとシリアルの完了判定](transports-and-authentication-ja-jp.md)、[ファイル転送](file-transfer-ja-jp.md)、[セッション入力と記録](session-and-recording-ja-jp.md) |
-| [#188 マクロ設計の追加対応](https://github.com/TabTty/TabTty/issues/188) | [マクロの動作](../drafts/macro-specification.md)、[リストの変更](../drafts/macro-language-ja-jp.md)、[エディターの受け入れ条件](../drafts/macro-validation.md#editor-acceptance)。[#197 の補完計測](../drafts/macro-completion-latency.md)では、分析回数を減らす最適化の見送りを推奨した。 |
-| [#198 WPF のリファクタリング](https://github.com/TabTty/TabTty/issues/198) | [プロファイル、編集画面、タブの所属](persistence-and-windows-ja-jp.md)、[グループの解除](broadcast-and-split-views-ja-jp.md)、[ファイル転送の実行条件](file-transfer-ja-jp.md)、[強調表示と検索](resources-and-validation-ja-jp.md) |
+| プロファイル、保存・復旧、起動、ウィンドウ | [プロファイル、設定、パス、ウィンドウの所有権](persistence-and-windows-ja-jp.md) · [接続プロファイルの登録と信頼](profile-trust-ja-jp.md) · [設定のメンテナンスと ZIP バックアップ](settings-maintenance-ja-jp.md) · [ファイル操作モジュールの設計](file-operations-ja-jp.md) |
+| タブの終了、分割と同報入力 | [タブとウィンドウの閉鎖設計](tab-and-window-closure-ja-jp.md) · [同時送信と分割ビュー](broadcast-and-split-views-ja-jp.md) · [同時送信操作モジュールの設計](broadcast-input-operations-ja-jp.md) |
+| セッション順序、端末、文字コード | [セッション、入力、記録の契約](session-and-recording-ja-jp.md) · [Rust 端末コア](native-terminal-core-ja-jp.md) · [端末操作とエンコーディング](terminal-and-encodings-ja-jp.md) |
+| Text の変換と Terminal の書き出し | [Text受信ログの形式](text-log-format-ja-jp.md) · [Terminal 表示結果ログ](terminal-log-format-ja-jp.md) |
+| 接続プロトコル、SFTP と資格情報 | [トランスポートと認証の契約](transports-and-authentication-ja-jp.md) · [SFTP ファイル転送の契約](file-transfer-ja-jp.md) · [認証情報 vault バージョン 1 の契約](vault-format-ja-jp.md) |
+| AI のアクセスと観測 | [AI コラボレーションの端末とアプリケーションの契約](ai-collaboration-ja-jp.md) · [AI コラボレーションのトランスポートとローカル連携先の結び付け](ai-collaboration-transport-ja-jp.md) · [保持履歴の観測モジュール設計](ai-history-observation-ja-jp.md) · [AI コラボレーションの検証計画](ai-collaboration-validation-ja-jp.md) |
+| 通知、リソースとテスト方針 | [ユーザー通知ポリシー](notification-policy-ja-jp.md) · [リソースの計上、受け入れ、配布条件](resources-and-validation-ja-jp.md) · [TabTty の TDD の境界](tdd-seams-ja-jp.md) |
 
-実動作の受け入れ検証は実装後に行う。#186 は貼り付けのメモリ使用量のピーク、#187 は短い入力の割り当て量、#204 は検索の CPU 時間と応答時間を、それぞれ同等の条件で変更前後に測る。#194 は英語と日本語で実際のスクリーンリーダーの読み上げを確認する。
+## Windows でのビルド
 
-## 以前の決定と計画
+PowerShell 7.4 以降、WPF を含む .NET 10 SDK、デスクトップ CRT のヘッダーとライブラリを含む Visual Studio x64 C++ ツール、Windows SDK、Windows 用 Perl、Rust の MSVC ツールチェーンを用意する。MSBuild から `pwsh.exe` を実行できるように `PATH` を設定する。クリーンな作業ツリーのルートから、各手順の成功を確認して次に進む。
 
-2026-11-18 の[コードベース全体の設計検討](../drafts/whole-codebase-architecture-deepening.md)で、6候補すべて（記録の終了処理、端末のトランスポート、検証付きファイル確定、保管庫管理操作、共通のSSHチャネル、書記素処理の責任分担）を確定した。ユーザーは候補6の改訂した契約全体と39項目の将来の検証計画を Q23 で承認し、設計検討を完了した。貼り付けは当初の原文共有・既存入力予算による計上を採用し、設定可能な本文上限の既定 512 MiB と、CR/LF または本文が 1 KiB 超の場合の確認を維持する。後続の独立予算案 Q28～Q29 は置き換わる。6候補の合意事項は英語・日本語の仕様へ集約済みであり、別途依頼される実装に進める状態である。検証計画は今後必要な証拠を定めるもので、実行済みの試験ではない。この検討では文書の確認のみを行い、新たな実行時検証や実装・試作の許可は含まない。
+```powershell
+./eng/Prepare-Native.ps1
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File ./eng/Build-TerminalCore.ps1 -Configuration Release
+if ($LASTEXITCODE) { throw 'Rust bundle verification failed' }
+dotnet build TabTty.slnx -c Release
+if ($LASTEXITCODE) { throw 'Release build failed' }
+```
 
-2026-11-18 にユーザーが6候補のチケット分割と発行を承認した。[コードベース全体の実装計画 #40](https://github.com/TabTty/TabTty/issues/40) と子Issue 27件（実装26件・所有責任をまたぐ統合検証1件）を公開済み。本文・ラベル・親子関係27件・ブロック関係34件を読み戻して確認した。合意済みの検証134項目を各チケットへ割り当てている。発行によって実装・試作を開始するものではなく、開始には別途の明示的な依頼が必要。
+Windows ZIP は `./eng/Publish.ps1`、VSIX は `./eng/Publish-MacroExtension.ps1` で生成する。どちらも既定の出力先は `artifacts/` で、Rust のビルド記録を埋め込み・外部の両方で照合する。[拡張機能のビルド](macro-editor.md#building-the-extension)を参照。
 
-[現在の文字コード方針](../drafts/terminal-codec-consultation.md)に対応する47種類と、Win32 の厳密変換、Windows 同梱 ICU による変換を記録した。JIS の切替シーケンスも ICU に委ねる。公開後の進捗は[実装と検証の状況](implementation-status-ja-jp.md)を参照。
-
-2026-11-17 にユーザーがチケット分割を承認し、公開を依頼した。[実装計画 #16](https://github.com/TabTty/TabTty/issues/16) と、その子Issueとなる23件の実装チケットを公開済み。この再設計の実装は未着手であり、公開によって実装・試作が許可されたわけではない。
-
-2026-11-16 の設計変更：ユーザーは[ADR 0007](../adr/0007-complete-terminal-processing-in-rust.md)で、C#へ切り替えずに端末処理をRustで完結させる方針を選択した。[Rust端末moduleの設計](native-terminal-core-ja-jp.md)に対象範囲と検証条件をまとめた。記録操作のinterface設計はQ5まで合意済み。Q6-Q8で共通の解釈規則を検査と実行の走査に使う構造と検証条件を確定した。[閉鎖設計](tab-and-window-closure-ja-jp.md)にQ9の担当範囲、改訂したQ10の一括・自動削除時の転送ウィンドウ閉鎖、Q11の名前付き完結操作、Q13の失敗結果と呼出元が待機をやめた後の所有権を記録した。Q12aでは確認中に同じ対象の転送が通常完了しても確認をやり直さず、Q12bでは後からのウィンドウ閉鎖が既存のタブ閉鎖に合流して残りのタブに必要な確認を行い、処理の重複やユーザーの再操作なしで進めると合意した。[完了したヒアリング](../drafts/terminal-architecture-deepening.md)のQ14で例外的な対象変更時の結果と候補3の最終認識合わせを完了した。記録操作・共通のネイティブパーサー規則・タブとウィンドウの閉鎖の3つの設計は実装準備完了であり、実装は別途の依頼に基づいて開始する。この設計検討では実装・試作・実行時検証を行っていない。現行コードは従来の部分的なRust設計の実装であり、以下の過去の準備状況と検証実績は、この再設計の実装完了を示さない。
-
-2026-11-14 の範囲変更で、ユーザーは同時送信と端末ビューの分割を初期リリースに追加した。[機能ヒアリング](../drafts/broadcast-and-split-issue.md)の Q162～Q199 は解決済みで、[同時送信と分割ビューの契約](broadcast-and-split-views-ja-jp.md)に集約した。Q197 は範囲モードの変更時に選択をすべてリセットし、Q198 はグループ解除時の移動先を選ぶ。リセットのタイミングを含む最終認識合わせ（Q199）は合意済み。この拡張の仕様と実装準備は完了し、その後ユーザーは実装を依頼した。実装済み機能と受け入れの証跡は[同時送信と分割ビューの検証状況](implementation-status-ja-jp.md#broadcast-and-split-view-validation-2026-11-14)を参照。以下の過去の準備状況は、拡張前の基準範囲を対象とする。
-
-この機能は、ユーザー確認済みのテスト境界を含め、`ready-for-agent` を付けて [GitHub Issue #1](https://github.com/TabTty/TabTty/issues/1) に公開済み。
-
-初期リリースの SFTP 仕様は、[合意済みの Q1～Q36](../drafts/file-transfer-issue.md)に基づき 2026-11-13 に完成し、2026-11-14 に実装された。[SFTP ファイル転送の契約](file-transfer-ja-jp.md)は、転送ウィンドウ、チャネルの多重化、ファイル管理、受け入れケースを定義する。ループバックの結果と残りのリリース前検査は[実装状況](implementation-status-ja-jp.md#sftp-validation-2026-11-14)に記録する。
-
-2026-11-14 のアーキテクチャの追加検討では、最終認識合わせを含む Q1～Q27 が合意済みとなり、[ファイル操作](file-operations-ja-jp.md)、[保持履歴の観測](ai-history-observation-ja-jp.md)、[同時送信操作](broadcast-input-operations-ja-jp.md)の設計に集約した。その後、ユーザーは実装とIssue公開を依頼した。[GitHub上の計画](https://github.com/TabTty/TabTty/issues/4)から実装チケットを参照できる。実行済みの検査と残る受け入れケースは[実装と検証の状況](implementation-status-ja-jp.md)に記録する。
-
-2026-11-10 時点の基準範囲では、仕様と実装準備が完了していた。Q161 でユーザーが選択したインポート鍵のパスフレーズのエンコーディングは UTF-8 のみ。**この仕様作業の時点では、実装、試作、インストール、コミットやプッシュ、Issue の公開、Store での公開は承認も実施もされていない。** ユーザーから明示的な実装依頼があるまで待つ。
-
-ここまでが当時の仕様の引き継ぎ内容。その後、ユーザーは開発を承認した。現在のビルドと受け入れの証跡は[実装状況](implementation-status-ja-jp.md)を参照。
-
-## 正式な仕様一式
-
-ヒアリングのドラフトにあるユーザー合意事項が製品の判断基準となる。以下の契約で内部の詳細を補完し、ドラフトに残る過去の「残りの技術作業」の一覧を置き換える。ユーザーの明示的な決定が優先する。新たに矛盾が見つかったら、依存する実装に着手する前に解消する。都合のよい解釈を黙って選ばない。初期の技術的上限、合意済みの性能目標、実測値は別々に明記する。
-
-| 領域 | 確定した契約 |
-| --- | --- |
-| プロファイルと設定のスキーマ、保存と復旧、登録の識別、起動、ウィンドウと DPI | [永続化とウィンドウ](persistence-and-windows-ja-jp.md) |
-| セッション世代、受信元の分離、入力順序、記録対象、ファイルの所有権 | [セッションと記録](session-and-recording-ja-jp.md)、[Text の受信ストリーム](text-log-format-ja-jp.md)、[Terminal の書き出しと退役](terminal-log-format-ja-jp.md) |
-| VT、キーとマウスの基準、Unicode 幅、IME/UIA、JIS/EUC マッピング、不正な単位 | [端末とエンコーディング](terminal-and-encodings-ja-jp.md) |
-| C#への切替を持たないRust端末処理全体の所有権（詳細設計中） | [Rust端末module](native-terminal-core-ja-jp.md) |
-| SSH の識別、フレーミング、鍵再交換、認証、チャネル、Telnet のネゴシエーションと NVT、シリアルの制御とエラー | [トランスポートと認証](transports-and-authentication-ja-jp.md) |
-| 初期リリースの SFTP 拡張 | [ファイル転送](file-transfer-ja-jp.md) |
-| 初期リリースの同時送信と 2 階層の分割ビュー | [同時送信と分割ビュー](broadcast-and-split-views-ja-jp.md) |
-| ポータブルな `.tttykey` のバイト形式、AAD/KDF/鍵の使用、秘密情報の所有権、インポートとファイル障害のルール | [vault 形式](vault-format-ja-jp.md) |
-| 全体の予算、スケジューリング、決定的な受け入れ負荷、配布と保守、リリース条件 | [リソースと検証](resources-and-validation-ja-jp.md) |
-| 将来のマクロ用の境界 | [将来のマクロの制約](../drafts/future-macro-design.md) |
-
-ルートの[用語集](../../GLOSSARY.md)、[SSH の ADR](../adr/0001-own-ssh-client-with-openssl.md)、リポジトリの指示はすべてに適用される。C# の正確な型名、内部クラスの分割、描画の最適化、テストフィクスチャの実装は、これらの契約内で決める開発作業に当たる。
-
-## 初期リリースの範囲
-
-- C#/WPF/.NET 10 LTS のアプリケーションとADR 0007のRust端末moduleを使い、Windows 11 x64 向けに自己完結型で配布する。ARM64 は任意。TabTty 独自のネイティブ端末コントロールを使い、xterm.js、WebView2、SSH.NET、ssh.exe、ConPTY は使わない。
-- Microsoft/OpenSSL の依存関係方針と、範囲を限定した OpenSSH bcrypt_pbkdf の例外を適用する。ADR 0007はADR 0006のRustと標準ライブラリの例外を継承する。SSH のプロトコルとセッション処理は TabTty が担い、暗号処理は OpenSSL が担う。
-- UI は英語と日本語に対応し、既定でシステムの言語に従い、英語にフォールバックする。周囲の UI はシステム、ライト、ダークのテーマに対応する。端末は既定で黒地に白文字を表示し、ANSI 色指定を反映する。
-- SSH/Telnet/COM は保存済みの `.ttty` プロファイルが必要。ファイルから接続を開始できる条件と、登録時に読み込んだ版を信頼する条件は、改訂した[プロファイルの信頼仕様](profile-trust-ja-jp.md)に従う。この規則の実装と検証は今後行う。接続を許可したファイルは、最後にアクティブだった端末ウィンドウの新しいタブで開く。ウィンドウ間のドラッグや統合でも接続を維持する。Telnet とシリアルのログインは手動とし、初期リリースにマクロランタイムは含めない。
-- SFTP v3 は、呼び出し元タブで認証済みの SSH 接続内に必要時のみチャネルを開き、2 ペインでファイルとフォルダーを転送、管理する。接続先の名前には、転送ウィンドウを開く時点で取得した実効送信エンコーディングを使う。[SFTP の契約](file-transfer-ja-jp.md)を参照。
-- Raw は対象の受信バイト、Text は受信ストリーム、Terminal は有効なローカルエコーを含む表示結果を記録する。新形式はそれぞれの仕様の期待バイト列とセッションのライフサイクルに照らして検証する。
-- ポータブルな共有 `.tttykey`、手動ロックまたは終了まで共有するロック解除状態、選択した秘密情報の一時的な利用、ホスト鍵の明示的な信頼と置き換え、インポート元の鍵のパスフレーズは UTF-8 のみ。正規化や別エンコーディングでの自動再試行は行わない。
-- 正規表現に一致した箇所だけの強調表示、保持出力の検索、ネイティブ IME とアクセシビリティ、貼り付けのプレビューと送信間隔の調整、起動中のみの値の記憶、合意済みの既定値。
-
-## 文書作業段階で完了したレビュー
-
-一次資料とリポジトリの事実確認では、端末とコーデック、SSH と vault、プロファイルとウィンドウの各領域を検討した。集約により、JIS Roman と従来の ASCII の扱い、未対応の JIS 文字集合、CP932 と C1 の分類、消去と履歴保持、UIA の GetText、タブ切り替え時の IME キャンセル、接続先への右クリックの所有権、Windows の IDNA 処理系の選択、vault の外部変更時のライフサイクルの相違点を解消した。文書とソース資料の確認を行った段階であり、実装テストと独立したセキュリティ監査は今後の作業となる。
-
-vault が保持するランダムな DEK は、暗号化ごとに HKDF でペイロード鍵を導出するためのルートと明記した。これにより、ペイロード全体の AES-GCM 暗号化と、繰り返し入力を求めない動作を保つ。複製または復元したファイルでの鍵の使用を規定する。グローバルカウンター、衝突の完全な回避、ロールバック防止、認証取得は保証の範囲外となる。固定の v1 フレーミングと AAD、合意済みのマスターパスワード変更手順は引き続き明記する。
-
-## 実装準備完了の範囲
-
-準備状況には、合意済みの製品判断、外部ファイルの契約、イベントと障害時の動作、初期リソース方針、検証計画を記録する。[実装状況](implementation-status-ja-jp.md)で、範囲ごとのコードと実行済みの検査を追跡する。実装後、リリース前にプロトコルの相互運用性、暗号のテストベクトル、アクセシビリティ、クリーンな PC への配布、性能、障害復旧の検査に合格する必要がある。
-
-リリース条件には、独自 SSH、vault、ネイティブコードの独立したセキュリティレビューと、現行の一次ガイダンス、サポート対象の Windows/.NET/OpenSSL のバージョン、依存関係の出所とライセンス、保守方法の再確認を含む。実現不能または安全でない契約がテストで見つかった場合は、報告して仕様を明示的に修正する。互換性の低下、出力の喪失、認証情報の保護の弱体化を黙って行わない。
-
-初期の ZIP 配布は手動更新とする。Store の ID と署名、パッケージ化後の保存、移行、アンインストール方針、認証は Store 対応時の条件となる。マクロ言語とランタイムと API、任意の ARM64 対応、再生ビューアー、ログのカスタム名用 UI は後続機能であり、初期仕様の準備完了を妨げない。
-
-この集約作業から公開された GitHub Issue はない。ドラフトとこの索引は、後日承認された Issue の分割と作業順の決定に利用できる。仕様の完成によって外部への書き込み権限が付与されることはない。
+短時間の確認は[セッション検証](rust-session-validation.md)と[デスクトップの確認項目](desktop-acceptance-inventory-ja-jp.md)を参照する。配布物の作成、Node を使用する対向環境、ハッシュ検証、負荷試験のコマンドは[測定の再現手順](wpf-rendering-validation.md#reproduction)にある。各 30 分の正式な負荷試験はレビュー担当者が実施する。実際の配布物ごとに[リリース条件](resources-and-validation-ja-jp.md)を確認する。

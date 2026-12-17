@@ -16,9 +16,9 @@ foreach($entry in $entries){
     if ((Get-FileHash -LiteralPath (Join-Path $root $name)).Hash -ne $digest) { throw $name }
 }
 "PASS $($entries.Count) packaged files"
-$manifest=Get-Content -LiteralPath (Join-Path $root 'terminal-build.json') -Raw | ConvertFrom-Json
-$abi = [uint32]$manifest.abiVersion
-if (!$abi) { throw 'Missing ABI version.' }
+. (Join-Path $PSScriptRoot 'TerminalBundle.ps1')
+Confirm-TerminalBundle $root Release -CheckManaged
+"PASS terminal library digest matches the managed core and distribution record"
 foreach ($dependency in 'TabTty.exe','TabTty.dll','TabTty.Core.dll','hostfxr.dll','coreclr.dll','PresentationFramework.dll','ja/TabTty.resources.dll'){
     if (!(Test-Path -LiteralPath (Join-Path $root $dependency) -PathType Leaf)) { throw $dependency }
 }
@@ -35,29 +35,24 @@ public static class CheckSessionLibrary
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     static extern IntPtr GetProcAddress(IntPtr module, string name);
     [DllImport("kernel32.dll")] static extern bool FreeLibrary(IntPtr module);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    delegate uint AbiVersion();
-
-    public static void Check(string path, uint abi)
+    public static void Check(string path, string[] exports)
     {
         // Resolve imports in the library directory and System32 only.
         IntPtr handle = LoadLibraryExW(path, IntPtr.Zero, 0x100 | 0x800);
         if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         try
         {
-            if (abi == 0) return;
-            IntPtr address = GetProcAddress(handle, "tc_abi_version");
-            if (address == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
-            if (((AbiVersion)Marshal.GetDelegateForFunctionPointer(address, typeof(AbiVersion)))() != abi)
-                throw new InvalidOperationException("Unexpected terminal ABI.");
+            foreach (string name in exports)
+                if (GetProcAddress(handle, name) == IntPtr.Zero) throw new EntryPointNotFoundException(name);
         }
         finally { FreeLibrary(handle); }
     }
 }
 "@
-foreach($file in 'libcrypto-3-x64.dll','TabTty.Native.dll','tabtty_terminal.dll'){
-    $version = if ($file -eq 'tabtty_terminal.dll') { $abi } else { 0 }
-    [CheckSessionLibrary]::Check((Join-Path $root $file),$version)
+foreach($file in 'libcrypto-3-x64.dll','TabTty.Native.dll'){
+    [CheckSessionLibrary]::Check((Join-Path $root $file),@())
     "PASS $file load"
 }
-"PASS terminal ABI $abi"
+[CheckSessionLibrary]::Check((Join-Path $root 'tabtty_terminal.dll'),
+    @('tc_create_required','tc_create','tc_receive_plan','tc_part_begin','tc_part_end','tc_telnet_receive','tc_destroy'))
+"PASS terminal load and session exports"

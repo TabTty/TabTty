@@ -281,6 +281,8 @@ try
     }
     if (args is ["--recording-names"])
     {
+        await ProfileEditsPreserveIdentityAndRejectExternalChanges();
+        Console.WriteLine("PASS ProfileEditsPreserveIdentityAndRejectExternalChanges");
         await ProfileAndRecordingPathsUseOrdinaryFiles();
         Console.WriteLine("PASS ProfileAndRecordingPathsUseOrdinaryFiles");
         await RecordingNamesShareDailySequences();
@@ -292,6 +294,12 @@ try
         await RecordingCollisionContracts.RunAsync();
         await MacroContracts.RecordingStartAsync();
         Console.WriteLine("PASS MacroRecordingStartsBeforeTransport");
+        return 0;
+    }
+    if (args is ["--native-bundle"])
+    {
+        NativeTerminalContracts.CheckBundle();
+        Console.WriteLine("PASS NativeBundlePairing");
         return 0;
     }
     if (args is ["--native-bundle-probe"])
@@ -2077,13 +2085,17 @@ static async Task ProfileEditsPreserveIdentityAndRejectExternalChanges()
     await created.SaveNewAsync(path);
     ConnectionProfile loaded = await ConnectionProfile.LoadAsync(path);
     var draft = JsonNode.Parse(loaded.ToEditorJson())!.AsObject();
+    if (draft.ContainsKey("displayName"))
+        throw new InvalidOperationException("A new profile stored a name independently of its path.");
+    draft["displayName"] = "Unrelated";
     draft["futureProperty"] = new JsonObject { ["data"] = 17 };
     ConnectionProfile revision = loaded.Edit(draft.ToJsonString());
     await revision.SaveEditAsync();
     ConnectionProfile saved = await ConnectionProfile.LoadAsync(path);
+    var savedFields = JsonNode.Parse(saved.ToEditorJson())!.AsObject();
     if (saved.Id != loaded.Id || saved.DisplayName != "edit" ||
-        JsonNode.Parse(saved.ToEditorJson())!.AsObject().ContainsKey("displayName") ||
-        JsonNode.Parse(saved.ToEditorJson())!["futureProperty"]!["data"]!.GetValue<int>() != 17 ||
+        savedFields["displayName"]!.GetValue<string>() != "Unrelated" ||
+        savedFields["futureProperty"]!["data"]!.GetValue<int>() != 17 ||
         File.Exists(path + ".bak"))
         throw new InvalidOperationException("Profile editing lost identity or unknown fields, or left a backup after verification.");
     if (saved.Duplicate().Id == saved.Id) throw new InvalidOperationException("A duplicate reused the source ID.");

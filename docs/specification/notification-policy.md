@@ -1,6 +1,6 @@
 # User notification policy
 
-This policy governs notifications in the Windows app. The inventory records the starting point at `f37d1c4`. [日本語版](notification-policy-ja-jp.md) · [Notification inventory before migration](../drafts/notification-inventory.md)
+Use the scope of an event and the action it requires to choose where it appears. [日本語版](notification-policy-ja-jp.md) · [Notification inventory](../drafts/notification-inventory.md)
 
 ## Choosing a surface
 
@@ -18,7 +18,7 @@ Show Windows file-type registration, removal, ZIP verification and restore outco
 
 ## Status bar scope
 
-Choose the side of the bar by asking what the information describes. Keep each indicator independently readable as other indicators change. [Implementation plan #247](https://github.com/TabTty/TabTty/issues/247)
+Choose the side of the bar by asking what the information describes. Keep each indicator independently readable as other indicators change.
 
 | Scope | Placement | Information |
 | --- | --- | --- |
@@ -116,13 +116,11 @@ verify the second stays visible and part 4 keeps recording. Repeat with the
 first report acknowledged before its recovery update reaches the tab. Only
 the second report should remain.
 
-## Migration from the previous implementation
+## Notification owners
 
-This table records the earlier migration from `f37d1c4`. The status bar scope above specifies the subsequent layout change.
-
-| Area | Behavior after migration from `f37d1c4` |
+| Area | Behavior and implementation |
 | --- | --- |
-| Shared floating layout | The earlier migration placed mouse hints, AI controls and the broadcast fallback in the upper-right stack while keeping search available. The status bar scope above supersedes that broadcast fallback. [Mouse routing](../../src/TabTty.App/TerminalTab.Mouse.cs) · [AI controls](../../src/TabTty.App/TerminalTab.Ai.cs) · [Historical broadcast fallback](../../src/TabTty.App/MainWindow.xaml) |
+| Floating notices | Mouse hints and AI actions share the upper-right stack. Search remains available. Broadcast status belongs on the right of the window's status bar. [Mouse routing](../../src/TabTty.App/TerminalTab.Mouse.cs) · [AI controls](../../src/TabTty.App/TerminalTab.Ai.cs) · [Window layout](../../src/TabTty.App/MainWindow.xaml) |
 | Status and recording | The status bar shows recording state independently of terminal input. A part preparation failure (including the Terminal BOM) or a format's first payload write failure fails the connection. A later write failure keeps the terminal usable, marks recording stopped and raises one persistent report. [Terminal tab](../../src/TabTty.App/TerminalTab.cs) · [Recording contract](session-and-recording.md) |
 | Reconnect, credential and input failures | A changed destination produces one report with both endpoints. An inactive tab also announces it in a modeless window. A fatal saved-credential failure shows the failed state and one reason. AI and broadcast failures report the target and the known extent of delivery. [Terminal tab](../../src/TabTty.App/TerminalTab.cs) · [Broadcast input](../../src/TabTty.App/BroadcastInput.cs) |
 | AI and macro controls | AI actions update in place. A macro has its own run-bound intervention controls. The end reason and source position remain available in the status bar after completion. Macro questions use an answering dialog. [AI collaboration](ai-collaboration.md) · [Macro controls](../../src/TabTty.App/TerminalTab.Macro.cs) |
@@ -139,5 +137,5 @@ The reconnect tests cover input continuity and moves between windows. The floati
 3. While typing in tab A, cause a recording failure in inactive tab B. The notice window identifies B and leaves input in A. Move B to a different window and acknowledge from either surface. Only B's report clears. Repeat with a host-key or macro question. Enter typed in A never answers B.
 4. Reconnect to the same and then to a changed destination. Only the latter raises the report. Verify ordinary terminal and broadcast input while it is open. Confirm that a genuine trust or overwrite question still waits for a decision and that dismissing a report starts no retry.
 5. Open two main windows, split one and switch the other to a management view. Check the selected vault indicator once on the right of both windows at startup, after a first-use unlock in either window, after relocking and after changing the selected vault. The management view's own progress is readable on its left at the same time. Check the right side in a window displaying no terminal.
-6. Exercise AI sharing, host mouse tracking, a macro, highlight suspension and recording in one terminal tab. Each applicable condition is on the left of that tab and follows it on a move. Start window-scoped and then cross-window broadcast. Check scope and target counts once on the right of each participating window, while per-target paste progress appears only on the source tab's left.
+6. Exercise host mouse tracking, highlight suspension and recording. Check AI sharing and an active macro in separate runs. Each applicable condition is on the left of that tab and follows it on a move. Start window-scoped and then cross-window broadcast. Check scope and target counts once on the right of each participating window, while per-target paste progress appears only on the source tab's left.
 7. Cancel a broadcast mouse gesture and check the outcome on the right. Cause a broadcast delivery failure and end the mode. Open the report from the right, read each target's outcome and acknowledge it once across its presentations. Verify that arrival leaves input in the active tab. Start a selected-vault archive or restore from the main menu, switch tabs, then confirm that the result remains accessible from the right. Repeat with a file operation in a vault editor and check its result in the owning view.

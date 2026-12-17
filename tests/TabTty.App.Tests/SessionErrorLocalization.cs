@@ -42,6 +42,10 @@ internal static partial class Program
     private static Task CheckSessionErrorLocalizationAsync(App app, string directory) =>
         WithLocalizedTabAsync(app, Path.Combine(directory, "diagnostic.ttty"), (tab, language) =>
         {
+            string textLabel = language == "ja" ? "受信文字と制御記号（Text）" : "Received text and control markers (Text)";
+            string terminalLabel = language == "ja" ? "端末の表示結果（Terminal）" : "Displayed output (Terminal)";
+            if (App.Text("RecordText") != textLabel || App.Text("RecordTerminal") != terminalLabel)
+                throw new IOException($"Incorrect {language} labels for the recording formats.");
             var engineFailure = RecordingFailure.FromReceive(new NativeTerminalExecutionException(null));
             if (TerminalTab.RecordingFailureDetail(engineFailure) != App.Text("TerminalExecutionFailed"))
                 throw new IOException("Recording lost the terminal operation failure.");
@@ -77,10 +81,16 @@ internal static partial class Program
                 tab.ShowConnectionFailure(error, false);
                 Expect(language == "ja" ? japanese : english);
             }
-            tab.ShowConnectionFailure(new ResourceLimitException("The Telnet receive metadata budget was exhausted."), false);
+            tab.ShowConnectionFailure(SessionProtocolErrors.Limit(SessionProtocolError.TelnetMetadataLimit), false);
             Expect(language == "ja" ? "Telnet の受信情報が上限を超えました。" : "The Telnet receive metadata budget was exhausted.");
-            tab.ShowConnectionFailure(new ResourceLimitException("The Telnet control reply budget was exhausted."), false);
+            tab.ShowConnectionFailure(SessionProtocolErrors.Limit(SessionProtocolError.TelnetControlLimit), false);
             Expect(language == "ja" ? "Telnet の制御応答が上限を超えました。" : "The Telnet control reply budget was exhausted.");
+            foreach (string message in new[] { "Unexpected SSH channel message.", "Invalid SSH authentication reply." })
+            {
+                if (TerminalTab.FailureDetail(new IOException(message)) != message ||
+                    TerminalTab.RecordingFailureDetail(new(message)) != message)
+                    throw new IOException("A diagnostic without a protocol code was classified by its wording.");
+            }
             tab.ShowConnectionCommandFailure(new TransportClosedException());
             Expect(language == "ja" ? "端末セッションは終了しました。" : "The terminal session has ended.");
             return Task.CompletedTask;
