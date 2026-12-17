@@ -9,7 +9,6 @@ internal sealed partial class TerminalSurface
     private readonly record struct StyledCell(TerminalCell Cell, uint Foreground, TerminalStyleFlags Flags, bool Current);
     private GlyphTypeface? asciiFace;
     private double asciiBaseline;
-    partial void ConfigureAsciiBatching(ref bool batch);
 
     private readonly struct AsciiGlyph(ushort index)
     {
@@ -92,7 +91,6 @@ internal sealed partial class TerminalSurface
         }
         drawing.PushGuidelineSet(baseline);
         drawing.DrawGlyphRun(BrushFor(first.Foreground), run);
-        ObserveText(length);
         drawing.Pop();
         return length;
     }

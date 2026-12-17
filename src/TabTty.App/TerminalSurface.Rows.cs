@@ -65,21 +65,18 @@ internal sealed partial class TerminalSurface
         return (foreground, background, flags, current);
     }
 
-    private void PrepareRows(TerminalSnapshot view, int first, int end, bool reuse)
+    private void PrepareRows(TerminalSnapshot view, int first, int end)
     {
         if (rowDrawings.Count == 0) return;
         // Native row IDs are unique across sessions and screens. Retain only the
         // visible overlap and free the old rows before admitting the new edge.
         var current = new HashSet<long>();
-        if (reuse)
+        for (int row = first; row < end; row++)
         {
-            for (int row = first; row < end; row++)
-            {
-                var identity = view.DisplayIdentity(row);
-                if (rowDrawings.TryGetValue(identity.Id, out var entry) && entry.Revision == identity.Revision &&
-                    highlights.GetValueOrDefault(row).Span.SequenceEqual(entry.Highlights))
-                    current.Add(identity.Id);
-            }
+            var identity = view.DisplayIdentity(row);
+            if (rowDrawings.TryGetValue(identity.Id, out var entry) && entry.Revision == identity.Revision &&
+                highlights.GetValueOrDefault(row).Span.SequenceEqual(entry.Highlights))
+                current.Add(identity.Id);
         }
         foreach (var (id, entry) in rowDrawings)
         {

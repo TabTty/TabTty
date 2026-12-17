@@ -23,6 +23,5 @@
     <Compile Include="../TabTty.McpBridge/AiPayloadBudget.cs" Link="AiPayloadBudget.cs" />
     <Compile Include="../TabTty.McpBridge/AiRateLimit.cs" Link="AiRateLimit.cs" />
     <Compile Include="../TabTty.McpBridge/McpArguments.cs" Link="McpArguments.cs" />
-    <Compile Include="../../tests/Rendering/SurfaceDiagnostics.cs" Condition="'$(RenderDiagnostics)' == 'true'" />
   </ItemGroup>
 </Project>

@@ -1,7 +1,12 @@
-use std::{ffi::c_void, mem::MaybeUninit, ptr, slice};
+use std::{cell::Cell, ffi::c_void, mem::MaybeUninit, ptr, slice};
 use tabtty_terminal::*;
 
-struct Session(*mut c_void);
+struct Handle(*mut c_void);
+
+struct Session {
+    display: Handle,
+    interval: Cell<u32>,
+}
 
 unsafe fn check_raw(display: *mut c_void, text: *mut c_void, flags: u32, owner: u32) {
     let payload = [0x41, 0xe3, 0xff];
@@ -23,7 +28,7 @@ fn stale_cutoff_cannot_abort_the_resumed_part() {
         let (mut display, mut text) = (ptr::null_mut(), ptr::null_mut());
         assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut display), 0);
         assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut text), 0);
-        let (_display, _text) = (Session(display), Session(text));
+        let (_display, _text) = (Handle(display), Handle(text));
         assert_eq!(tc_receive_only(text), 0);
         let (mut screen, mut log) = (MaybeUninit::uninit(), MaybeUninit::uninit());
         let mut end = |owner, cutoff, abort| tc_part_end(display, text, 9, owner, cutoff, abort,
@@ -44,7 +49,7 @@ fn failed_paired_start_never_opens_raw_for_a_different_part() {
         let (mut display, mut text) = (ptr::null_mut(), ptr::null_mut());
         assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut display), 0);
         assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut text), 0);
-        let (_display, _text) = (Session(display), Session(text));
+        let (_display, _text) = (Handle(display), Handle(text));
         assert_eq!(tc_receive_only(text), 0);
         assert_eq!(tc_part_begin(display, text, 0, 1), 0);
         assert_ne!(tc_part_begin(display, text, 9, 3), 0);
@@ -62,7 +67,7 @@ fn receive_delivers_original_bytes_and_only_the_active_interval() {
     unsafe {
         let mut handle = ptr::null_mut();
         assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut handle), 0);
-        let session = Session(handle);
+        let session = Handle(handle);
         let (mut screen, mut text) = (MaybeUninit::uninit(), MaybeUninit::uninit());
         let mut output = [0u8; 2];
         let mut plan = ReceivePlan::default();
@@ -90,7 +95,7 @@ fn raw_receipt_uses_the_open_interval_for_raw_only_and_combined_recordings() {
     let mut handle = ptr::null_mut();
     unsafe {
         assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut handle), 0);
-        let session = Session(handle);
+        let session = Handle(handle);
         let (mut screen, mut text) = (MaybeUninit::uninit(), MaybeUninit::uninit());
         for (flags, part) in [(8, 1), (9, 3)] {
             check_raw(session.0, ptr::null_mut(), 0, 0);
@@ -119,9 +124,10 @@ impl Session {
         let mut handle = ptr::null_mut();
         unsafe {
             assert_eq!(tc_create(columns, rows, retained, 1, 0, 0, u64::MAX, &mut handle), 0);
-            assert_eq!(tc_part_begin(handle, ptr::null_mut(), 1, 1), 0);
         }
-        Self(handle)
+        let session = Self { display: Handle(handle), interval: Cell::new(0) };
+        session.resume();
+        session
     }
 
     fn receive(&self, input: &[u8], expected: &str) {
@@ -139,7 +145,7 @@ impl Session {
         let mut out = MaybeUninit::uninit();
         let mut unused = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_feed(self.0, ptr::null_mut(), 0, source, input.as_ptr(), input.len() as u32, flags,
+            assert_eq!(tc_feed(self.display.0, ptr::null_mut(), 0, source, input.as_ptr(), input.len() as u32, flags,
                 out.as_mut_ptr(), unused.as_mut_ptr()), 0);
             Self::check(out.assume_init(), expected);
         }
@@ -150,8 +156,8 @@ impl Session {
         let mut out = MaybeUninit::uninit();
         let mut unused = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_resize_prepare(self.0, ptr::null_mut(), columns, rows, &mut plan), 0);
-            let status = tc_resize_apply(self.0, ptr::null_mut(), plan, out.as_mut_ptr(), unused.as_mut_ptr());
+            assert_eq!(tc_resize_prepare(self.display.0, ptr::null_mut(), columns, rows, &mut plan), 0);
+            let status = tc_resize_apply(self.display.0, ptr::null_mut(), plan, out.as_mut_ptr(), unused.as_mut_ptr());
             tc_resize_drop(plan);
             assert_eq!(status, 0);
             Self::check(out.assume_init(), expected);
@@ -159,17 +165,19 @@ impl Session {
     }
 
     fn threshold(&self, cells: u64) {
-        unsafe { assert_eq!(tc_set_terminal_threshold(self.0, cells), 0); }
+        unsafe { assert_eq!(tc_set_terminal_threshold(self.display.0, cells), 0); }
     }
 
     fn resume(&self) {
-        unsafe { assert_eq!(tc_part_begin(self.0, ptr::null_mut(), 1, 3), 0); }
+        let owner = self.interval.get() + 1;
+        unsafe { assert_eq!(tc_part_begin(self.display.0, ptr::null_mut(), 1, owner), 0); }
+        self.interval.set(owner);
     }
 
     fn viewed_line(&self, latest: bool, offset: usize) -> String {
         let mut view = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_snapshot(self.0, view.as_mut_ptr()), 0);
+            assert_eq!(tc_snapshot(self.display.0, view.as_mut_ptr()), 0);
             let view = view.assume_init();
             let rows = slice::from_raw_parts(view.rows, view.row_count as usize);
             let row = &rows[if latest { view.screen_start as usize + offset } else { offset }];
@@ -188,15 +196,13 @@ impl Session {
     }
 
     fn stop(&self, expected: &str) {
-        self.stop_part(1, expected);
-    }
-
-    fn stop_part(&self, owner: u32, expected: &str) {
+        let owner = self.interval.get();
         let mut out = MaybeUninit::uninit();
         let mut unused = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_part_end(self.0, ptr::null_mut(), 1, owner, owner + 1, 0,
+            assert_eq!(tc_part_end(self.display.0, ptr::null_mut(), 1, owner, owner + 1, 0,
                 out.as_mut_ptr(), unused.as_mut_ptr()), 0);
+            self.interval.set(owner + 1);
             Self::check(out.assume_init(), expected);
         }
         self.flush_with_flags(0);
@@ -206,7 +212,7 @@ impl Session {
         for _ in 0..2 {
             let mut out = MaybeUninit::uninit();
             unsafe {
-                assert_eq!(tc_flush_text(self.0, flags, out.as_mut_ptr()), 0);
+                assert_eq!(tc_flush_text(self.display.0, flags, out.as_mut_ptr()), 0);
                 Self::check(out.assume_init(), "");
             }
         }
@@ -344,7 +350,7 @@ fn reflow_retires_unwritten_prefix_and_drains_surviving_history() {
 fn s17_outside_zero_width_mark_selects_only_history() {
     for right_edge_tab in [false, true] {
         let session = Session::grid(80, 2);
-        unsafe { assert_eq!(tc_set_terminal_threshold(session.0, 3), 0); }
+        unsafe { assert_eq!(tc_set_terminal_threshold(session.display.0, 3), 0); }
         session.receive(b"\r", "");
         session.receive("\u{feff}".as_bytes(), "");
         session.receive(b"\x1bE", "");
@@ -375,7 +381,7 @@ fn tab_occupancy_survives_until_its_span_is_edited() {
 #[test]
 fn s20_retirement_and_threshold_emit_the_union_once() {
     let session = Session::grid(4, 100);
-    unsafe { assert_eq!(tc_set_terminal_threshold(session.0, 4), 0); }
+    unsafe { assert_eq!(tc_set_terminal_threshold(session.display.0, 4), 0); }
     session.receive(b"\x1b[100;1Hxxx", "");
     session.receive(b"\x1b[H\n", "xxx\n");
     session.receive(b"\x1b[H", "");
@@ -612,15 +618,15 @@ fn height_resize_reserves_the_deferred_terminal_output_before_apply() {
     s.feed(1, 0, setup.as_bytes(), "\u{feff}");
     unsafe {
         let mut required = 0;
-        assert_eq!(tc_resize_required(s.0, 80, 25, &mut required), 0);
-        assert_eq!(tc_set_limit(s.0, required - 1), 0);
+        assert_eq!(tc_resize_required(s.display.0, 80, 25, &mut required), 0);
+        assert_eq!(tc_set_limit(s.display.0, required - 1), 0);
         let mut plan = ptr::null_mut();
-        assert_eq!(tc_resize_prepare(s.0, ptr::null_mut(), 80, 25, &mut plan), 5);
+        assert_eq!(tc_resize_prepare(s.display.0, ptr::null_mut(), 80, 25, &mut plan), 5);
         assert!(plan.is_null());
-        assert_eq!(tc_set_limit(s.0, required), 0);
+        assert_eq!(tc_set_limit(s.display.0, required), 0);
         s.resize(80, 25, &format!("\r\n{body}"));
-        assert!(tc_quota_bytes(s.0) <= required);
-        assert_eq!(tc_set_limit(s.0, u64::MAX), 0);
+        assert!(tc_quota_bytes(s.display.0) <= required);
+        assert_eq!(tc_set_limit(s.display.0, u64::MAX), 0);
     }
     s.flush_twice();
     s.stop("");
@@ -817,7 +823,7 @@ fn retiring_a_tab_keeps_the_gap_to_a_threshold_selected_glyph() {
 #[test]
 fn threshold_counts_occupied_unwritten_cells_after_each_write() {
     let session = Session::new();
-    unsafe { assert_eq!(tc_set_terminal_threshold(session.0, 3), 0); }
+    unsafe { assert_eq!(tc_set_terminal_threshold(session.display.0, 3), 0); }
     session.receive(b"ABC", "");
     session.receive(b"\rAX", "");
     session.receive(b"\x1b[1;4HD", "AXCD");
@@ -842,7 +848,7 @@ fn t11_stop_drains_unwritten_text_after_standalone_cr() {
     session.stop("ABC");
 }
 
-impl Drop for Session {
+impl Drop for Handle {
     fn drop(&mut self) { unsafe { tc_destroy(self.0) } }
 }
 
@@ -914,7 +920,7 @@ fn changing_screens_and_intervals_captures_only_at_the_specified_boundary() {
         s.feed(0, 0, while_paused.as_bytes(), "");
         if resume_before_exit { s.resume(); s.receive(leave, expected); }
         else { s.feed(0, 0, leave, expected); s.resume(); }
-        s.stop_part(3, "");
+        s.stop("");
     }
     // T29–T31, T40–T42.
     let s = Session::new();

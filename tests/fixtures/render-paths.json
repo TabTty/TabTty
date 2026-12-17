@@ -1,6 +1,0 @@
-{
-  "reference": { "batch": false, "reuse": false },
-  "batch":     { "batch": true,  "reuse": false },
-  "reuse":     { "batch": false, "reuse": true },
-  "both":      { "batch": true,  "reuse": true }
-}

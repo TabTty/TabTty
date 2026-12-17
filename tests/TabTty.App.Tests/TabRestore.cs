@@ -1,4 +1,3 @@
-#if RENDER_DIAGNOSTICS
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -63,12 +62,29 @@ internal static partial class Program
             {
                 tab.Start();
                 using var peer = await listener.AcceptTcpClientAsync(token);
-                wire = await ReadTelnetNegotiationAsync(peer, token);
+                wire = await ReadTelnetNegotiationAsync(peer);
                 await wire.WriteAsync("ready\r\n"u8.ToArray(), token);
-                await WaitForDrawingAsync(tab, pane, token, view => view.Contains("ready"));
+                await WaitForDrawingAsync(view => view.Contains("ready"));
                 await check(this);
             }
             finally { release.TrySetResult(); }
+        }
+
+        private async Task<NetworkStream> ReadTelnetNegotiationAsync(TcpClient peer)
+        {
+            var stream = peer.GetStream();
+            await stream.ReadExactlyAsync(new byte[15], token);
+            return stream;
+        }
+
+        private async Task<TerminalSnapshot> WaitForDrawingAsync(Func<TerminalSnapshot, bool> matches, bool requireIdle = true)
+        {
+            while (true)
+            {
+                if ((!requireIdle || !tab.HasPendingFrame) && pane.IsCurrentSnapshotRendered &&
+                    pane.Snapshot is { } view && matches(view)) return view;
+                await Task.Delay(10, token);
+            }
         }
 
         private void Hide() => host.Hide();
@@ -85,7 +101,7 @@ internal static partial class Program
         {
             string line = new('A', pane.Snapshot!.Columns - 1);
             await wire.WriteAsync(Encoding.ASCII.GetBytes(line), token);
-            var wide = await WaitForDrawingAsync(tab, pane, token, view => view.Contains(line));
+            var wide = await WaitForDrawingAsync(view => view.Contains(line));
             tab.BeforeResizePublication = HoldAsync;
             window.Width = 486;
             window.UpdateLayout();
@@ -137,7 +153,7 @@ internal static partial class Program
             double wide = window.Width;
             string line = new string('A', pane.Snapshot!.Columns - 5) + "-end";
             await wire.WriteAsync(Encoding.ASCII.GetBytes("\u001b[?1049h" + line), token);
-            var initial = await WaitForDrawingAsync(tab, pane, token, view => view.IsAlternateScreen && view.Contains(line));
+            var initial = await WaitForDrawingAsync(view => view.IsAlternateScreen && view.Contains(line));
             long received = session.ReceivedPayloadBytes;
 
             async Task RejectPublication(double width)
@@ -192,7 +208,7 @@ internal static partial class Program
                 throw new InvalidOperationException("The resize was not rejected before commit.");
             Hide();
             var first = await RestoreAsync();
-            var settled = await WaitForDrawingAsync(tab, pane, token, _ => true);
+            var settled = await WaitForDrawingAsync(_ => true);
             var committed = (TerminalSnapshot)await session.GetOutputAsync(token);
             if (committed.Columns >= initial)
                 throw new InvalidOperationException("The rejected resize was not retried on restoration.");
@@ -205,9 +221,9 @@ internal static partial class Program
         {
             var committed = await BeginResizeAsync();
             await wire.WriteAsync("\r\nnewest\r\n"u8.ToArray(), token);
-            await WaitForDrawingAsync(tab, pane, token, view => view.Contains("newest"), requireIdle: false);
+            await WaitForDrawingAsync(view => view.Contains("newest"), requireIdle: false);
             release.SetResult();
-            var settled = await WaitForDrawingAsync(tab, pane, token, _ => true);
+            var settled = await WaitForDrawingAsync(_ => true);
             if (settled.Columns != committed.Columns || !settled.Contains("newest"))
                 throw new InvalidOperationException("Late resize publication rolled back newer output.");
         }
@@ -215,7 +231,7 @@ internal static partial class Program
         private async Task HideWithQueuedOutputAsync()
         {
             var hidden = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            void HideAfterAcquisition(double elapsed)
+            void HideAfterAcquisition()
             {
                 Hide();
                 hidden.TrySetResult();
@@ -236,7 +252,7 @@ internal static partial class Program
             string status = tab.ConnectionStatus;
             await HideWithQueuedOutputAsync();
             bool failed = false;
-            void RejectReplacement(double elapsed)
+            void RejectReplacement()
             {
                 failed = true;
                 throw new ResourceLimitException();
@@ -374,7 +390,7 @@ internal static partial class Program
             await FinishFinalCaptureAsync(failure: new ResourceLimitException());
             listener.Stop();
             var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            void Reconnect(double elapsed)
+            void Reconnect()
             {
                 tab.Start();
                 started.TrySetResult();
@@ -420,7 +436,7 @@ internal static partial class Program
         {
             var rejected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             int attempts = 0;
-            void Reject(double elapsed)
+            void Reject()
             {
                 attempts++;
                 rejected.TrySetResult();
@@ -451,11 +467,11 @@ internal static partial class Program
         {
             wire.Socket.Shutdown(SocketShutdown.Send);
             await tab.Completion.WaitAsync(token);
-            await WaitForDrawingAsync(tab, pane, token, view => view.Contains("ready"));
+            await WaitForDrawingAsync(view => view.Contains("ready"));
             var accept = listener.AcceptTcpClientAsync(token);
             await FailNextCaptureAsync(() => tab.Start());
             using var next = await accept;
-            await ReadTelnetNegotiationAsync(next, token);
+            await ReadTelnetNegotiationAsync(next);
             if (tab.AiSession is not null) throw new InvalidOperationException("Old screen exposed the new session.");
             Hide();
             var shown = await RestoreAsync();
@@ -476,7 +492,7 @@ internal static partial class Program
             tab.Connected += _ => connected.TrySetResult();
             tab.Start();
             using var next = await listener.AcceptTcpClientAsync(token);
-            var stream = await ReadTelnetNegotiationAsync(next, token);
+            var stream = await ReadTelnetNegotiationAsync(next);
             await connected.Task.WaitAsync(token);
             if (tab.AiSession is not null)
                 throw new InvalidOperationException("The new session was offered while the old screen was visible.");
@@ -489,4 +505,3 @@ internal static partial class Program
         }
     }
 }
-#endif

@@ -66,7 +66,6 @@ internal static partial class Program
                 !copy.CanExecute(null, output) || output.ContextMenu?.Items.OfType<MenuItem>()
                     .Any(entry => entry.Command == copy && entry.CommandTarget == output) != true)
                 throw new InvalidOperationException("SSH output has no local Copy command for the focused selection.");
-#if RENDER_DIAGNOSTICS
             var copies = new List<string>();
             output.CopyTarget = copies.Add;
             copy.Execute(null, output);
@@ -87,23 +86,19 @@ internal static partial class Program
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             if (Keyboard.FocusedElement is not TextBox) throw new InvalidOperationException("Tab missed the input control.");
             CheckShortcut();
-#endif
             output.AutomationSelect(null);
             if (copy.CanExecute(null, output))
                 throw new InvalidOperationException("Copy remained enabled after clearing the selection.");
-#if RENDER_DIAGNOSTICS
             copies.Clear();
             PressOutputKey(output, Key.C, Key.LeftCtrl);
             PressOutputKey(output, Key.Tab, Key.LeftShift);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             PressOutputKey(output, Key.C, Key.LeftCtrl);
             if (copies.Count != 0) throw new InvalidOperationException("Ctrl+C copied without a selection.");
-#endif
         }
         finally { dialog.Close(); }
     }
 
-#if RENDER_DIAGNOSTICS
     [DllImport("user32.dll")]
     private static extern bool GetKeyboardState([Out] byte[] state);
     [DllImport("user32.dll")]
@@ -134,5 +129,4 @@ internal static partial class Program
             if (!SetKeyboardState(saved)) throw new InvalidOperationException("Cannot restore keyboard state.");
         }
     }
-#endif
 }

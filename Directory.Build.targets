@@ -1,7 +1,4 @@
 <Project>
-  <PropertyGroup Condition="'$(RenderDiagnostics)' == 'true'">
-    <DefineConstants>$(DefineConstants);RENDER_DIAGNOSTICS</DefineConstants>
-  </PropertyGroup>
   <Import Project="$(MSBuildThisFileDirectory)eng/OpenSslSource.props" />
   <Import Project="$(MSBuildThisFileDirectory)eng/TerminalBundle.props" />
   <PropertyGroup>

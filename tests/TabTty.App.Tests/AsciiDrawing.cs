@@ -1,4 +1,3 @@
-#if RENDER_DIAGNOSTICS
 using System.Text;
 using System.Windows;
 using System.Windows.Automation.Peers;
@@ -10,8 +9,7 @@ using TabTty.Core;
 
 internal static partial class Program
 {
-    // Read the actual visual tree only outside measured callbacks. The IME
-    // input control has its own visual subtree, separate from terminal text.
+    // The IME input control has its own visual subtree, separate from terminal text.
     private static DrawingGroup SurfaceDrawing(TerminalSurface pane)
     {
         var result = new DrawingGroup();
@@ -57,28 +55,17 @@ internal static partial class Program
         try
         {
             terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(new string('M', 120)));
-            var pane = new RowViewport(terminal.GetRows(), batch: true, reuse: false, height: 1);
+            var pane = new RowViewport(terminal.GetRows(), height: 1);
             var runs = Runs(SurfaceDrawing(pane.Surface)).ToArray();
             if (runs.Length != 1 || runs[0].GlyphIndices.Count != 120)
                 throw new InvalidOperationException($"Expected a single 120-letter run, got {runs.Length} runs.");
-            foreach (bool batch in new[] { false, true })
-            {
-                pane.Surface.BatchAscii(batch);
-                var before = (pane.Surface.TextRuns, pane.Surface.GroupedCells);
-                pane.Surface.InvalidateVisual();
-                pane.Surface.Scroller.UpdateLayout();
-                int actual = Runs(SurfaceDrawing(pane.Surface)).Count();
-                if (actual != (batch ? 1 : 120) || pane.Surface.TextRuns - before.TextRuns != actual ||
-                    pane.Surface.GroupedCells - before.GroupedCells != (batch ? 120 : 0))
-                    throw new InvalidOperationException("Workload counters did not match WPF text submissions.");
-            }
             pane.Surface.SetPresentationEnabled(false);
             foreach (double scale in new[] { 1d, 1.25 })
                 await CheckMixedRow(terminal, scale);
             terminal.Receive(TerminalReceiveSource.Data, "\r\u001b[0m\u001b[2KMMAB!"u8);
             var quota = ApplicationResources.LayoutCache;
             using var held = quota.Reserve(128L * 1024 * 1024 - quota.Used - 16500);
-            var tight = new RowViewport(terminal.GetRows(), true, false, 1);
+            var tight = new RowViewport(terminal.GetRows(), height: 1);
             var indices = Runs(SurfaceDrawing(tight.Surface)).SelectMany(r => r.GlyphIndices).ToArray();
             if (indices.Length != 5 || indices.Contains((ushort)0))
                 throw new InvalidOperationException("Partial cache admission lost a glyph.");
@@ -90,14 +77,22 @@ internal static partial class Program
     private static async Task CheckMixedRow(TerminalOutput terminal, double scale)
     {
         var snapshot = terminal.GetRows();
-        var pane = new RowViewport(snapshot, true, false, 1, initialScale: 1.25);
-        var fresh = new RowViewport(snapshot, false, false, 1);
+        var pane = new RowViewport(snapshot, height: 1, initialScale: 1.25);
+        var fresh = new RowViewport(snapshot, height: 1);
         // Start the two roots at different DPIs so both directions are exercised on any desktop.
         foreach (var item in new[] { pane, fresh })
             SetTerminalTestDpi(item.Surface.Scroller, item.Surface, scale);
         const string mixed = "AA BB界日本👩‍💻e\u0301MM";
-        foreach (string line in new[] { new string('M', 120), "MMM\u001b[31mMMMM\u001b[0mMM", mixed,
-            "\u001b[44mMM\u001b[8mXX\u001b[28mMM", "MM\u001b[4mAA\u001b[0mMM" })
+        (string Line, int[]? Lengths, bool Blue, bool Full)[] cases =
+        [
+            (new string('M', 120), [120], false, true),
+            ("MMM\u001b[31mMMMM\u001b[0mMM", [3, 4, 2], false, false),
+            // WPF can select different fallback fonts between the ASCII runs.
+            (mixed, null, false, false),
+            ("\u001b[44mMM\u001b[8mXX\u001b[28mMM", [2, 2], true, false),
+            ("MM\u001b[4mAA\u001b[0mMM", [2, 1, 1, 2], false, false)
+        ];
+        foreach (var (line, expected, blue, full) in cases)
         {
             var bytes = Encoding.UTF8.GetBytes("\r\u001b[2K\u001b[0m" + line);
             terminal.Receive(TerminalReceiveSource.Data, bytes);
@@ -111,11 +106,7 @@ internal static partial class Program
             fresh.Follow(view);
             var runs = Runs(SurfaceDrawing(pane.Surface)).ToArray();
             int[] lengths = runs.Select(r => r.GlyphIndices.Count).ToArray();
-            if (line.Length == 120 && !lengths.SequenceEqual([120]) ||
-                line.Contains("[31m") && !lengths.SequenceEqual([3, 4, 2]) ||
-                line.Contains("[4m") && !lengths.SequenceEqual([2, 1, 1, 2]) ||
-                line == mixed && (lengths.First() != 5 || lengths.Last() != 2) ||
-                line.Contains("XX") && !lengths.SequenceEqual([2, 2]))
+            if (expected is null ? lengths is not [5, .., 2] : !lengths.SequenceEqual(expected))
                 throw new InvalidOperationException($"Unexpected glyph grouping at {scale}: {string.Join(',', lengths)}");
             var active = pane.Pixels(out int width);
             if (line == mixed)
@@ -126,10 +117,11 @@ internal static partial class Program
             pane.Surface.InvalidateVisual();
             pane.Surface.Scroller.UpdateLayout();
             if (!active.SequenceEqual(pane.Pixels())) throw new InvalidOperationException("Glyphs moved while idle.");
+            fresh.RedrawFromColdCache();
             var reference = fresh.Pixels(out int referenceWidth);
             if (width != referenceWidth || active.Length != reference.Length)
-                throw new InvalidOperationException("The reference and batched bitmaps have different dimensions.");
-            CheckInk(active, reference, width, scale, runs[0].AdvanceWidths[0], line.Contains("XX"));
+                throw new InvalidOperationException("The warm and cold bitmaps have different dimensions.");
+            CheckInk(active, reference, width, scale, runs[0].AdvanceWidths[0], blue, full);
             if (line == mixed)
             {
                 terminal.Receive(TerminalReceiveSource.Data, bytes);
@@ -151,14 +143,16 @@ internal static partial class Program
         fresh.Surface.SetPresentationEnabled(false);
     }
 
-    // WPF antialiases a clipped cell and a run differently. Compare the ink
-    // in each grid cell, including its color and position, independently.
-    private static void CheckInk(byte[] pixels, byte[] reference, int width, double scale, double advance, bool blue)
+    // Check each cell separately so a misplaced glyph cannot be hidden by a full row of ink.
+    private static void CheckInk(byte[] pixels, byte[] reference, int width, double scale, double advance, bool blue,
+        bool full = false)
     {
         for (int column = 0; column < 120; column++)
         {
             var a = Measure(pixels);
             var b = Measure(reference);
+            if (full && (a.red < 255 || a.green < 255))
+                throw new InvalidOperationException($"A repeated letter vanished at {scale}, column {column}.");
             if (Math.Abs(a.red - b.red) > 0.12 * b.red + 255 || Math.Abs(a.green - b.green) > 0.12 * b.green + 255)
                 throw new InvalidOperationException($"Ink changed at {scale}, column {column}: {a} vs {b}");
             if ((a.red >= 255 || b.red >= 255) && (Math.Abs(a.x - b.x) > 0.55 || Math.Abs(a.y - b.y) > 0.55))
@@ -185,4 +179,3 @@ internal static partial class Program
         }
     }
 }
-#endif

@@ -1,4 +1,4 @@
-use std::{ffi::c_void, mem::MaybeUninit, ptr, slice};
+use std::{cell::Cell, ffi::c_void, mem::MaybeUninit, ptr, slice};
 use tabtty_terminal::*;
 
 struct Handle(*mut c_void);
@@ -20,6 +20,7 @@ impl Drop for Handle {
 struct Session {
     display: Handle,
     text: Handle,
+    interval: Cell<u32>,
 }
 
 impl Session {
@@ -31,8 +32,15 @@ impl Session {
         let display = Handle::encoded(page);
         let text = Handle::encoded(page);
         assert_eq!(unsafe { tc_receive_only(text.0) }, 0);
-        assert_eq!(unsafe { tc_part_begin(display.0, text.0, 0, 1) }, 0);
-        Self { display, text }
+        let session = Self { display, text, interval: Cell::new(0) };
+        session.resume();
+        session
+    }
+
+    fn resume(&self) {
+        let owner = self.interval.get() + 1;
+        assert_eq!(unsafe { tc_part_begin(self.display.0, self.text.0, 0, owner) }, 0);
+        self.interval.set(owner);
     }
 
     fn receive(&self, bytes: &[u8], expected: &[u8]) {
@@ -58,11 +66,13 @@ impl Session {
     }
 
     fn cutoff(&self, expected: &[u8]) {
+        let owner = self.interval.get();
         let mut display = MaybeUninit::uninit();
         let mut out = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_part_end(self.display.0, self.text.0, 0, 1, 2, 0,
+            assert_eq!(tc_part_end(self.display.0, self.text.0, 0, owner, owner + 1, 0,
                 display.as_mut_ptr(), out.as_mut_ptr()), 0);
+            self.interval.set(owner + 1);
             Self::check(out.assume_init(), expected);
         }
     }
@@ -263,7 +273,7 @@ fn text_acceptance_examples_preserve_each_operation_boundary() {
         &[Receive(0, b"\xef", b""), Flush, Receive(0, b"\xbb\xbf", b"")],
         &[Receive(0, b"\xef", b""), Receive(1, b"X", b"!![[FRG:hex=EF]]!!X"), Receive(0, b"\xbb\xbf", b"!![[FRG:hex=BBBF]]!!")],
         &[Receive(0, b"\x1b[3", b""), Receive(0, "あmZ".as_bytes(), "!![[FRG:hex=1B5B33]]!!あmZ".as_bytes())],
-        &[Stop(b""), Receive(0, b"\xc3", b""), Resume, Receive(0, b"\xa9\n", b"!![[FRG:hex=A9]]!!\n")],
+        &[Stop(b""), Receive(0, b"\xc3", b""), Resume, Receive(0, b"\xa9\n", b"!![[FRG:hex=A9]]!!\n"), Stop(b"")],
         &[Stop(b""), Receive(0, "は".as_bytes(), b""), Resume, Receive(0, "\u{3099}\n".as_bytes(), b"\xe3\x82\x99\n")],
     ];
     for case in cases {
@@ -275,10 +285,7 @@ fn text_acceptance_examples_preserve_each_operation_boundary() {
                 Flush => session.flush_with_flags(flags),
                 Eof(expected) => session.eof(expected),
                 Stop(expected) => { session.cutoff(expected); flags = 0; }
-                Resume => {
-                    assert_eq!(unsafe { tc_part_begin(session.display.0, session.text.0, 0, 3) }, 0);
-                    flags = 2;
-                }
+                Resume => { session.resume(); flags = 2; }
             }
         }
         session.flush_with_flags(flags);

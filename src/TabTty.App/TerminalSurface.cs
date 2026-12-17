@@ -613,6 +613,8 @@ internal sealed partial class TerminalSurface : FrameworkElement
         });
     }
 
+    internal Action<string> CopyTarget { get; set; } = Clipboard.SetText;
+
     public void Copy()
     {
         if (snapshot is null || selection is not { } range) return;
@@ -626,10 +628,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
         }
         if (text.Length > 0)
         {
-#if RENDER_DIAGNOSTICS
-            if (CopyTarget is { } target) { target(text.ToString()); return; }
-#endif
-            try { Clipboard.SetText(text.ToString()); }
+            try { CopyTarget(text.ToString()); }
             catch (ExternalException) { }
         }
     }
@@ -650,15 +649,8 @@ internal sealed partial class TerminalSurface : FrameworkElement
         InvalidateVisual();
     }
 
-    partial void ConfigureRowReuse(ref bool reuse);
-    partial void ObserveRow(bool reused);
-    partial void ObserveText(int cells);
-    partial void BeginDrawing();
-    partial void EndDrawing(int first, int end);
-
     protected override void OnRender(DrawingContext drawing)
     {
-        BeginDrawing();
         base.OnRender(drawing);
         if (!presentationEnabled) return;
         drawing.DrawRectangle(Brushes.Black, null, new Rect(RenderSize));
@@ -684,33 +676,27 @@ internal sealed partial class TerminalSurface : FrameworkElement
                 list.Add(match);
             }
         }
-        bool reuse = true;
-        ConfigureRowReuse(ref reuse);
-        PrepareRows(snapshot, first, end, reuse);
+        PrepareRows(snapshot, first, end);
         // A full screen of new output has no retained bodies to move.
         // Replace the commands in place without rebuilding the visual tree.
         bool overwrite = rowDrawings.Count == 0 && rowLayer.Children.Count == end - first;
         if (!overwrite) rowLayer.Children.Clear();
-        bool batch = true;
-        ConfigureAsciiBatching(ref batch);
-        var ascii = batch ? new FrameAsciiGlyphs(this) : null;
+        var ascii = new FrameAsciiGlyphs(this);
         GuidelineSet? baseline = null;
         var styledCells = new List<StyledCell>();
         for (int row = first; row < end; row++)
         {
-            bool cache = reuse && !matches.ContainsKey(row) &&
+            bool cache = !matches.ContainsKey(row) &&
                 !(search is { } match && row >= match.StartRow && row <= match.EndRow) &&
                 !(selection is { } selected && row >= selected.StartRow && row <= selected.EndRow);
             var identity = snapshot.DisplayIdentity(row);
             DrawingVisual body;
             if (cache && rowDrawings.TryGetValue(identity.Id, out var saved))
             {
-                ObserveRow(true);
                 body = saved.Body;
             }
             else
             {
-                ObserveRow(false);
                 var charge = cache ? ReserveRow(snapshot, row) : null;
                 try
                 {
@@ -753,7 +739,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
             PaintBackground();
             for (int i = 0; i < styledCells.Count;)
             {
-                if (ascii is not null && DrawAsciiRun(drawing, styledCells, i, ascii, ref baseline) is > 0 and var count)
+                if (DrawAsciiRun(drawing, styledCells, i, ascii, ref baseline) is > 0 and var count)
                 {
                     i += count;
                     continue;
@@ -779,7 +765,6 @@ internal sealed partial class TerminalSurface : FrameworkElement
         }
         using (var overlay = cursorLayer.RenderOpen()) DrawOverlay(overlay, first, end, matches);
         renderedSnapshotVersion = snapshotVersion;
-        EndDrawing(first, end);
         ViewportRendered?.Invoke();
     }
 
@@ -945,7 +930,6 @@ internal sealed partial class TerminalSurface : FrameworkElement
     private void DrawGlyph(DrawingContext drawing, Rect cell, string text, uint foreground, TerminalStyleFlags flags)
     {
         if (text == " ") return;
-        ObserveText(1);
         var key = (text, foreground, flags);
         if (!glyphs.TryGetValue(key, out GlyphEntry? entry))
         {

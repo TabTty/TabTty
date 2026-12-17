@@ -79,19 +79,6 @@ internal static partial class Program
 #pragma warning restore WPF0001
         try
         {
-#if RENDER_DIAGNOSTICS
-            if (args is ["--render-turnover", var cycle])
-            {
-                CheckChangingRows(cycle);
-                return 0;
-            }
-            if (args is ["--render-workload", var config, var traceFile, var outputFile])
-            {
-                RequireDesktopInput();
-                RunScenario(application.Dispatcher, () =>
-                    RenderWorkload(settingsDirectory, config, traceFile, outputFile));
-                return 0;
-            }
             if (args is ["--render-check"])
             {
                 RequireDesktopInput();
@@ -102,7 +89,6 @@ internal static partial class Program
                 Console.WriteLine("PASS terminal rendering");
                 return 0;
             }
-#endif
             if (args is ["--maintenance"])
             {
                 CheckMaintenancePersistence(application, settingsDirectory);

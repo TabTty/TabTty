@@ -419,9 +419,7 @@ internal sealed partial class TerminalTab : UserControl
                 }));
             };
             stop.Token.ThrowIfCancellationRequested();
-#if RENDER_DIAGNOSTICS
             BeforeStartupValidation?.Invoke();
-#endif
             session.EnsureSshStartupActive();
             var destination = ConnectionDestination.From(session);
             if (lastDestination is { } previousDestination && previousDestination != destination)
@@ -544,9 +542,7 @@ internal sealed partial class TerminalTab : UserControl
                         capturingFinalFrame = true;
                         try
                         {
-#if RENDER_DIAGNOSTICS
                             if (BeforeFinalSnapshot is { } wait) await wait();
-#endif
                             var rows = await closing.GetOutputAsync();
                             if (!removed) QueueCapturedFrame(rows);
                         }
@@ -713,9 +709,7 @@ internal sealed partial class TerminalTab : UserControl
             SetResizeRejected(false);
             capturingLayout = true;
             var frame = (TerminalSnapshot)await active.GetOutputAsync(stop.Token);
-#if RENDER_DIAGNOSTICS
             if (BeforeResizePublication is { } wait) await wait();
-#endif
             if (ReferenceEquals(requestedResize, request))
             {
                 appliedGrid = (frame.Columns, frame.ScreenRows);
@@ -1461,8 +1455,11 @@ internal sealed partial class TerminalTab : UserControl
         AutomationProperties.SetName(highlightStatus, highlightStatus.Text);
     }
 
-    partial void BeginSnapshot(long through);
-    partial void EndSnapshot(IReadOnlyList<string> frame);
+    // Tests can hold these transitions to reproduce hide, resize and reconnect races.
+    internal Action? BeforeStartupValidation { get; set; }
+    internal Func<Task>? BeforeFinalSnapshot { get; set; }
+    internal Func<Task>? BeforeResizePublication { get; set; }
+    internal event Action? SnapshotAcquired;
 
     private async Task CaptureAndRenderFrameAsync()
     {
@@ -1475,9 +1472,8 @@ internal sealed partial class TerminalTab : UserControl
             try
             {
                 long through = active.ReceivedPayloadBytes;
-                BeginSnapshot(through);
                 IReadOnlyList<string> frame = await active.GetViewportOutputAsync();
-                EndSnapshot(frame);
+                SnapshotAcquired?.Invoke();
                 if (!removed && CaptureSource == active && generation == frameGeneration)
                 {
                     capturedThroughBytes = through;
