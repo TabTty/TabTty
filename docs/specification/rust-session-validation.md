@@ -51,6 +51,86 @@ flow control, directional EOF, simultaneous terminal and SFTP traffic, and
 transfer-window closure without contaminating terminal data or Raw logging.
 Use independent OpenSSH peers for algorithm interoperability.
 
+## Transport state and validation
+
+### Telnet ECHO delivery
+
+`tc_telnet_receive` emits payload lengths and remote ECHO changes directly in
+receive order. Verify that the parser needs no intermediate list of signed
+positions or separate `tc_negotiation_parse` export.
+The parser can negotiate ahead of delivery. The session's `remote_echo`
+changes only when delivery reaches the corresponding event.
+
+Feed `A`, IAC WILL ECHO, `B`, IAC IAC, IAC WONT ECHO, `C`, CR and a lone IAC.
+In one read expect payload `41 42 FF 43` and events `[1, -1, 2, -2, 1]`.
+With `followRemote`, local echo turns off at `-1` and back on at `-2`.
+At EOF deliver the pending CR once and report the incomplete command.
+Repeat at every split point and compare payload and ECHO boundaries.
+Allow 256 changes and 513 events per ordered read, including the final
+possibly empty run. The 257th change must report the metadata limit.
+With no events requested, compare final ECHO and reply bytes for 256–258
+changes in whole and split reads.
+
+### SFTP operations
+
+Use one Rust definition per operation for request planning and encoding,
+slot selection, partial header matching and complete reply validation.
+Check the wire type, file or control slot, mutation flag, requested read
+limit, permitted reply types and lengths against independent vectors.
+Opening for read and exclusive creation share OPEN on the wire but differ
+in mutation handling. Keep INIT/VERSION separate from numbered requests.
+
+Feed replies one byte at a time, together and out of order. Only a unique
+candidate committed by the first length byte earns progress. With a 32 KiB
+READ and a READDIR outstanding, a body length of 32,777 alone is ambiguous.
+At 32,778 only READDIR qualifies. Check the 256-byte handle limit, the
+4 KiB file STATUS limit, the 256 KiB frame body limit and the
+[slot and buffer limits](#sftp-and-ssh-buffer-accounting). Reject duplicate,
+unknown or premature IDs, empty or oversized DATA, invalid fields and
+trailing bytes. Accept STATUS OK only for operations expecting STATUS and
+EOF only for READ or READDIR. Verify that a malformed reply cannot complete
+another request. Deliver READDIR and a four-byte READ reply in reverse
+request order. Reject five bytes of DATA for that READ. For NAME replies,
+require exactly one path for REALPATH and reject `/` in a READDIR entry.
+
+### SSH channel routing
+
+Exercise recipient checks through the Rust multiplexer. It resolves the
+local ID once and passes the identified channel to message validation.
+The `tc_ssh_mux_route` query uses the same channel table. Verify that there
+is no separate `tc_ssh_route_received` export or repeated comparison of the
+same recipient ID. Accept confirmation only for a pending OPEN. Reject an
+SFTP peer ID already in use by the terminal. A late confirmation after
+cancellation permits cleanup only. Check terminal stderr isolation. After
+EOF reject DATA and extended DATA but allow credit and CLOSE. After peer
+CLOSE ignore further traffic for the same channel until
+[retirement](transports-and-authentication.md#closure-failure-and-bounded-ownership).
+
+Reopen SFTP with a fresh local ID and the same peer ID. For the retired
+ID, ignore only EOF, CLOSE, CHANNEL_SUCCESS and CHANNEL_FAILURE. Reject
+DATA and WINDOW_ADJUST for that ID and all messages for never-issued IDs.
+Check that stale replies change neither outstanding requests nor credit
+on the replacement or the terminal.
+
+### SSH authentication progress
+
+Exercise `tc_ssh_auth_step` and `tc_ssh_auth_decode_reply`. Only the Rust
+driver's pending action distinguishes an unsigned probe from a signed
+request. Check that neither the Rust nor C# layout carries a separate
+`signed` flag and no transition exists solely to set it. Keep stage-specific
+password limits separate from the attempt-wide request count. Verify that
+`tc_ssh_auth_eligible`, `tc_ssh_auth_transition` and `tc_ssh_auth_result`
+are absent from the export table. Rebuild the DLL and managed assembly
+together. Compare field offsets and sizes on both sides, including the
+36-byte authentication state and the 76-byte enclosing driver.
+Keep startup layout and DLL digest checks enabled and reject a mismatched pair.
+
+After host verification, reject success or partial success for a probe,
+a mismatched PK_OK and a second PK_OK after signing. Check the exact
+session-bound signing input. A signed request can succeed, fail or advance
+to another factor on partial success. Verify method order, attempt limits,
+no reuse of accepted static factors and credential cleanup on cancellation.
+
 ## Physical COM verification
 
 Record the adapter, driver, settings and results under

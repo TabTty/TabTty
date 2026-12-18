@@ -205,7 +205,11 @@ exclude it at every stage.
 [RFC 4252 §4](https://www.rfc-editor.org/rfc/rfc4252.html#section-4)
 
 Use server-sig-algs when present; absent that extension, RSA probes try SHA-512
-then SHA-256 once each for the selected key, never SHA-1. PK_OK is not success.
+then SHA-256 once each for the selected key, never SHA-1. The
+[pending authentication action](rust-session-validation.md#ssh-authentication-progress)
+determines which replies are valid. An unsigned probe accepts only rejection
+or PK_OK matching its algorithm and key blob exactly. PK_OK authorizes the
+signing step. Only the signed request can complete the public-key factor.
 Do not retry identical key/signature probes without a changed authentication
 stage. Partial success advances the stage and marks the accepted static factor
 used; do not replay it as though it were another identity.
@@ -300,6 +304,13 @@ charges remain with their original owners until actual settlement.
 | Connection owner | Collision-free identity allocation, registration and routing coordinated with channel retirement; one packet reader and serialized writer; fair bounded scheduling; global-request replies, rekey, liveness and connection failure. |
 | Terminal transport/session | PTY then shell, committed geometry, readiness and exit facts; terminal input and local echo, Rust processing and recording admission. |
 | SFTP owner | Subsystem then INIT/version, frame parsing, SFTP request IDs and legal reply reordering, file-operation outcomes and recovery under the [transfer contract](file-transfer.md#ssh-and-sftp-channel). |
+
+The Rust [SSH multiplexer](rust-session-validation.md#ssh-channel-routing)
+resolves each incoming recipient to the terminal, the current SFTP channel,
+a retired ID or an invalid ID. The selected channel checks the message
+against its open state, peer identity and lifetime. For SFTP, the same
+[operation rules](rust-session-validation.md#sftp-operations) govern request
+construction, progress on a fragmented header and acceptance of a complete reply.
 
 Use named complete operations with an awaited ordered consumer and a finite,
 bounded synchronous peer-request policy installed before OPEN. Illustrative
@@ -546,7 +557,10 @@ ECHO, SGA, TERMINAL-TYPE, and NAWS. Initially offer TTYPE/NAWS, request remote
 ECHO, and offer/request SGA; BINARY initiation follows its saved default-Off
 switch, while peer BINARY requests remain acceptable. Refuse local ECHO and
 unknown options without negotiation loops. Track effective echo only from the
-negotiated remote direction; no login detection, stored password, or vault use.
+negotiated remote direction. Deliver [ECHO changes](rust-session-validation.md#telnet-echo-delivery)
+in order with the payload. Automatic local echo follows the last change
+delivered to the session, even when the parser has processed later options
+in the same read. Telnet uses no login detection, stored password or vault.
 
 Decode IAC IAC to one data byte. In nonbinary RX, CR NUL yields CR, CR LF yields
 CRLF, and a CR before other data yields CR then reprocesses that data. Negotiation

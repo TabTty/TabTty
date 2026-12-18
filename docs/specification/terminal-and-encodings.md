@@ -26,13 +26,13 @@ cursor. Default tab stops are columns 9, 17, 25, and so on (one-based).
 | CSI cursor | `A/B/C/D` relative, `E/F` next/previous line column 1, `G` and backtick HPA, `d` VPA, `H/f` CUP/HVP; default count 1, zero count means 1; clip to applicable bounds |
 | CSI editing | `@` ICH, `P` DCH, `X` ECH, `L/M` IL/DL, `J/K` ED/EL 0/1/2, `3J` scrollback erase; blanks use current erase rendition |
 | Scrolling | `S/T` SU/SD across the scrolling region, independent of cursor row; `r` DECSTBM with valid top < bottom; invalid margins leave prior state |
-| Tabs/save | `I/Z` CHT/CBT, `g` TBC 0/current or 3/all; CSI `s/u` cursor-position save/restore, distinct from full ESC 7/8 state |
+| Tabs/save | `I/Z` CHT/CBT, `g` TBC 0/current or 3/all. Parameterless CSI `s/u` and ESC `7/8` use the same [saved cursor](#terminal-character-sets-and-saved-cursors). |
 | Modes | ANSI 4 insert and 20 receive-side LNM; DEC ?1 application cursor, ?6 origin, ?7 autowrap, ?25 cursor visibility; unsupported modes ignored as whole mode items |
-| Screens | ?47 switch without clear/save; ?1047 enter alternate and clear alternate on return; ?1048 full cursor save/restore; ?1049 save normal cursor, enter cleared alternate, then restore on return; repeated set/reset is idempotent |
+| Screens | ?47 and ?1047 switch screens. ?1048 saves or restores the cursor. ?1049 combines both operations as [specified below](#terminal-character-sets-and-saved-cursors). |
 | Replies | Primary DA `CSI ?1;2c`; DSR 5 -> `CSI 0n`; CPR 6 -> `CSI row;column R`; private CPR ?6 -> private reply; no arbitrary OSC/device query answers |
 | Cursor style | DECSCUSR `CSI Ps SP q`: 0/1 blinking block, 2 steady block, 3/4 underline, 5/6 bar; Windows-disabled blink remains disabled |
 | Input modes | Mouse ?9/1000/1002/1003, coordinate format ?1006, bracketed paste ?2004 |
-| Reset | CSI `!p` DECSTR resets rendition, insert/origin/LNM, margins, cursor/application keypad modes and saved cursor defaults, without clearing text/history or switching screen; RIS additionally clears both screens/history, resets tabs/charset/input modes and returns normal |
+| Reset | CSI `!p` DECSTR resets rendition, insert, origin, wrap, LNM, margins, cursor and application keypad modes. RIS additionally clears both screens and history, resets tabs and input modes and returns to the normal screen. See [character set and saved cursor resets](#terminal-character-sets-and-saved-cursors). |
 
 Apply private/parameter/intermediate/final spelling as a unit; an unknown command
 does not execute a known-looking suffix. Ignore unsupported well-framed controls
@@ -52,10 +52,70 @@ commands, remote title/icon/clipboard changes, images, and hyperlink activation
 are excluded. Consume OSC 0/1/2/8/52 without those external effects; OSC 8 labels
 remain ordinary subsequent text. OSC's terminating BEL does not ring the bell.
 
-ASCII and DEC special graphics can be designated into G0/G1 with ESC ( / ESC )
-and invoked by SI/SO outside Japanese codec-owned states. Map DEC line graphics
-to their Unicode drawing characters. A charset designation never silently
-changes the profile's selected communication encoding.
+## Terminal character sets and saved cursors
+
+The terminal tracks the designations for G0 and G1 and which set is active.
+Initially both use normal characters and G0 is active.
+`ESC ( B` and `ESC ( 0` designate ASCII and DEC special graphics respectively
+for G0. `ESC ) B` and `ESC ) 0` do the same for G1. SI selects G0 and SO selects
+G1. Designation leaves the active selection and profile encodings unchanged.
+
+Interpret each printable character once when it arrives. For example,
+`q` yields `─` (U+2500) under DEC special graphics. Display and Text use the
+same character. Terminal captures the surviving display content, including
+enabled local echo. Later character set changes never reinterpret stored text
+or the character repeated by REP. [Text](text-log-format.md) retains the
+received control spellings and excludes local echo.
+
+SSH DATA and stderr have independent current terminal character sets. On
+Telnet and serial connections, reception and enabled local echo share the
+current terminal character set in session order. Each input keeps its own
+decoder, unfinished VT sequences and last graphic for REP.
+
+Keep [Japanese codec state](#encoding-providers) separate. Codec-owned kana
+shifts do not select G0 or G1. In JIS, `ESC ( B` returns the decoder to ASCII
+and also designates ASCII for G0. A shift inside a control string payload
+cannot change the terminal character set or CP932 kana mode outside the string.
+
+The normal and alternate screens each have one saved cursor shared by all
+inputs. Each save replaces that screen's previous save with the cursor
+position, pending wrap, rendition (colors and styles), origin and autowrap
+modes, and the issuing input's G0, G1 and active selection. Restore applies
+the saved character set to the input requesting the restore and leaves the
+save available for reuse. The default saved cursor is at home with default
+rendition and character sets, origin off, autowrap on and no pending wrap.
+
+| Operation | Effect |
+| --- | --- |
+| `ESC 7`, parameterless `CSI s`, `CSI ?1048h` | Save the full cursor on the active screen. |
+| `ESC 8`, parameterless `CSI u`, `CSI ?1048l` | Restore the active screen's full cursor regardless of which command saved it. |
+| `CSI ?47h/l`, `CSI ?1047h/l` | Switch screens without saving or restoring. Only ?1047 clears the alternate screen on return. |
+| `CSI ?1049h` | Save on the active screen, then enter a cleared alternate screen. If already there, save on the alternate screen without clearing it again. |
+| `CSI ?1049l` | Select the normal screen, then restore its ordinary saved cursor, even after entry via ?47. There is no separate ?1049 save. |
+| DECSTR (`CSI ! p`) | Reset the issuing input's current terminal character set and the active screen's saved cursor to defaults. Preserve the other screen's save, both screens' text and history. Stay on the active screen. |
+| RIS (`ESC c`) | Reset every input's current terminal character set and both saved cursors to defaults. Clear both screens and history and return to the normal screen. |
+
+### Character set and cursor checks
+
+- Set G0 to ASCII, select G1 graphics and save bold red with `CSI s`. Swap
+  the designations, select G0, move the cursor and reset the rendition.
+  After `ESC 8`, send `q`, SI, `q`, SO, `q`. Expect bold red `─q─` at the
+  saved position. Check all save and restore pairs, including origin and
+  pending wrap.
+- Save graphics on SSH DATA, then save ASCII on stderr. Restore on DATA and
+  verify `q`. On Telnet or serial, select graphics on receive and echo `q`
+  locally. Verify `─` on screen and in Terminal, with no echo in Raw or Text.
+- Save on the normal screen, move, enter via `?47h` and return via `?1049l`.
+  Check the saved position and restore it again with `CSI u`. Enter via
+  `?1049h`, write text and repeat `?1049h`. Verify that the text survives
+  and only the alternate save changes.
+- Apply DECSTR on the alternate screen with graphics active. Verify that
+  `q` prints as `q`, the alternate save resets and the normal save survives.
+  Repeat with RIS and verify both saves and all current character sets are
+  back at defaults.
+- With JIS, send `ESC ( 0`, `q`, `ESC ( B`, `q` and verify `─q`. With CP932
+  SO/SI kana enabled, put SO inside an OSC payload. After BEL, verify that
+  `!` still prints as `!`.
 
 ## Rendition, geometry, and Unicode
 

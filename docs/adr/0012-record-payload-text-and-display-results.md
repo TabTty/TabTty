@@ -19,8 +19,15 @@ For example, if the peer sends `AB`, Backspace, `C` and LF to a blank screen,
 Raw preserves `41 42 08 43 0A`, Text records `AB!![[BS]]!!C` and LF, and
 Terminal records `AC` and LF. The example assumes no intervening capture.
 
+Text takes each eligible received character from the terminal interpreter
+before editing. Reconstructing it from rows would lose overwritten text.
+Repeating interpretation in a second terminal would duplicate retained
+state and could miss character set changes made by local echo. Text omits
+the echo itself and uses the resulting character set for later reception.
+
 The [Rust session](0006-order-session-operations-in-rust.md) orders reception
-and cutoffs and produces all three outputs. Raw and Text use byte eligibility.
+and cutoffs and produces all three outputs. Rust validates one recording
+interval for all selected formats. Raw and Text use byte eligibility.
 Terminal uses the time of the display edit on the normal screen and the
 contents of the alternate screen at capture. C# owns part preparation,
 writer admission, file I/O and [failure handling](../specification/session-and-recording.md#writers-and-failures).

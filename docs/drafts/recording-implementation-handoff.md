@@ -7,14 +7,15 @@
 | Owner | Responsibility | Current entry points |
 | --- | --- | --- |
 | Rust session and Raw | Order reception and recording boundaries for all formats. Select Raw bytes after protocol processing and before decoding. Deliver the exact payload in receive order through the managed adapter, including remote echo and excluding local echo. | [Native ABI](../../src/TabTty.Terminal/src/lib.rs) · [TerminalRecordings.cs](../../src/TabTty.Core/TerminalRecordings.cs) |
-| Rust Text | Convert received characters and control operations to UTF-8 in order, using the same eligible input as Raw. Track decoding and parser state per source and the recording eligibility of each byte. | [Native ABI](../../src/TabTty.Terminal/src/lib.rs) · [Text operation conversion table](../specification/text-log-format.md) |
+| Rust Text | Write the interpreter's resolved received characters and control markers in order as UTF-8. Use the same eligible bytes as Raw. Track partial units and their byte eligibility without duplicating the decoder or parser. | [Native ABI](../../src/TabTty.Terminal/src/lib.rs) · [Text operation conversion table](../specification/text-log-format.md) |
 | Rust Terminal | Handle normal-screen writes, erasures, moves and retirement, and alternate-screen switches, when the terminal applies them to the display. Include enabled local echo. | [Screen model](../../src/TabTty.Terminal/src/model.rs) · [History](../../src/TabTty.Terminal/src/history.rs) · [Reflow](../../src/TabTty.Terminal/src/reflow.rs) |
 | C# profile and files | Resolve settings and selected formats at connection start. Prepare recording parts, enqueue the Rust output for the matching part and handle the Terminal BOM, writes, durability, close, failures and retries. | [RecordingSettings.cs](../../src/TabTty.Core/RecordingSettings.cs) · [RecordingLifecycle.cs](../../src/TabTty.Core/RecordingLifecycle.cs) · [SessionRecording.cs](../../src/TabTty.Core/SessionRecording.cs) · [Session and recording](../specification/session-and-recording.md) |
 
 Snapshot the [profile](../../src/TabTty.Core/ConnectionProfile.cs) settings
-at connection start. `tc_part_begin` and `tc_part_end` coordinate the display
-model and the optional receive-only Text model. `tc_receive_plan` associates
-eligible Raw bytes with the part before display processing.
+at connection start. The [single terminal model](../specification/native-terminal-core.md#one-terminal-model-per-session)
+uses `tc_part_begin` and `tc_part_end` to apply one recording interval to
+all selected formats. `tc_receive_plan` associates eligible Raw bytes with
+the part before display processing.
 
 ## 1. Produce Text from received bytes
 
@@ -48,6 +49,6 @@ The optional profile field `logging.terminalUnwrittenCellThreshold` takes a nonn
 
 ## Verification
 
-1. At the public ABI, check the expected bytes for the 21 Text examples, 57 basic Terminal examples and 42 additional Terminal examples. Account for every operation from the first setup output through the final two ordinary flushes without input, including zero-byte stages. Construct the expected bytes independently from the specifications.
+1. At the public ABI, check the expected bytes for all [Text examples](../specification/text-log-format.md#exact-acceptance-examples), including the character set and cursor cases, 57 basic Terminal examples and 42 additional Terminal examples. Account for every operation from the first setup output through the final two ordinary flushes without input, including zero-byte stages. Construct the expected bytes independently from the specifications.
 2. In file integration tests, cover recording off and all seven nonempty combinations of the three formats. Verify the BOM and payload bytes for new files and for appends to empty and nonempty files. Exercise first-payload and subsequent failures per format, pause and resume, and retry. [Desktop acceptance item 13](../specification/desktop-acceptance-inventory.md)
 3. Assess correctness and performance separately. Record work, allocations and elapsed time for small edits, retirement and reflow with a large retained history. See the [review checklist](text-log-format-reviewer-handoff.md).

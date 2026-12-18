@@ -78,7 +78,11 @@ Run the Windows Release Core test executable and the App test executable with
 
 ## Byte-level checks
 
-The [Text ABI tests](../../src/TabTty.Terminal/tests/received_text.rs) exercise the 21 acceptance examples, including ordinary flushes, interleaved sources, interval changes and EOF. Additional cases exercise every byte split of representative operations, Shift-JIS fragments, JIS designations and independently interrupted control strings.
+The [Text ABI tests](../../src/TabTty.Terminal/tests/received_text.rs) exercise the 21 base examples, including ordinary flushes, interleaved sources, interval changes and EOF. Additional cases exercise every byte split of representative operations, Shift-JIS fragments, JIS designations and independently interrupted control strings.
+
+For acceptance, also verify the [character set and cursor cases](../specification/text-log-format.md#character-set-and-cursor-acceptance-cases)
+at the ABI. Compare each step with and without Text enabled. The terminal
+display, replies and Terminal output must agree across both runs.
 
 The [Terminal ABI tests](../../src/TabTty.Terminal/tests/terminal_recording.rs) exercise UTF-16 LE output for display operations. Review them against T01–T57 and S01–S42 in the specification. They include reflow retirement, a TAB split by reflow and reads of different rows from the same shared grid. In S20 the write emits `A\r\nH\r\nB`, stop emits `\r\nC界`, and both final ordinary flushes emit zero bytes. The view cases read native snapshots at the requested positions.
 

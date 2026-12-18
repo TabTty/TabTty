@@ -9,8 +9,8 @@ workloads, tested configurations and outstanding checks, see
 | Resource | Bound and accounting |
 | --- | --- |
 | Terminal grid | 2-1024 columns, 1-512 active rows, additionally active rows <= captured retained-row limit; excess viewport area is unused rather than increasing retention |
-| Retained rows | Accepted 100-100000, default 5000, normal active plus scrollback per model; no early eviction to satisfy another budget |
-| Terminal state and shared paste envelope | Terminal state remains 2 GiB per session. The existing 4 GiB application envelope includes disconnected retained tabs and both models, plus shared paste source/common work and actual paste-related target work counted once |
+| Retained rows | Accepted 100-100000, default 5000, normal active plus scrollback per session; no early eviction to satisfy another budget |
+| Terminal state and shared paste envelope | 2 GiB per session for one terminal model including actual Text buffers. Text adds no grid or scrollback. The 4 GiB application envelope counts all retained sessions, including disconnected tabs, shared paste source and common work, and actual per-target paste work once each |
 | State charge | At least 64 bytes per allocated cell slot, plus owned text UTF-16 capacity, row/cluster/provenance/index capacities, and native model buffers at their actual allocated sizes; shared immutable buffers counted once only with actual shared ownership |
 | Stored cluster spelling | Retain the first 256 Unicode scalars; consume further continuations while advancing bounded complete-stream break state, without length-triggered session failure or an artificial cluster break; width uses the retained prefix |
 | Receive queue | 2 MiB and 1024 items per session, 128 MiB application; include outstanding read buffers and source partials |

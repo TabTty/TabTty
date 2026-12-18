@@ -10,6 +10,15 @@ recording and observation. A single authority for terminal semantics keeps
 replies, cell positions, input modes and retained history consistent through
 these operations and while a disconnected tab is still readable.
 
+One live terminal model per session resolves each character before display
+edits and Text recording. This keeps line drawing consistent through local
+echo, screen changes and recording pauses. Each screen owns one saved cursor,
+including the character set, so a save on the alternate screen cannot
+overwrite the normal screen's save. The [character set rules](../specification/terminal-and-encodings.md#terminal-character-sets-and-saved-cursors)
+distinguish that saved value from each input's current state. Admission can
+simulate the same transitions in isolation without changing the live model.
+See the [basis for saving and restoring character sets](../research/terminal-character-sets.md).
+
 Rust integrates strict Win32 and Windows ICU conversion, interprets VT
 sequences, applies display edits and produces bounded results. Admission
 and execution share interpretation rules. Reserve capacity before mutation.

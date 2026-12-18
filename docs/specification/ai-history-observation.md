@@ -213,10 +213,16 @@ this design.
 
 ## History operations and verification
 
-[Rust](../../src/TabTty.Terminal/src/history.rs) resolves both endpoints,
-checks any required terminating hard line break, and combines proofs for
-partial and whole rows. It builds read pages and performs literal searches
-in bounded windows. [C#](../../src/TabTty.Core/NativeTerminalCore.History.cs)
+[Rust](../../src/TabTty.Terminal/src/history.rs) resolves each logical endpoint
+once per ordered operation, preserving the start and end conventions at a soft
+wrap. It reuses those row positions, offsets and the terminating line break
+decision for the range proof, read page and bounded literal search. A distinct
+page continuation needs its own lookup. An ordinary range includes a hard
+break at its end when present. A fixed search end excludes a later appended
+break. At publication Rust resolves the logical range again against current
+history and verifies the proof, including any required break.
+
+[C#](../../src/TabTty.Core/NativeTerminalCore.History.cs)
 copies the fragments and matches into managed results. At publication,
 range verification, permission checks and queue admission form one ordered
 operation. Screen capture, change waits and input status retain their own
@@ -235,6 +241,7 @@ Check terminal, private-channel, Windows and host behavior separately.
 | Scenario | Required observation |
 | --- | --- |
 | Wrap, Japanese text, clusters, hard lines, parked normal model | Correct fragments and search results without moving human panes. |
+| Start and end at soft wraps, then append LF at a fixed search end | Check one lookup per endpoint role per operation. A fresh ordinary range includes the LF. The fixed search stops before it. |
 | Append to an unchanged prefix; reflow | Existing requested content and anchors remain valid. |
 | Edit then restore text before publication | Reject with range_changed, without advancing disclosed progress. |
 | Edit a negative scanned region, overlap, or context | Reject the stale page even when matched text itself is unchanged. |

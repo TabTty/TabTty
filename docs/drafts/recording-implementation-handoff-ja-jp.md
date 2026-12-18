@@ -7,11 +7,11 @@
 | 担当 | 役割 | 現行コードの入口 |
 | --- | --- | --- |
 | Rust セッションと Raw | 全形式の記録境界と受信を順序付ける。プロトコル処理後、文字デコード前に Raw の対象バイトを確定し、マネージドアダプター経由で元バイトを受信順に渡す。リモートエコーを含み、ローカルエコーを除く。 | [ネイティブ ABI](../../src/TabTty.Terminal/src/lib.rs)・[TerminalRecordings.cs](../../src/TabTty.Core/TerminalRecordings.cs) |
-| Rust の Text | Raw と同じ受信範囲から、受信文字と制御操作を順に UTF-8 化する。受信元ごとの復号・解析状態と、どのバイトが記録区間に属するかを追跡する。 | [ネイティブ ABI](../../src/TabTty.Terminal/src/lib.rs)・[Text 操作変換表](../specification/text-log-format-ja-jp.md) |
+| Rust の Text | 端末が確定した受信文字と制御操作の記号を順に UTF-8 化する。対象バイトは Raw と共通。復号器やパーサーを複製せず、未完了単位と各バイトの記録対象区間を追跡する。 | [ネイティブ ABI](../../src/TabTty.Terminal/src/lib.rs)・[Text 操作変換表](../specification/text-log-format-ja-jp.md) |
 | Rust の Terminal | 通常画面の書き込み・消去・移動・退役と、代替画面の切り替えを、実際に画面へ適用した時点で扱う。有効なローカルエコーを含める。 | [画面モデル](../../src/TabTty.Terminal/src/model.rs)・[履歴](../../src/TabTty.Terminal/src/history.rs)・[リフロー](../../src/TabTty.Terminal/src/reflow.rs) |
 | C# のプロファイルとファイル | 接続時に設定と記録形式を確定し、記録パートを準備する。Rust の出力を対応するパートの書き込みキューに入れ、Terminal の BOM、書き込み・永続化・クローズ・失敗・再試行を受け持つ。 | [RecordingSettings.cs](../../src/TabTty.Core/RecordingSettings.cs)・[RecordingLifecycle.cs](../../src/TabTty.Core/RecordingLifecycle.cs)・[SessionRecording.cs](../../src/TabTty.Core/SessionRecording.cs)・[セッションと記録](../specification/session-and-recording-ja-jp.md) |
 
-[プロファイル](../../src/TabTty.Core/ConnectionProfile.cs)から接続開始時に記録設定を確定する。`tc_part_begin` と `tc_part_end` が表示用モデルと任意の Text 受信用モデルの記録境界を揃える。`tc_receive_plan` は表示処理の前に、対象の Raw バイト列にパート番号を付ける。
+[プロファイル](../../src/TabTty.Core/ConnectionProfile.cs)から接続開始時に記録設定を確定する。[セッションごとに一つの端末モデル](../specification/native-terminal-core-ja-jp.md#セッションごとに一つの端末モデル)で `tc_part_begin` と `tc_part_end` が選択した全形式に同じ記録区間を適用する。`tc_receive_plan` は表示処理の前に、対象の Raw バイト列にパート番号を付ける。
 
 ## 1. 受信バイトから Text を作る
 
@@ -45,6 +45,6 @@ TAB・CR・LF はそのまま出す。色・書式・カーソル操作・REP �
 
 ## 検証項目
 
-1. 公開 ABI で Text 21例、Terminal 基本57例・追加42例の期待バイト列を照合する。準備中の最初の出力から各操作、最後の無入力の通常フラッシュ2回まで、0バイトの段階も記録する。期待値は仕様から独立に組み立てる。
+1. 公開 ABI で 文字集合とカーソルを含む [Text の全例](../specification/text-log-format-ja-jp.md#厳密な受け入れ例)、Terminal 基本57例・追加42例の期待バイト列を照合する。準備中の最初の出力から各操作、最後の無入力の通常フラッシュ2回まで、0バイトの段階も記録する。期待値は仕様から独立に組み立てる。
 2. ファイル統合で記録 Off と3形式の全7組み合わせ、BOM と本文のバイト列、新規・空・空でない追記先、形式別の初回本文と後続の障害、停止・再開と再試行を検証する。[デスクトップ受け入れ項目13](../specification/desktop-acceptance-inventory-ja-jp.md)
 3. 正しさと性能を分け、大きな保持履歴での小さな編集、退役、リフローについて訪問量・確保量と所要時間を記録する。[レビュー手順](text-log-format-reviewer-handoff-ja-jp.md)

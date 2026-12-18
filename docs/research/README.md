@@ -5,6 +5,7 @@ use the [specification map](../specification/implementation-readiness.md).
 
 ## Terminal behavior
 
+- [Character sets, saved cursors and local echo](terminal-character-sets.md)
 - Tera Term [terminal and transport behavior](teraterm-behavior-baseline.md) and [encoding choices](teraterm-encoding-baseline.md)
 - Grapheme handling in [Tera Term](teraterm-grapheme-reference.md) and [RLogin](rlogin-grapheme-reference.md)
 - [Backspace and local echo](terminal-backspace-and-local-echo-reference.md) and [mouse routing](terminal-mouse-routing-reference.md)

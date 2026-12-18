@@ -30,7 +30,7 @@ the terminal payload.
 
 One application coordinator owns windows, registrations, the selected vault,
 and admission budgets. One session owns its immutable connection snapshot,
-transport, receive sources, terminal models, input queue, and recording group.
+transport, receive sources, terminal state, input queue, and recording group.
 A terminal tab represents that owner through one or more same-session panes.
 Additional panes do not create new
 transports, receive pipelines, input owners, or recording groups. Broadcast
@@ -158,46 +158,48 @@ vectors, real peers and physical devices. See [session validation](rust-session-
 
 ## Receive and display operations
 
-For Raw, the Rust session
-determines which original bytes belong to the active recording interval
-in the same ordered operation that accepts the terminal payload. This happens
-after protocol processing and before character decoding. Preserve SSH terminal
-DATA and stderr in message order, use Telnet bytes after IAC, option and NVT
+The Rust session determines byte eligibility for Raw and Text when it
+accepts the terminal payload, after protocol processing and before character
+decoding. Preserve SSH terminal DATA and stderr in message order,
+use Telnet bytes after IAC, option and NVT
 processing, and use received serial bytes directly. Authentication, protocol
 messages, and SFTP channel data and stderr stay outside the terminal parser
 and all session logs.
 
 When Raw is selected, Rust delivers each eligible byte once in receive order
-through the managed adapter. Include remote echo, control bytes and malformed
-or incomplete sequences. Exclude local echo. Raw delivery is independent of
+through the managed adapter before admitting Text and display work.
+Include remote echo, control bytes and malformed or incomplete sequences.
+Exclude local echo. Raw delivery is independent of
 successful decoding, VT execution and display updates. C# accepts the supplied
 bytes for the matching session generation and part without reselecting the
 payload from a receive buffer. The writer preserves those bytes exactly,
 without adding headers, source markers or separators.
 
-Each SSH source owns a decoder, VT parser, charset state, last printable
-character, and initial UTF-8-signature state. Telnet/serial have one source.
-Keep partial units across chunks. During display execution, REP repeats
-that source's last printable character, even if another source or local echo
-has updated the screen in the meantime.
-Embedded executable C0 operations receive their own execution ordinal and are
-removed from the eventual completed-sequence representation.
+Each input keeps its own codec state, VT parser and last graphic for REP.
+Each receive source tracks its own initial UTF-8 signature. Partial units
+survive chunk boundaries. SSH DATA and stderr have separate current G0/G1
+designations and selections. On Telnet and serial, reception and enabled
+local echo share those designations and the active selection.
+See [terminal character sets and saved cursors](terminal-and-encodings.md#terminal-character-sets-and-saved-cursors).
 
-Text preserves received operations and their arguments before execution,
-clipping or normalization. For example, `ESC [ 0 0 5 b` gives the single
-marker `!![[REP:005]]!!`. Local echo contributes only to the display and
-its Terminal recording.
+Rust resolves each ordinary character once under the active character set.
+The screen and Text use the same result for an eligible received character.
+Local echo adds no bytes or markers to Raw or Text. A character set change
+from local echo can affect the next received character in both Text and the
+display. Interpretation continues while recording is paused.
 
-Text uses Raw's byte-level interval eligibility, including eligible suffixes of
-units that began before resume. Retain source parser/decoder context through
-pauses, but represent only eligible fragments. Embedded independently recorded
-controls and interleaved sources preserve original order without duplicate bytes;
-see [boundary rules](text-log-format.md#recording-boundaries-and-ordering).
-Terminal's
-[interval and snapshot rules](terminal-log-format.md) attach normal-screen
-eligibility to the moment a display operation takes effect. Source decoding and
-parsing continue through pauses. If an operation completes after resume, capture
-the complete retained spelling of each grapheme it writes or updates, including
+Text preserves the received spelling of operations and arguments before
+execution, clipping or normalization. For example, `ESC [ 0 0 5 b` gives the single
+marker `!![[REP:005]]!!`. Each executable embedded C0 operation has its own
+execution ordinal and is excluded from the enclosing sequence's marker.
+The [Text boundary rules](text-log-format.md#recording-boundaries-and-ordering)
+preserve byte order across interleaved sources and record only eligible
+fragments of units that span intervals.
+
+[Terminal](terminal-log-format.md) captures retained display content.
+Normal-screen eligibility depends on when a display operation takes effect.
+For operations completed after resume, capture the complete retained
+spelling of each grapheme written or updated, including
 a base received while paused. Other content written only while paused remains
 ineligible. An alternate snapshot after resume includes the whole current
 screen, including paused edits. Exit while paused settles it without output.
@@ -216,7 +218,7 @@ zero disables that trigger. See [capture boundaries](terminal-log-format.md#norm
 If UTF-8 `C3` arrives while paused and `A9 0A` arrives after resume,
 Raw gets `A9 0A` and Text gets `!![[FRG:hex=A9]]!!` followed by LF. On an
 empty normal screen Terminal gets `é` and LF (`E9 00 0A 00` before accounting
-for the file BOM). The display decoder retains the leading byte across pause.
+for the file BOM). The source decoder retains the leading byte across pause.
 
 ## Initial recording preparation
 
@@ -270,9 +272,15 @@ destination, claims a serial when needed and opens the complete set of selected
 files. On failure or cancellation before handoff, preparation closes the
 handles it acquired and releases its name claim. The writer takes ownership of
 the prepared files for that part only. C# assigns the part number and requests
-activation after preparing all selected files. Rust orders activation and
-cutoff with reception and determines eligible content for every selected
-format. When Pause races EOF or close, Rust delivers each eligible tail once.
+activation after preparing all selected files.
+
+Rust validates and admits [recording interval operations](native-terminal-core.md#recording-operation-interface)
+in session order alongside reception. Each event applies at most one interval
+transition across all selected formats. Rust determines eligible content and
+delivers each eligible tail once even when Pause races EOF or close. C# checks the
+connection generation, group state and part ownership and uses Rust's
+interval outcome without repeating the terminal checks.
+
 The C# writer owns queue admission, writes, drain, flush and actual release.
 The interval can end while the writer still holds
 its files. Wait for that release before activating a part that requires those
@@ -620,6 +628,20 @@ pause and `82 FF` after resume, expect exactly `41 E3` and `82 FF` in the two
 parts. Race receive with cutoff, repeat EOF and close, and check that late
 results cannot enter a replacement part. With Raw disabled, expect no Raw
 output at the adapter and no Raw file.
+
+On a blank normal screen with local echo enabled on Telnet or serial,
+receive `ESC ( 0`, echo `q`, then receive `q`. Verify Raw `1B 28 30 71`,
+Text `!![[ESC:"(0"]]!!─` and display `──`. With no intervening capture,
+an orderly stop writes `──` to Terminal (`00 25 00 25` excluding the BOM).
+
+Repeat from a fresh screen for each of these cases.
+
+- Receive `ESC (`, echo `X`, receive `0q`. Expect `X─` on screen and
+  `!![[ESC:"(0"]]!!─` in Text. Echo cannot complete the pending designation.
+- Receive `a`, echo `X`, receive `CSI 2 b`. Expect `aXaa` on screen and
+  `a!![[REP:2]]!!` in Text. Echo cannot replace the peer's last graphic.
+- Receive `ESC ( 0`, echo `ESC ( B`, receive `q`. Expect `q` on screen and
+  `!![[ESC:"(0"]]!!q` in Text. Raw still contains `1B 28 30 71`.
 
 Exercise every byte split of representative UTF-8/CP932/JIS/control sequences,
 interleaved stderr/local echo, CRLF across chunks, and recording cutoffs inside

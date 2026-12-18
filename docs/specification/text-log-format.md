@@ -10,11 +10,11 @@ to capture the displayed result.
 [Raw and Text](session-and-recording.md#receive-and-display-operations)
 share the same byte-level eligibility. Both exclude local echo,
 locally generated diagnostics, authentication/protocol exchanges and SFTP data.
-Remote echo is received data. Text is UTF-8 without a writer-added BOM;
-an uninterrupted initial UTF-8 signature is consumed by the source decoder,
+Remote echo is received data. Text is UTF-8 without a writer-added BOM.
+The source decoder consumes an uninterrupted initial UTF-8 signature,
 including across reads and ordinary flushes. If Text already emitted part of
 that signature as FRG at an interval boundary or to preserve source order,
-emit its remaining eligible bytes as FRG. The display decoder can still
+emit its remaining eligible bytes as FRG. The source decoder can still
 recognize the complete signature for that source. No received
 character is omitted because of a screen/grapheme storage limit. Text is not
 byte-for-byte Raw, a screen dump, or a replay guarantee.
@@ -25,7 +25,14 @@ An operation marker is `!![[NAME]]!!` or `!![[NAME:arguments]]!!`.
 `NAME` consists of two or three uppercase ASCII letters. The delimiters are
 literal printable ASCII.
 
-Ordinary decoded characters are emitted in receive order. TAB, CR and LF are
+For each eligible ordinary received character, Text uses the same Unicode
+character that the terminal resolves for display, before any screen edits
+or storage limits. Under [DEC special graphics](terminal-and-encodings.md#terminal-character-sets-and-saved-cursors),
+`q` becomes `─` (U+2500). A local echo operation on Telnet or serial can
+change this interpretation for later received characters without adding
+its own text or marker.
+
+Emit characters in receive order. TAB, CR and LF are
 preserved exactly, including standalone CR and LF and CRLF across receives.
 Do not expand TAB, add local-wrap newlines, or apply a received edit to earlier
 Text output. REP is an operation marker, not repeated generated text.
@@ -119,8 +126,11 @@ CAN/SUB cancelling a sequence follows its FRG and is emitted once as CAN/SUB.
 | CSI p r / s / u; CSI p SP q; CSI ! p | Generic `!![[CSI:q(s)]]!!`, where s is the complete received body after ESC `[`, including final and intermediates |
 | Any other complete unrecognized form | UNK with the entire original sequence's bytes |
 
-For example, save-position CSI s is `!![[CSI:"s"]]!!`, cursor style CSI 5 SP q
-is `!![[CSI:"5 q"]]!!`, and soft reset is `!![[CSI:"!p"]]!!`.
+Parameterless CSI s and CSI u share the active screen's full saved cursor
+with ESC 7/8 and mode 1048. Text keeps `!![[CSI:"s"]]!!` and `!![[CSI:"u"]]!!`.
+Mode 1049 uses the same per-screen saves and keeps its SM/RM markers.
+Cursor style CSI 5 SP q is `!![[CSI:"5 q"]]!!`. Soft reset
+(DECSTR) is `!![[CSI:"!p"]]!!` and RIS is `!![[ESC:"c"]]!!`.
 The generic form keeps long standard names within the two/three-letter
 NAME rule without collapsing distinct source spellings. It does not turn an
 unrecognized private prefix into a known operation.
@@ -130,7 +140,7 @@ unrecognized private prefix into a known operation.
 | Recognized received form | Text representation |
 | --- | --- |
 | ESC 7 / 8 / D / E / M / H / = / > / c | `!![[ESC:q(s)]]!!`, where s is the received suffix after ESC |
-| Recognized charset designation, including ESC ( or ESC ) followed by its designator | ESC with the entire received suffix; update decoding/charset interpretation for subsequent characters |
+| Terminal character set designation, including ESC ( or ESC ) followed by its designator | ESC with the entire received suffix |
 | Complete codec-owned designation | ESC with its received designation suffix; retain the operation as well as interpreting subsequent text |
 | OSC with numeric selector followed by `;` and payload | `!![[OSC:selector,q(payload),end=BEL]]!!` or `end=ST`; preserve selector spelling and all payload after the first separator |
 | Other complete OSC body | `!![[OSC:q(body),end=BEL]]!!` or `end=ST` |
@@ -173,8 +183,8 @@ including when its multibyte encoding spans reads.
 ## Recording boundaries and ordering
 
 Text interval eligibility is byte-based, at the same accepted terminal-payload
-boundary as Raw. Retain per-source decoding/parsing/charset context through
-pauses, but include only bytes admitted during recording. Do not reintroduce
+boundary as Raw. Decoding, VT parsing and character set changes continue
+through pauses. Include only bytes admitted during recording. Do not reintroduce
 pre-start/paused bytes to complete a readable marker, and do not omit an eligible
 suffix merely because its prefix belonged to another interval.
 
@@ -202,9 +212,8 @@ This specifies successful serialization, not immunity to file-write failure.
 
 ## Exact acceptance examples
 
-Notation in this section: `<ESC>`, `<BS>`, `<CR>`, `<LF>`, `<TAB>` and `<FF>`
-in input descriptions denote received controls/bytes, not literal angle-bracket
-text. Output `\r`, `\n`, `\t` outside quoted marker arguments denote actual
+In input descriptions, `<ESC>`, `<BS>`, `<CR>`, `<LF>`, `<TAB>` and `<FF>`
+denote control bytes. Output `\r`, `\n`, `\t` outside quoted marker arguments denote actual
 characters. ASCII otherwise has its literal UTF-8 bytes. `0` means zero bytes.
 
 | Input or ordered operations | Exact Text result |
@@ -230,6 +239,24 @@ characters. ASCII otherwise has its literal UTF-8 bytes. `0` means zero bytes.
 | `<ESC>[3`, then UTF-8 `あmZ` | `0`, then `!![[FRG:hex=1B5B33]]!!あmZ` |
 | Paused UTF-8 byte `C3`, resume, receive `A9 0A` | `0` while paused and on resume, then `!![[FRG:hex=A9]]!!\n` |
 | Paused UTF-8 `は`, resume, receive combining U+3099 and LF | `0` while paused and on resume, then UTF-8 bytes `E3 82 99 0A` |
+
+### Character set and cursor acceptance cases
+
+Start each case in UTF-8 with the default character sets. Echo denotes a
+local echo operation on Telnet or serial. All other input is received.
+The UTF-8 bytes for `─` are `E2 94 80`.
+
+| Ordered input | Exact Text result |
+| --- | --- |
+| `<ESC>(0`, echo `q`, receive `q` | `!![[ESC:"(0"]]!!─` |
+| Echo `<ESC>(0`, receive `q` | `─` |
+| SSH DATA `<ESC>(0`, stderr `q`, DATA `q` | `!![[ESC:"(0"]]!!q─` |
+| `<ESC>(`, pause, resume, `0q` | First part `!![[FRG:hex=1B28]]!!`, next part `!![[FRG:hex=30]]!!─` |
+| `<ESC>(0<ESC>7<ESC>(B<ESC>[uq` | `!![[ESC:"(0"]]!!!![[ESC:"7"]]!!!![[ESC:"(B"]]!!!![[CSI:"u"]]!!─` |
+| `<ESC>(0<ESC>[s<ESC>[!p<ESC>8q` | `!![[ESC:"(0"]]!!!![[CSI:"s"]]!!!![[CSI:"!p"]]!!!![[ESC:"8"]]!!q` |
+| `<ESC>(0q<ESC>cq` | `!![[ESC:"(0"]]!!─!![[ESC:"c"]]!!q` |
+
+### Checks for all examples
 
 After output has been produced, another ordinary flush without input is 0.
 This does not mean a flush must emit an incomplete unit. For every example,

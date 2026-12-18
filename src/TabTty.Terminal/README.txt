@@ -2,9 +2,12 @@ TabTty Rust terminal core
 
 The Rust terminal model owns source decoding, VT execution, screen buffers,
 retained history, input encoding and the effects for all three log formats.
-DATA and stderr have separate decoder and parser state. Local echo uses UTF-8.
-The supported legacy mappings use Win32 or Windows ICU. JIS designations and
-character conversion use Windows ICU.
+Each input owns its decoder, VT parser and last graphic for REP. Local echo
+uses UTF-8. SSH DATA and stderr have independent current character sets.
+Serial and Telnet input share the current DEC character set with local echo.
+Each screen has one saved cursor including the character set. The supported
+legacy mappings use Win32 or Windows ICU. JIS designations and character
+conversion use Windows ICU.
 
 Rust owns the session protocols and orders operations within each session.
 The application owns recording-file writes, presentation, and AI authorization
@@ -17,9 +20,10 @@ Resource admission
 - tc_create_required and tc_preflight estimate charged capacity before model
   creation and terminal operations. The adapter reserves the estimate and sets
   the limit. Execution checks the admitted operation before making changes.
-- Resize builds a private plan. The adapter prepares both the displayed and
-  receive-only plans before applying either geometry change when Text recording
-  is configured.
+- Resize prepares one display plan including staged Terminal effects. Check
+  its basis before applying it. Discarding it leaves live state unchanged.
+  Text reads resolved received characters and operations before display edits.
+  It needs no screen, scrollback, second interpreter or resize plan.
 - An over-limit recording effect reports refusal separately from terminal
   updates and replies. The recording owner ends the affected part.
 - Snapshot estimates include the immutable copy and the allowance for expanded
@@ -36,10 +40,15 @@ checks the structure sizes and SHA-256 of the app-local DLL before loading it.
 The application checks the pairing at startup. All Rust imports share the
 verified handle.
 
-tc_part_begin and tc_part_end coordinate the display and receive-only
-models. The end request identifies the part that owns the recording.
+tc_part_begin and tc_part_end use one model and one recording interval for
+all selected formats. The end request identifies the owning part.
 tc_receive_plan copies Raw bytes with their part number before checking
-display and Text resource limits. Local echo does not enter Raw recording.
+display and Text resource limits. Local echo contributes no Raw or Text
+payload. The next received character reflects the current character set.
+
+tc_input_key determines both wire bytes and possible echo. tc_input_progress
+checks ordinary input progress. For paste, tc_transmit_boundaries maps
+encoded byte ends to source offsets independently of progress.
 
 Operation numbers for tc_preflight
 
@@ -48,10 +57,11 @@ Operation numbers for tc_preflight
 - 2 flush Text recording
 - 3 snapshot
 
-Source numbers are 0 for DATA, 1 for stderr, and 2 for local echo. Feed flags
-use bits 0 and 1 for Terminal and Text recording and bit 2 for the receive
-observer. Part operations use bit 0 for Terminal, bit 3 for Raw and a separate
-receive-only model for Text. The feed reply queue count starts at bit 8.
+Source numbers are 0 for DATA, 1 for stderr, and 2 for local echo. Display
+feed flags use bit 0 for Terminal and bit 2 for the receive observer. Reject
+bit 1 before mutating the display. In the separate part format mask, bit 0
+selects Terminal, bit 1 selects Text and bit 3 selects Raw. The feed reply
+queue count starts at bit 8.
 
 A model's caller serializes operations. Effect, snapshot, and history row views
 borrow native data. The adapter finishes reading or copies those views while

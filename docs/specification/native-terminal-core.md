@@ -43,7 +43,7 @@ supported controls, encodings and observations.
 
 | Responsibility | Owner |
 | --- | --- |
-| All 47 receive/transmit encodings, independent source state, exact-send and malformed-unit behavior | Rust terminal module calling the approved converters |
+| All 47 receive/transmit encodings, per-source decoding, exact-send and malformed-unit behavior | Rust terminal module calling the approved converters |
 | VT parsing, charset/rendition/modes, normal/alternate screens, Unicode clusters/width, retained rows, reflow and anchor/revision metadata | Rust terminal module |
 | Terminal-dependent key/mouse encoding, replies, strict input preflight, codec closure and local-echo effects | Rust terminal module |
 | Raw byte selection and ordered delivery of the original terminal payload for each recording interval | Rust session |
@@ -60,15 +60,30 @@ the lifetime of the terminal. C# may hold owned immutable snapshots and presenta
 caches; it does not maintain a mutable C# terminal replica or call managed
 codecs/parsers to complete a Rust terminal operation.
 
-When Text is selected, Rust converts eligible received bytes in arrival order.
-Terminal captures eligible retained display content, including enabled local
-echo. Both use the same source decoding and VT interpretation rules.
+### One terminal model per session
 
-The Rust session applies each receive, resize and receive-EOF event once.
-Rust updates the display and delivers eligible recording output under the
-selected format contracts. Only the display generates replies. Verify that a cursor
-position query produces one reply and that EOF flushes an eligible Text tail
-once. Enabling Text must preserve the same display and cursor as disabling it.
+One model owns both screens and the normal screen's scrollback. During
+execution the interpreter resolves each printable character once. Text
+takes eligible received characters before display edits and serializes
+received operations in arrival order. It retains byte provenance, incomplete
+units and literal marker prefixes as needed for [Text output](text-log-format.md).
+It has no separate decoder, VT parser, character set, grid or row index.
+
+Only display execution edits rows and generates replies. Terminal captures
+surviving display content, including enabled local echo. The grid tracks
+unwritten content, TAB spans and wrapping. History retains anchors and
+revision evidence independently. Neither LF nor a flush reconstructs Text
+from rows, so reflow needs no Text offsets or row comparisons.
+
+The session applies each receive, resize and receive-EOF event once. Enabling
+Text leaves the display, cursor and terminal replies unchanged.
+
+A resize prepares one private plan for the display, including any staged
+Terminal output and written-state changes. The adapter reserves the peak
+charge once, validates the plan against the current model before applying
+it and reconciles actual ownership after application or disposal. Cancellation
+or a stale plan leaves the display and recording effects uncommitted.
+Text needs no resize operation.
 
 EOF finalizes reception, not retained display/history ownership. Disconnect
 and tab movement preserve the applicable Rust state until its actual owner
@@ -177,6 +192,20 @@ counts separately at the seam. Preserve their existing meanings rather than
 using one integer offset interchangeably. C# display/layout and UIA adapters
 consume these results without reconstructing mutable terminal state.
 
+### Key input and transmit progress
+
+[`tc_input_key`](../../src/TabTty.Terminal/src/input.rs) determines the wire
+bytes and possible local echo together from the terminal modes. For ordinary
+input, `tc_input_progress` uses confirmed and outstanding bytes to determine
+the next safe boundary, confirmed echo, and whether the encoder can be reused
+or needs closure. Uncertain progress never authorizes echo or a resend.
+
+For paste, `tc_transmit_boundaries` maps encoded byte ends to source offsets.
+The map is independent of submission progress. Its interface has neither a
+`confirmed` input nor a `source_prefix` result. At a stop, the caller uses
+the map and actual progress to find the complete source prefix. Both paths
+use the same Rust transmit-unit rules, including JIS closure at a safe boundary.
+
 ## Shared grapheme operations
 
 Use one Rust rule authority for joining, cell width, drawing-aid eligibility and
@@ -236,10 +265,10 @@ complete scalar or required larger indivisible codec/control unit, even inside
 a grapheme, while keeping CRLF indivisible. Internal chunk completion is neither
 a completed grapheme count nor an additional pacing delay.
 
-Keep source/REP spelling, editable-grid tails and receive-log conversion state
-independent. Each stored cluster spelling retains its first 256 scalars,
-while bounded break state advances over all eligible input, including omitted
-continuations. Width/drawing-aid facts use the retained prefix. One owner's
+Track the source spelling for REP, editable tails in the display grid and
+Text serialization state independently. Each stored cluster spelling retains
+its first 256 scalars, while bounded break state advances over all eligible
+input, including omitted continuations. Width/drawing-aid facts use the retained prefix. One owner's
 saturation cannot return early from an entire source operation or bypass another
 projection or eligible recording stream. Estimate and Execute share definitions
 but start from their own valid state. Preserve ordered intermediate width changes
@@ -293,10 +322,14 @@ use the same definitions rather than separate support lists or independently
 implemented decoder/parser state machines. Cover all contracted encodings
 and controls defined by the terminal contract.
 
-Shared rules do not merge source states or forbid isolated preview state.
-Preserve DATA/stderr independence, source-local last-printable/REP meaning,
-chunk versus EOF behavior, local-echo ordering, and incomplete-unit recording
-provenance, including independently executed embedded C0 controls.
+Each input owns its decoder, incomplete VT sequences and last printable
+character for REP. SSH DATA and stderr keep separate current character sets.
+On serial and Telnet connections, reception and accepted local echo share
+G0, G1 and the active selection. Estimate uses isolated state and applies the
+same [character set and saved cursor transitions](terminal-and-encodings.md#terminal-character-sets-and-saved-cursors)
+as Execute, including resets and screen changes. Preserve chunk versus EOF
+behavior and byte eligibility for incomplete units, including independently
+executed embedded C0 controls.
 
 Resource admission and terminal execution retain distinct responsibilities.
 Admission validates the complete operation and reserves bounded peak state,
@@ -380,7 +413,7 @@ transport startup. Part preparation (including its Terminal BOM) or first
 payload write failure fails the connection. Later write failures leave a
 healthy transport usable. See the [recording lifecycle](session-and-recording.md)
 and [terminal-state failure policy](resources-and-validation.md).
-If preparation succeeds for only some projections, the new
+If preparation succeeds for only some formats, the new
 interval remains inactive for every selected format. The recording module owns
 that group outcome and actual file cleanup; the terminal module cleans up its
 attachment and eligibility state without caller-managed repair. The recording
@@ -389,15 +422,18 @@ remain in the file.
 
 ### Recording operation interface
 
-[TerminalRecordings](../../src/TabTty.Core/TerminalRecordings.cs) coordinates
-the display and the optional receive-only Text state through the
-[native interface](../../src/TabTty.Terminal/src/lib.rs). Raw selection uses
-`tc_receive_plan` before display and Text admission. Local echo reaches only
-the display. A single part number binds each output to the correct writer.
+[TerminalRecordings](../../src/TabTty.Core/TerminalRecordings.cs) uses the
+[native interface](../../src/TabTty.Terminal/src/lib.rs) on the session's
+terminal model. Rust validates the part identity, selected formats and
+allowed transition together before changing the interval. Each format
+derives eligibility from that interval. `tc_receive_plan` delivers Raw bytes
+with their part number before display and Text admission. Local echo
+produces no Raw bytes or Text markers. Select Text at Begin. Setting the
+Text bit (value 2) on a direct display feed fails before mutation.
 
 | Operation | Native entry | Effect |
 | --- | --- | --- |
-| Begin | `tc_part_begin` | Check the selected projections and activate one interval after preparing all files. |
+| Begin | `tc_part_begin` | Check the selected formats and activate one interval after preparing all files. |
 | Cutoff | `tc_part_end` with `abort = 0` | Deliver eligible tails once and end the interval. The writer drains, flushes and closes the files. |
 | Abort | `tc_part_end` with `abort = 1` | Discard unsubmitted recording state after a failure. Preserve terminal updates and replies. |
 
@@ -474,8 +510,9 @@ and publishing later without revalidation would break that contract. The
 internal transition is bounded and synchronous; external callers do not manage
 the terminal gate or raw validation callbacks. MCP/permission policy stays in C#.
 
-[Macro receive observers](../drafts/future-macro-design.md) consume ordered
-output independently of rendering and recording. SFTP filenames have their
+[Macro receive observers](../drafts/future-macro-design.md) consume decoded
+received characters in order before DEC graphics substitution. A received
+`q` still matches `q` when the display shows `─`. SFTP filenames have their
 own strict decoding rules.
 
 ## Windows x64 terminal distribution
@@ -528,6 +565,9 @@ after scrollback retirement. Preserve ABI and preparation-invalidation tests.
 | Windows x64 terminal distribution | Remove each required file in turn from a prepared bundle and verify the publish precheck names it. Repeat in the publish directory before archiving. A complete Release bundle passes. A Debug DLL with its matching Debug record, a record for a different target, and a DLL hash mismatch each prevent ZIP creation. |
 | Terminal ownership | All supported operations and encodings use Rust throughout the session, including failure and pressure paths. |
 | Encoding and input | All 47 identities, chunk splits/malformed input, independent sources, Windows/ICU mappings, strict rejected sends, terminal keys/mouse, paste closure and accepted local echo |
+| Input interface | Verify that neither the DLL nor the managed imports expose `tc_encode_key` or `tc_transmit_cutoff`. Check that the `TerminalKeys` forwarding class has no remaining callers or definition. Numeric keypad Enter sends the configured newline and echoes CRLF when enabled. Application keypad Enter sends `ESC O M` without echo. Stop during an Alt-prefixed emoji and during JIS output. Check confirmed echo and closure. |
+| Model and resize | At fixed geometry and input, compare the extra charge for Text at 100 and 100,000 retained rows. It must be independent of retention. Apply, cancel and invalidate an 8-to-4-column resize with interleaved echo. Compare Text bytes, display and cursor, one reply per cursor query and one eligible tail at EOF. |
+| Recording interface | Reject display flags 2 and 3 without mutation. A late abort for part 1 leaves part 3 active. For Raw alone and all formats together, verify Raw delivery precedes display admission failure. |
 | Shared interpretation | Independent expected state/replies/recording bytes; full command spelling, partial and EOF behavior, embedded controls once, parser limits and numeric overflow; no authoritative native state/effect change on admission rejection |
 | Terminal state | Contracted control/mode combinations, full-screen use, reflow/retirement, alternate parked output, reset, Unicode clusters, snapshots and retained disconnected tabs |
 | Recording lifecycle | All format selections, complete bytes of every part, partial units at pause/resume, literal-prefix and TAB boundaries, alternate transitions, EOF, failure/retry, repeated/invalid operations, cancellation before/after activation, stale writer failure, and valid non-recording effects despite recording rejection |
