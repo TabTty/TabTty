@@ -67,7 +67,7 @@ fn check_empty_column_shifts(model: &mut Model) {
 fn sgr_does_not_scan_deferred_rows() {
     let mut model = Model::new(80, 512, 1000, 1);
     model.terminal_threshold = 3;
-    model.begin_recording(1, 1).unwrap();
+    model.begin_recording(1, 1);
     model.feed(0, "\r\u{feff}".as_bytes(), 1).unwrap();
     for _ in 0..512 { model.feed(0, b"\x1bE", 1).unwrap(); }
     model.feed(0, b"ABCD", 1).unwrap();
@@ -92,7 +92,7 @@ fn empty_column_shifts_at_wrapped_tail() {
     let mut model = Model::new(80, 512, 1000, 1);
     model.feed(0, &b"W\x1bE".repeat(508), 0).unwrap();
     model.terminal_threshold = 3;
-    model.begin_recording(1, 1).unwrap();
+    model.begin_recording(1, 1);
     model.feed(0, "\x1b[H\r\u{feff}\x1b[512;1H\x1bE\x1b[511;79HABCD".as_bytes(), 1).unwrap();
     assert_eq!(model.terminal_log.bytes, b"\xff\xfe");
     assert!(model.screen[510].soft);
@@ -105,7 +105,7 @@ fn empty_column_shifts_at_wrapped_tail() {
 #[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
 fn large_retained_history() {
     let mut model = Model::new(80, 24, 5000, 1);
-    model.begin_recording(1, 1).unwrap();
+    model.begin_recording(1, 1);
     model.feed(0, b"A", 1).unwrap();
     for _ in 1..5000 { model.feed(0, b"\x1bE", 1).unwrap(); }
     assert_eq!(model.history.len(), 4976);

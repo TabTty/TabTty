@@ -14,7 +14,7 @@ internal readonly record struct NativeSftpRequest(
     long Offset = 0, int Count = 0, long Modified = 0, long? Accessed = null, bool CanReplace = false)
 {
     [StructLayout(LayoutKind.Sequential)]
-    private struct Parameters
+    internal struct Parameters
     {
         public SftpCommand Command;
         public int Count;
@@ -23,17 +23,17 @@ internal readonly record struct NativeSftpRequest(
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Plan
+    internal struct Plan
     {
-        public int Operation, ReadLimit, FileData, Mutation;
+        public int ReadLimit, FileData, Mutation;
     }
 
-    internal readonly record struct Prepared(byte Type, int ReadLimit, bool FileData, bool Mutation, int Length);
+    internal readonly record struct Prepared(int ReadLimit, bool FileData, bool Mutation, int Length);
 
     internal Prepared Prepare()
     {
         int length = Build(0, default, out var plan);
-        return new(checked((byte)plan.Operation), plan.ReadLimit, plan.FileData != 0, plan.Mutation != 0, length);
+        return new(plan.ReadLimit, plan.FileData != 0, plan.Mutation != 0, length);
     }
 
     internal void EncodeFrame(uint id, Span<byte> frame)

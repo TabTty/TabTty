@@ -26,11 +26,10 @@ public sealed class TerminalOutput
     internal TerminalReplyQueue Replies { get; } = new();
     private int PendingReplies => Replies.Count;
     private void QueueReply(byte[] reply) => Replies.Enqueue(reply);
-    private uint recordingFlags;
-    private const uint RawRecording = 8;
     private uint intervalFlags;
-    internal Action<int, byte[]>? RawSink { set => native.RawSink = value; }
-    private Action<byte[]>? textRecord, terminalRecord;
+    // Text and Raw are selected once at part activation.
+    private uint DisplayFlags => intervalFlags & NativeTerminalCore.TerminalRecording;
+    private RecordingSinks recordingSinks;
     private bool released;
 
     internal ResourceQuota StateQuota { get; }
@@ -83,25 +82,20 @@ public sealed class TerminalOutput
 
     public void Receive(TerminalReceiveSource source, ReadOnlySpan<byte> payload) => Receive(source, payload, default);
 
-    internal void ConfigureReceiveOnly() => native.ConfigureReceiveOnly();
     internal void SetRecordingThreshold(ulong cells) => native.SetRecordingThreshold(cells);
 
-    private NativeTerminalCore.ReceiveProjection RecordingProjection => new(native, recordingFlags, textRecord);
-
-    internal void Receive(TerminalReceiveSource source, ReadOnlySpan<byte> payload, CancellationToken token,
-        TerminalOutput? receiveOnly = null)
+    internal void Receive(TerminalReceiveSource source, ReadOnlySpan<byte> payload, CancellationToken token)
     {
-        if (!TryReceive(source, payload, token, receiveOnly)) throw new ResourceLimitException();
+        if (!TryReceive(source, payload, token)) throw new ResourceLimitException();
     }
 
-    internal bool TryReceive(TerminalReceiveSource source, ReadOnlySpan<byte> payload, CancellationToken token = default,
-        TerminalOutput? receiveOnly = null)
+    internal bool TryReceive(TerminalReceiveSource source, ReadOnlySpan<byte> payload, CancellationToken token = default)
     {
         if (source is not (TerminalReceiveSource.Data or TerminalReceiveSource.StandardError))
             throw new ArgumentOutOfRangeException(nameof(source));
         token.ThrowIfCancellationRequested();
-        return native.TryFeed((uint)source, payload, recordingFlags, textRecord, terminalRecord,
-            token, QueueReply, PendingReplies, Bell, projection: receiveOnly?.RecordingProjection ?? default);
+        return native.TryFeed((uint)source, payload, DisplayFlags, recordingSinks,
+            token, QueueReply, PendingReplies, Bell);
     }
 
     internal void EchoUtf8(ReadOnlySpan<byte> payload, ResourceReservation? prepaid = null)
@@ -110,18 +104,17 @@ public sealed class TerminalOutput
     }
 
     internal bool TryEcho(ReadOnlySpan<byte> payload, ResourceReservation? prepaid = null) =>
-        native.TryFeed(2, payload, recordingFlags, textRecord, terminalRecord, replySink: QueueReply,
+        native.TryFeed(2, payload, DisplayFlags, recordingSinks, replySink: QueueReply,
             pendingReplies: PendingReplies, bell: Bell, prepaid: prepaid);
 
-    internal ResourceReservation ReserveEcho(ReadOnlySpan<byte> payload) => native.ReserveEcho(payload, recordingFlags, PendingReplies);
+    internal ResourceReservation ReserveEcho(ReadOnlySpan<byte> payload) => native.ReserveEcho(payload, DisplayFlags, PendingReplies);
 
     public void CompleteReceive()
     {
         if (!TryCompleteReceive()) throw new ResourceLimitException();
     }
 
-    internal bool TryCompleteReceive(TerminalOutput? receiveOnly = null, bool flushText = false) =>
-        native.TryComplete(recordingFlags, textRecord, terminalRecord, receiveOnly?.RecordingProjection ?? default, flushText);
+    internal bool TryCompleteReceive() => native.TryComplete(DisplayFlags, recordingSinks);
 
     public TerminalSnapshot GetRows() =>
         native.TrySnapshot(out var snapshot) ? snapshot! : throw new ResourceLimitException();
@@ -129,13 +122,14 @@ public sealed class TerminalOutput
     internal AiTerminalState ReadAiScreenState() => native.ReadScreenState();
     internal (long Id, long Revision) ReadAiScreenRow(int row, int first, int last, Action<TerminalCell> visit) =>
         native.ReadScreenRow(row, first, last, visit);
-    internal int PrepareHistory() => native.PrepareHistory();
+    internal int PrepareHistory(bool allowBuild = true) => native.PrepareHistory(allowBuild);
 
     internal TerminalHistory.HistoryPage ReadHistoryPage(AiTerminalState state, TerminalHistory.Span? requested,
         TerminalHistory.Point? position, int rows, int bytes, int outputBudget, CancellationToken token) =>
         native.ReadHistoryPage(state, requested, position, rows, bytes, outputBudget, token);
 
-    internal void VerifyHistoryRanges(TerminalHistory.Span[] ranges, CancellationToken token) => native.VerifyHistoryRanges(ranges, token);
+    internal void VerifyHistoryRanges(NativeTerminalCore.HistoryVerification verification) =>
+        native.VerifyHistoryRanges(verification);
 
     internal NativeTerminalCore.HistorySearch CaptureHistorySearch(TerminalHistory.SearchCursor? cursor,
         string query, int context, long started, CancellationToken token) =>
@@ -151,19 +145,19 @@ public sealed class TerminalOutput
         Resize(width, height, plan);
     }
 
-    internal NativeTerminalCore.PreparedResize? PrepareNativeResize(int width, int height, TerminalOutput? receiveOnly = null)
+    internal NativeTerminalCore.PreparedResize? PrepareNativeResize(int width, int height)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(width, 2);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(width, 1024);
         ArgumentOutOfRangeException.ThrowIfLessThan(height, 1);
         int bounded = Math.Min(height, Math.Min(512, retainedRowLimit));
-        return columns == width && rows == bounded ? null : native.PrepareResize(width, bounded, receiveOnly?.RecordingProjection ?? default);
+        return columns == width && rows == bounded ? null : native.PrepareResize(width, bounded);
     }
 
     internal void Resize(int width, int height, NativeTerminalCore.PreparedResize? plan)
     {
         if (plan is null) return;
-        plan.Apply(textRecord, terminalRecord);
+        plan.Apply(recordingSinks.Terminal);
         columns = width;
         rows = Math.Min(height, Math.Min(512, retainedRowLimit));
     }
@@ -173,41 +167,38 @@ public sealed class TerminalOutput
 
     internal byte[][] TakeReplies() => Replies.Drain();
 
-    internal void BeginPart(TerminalOutput? text, int interval, bool raw,
-        Action<byte[]>? publishTerminal, Action<byte[]> publishText, Action rejected)
+    internal void BeginPart(int interval, RawReceiver? publishRaw,
+        RecordingSinks sinks, Action rejected)
     {
-        uint flags = (publishTerminal is null ? 0U : 1U) | (raw ? RawRecording : 0U);
-        native.BeginPart(text?.native, flags, interval);
+        uint flags = (publishRaw is null ? 0 : NativeTerminalCore.RawRecording) |
+            (sinks.Text is null ? 0 : NativeTerminalCore.TextRecording) |
+            (sinks.Terminal is null ? 0 : NativeTerminalCore.TerminalRecording);
+        native.BeginPart(flags, interval);
         intervalFlags = flags;
-        recordingFlags = flags & 3;
-        terminalRecord = publishTerminal;
+        native.RawSink = publishRaw;
+        recordingSinks = sinks;
         native.RecordingRefused = rejected;
-        if (text is not null)
-        {
-            text.intervalFlags = text.recordingFlags = 2;
-            text.textRecord = publishText;
-            text.native.RecordingRefused = rejected;
-        }
     }
 
-    internal void EndPart(TerminalOutput? text, int owner, int interval, bool abort)
+    internal RecordingEnd EndPart(int owner, int interval, bool abort)
     {
-        native.EndPart(intervalFlags, owner, interval, abort, text?.RecordingProjection ?? default, terminalRecord);
-        text?.DetachPart();
+        if (intervalFlags == 0) return RecordingEnd.Inactive;
+        var result = native.EndPart(intervalFlags, owner, interval, abort, recordingSinks);
         DetachPart();
+        return result;
     }
 
     private void DetachPart()
     {
         intervalFlags = 0;
-        recordingFlags = 0;
+        native.RawSink = null;
         native.RecordingRefused = null;
-        textRecord = terminalRecord = null;
+        recordingSinks = default;
     }
 
     internal void FlushText()
     {
-        if (textRecord is not null && !native.TryFlushText(recordingFlags, textRecord, terminalRecord))
+        if (recordingSinks.Text is not null && !native.TryFlushText(DisplayFlags, recordingSinks))
             throw new ResourceLimitException();
     }
 
@@ -217,8 +208,7 @@ public sealed class TerminalOutput
         native.Dispose();
         Replies.Clear();
         native.ReceiveObserver = null;
-        native.RecordingRefused = null;
-        textRecord = terminalRecord = null;
+        DetachPart();
     }
 }
 

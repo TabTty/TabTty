@@ -54,5 +54,6 @@ foreach($file in 'libcrypto-3-x64.dll','TabTty.Native.dll'){
     "PASS $file load"
 }
 [CheckSessionLibrary]::Check((Join-Path $root 'tabtty_terminal.dll'),
-    @('tc_create_required','tc_create','tc_receive_plan','tc_part_begin','tc_part_end','tc_telnet_receive','tc_destroy'))
+    @('tc_create_required','tc_create','tc_receive_plan','tc_part_begin','tc_part_end_required',
+      'tc_part_end','tc_telnet_receive','tc_destroy'))
 "PASS terminal load and session exports"

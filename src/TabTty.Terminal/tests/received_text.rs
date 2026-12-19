@@ -1,27 +1,16 @@
-use std::{cell::Cell, ffi::c_void, mem::MaybeUninit, ptr, slice};
+use std::{mem::MaybeUninit, slice};
 use tabtty_terminal::*;
 
-struct Handle(*mut c_void);
+#[path = "support/handle.rs"]
+mod handle;
+use handle::Handle;
 
-impl Handle {
-    fn encoded(page: u32) -> Self {
-        let mut handle = ptr::null_mut();
-        assert_eq!(unsafe { tc_create(80, 5, 100, 1, page, 0, u64::MAX, &mut handle) }, 0);
-        Self(handle)
-    }
-}
+#[path = "support/flush.rs"]
+mod flush;
 
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe { tc_destroy(self.0) }
-    }
-}
-
-struct Session {
-    display: Handle,
-    text: Handle,
-    interval: Cell<u32>,
-}
+#[path = "support/recording.rs"]
+mod recording;
+use recording::Session;
 
 impl Session {
     fn new() -> Self {
@@ -29,18 +18,8 @@ impl Session {
     }
 
     fn encoded(page: u32) -> Self {
-        let display = Handle::encoded(page);
-        let text = Handle::encoded(page);
-        assert_eq!(unsafe { tc_receive_only(text.0) }, 0);
-        let session = Self { display, text, interval: Cell::new(0) };
-        session.resume();
-        session
-    }
-
-    fn resume(&self) {
-        let owner = self.interval.get() + 1;
-        assert_eq!(unsafe { tc_part_begin(self.display.0, self.text.0, 0, owner) }, 0);
-        self.interval.set(owner);
+        const TEXT: u32 = 2;
+        Self::recording(Handle::create(80, 5, 100, page, false), TEXT)
     }
 
     fn receive(&self, bytes: &[u8], expected: &[u8]) {
@@ -48,50 +27,34 @@ impl Session {
     }
 
     fn from_source(&self, source: u32, bytes: &[u8], expected: &[u8]) {
-        self.feed(2, source, bytes, expected);
-    }
-
-    fn feed(&self, flags: u32, source: u32, bytes: &[u8], expected: &[u8]) {
-        let mut display = MaybeUninit::uninit();
-        let mut text = MaybeUninit::uninit();
-        unsafe {
-            assert_eq!(tc_feed(self.display.0, self.text.0, flags, source, bytes.as_ptr(), bytes.len() as u32,
-                0, display.as_mut_ptr(), text.as_mut_ptr()), 0);
-            Self::check(text.assume_init(), expected);
-        }
-    }
-
-    fn flush(&self) {
-        self.flush_with_flags(2);
-    }
-
-    fn cutoff(&self, expected: &[u8]) {
-        let owner = self.interval.get();
-        let mut display = MaybeUninit::uninit();
         let mut out = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_part_end(self.display.0, self.text.0, 0, owner, owner + 1, 0,
-                display.as_mut_ptr(), out.as_mut_ptr()), 0);
-            self.interval.set(owner + 1);
+            assert_eq!(tc_feed(self.display.0, source, bytes.as_ptr(), bytes.len() as u32,
+                0, out.as_mut_ptr()), 0);
             Self::check(out.assume_init(), expected);
         }
     }
 
+    fn cutoff(&self, expected: &[u8]) {
+        unsafe { Self::check(self.end_interval(), expected); }
+    }
+
     fn eof(&self, expected: &[u8]) {
-        let mut display = MaybeUninit::uninit();
-        let mut text = MaybeUninit::uninit();
+        let mut out = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_complete(self.display.0, self.text.0, 2, 0, 1, display.as_mut_ptr(), text.as_mut_ptr()), 0);
-            Self::check(text.assume_init(), expected);
+            assert_eq!(tc_complete(self.display.0, 0, out.as_mut_ptr()), 0);
+            Self::check(out.assume_init(), expected);
         }
     }
 
-    fn flush_with_flags(&self, flags: u32) {
-        let mut out = MaybeUninit::uninit();
-        unsafe {
-            assert_eq!(tc_flush_text(self.text.0, flags, out.as_mut_ptr()), 0);
-            Self::check(out.assume_init(), b"");
-        }
+    #[track_caller]
+    fn flush(&self) {
+        self.display.check_flush(0, "Text");
+    }
+
+    #[track_caller]
+    fn flush_twice(&self) {
+        self.display.check_repeated_flush(0, "Text");
     }
 
     unsafe fn check(out: Effects, expected: &[u8]) {
@@ -114,12 +77,10 @@ fn legacy_character_bytes_survive_boundaries_and_string_decoding() {
     session.receive(b"\x1b]0;\x82\xa0\x82\x07", b"!![[FRG:hex=1B5D303B82A0]]!!!![[BAD:hex=82]]!!!![[FRG:hex=07]]!!");
     session.receive(b"\x82", b"");
     session.eof(b"!![[FRG:hex=82]]!!");
-    session.flush();
-    session.flush();
+    session.flush_twice();
     let session = Session::encoded(50220);
     session.receive(b"\x1b$B\x24\x22\x1b(B", "!![[ESC:\"$B\"]]!!あ!![[ESC:\"(B\"]]!!".as_bytes());
-    session.flush();
-    session.flush();
+    session.flush_twice();
 }
 
 #[test]
@@ -128,8 +89,32 @@ fn eof_settles_a_literal_prefix_before_a_later_partial_character() {
     s.receive(b"!\xc3", b"");
     s.eof(b"!![[FRG:hex=21]]!!!![[FRG:hex=C3]]!!");
     s.cutoff(b"");
-    s.flush_with_flags(0);
-    s.flush_with_flags(0);
+    s.flush_twice();
+}
+
+#[test]
+fn invalid_byte_after_string_escape_belongs_to_a_new_operation() {
+    let s = Session::new();
+    s.receive(b"\x1b]x\x1b\xffq", b"!![[FRG:hex=1B5D78]]!!!![[FRG:hex=1B]]!!!![[BAD:hex=FF]]!!q");
+    s.eof(b"");
+    s.cutoff(b"");
+}
+
+#[test]
+fn incomplete_character_after_string_escape_separates_the_old_string_at_cutoff() {
+    let expected = b"!![[FRG:hex=1B5D78]]!!!![[FRG:hex=1BC3]]!!";
+    let s = Session::new();
+    s.receive(b"\x1b]x\x1b\xc3", b"");
+    s.flush();
+    s.eof(expected);
+    s.eof(b"");
+    s.cutoff(b"");
+
+    let s = Session::new();
+    s.receive(b"\x1b]x\x1b\xc3", b"");
+    s.cutoff(expected);
+    s.resume();
+    s.receive(b"\xa9q", b"!![[FRG:hex=A9]]!!q");
 }
 
 #[test]
@@ -141,8 +126,7 @@ fn escape_after_unterminated_string_starts_a_new_control() {
     s.receive(b"!\xc3", b"");
     s.from_source(1, b"z", b"!!![[FRG:hex=C3]]!!z");
     s.receive(b"\xa9", b"!![[FRG:hex=A9]]!!");
-    s.flush();
-    s.flush();
+    s.flush_twice();
 }
 
 #[test]
@@ -164,8 +148,7 @@ fn ordinary_flushes_at_every_byte_split_preserve_complete_operations() {
             s.receive(&input[..split], if split == input.len() { expected } else { b"" });
             s.flush();
             s.receive(&input[split..], if split == input.len() { b"" } else { expected });
-            s.flush();
-            s.flush();
+            s.flush_twice();
         }
     }
 }
@@ -179,8 +162,7 @@ fn unknown_escapes_invalid_units_and_c1_preserve_order_and_original_bytes() {
     session.receive(b"\x1b]0;\xe3", b"");
     session.from_source(1, b"X", b"!![[FRG:hex=1B5D303BE3]]!!X");
     session.receive(b"\x81\x82\x07", b"!![[FRG:hex=818207]]!!");
-    session.flush();
-    session.flush();
+    session.flush_twice();
 }
 
 #[test]
@@ -191,8 +173,7 @@ fn utf8_records_original_invalid_bytes_and_an_interrupted_initial_signature() {
     session.from_source(1, b"X", b"!![[FRG:hex=EF]]!!X");
     session.receive(&[0xbb, 0xbf], b"!![[FRG:hex=BBBF]]!!");
     session.receive(&[0xff, 0xef, 0xbf, 0xbd], "!![[BAD:hex=FF]]!!�".as_bytes());
-    session.flush();
-    session.flush();
+    session.flush_twice();
 }
 
 #[test]
@@ -201,8 +182,7 @@ fn text_quotes_string_controls_without_executing_the_payload() {
     session.receive(b"\x1b]0;a]]!!b", b"");
     session.flush();
     session.receive(b"\x07", br#"!![[OSC:0,"a\u005D\u005D!!b",end=BEL]]!!"#);
-    session.flush();
-    session.flush();
+    session.flush_twice();
 }
 
 #[test]
@@ -213,8 +193,7 @@ fn interleaved_sources_fragment_a_control_at_the_interruption() {
     session.receive(b"3", b"");
     session.flush();
     session.receive(b"1m", b"!![[FRG:hex=33316D]]!!");
-    session.flush();
-    session.flush();
+    session.flush_twice();
 }
 
 #[test]
@@ -225,8 +204,7 @@ fn literal_marker_prefix_is_escaped_and_a_partial_prefix_finishes_once() {
     session.receive(b"[[BS]]!!", b"!![[!![[]]!!BS]]");
     session.flush();
     session.cutoff(b"!![[FRG:hex=2121]]!!");
-    session.flush_with_flags(0);
-    session.flush_with_flags(0);
+    session.flush_twice();
 }
 
 #[test]
@@ -241,8 +219,7 @@ fn numeric_controls_preserve_the_received_spelling() {
     ] {
         let session = Session::new();
         session.receive(input, expected);
-        session.flush();
-        session.flush();
+        session.flush_twice();
     }
 }
 
@@ -278,18 +255,16 @@ fn text_acceptance_examples_preserve_each_operation_boundary() {
     ];
     for case in cases {
         let session = Session::new();
-        let mut flags = 2;
         for step in *case {
             match step {
-                Receive(source, input, expected) => session.feed(flags, *source, input, expected),
-                Flush => session.flush_with_flags(flags),
+                Receive(source, input, expected) => session.from_source(*source, input, expected),
+                Flush => session.flush(),
                 Eof(expected) => session.eof(expected),
-                Stop(expected) => { session.cutoff(expected); flags = 0; }
-                Resume => { session.resume(); flags = 2; }
+                Stop(expected) => session.cutoff(expected),
+                Resume => session.resume(),
             }
         }
-        session.flush_with_flags(flags);
-        session.flush_with_flags(flags);
+        session.flush_twice();
     }
 }
 
@@ -298,6 +273,5 @@ fn single_controls_preserve_tabs_and_line_endings_and_name_other_controls() {
     let session = Session::new();
     session.receive(b"\t\rX\n\x0c", b"\t\rX\n!![[FF]]!!");
     session.receive(b"\x1f", b"!![[US]]!!");
-    session.flush();
-    session.flush();
+    session.flush_twice();
 }

@@ -1,10 +1,11 @@
 use crate::unicode::{GraphemeState, Unicode};
+use crate::receive::{DecodedUnit, SourceBytes};
 use crate::{
-    account, CellView, Effects, FormatView, ReceiveObservation, RowView, ScreenRowView, TextPosition,
+    account, CellOrigin, CellView, Effects, FormatView, ReceiveObservation, RowView, ScreenRowView, TextPosition,
     ScreenState, SnapshotView, Stats, LIVE_MODELS,
 };
 #[cfg(windows)]
-use crate::legacy_receive::{in_receive_apartment, BatchConverter, Receiver};
+use crate::legacy_receive::{in_receive_apartment, BatchConverter, Event, Receiver};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -14,12 +15,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 #[cfg(test)]
 std::thread_local! {
-    pub(super) static SCROLL_NEIGHBOR_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
-    pub(super) static SPLIT_OWNER_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
     pub(super) static TAB_TAIL_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
     pub(super) static ERASED_COLUMN_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
     pub(super) static TEXT_CONTENT_COLUMN_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
-    static SPLIT_EDIT_COLUMN_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
 }
 
 #[cfg(all(test, windows))]
@@ -55,6 +53,7 @@ mod admission_tests;
 mod history;
 #[path = "reflow.rs"]
 mod reflow;
+pub(crate) use history::MAX_DEPENDENCIES;
 pub use history::{HistoryFragmentView, HistoryMatchView, HistoryPageView, HistoryPoint, HistoryProof, HistoryRange,
     HistorySearchCheckpoint, HistorySearchPageView, HistorySearchWindow, OrdinalEquals};
 // Native identities are process-unique and disjoint from C#'s positive row IDs.
@@ -65,6 +64,7 @@ fn next_row_id() -> i64 {
         .expect("Native terminal row identity space exhausted.")
 }
 const NULL: u16 = u16::MAX;
+const MAX_FORMATS_PER_COLUMN: usize = 256;
 const RECORDING_EFFECT_LIMIT: usize = 256 * 1024;
 pub const UNSUPPORTED: i32 = 2;
 pub const RESOURCE: i32 = 3;
@@ -80,6 +80,20 @@ struct PendingTerminalTab {
     origin: u64,
     columns: u16,
     marks: usize,
+}
+
+#[derive(Clone, Copy)]
+enum CaptureAction { Discard, Submit, Retire }
+
+#[derive(Clone, Copy)]
+struct TerminalCapture {
+    alternate: bool,
+    action: CaptureAction,
+}
+
+impl TerminalCapture {
+    const SUBMIT: Self = Self { alternate: false, action: CaptureAction::Submit };
+    const RETIRE: Self = Self { alternate: false, action: CaptureAction::Retire };
 }
 
 #[derive(Default)]
@@ -119,6 +133,18 @@ impl RecordingBuffer {
         self.bytes.clear();
         self.refused = false;
         self.pending_terminal_tab = None;
+    }
+
+    // The last Vec growth can double any capacity below the output bound.
+    // The previous allocation overlaps a reallocation, and the final buffer
+    // stays live while the managed adapter copies chunks for the writer.
+    fn peak_growth(&self, bytes: usize) -> u64 {
+        if bytes == 0 { return 0; }
+        let growth = if self.bytes.capacity() < bytes { (bytes * 2).max(8) } else { 0 };
+        // At least 4093 payload bytes per non-final chunk. Include x64 array
+        // headers, alignment, list entries and the list's backing array.
+        let chunks = (bytes + 4092) / 4093;
+        (growth + bytes + chunks * 48 + 64) as u64
     }
 
     fn append(&mut self, bytes: &[u8]) {
@@ -293,6 +319,14 @@ impl RecordingBuffer {
         self.append(b"\"");
     }
 
+    fn escape_marker(&mut self, sequence: &[u8]) -> Result<(), i32> {
+        let spelling = sequence.strip_prefix(&[27]).ok_or(RESOURCE)?;
+        self.append(b"!![[ESC:");
+        self.quoted(std::str::from_utf8(spelling).map_err(|_| RESOURCE)?);
+        self.append(b"]]!!");
+        Ok(())
+    }
+
     fn string_marker(&mut self, sequence: &[u8], bel: bool) {
         let name: &[u8] = match sequence.get(1) {
             Some(b']') => b"OSC", Some(b'P') => b"DCS", Some(b'X') => b"SOS",
@@ -364,7 +398,7 @@ impl CellView {
             foreground: s.fg,
             background: s.bg,
             flags: s.flags,
-            covered_input_space: false,
+            origin: CellOrigin::Ordinary,
             glyph_flags: 0,
             anchors_wrap_padding: false,
             blank: Default::default(),
@@ -379,6 +413,22 @@ impl CellView {
     }
 }
 #[derive(Clone, Copy)]
+struct CellShift {
+    start: usize,
+    count: usize,
+    columns: usize,
+    insert: bool,
+}
+
+impl CellShift {
+    fn project(self, column: usize) -> usize {
+        if column < self.start { column }
+        else if self.insert { (column + self.count).min(self.columns - 1) }
+        else { column.saturating_sub(self.count).max(self.start) }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct LogicalPosition { id: i64, utf16: i64, stored: i64 }
 #[derive(Clone, Copy)]
 struct RowContinuation(Option<LogicalPosition>);
@@ -386,32 +436,12 @@ struct RowContinuation(Option<LogicalPosition>);
 struct RowAdvance {
     row_id: i64,
     continuation: RowContinuation,
-    excluded: bool,
-    tracks_shifts: bool,
-    recorded_tail: Option<RecordedRow>,
 }
 
 impl RowAdvance {
     fn apply(self, next: &mut Row) {
-        next.excluded |= self.excluded;
         if next.id == self.row_id { return; }
-        // A received wrap joins both fragments into the same revision.
-        // The destination's old standalone ending cannot finalize a later split.
-        if self.continuation.0.is_some() {
-            if let Some(prior) = &mut next.submitted { prior.fragment_end = FragmentEnd::Shared; }
-        }
         next.start_after(self.continuation);
-        if let Some(prior) = self.recorded_tail {
-            if self.tracks_shifts && next.shifted_submission.is_none() {
-                next.track_shifted_submission();
-            }
-            if let Some(existing) = &mut next.submitted {
-                existing.prepend_wrapped(prior);
-            } else {
-                next.submitted = Some(prior);
-            }
-            next.submitted_revision = -1;
-        }
     }
 }
 
@@ -422,17 +452,18 @@ impl LogicalPosition {
 struct Row {
     id: i64,
     logical: LogicalPosition,
+    // Included only by ranges crossing into this logical line.
+    entry_revision: i64,
+    break_revision: i64,
     revision: i64,
     content_revision: i64,
-    submitted_revision: i64,
     tab_revision: u64,
     cells: Vec<CellView>,
     arena: Vec<u16>,
     plain: Vec<u16>,
+    // Trailing display cells with no corresponding received history text.
+    display_padding: u16,
     positions: Vec<TextPosition>,
-    submitted: Option<RecordedRow>,
-    shifted_submission: Option<Box<RecordedColumns>>,
-    split_recording: Option<Box<SplitRecording>>,
     tabs: Vec<TabSpan>,
     formats: Option<Box<RowFormats>>,
     wrapped_columns: u16,
@@ -445,8 +476,7 @@ struct Row {
     margin_prefix_end: u16,
     graphics: GraphicColumns,
     positioned_wrap_anchors: PositionedWrapAnchors,
-    positioned_graphic_query: std::cell::Cell<u32>,
-    excluded: bool,
+    positioned_graphic_query: std::cell::Cell<PositionedGraphicQuery>,
     soft: bool,
     state: u8,
 }
@@ -502,6 +532,47 @@ impl GraphicColumns {
     fn remember_erase_at_mark(&mut self) { self.extent_and_mark |= Self::ERASED_AT_MARK; }
 
     fn has_erase_at_mark(&self) -> bool { self.extent_and_mark & Self::ERASED_AT_MARK != 0 }
+}
+
+// Complementary prefix and suffix queries share one empty interval and
+// one witness. A 1,024-column row needs 10 bits for the start, 11 for the
+// exclusive end and 11 for the one-based witness (zero means absent).
+#[derive(Clone, Copy, Default)]
+#[repr(transparent)]
+struct PositionedGraphicQuery(u32);
+
+impl PositionedGraphicQuery {
+    const END_SHIFT: u32 = 10;
+    const WITNESS_SHIFT: u32 = 21;
+    const RANGE_MASK: u32 = (1 << Self::WITNESS_SHIFT) - 1;
+
+    fn empty_columns(self) -> Range<usize> {
+        let start = self.0 & ((1 << Self::END_SHIFT) - 1);
+        let end = (self.0 & Self::RANGE_MASK) >> Self::END_SHIFT;
+        start as usize..end as usize
+    }
+
+    fn witness(self) -> Option<usize> {
+        ((self.0 >> Self::WITNESS_SHIFT) as usize).checked_sub(1)
+    }
+
+    fn with_witness(self, column: usize) -> Self {
+        Self((self.0 & Self::RANGE_MASK) | ((column as u32 + 1) << Self::WITNESS_SHIFT))
+    }
+
+    fn with_empty_columns(self, columns: Range<usize>) -> Self {
+        Self((self.0 & !Self::RANGE_MASK) | columns.start as u32 | ((columns.end as u32) << Self::END_SHIFT))
+    }
+
+    fn invalidate(&mut self, columns: Range<usize>) {
+        let empty = self.empty_columns();
+        if self.witness().map_or(false, |column| columns.contains(&column)) {
+            self.0 &= Self::RANGE_MASK;
+        }
+        if columns.start < empty.end && empty.start < columns.end {
+            self.0 &= !Self::RANGE_MASK;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -563,37 +634,24 @@ const PROMOTED_PADDING: u8 = 2;
 // The projected spacing was resolved when the fragments reached their
 // original width. Later rewraps transport that extent with the cells.
 const STABLE_WRAP_PROJECTION: u8 = 4;
-// An independent inserted row can separate two fragments of the same split.
-const INSERTED_LAYOUT_GAP: u8 = 8;
 // The prefix before the rightmost wide glyph has been measured on this row.
 const KNOWN_MARGIN_PREFIX: u8 = 16;
-// The physical wrap of an appended split belongs to the suffix.
-const SPLIT_EXTENSION_WRAP: u8 = 32;
-// Tab layout can change without changing any graphic cells.
-const UNSUBMITTED_TAB_LAYOUT: u8 = 64;
 // A projected row can carry erased wide cells after a tab. The bit lets
 // ordinary narrow edits skip searching for that provenance.
 const HAS_ERASED_WIDE_TAB_TAIL: u8 = 128;
 
 const ROW_DIRTY: u8 = 1;
-const ROW_JOINS_SUBMISSION: u8 = 2;
-const ROW_SHORTENED_SUBMISSION: u8 = 4;
-const ROW_RECORDING_CONTINUATION: u8 = 8;
-const ROW_PENDING_RECORDING_SPLIT: u8 = 16;
-const ROW_RECORDING_BREAK: u8 = 32;
-const ROW_INSERTED_RECORDING_ROW: u8 = 64;
-const ROW_SPLIT_REVISION_SOURCE: u8 = 128;
+const ERASED_WRAP: u8 = 2;
+const TRAILING_WRAP: u8 = 4;
+const FORMAT_WRAP: u8 = 8;
+const SHIFTED_CONTINUATION: u8 = 16;
 
-#[derive(Default)]
-struct TextSubmission {
-    changed: bool,
-    keeps_replacement_link: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryTail {
+    End,
+    Graphic,
+    Format,
 }
-
-// Screen positions are only an index. The unresolved receipt belongs to
-// the row and moves into the existing scrollback revision index with it.
-#[derive(Default)]
-struct PendingTabRows([u64; 8]);
 
 #[derive(Clone, Copy)]
 struct TabFollower {
@@ -603,101 +661,6 @@ struct TabFollower {
     first: usize,
     end: usize,
     contiguous: bool,
-}
-
-impl PendingTabRows {
-    fn set(&mut self, row: usize, pending: bool) {
-        let mask = 1 << (row % 64);
-        if pending { self.0[row / 64] |= mask; }
-        else { self.0[row / 64] &= !mask; }
-    }
-
-    fn next(&self, from: usize) -> Option<usize> {
-        let mut block = from / 64;
-        let mut word = *self.0.get(block)? & (u64::MAX << (from % 64));
-        loop {
-            if word != 0 { return Some(block * 64 + word.trailing_zeros() as usize); }
-            block += 1;
-            word = *self.0.get(block)?;
-        }
-    }
-
-    fn shift(&mut self, top: usize, bottom: usize, count: usize, down: bool) {
-        if self.next(top).map_or(true, |row| row > bottom) { return; }
-        let old = std::mem::take(self);
-        self.0 = old.0;
-        for block in top / 64..=bottom / 64 {
-            let lo = top.saturating_sub(block * 64);
-            let hi = (bottom + 1 - block * 64).min(64);
-            self.0[block] &= !((u64::MAX << lo) & (u64::MAX >> (64 - hi)));
-        }
-        let mut cursor = top;
-        while let Some(row) = old.next(cursor) {
-            if row > bottom { break; }
-            cursor = row + 1;
-            let target = if down { row.checked_add(count).filter(|&row| row <= bottom) }
-                else { row.checked_sub(count).filter(|&row| row >= top) };
-            if let Some(row) = target { self.set(row, true); }
-        }
-    }
-}
-
-// Screen rows are bounded to 512. A bit marks a row known to be part of
-// an inserted gap. Shifts preserve membership even when later insertions
-// divide the original gap into several runs.
-#[derive(Default)]
-struct InsertedGaps {
-    words: [u64; 8],
-    oldest_id: i64,
-}
-
-impl InsertedGaps {
-    fn remember(&mut self, index: usize, id: i64) {
-        self.words[index / 64] |= 1 << (index % 64);
-        if self.oldest_id == 0 || self.oldest_id < id { self.oldest_id = id; }
-    }
-
-    fn remove(&mut self, index: usize) {
-        self.words[index / 64] &= !(1 << (index % 64));
-        if self.words == [0; 8] { self.oldest_id = 0; }
-    }
-
-    fn shift(&mut self, top: usize, bottom: usize, count: usize, down: bool, inserted: bool) {
-        if !inserted && self.oldest_id == 0 { return; }
-        let old = self.words;
-        let word = |i: usize| old.get(i).copied().unwrap_or(0);
-        for block in top / 64..=bottom / 64 {
-            let mask = |range: Range<usize>| {
-                let start = range.start.saturating_sub(64 * block).min(64);
-                let end = range.end.saturating_sub(64 * block).min(64);
-                if start >= end { 0 } else { (u64::MAX >> (64 - (end - start))) << start }
-            };
-            let moving = if down { top + count..bottom + 1 } else { top..bottom + 1 - count };
-            let shift = count % 64;
-            let moved = if down {
-                let src = block.wrapping_sub(count / 64);
-                (word(src) << shift) | if shift == 0 { 0 } else { word(src.wrapping_sub(1)) >> (64 - shift) }
-            } else {
-                let src = block + count / 64;
-                (word(src) >> shift) | if shift == 0 { 0 } else { word(src + 1) << (64 - shift) }
-            };
-            self.words[block] = (old[block] & !mask(top..bottom + 1)) | (moved & mask(moving))
-                | if inserted { mask(top..top + count) } else { 0 };
-        }
-        if inserted && self.oldest_id == 0 { self.oldest_id = NEXT_ROW_ID.load(Ordering::Relaxed); }
-        if self.words == [0; 8] { self.oldest_id = 0; }
-    }
-
-    fn next_row(&self, mut row: usize, identity: i64) -> usize {
-        if self.oldest_id == 0 || identity <= self.oldest_id { return row; }
-        while let Some(word) = self.words.get(row / 64) {
-            let run = (word >> (row % 64)).trailing_ones() as usize;
-            if run == 0 { break; }
-            row += run;
-            if row % 64 != 0 { break; }
-        }
-        row
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -718,49 +681,6 @@ struct ErasedPrefix {
     live: usize,
 }
 
-#[derive(Clone)]
-struct SplitEdit {
-    restored_before_write: bool,
-    empty_baseline: bool,
-    candidates: std::cell::Cell<Option<std::num::NonZeroU16>>,
-    first_row: i64,
-    last_row: i64,
-    columns: Vec<SplitColumn>,
-}
-
-#[derive(Clone)]
-struct SplitColumn {
-    column: u16,
-    // A self-link terminates the list. None means the column matched when checked.
-    next: std::cell::Cell<Option<std::num::NonZeroU16>>,
-}
-
-impl SplitColumn {
-    fn new(column: u16) -> Self { Self { column, next: Default::default() } }
-}
-
-impl SplitEdit {
-    fn reconsider(&self, index: usize) {
-        let slot = &self.columns[index];
-        if slot.next.get().is_none() {
-            let key = std::num::NonZeroU16::new(index as u16 + 1);
-            slot.next.set(self.candidates.replace(key).or(key));
-        }
-    }
-}
-
-#[derive(Default)]
-struct SplitRecording {
-    edits: Vec<SplitEdit>,
-    split_after_scroll: bool,
-    // A surviving fragment is due while any of these edits is outstanding.
-    inherited_scroll_revisions: Vec<i64>,
-    // Coverage of the body at the split. A column shift moves this coverage;
-    // an erase or replacement removes it even if the same text returns later.
-    body: Option<Box<RecordedColumns>>,
-}
-const EMBEDDED_SUBMISSION_JOIN: u8 = 16;
-const DETACHED_SUBMISSION_JOIN: u8 = 64;
 const PRECEDING_FORMAT: u8 = 32;
 // A received mark can anchor columns even if reflow moves it to column zero.
 const POSITIONED_FORMAT: u8 = 16;
@@ -768,7 +688,6 @@ const PROJECTED_FORMAT_ANCHOR: u8 = 8;
 const SHIFTED_FORMAT_ANCHOR: u8 = 4;
 const UNWRITTEN_FORMAT: u8 = 1;
 const RETIRING_FORMAT: u8 = 2;
-const COLLAPSED_FORMAT_ITEM: u8 = 128;
 
 #[derive(Default)]
 struct RowFormats {
@@ -805,6 +724,10 @@ impl RowFormats {
             mark.revision = revision;
             if *flags & PROJECTED_FORMAT_ANCHOR != 0 { *flags |= SHIFTED_FORMAT_ANCHOR; }
             if insert { mark.column += count as u32; } else { mark.column -= count as u32; }
+            // Deleting every cell before a pending-wrap mark moves it to
+            // this fragment's start. It must no longer follow the preceding
+            // fragment when a subsequent resize restores the same boundary.
+            if mark.column == 0 { *flags &= !PRECEDING_FORMAT; }
             if mark.column == 0 && *flags & PROJECTED_FORMAT_ANCHOR == 0 {
                 *flags &= !POSITIONED_FORMAT;
             } else if *flags & PRECEDING_FORMAT == 0 {
@@ -829,1446 +752,9 @@ impl RowFormats {
     }
 }
 
-// Keep track of live items that came from the recorded text through a column edit.
-// The cell bits are bounded by screen width and the format flags follow Row::formats.
-#[derive(Default, PartialEq, Eq)]
-struct RecordedColumns {
-    cells: [u64; 16],
-    formats: Vec<bool>,
-}
-
-impl RecordedColumns {
-    fn contains(&self, column: usize) -> bool {
-        self.cells.get(column / 64).map_or(false, |word| word & (1 << (column % 64)) != 0)
-    }
-
-    fn add(&mut self, start: usize, end: usize) {
-        for column in start..end.min(self.cells.len() * 64) {
-            self.cells[column / 64] |= 1 << (column % 64);
-        }
-    }
-
-    fn clear(&mut self, start: usize, end: usize) {
-        for column in start..end.min(self.cells.len() * 64) {
-            self.cells[column / 64] &= !(1 << (column % 64));
-        }
-    }
-
-    fn end(&self) -> usize {
-        self.cells.iter().rposition(|&bits| bits != 0).map_or(0, |word| {
-            word * 64 + 64 - self.cells[word].leading_zeros() as usize
-        })
-    }
-
-    fn contains_format(&self, index: usize) -> bool {
-        self.formats.get(index).copied().unwrap_or(false)
-    }
-
-    fn shift(&mut self, start: usize, count: usize, width: usize, insert: bool) {
-        let mut moved = Self::default();
-        for column in 0..self.end() {
-            if !self.contains(column) {
-                continue;
-            }
-            let target = if column < start {
-                column
-            } else if insert {
-                column + count
-            } else if column >= start + count {
-                column - count
-            } else {
-                continue;
-            };
-            if target < width {
-                moved.add(target, target + 1);
-            }
-        }
-        self.cells = moved.cells;
-    }
-}
-
-// Keep the last recorded text even when the live cells change. Reflow maps
-// these positions alongside the live cells, so it can preserve partial coverage.
-#[derive(Default)]
-struct RecordedRow {
-    text: Vec<u16>,
-    positions: Vec<RecordedColumn>,
-    boundary_count: u16,
-    end_kind: SubmissionEnd,
-    complete: bool,
-    finalized: bool,
-    check_restoration: bool,
-    has_detached_join: bool,
-    fragment_end: FragmentEnd,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum FragmentEnd {
-    #[default]
-    Shared,
-    Independent,
-    Extended,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[repr(u8)]
-enum SubmissionEnd {
-    #[default]
-    None = 0,
-    Flushed = 1,
-    Finalized = 2,
-    DetachedFlush = 5,
-    DetachedFinalized = 6,
-    ContinuedFlush = 8,
-    // A zero-column ending can move inside a row when its fragment reflows.
-    LeadingFinalized = 10,
-    DetachedLeadingFinalized = 14,
-    FinalizedAfterFormat = 34,
-    DetachedFinalizedAfterFormat = 38,
-    // A zero-width survivor between two adjacent records has its own
-    // output even though both of its boundaries share one display column.
-    CollapsedFormat = 160,
-}
-
-impl SubmissionEnd {
-    fn from_flags(flags: u8) -> Self {
-        if flags & 128 != 0 { return Self::CollapsedFormat; }
-        if flags & 10 == 10 {
-            return if flags & 4 == 0 { Self::LeadingFinalized } else { Self::DetachedLeadingFinalized };
-        }
-        if flags & 32 != 0 {
-            return if flags & 4 == 0 { Self::FinalizedAfterFormat } else { Self::DetachedFinalizedAfterFormat };
-        }
-        match flags & 7 {
-            1 => Self::Flushed,
-            2 | 3 => Self::Finalized,
-            5 => Self::DetachedFlush,
-            6 | 7 => Self::DetachedFinalized,
-            _ if flags & 8 != 0 => Self::ContinuedFlush,
-            _ => Self::None,
-        }
-    }
-
-    fn finalized(self) -> bool { self as u8 & 2 != 0 }
-    fn follows_format(self) -> bool { self as u8 & 32 != 0 }
-    fn leads_fragment(self) -> bool { matches!(self, Self::LeadingFinalized | Self::DetachedLeadingFinalized) }
-    fn detached(self) -> bool { self as u8 & 4 != 0 }
-    fn detach(self) -> Self { Self::from_flags(self as u8 | 4) }
-    fn attach(self) -> Self { Self::from_flags(self as u8 & !4) }
-    fn merge_flags(left: u8, right: u8) -> u8 {
-        let merged = left | right;
-        // A continued flush contributes no placement to a received ending.
-        if merged & 10 == 10 && !Self::from_flags(left).leads_fragment() && !Self::from_flags(right).leads_fragment() {
-            merged & !(Self::ContinuedFlush as u8)
-        } else {
-            merged
-        }
-    }
-    fn ends_submission(self) -> bool { !matches!(self, Self::None | Self::ContinuedFlush | Self::CollapsedFormat) }
-}
-
-struct RecordedColumn {
-    start: u32,
-    end: u32,
-    column: u32,
-    width: u8,
-    tab: Option<RecordedTabColumn>,
-}
-
-impl RecordedColumn {
-    fn width(&self) -> u8 { self.width & !(PRECEDING_FORMAT | COLLAPSED_FORMAT_ITEM) }
-
-    fn key(&self) -> RecordingItemKey {
-        recording_item_key(self.column as usize, self.width() != 0, self.width & PRECEDING_FORMAT != 0,
-            self.width & COLLAPSED_FORMAT_ITEM != 0)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RecordedTabColumn {
-    width: u8,
-    offset: u8,
-    emitted: bool,
-}
-
-impl RecordedTabColumn {
-    fn same_span(self, other: Self) -> bool {
-        self.width == other.width && self.offset == other.offset
-    }
-}
-
-struct RecordedItem<'a> {
-    text: &'a [u16],
-    column: usize,
-    width: u16,
-    preceding_fragment: bool,
-    collapsed_format: bool,
-    tab: Option<RecordedTabColumn>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct RecordingItemKey {
-    column: usize,
-    occupies_cell: bool,
-    follows_boundary: bool,
-    collapsed_format: bool,
-}
-
-fn recording_item_key(column: usize, occupies_cell: bool, preceding_fragment: bool, collapsed_format: bool) -> RecordingItemKey {
-    RecordingItemKey { column, occupies_cell, follows_boundary: !preceding_fragment, collapsed_format }
-}
-
-fn submission_join_key(column: usize) -> RecordingItemKey {
-    recording_item_key(column, false, false, false)
-}
-
-#[derive(Default, PartialEq, Eq)]
-struct RecordingComparison {
-    revised: bool,
-    pending: bool,
-    displaced_pending: bool,
-    tab_shapes_changed: bool,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct RecordingLineComparison {
-    pending: bool,
-    any_pending: bool,
-    revised: bool,
-    layout: u8,
-}
-
-impl RecordingLineComparison {
-    const TAB_SHAPES_CHANGED: u8 = 1;
-    const SHORTENED: u8 = 2;
-    const FINALIZED_SUBMISSION: u8 = 4;
-    const COMPARED_SCOPES: u8 = 8;
-
-    fn include(&mut self, row: &Row, end: usize) {
-        self.include_with_joins(row, end, |_, _, _| {});
-        if row.soft && !row.recording_continues() { self.finish_submission(); }
-    }
-
-    fn include_with_joins(&mut self, row: &Row, end: usize, at_join: impl FnMut(usize, bool, &mut Self)) {
-        if let Some(prior) = row.submitted.as_ref().filter(|prior| prior.submission_joins().next().is_some()) {
-            self.include_joined_row(row, prior, end, 0..usize::MAX, true, at_join);
-        } else {
-            self.include_part(row.compare_submission(end), row.has_submission() && row.has_recorded_content(),
-                row.finalized_recording());
-        }
-        if row.joins_submitted_line() { self.finish_submission(); }
-        if row.shortened_submission() { self.layout |= Self::SHORTENED; }
-    }
-
-    fn include_part(&mut self, comparison: RecordingComparison, recorded: bool, finalized: bool) {
-        self.revised |= comparison.revised || comparison.displaced_pending
-            || self.pending && recorded;
-        self.pending |= comparison.pending;
-        self.any_pending |= comparison.pending;
-        if comparison.tab_shapes_changed { self.layout |= Self::TAB_SHAPES_CHANGED; }
-        if finalized { self.layout |= Self::FINALIZED_SUBMISSION; }
-    }
-
-    fn include_joined_row(&mut self, row: &Row, prior: &RecordedRow, end: usize, columns: Range<usize>, whole_row: bool,
-        mut at_join: impl FnMut(usize, bool, &mut Self))
-    {
-        let first = submission_join_key(columns.start);
-        let past = prior.scope_end_key(columns.end);
-        let mut current = row.items_from(end.min(columns.end), columns.start)
-            .skip_while(|item| !whole_row && item.key() < first).take_while(|item| item.key() < past)
-            .filter(|item| !item.collapsed_format).peekable();
-        let mut saved = prior.items_from(columns.start).skip_while(|item| !whole_row && item.key() < first)
-            .take_while(|item| item.key() < past)
-            .filter(|item| !item.collapsed_format).peekable();
-        let includes_end = |(column, kind): (usize, SubmissionEnd)| {
-            (column > columns.start || column == columns.start && (columns.start == 0 || kind.follows_format()))
-                && (column < columns.end || column == columns.end && !kind.follows_format())
-        };
-        let mut ends = prior.embedded_submission_ends_from(columns.start)
-            .take_while(|&(column, _)| column <= columns.end)
-            .filter(|&boundary| boundary.1.finalized() && includes_end(boundary)).peekable();
-        let mut inline_end = prior.end_kind.finalized().then(|| (prior.column_end(), prior.end_kind)).filter(|&end| includes_end(end));
-        let has_explicit_end = prior.end_kind.finalized() || prior.embedded_submission_ends().any(|(_, kind)| kind.finalized());
-        let joins = prior.recording_joins_from(columns.start)
-            .take_while(|&(join, _)| join < columns.end)
-            .filter(|&(join, _)| join != columns.start || whole_row);
-        for next in joins.map(Some).chain([None]) {
-            let next_column = next.map(|(column, _)| column);
-            let join_key = next_column.map(submission_join_key);
-            let before_join = |key| join_key.map_or(true, |join| key < join);
-            let before_end = |(column, kind): (usize, SubmissionEnd)| next_column.map_or(true, |join| {
-                column < join || column == join && !kind.follows_format()
-            });
-            let saved_in_part = |item: &RecordedItem<'_>| before_join(item.key());
-            let recorded = saved.peek().map_or(false, saved_in_part);
-            let mut finalized = next.is_none() && columns.end == usize::MAX && prior.implicit_tail_finalized(has_explicit_end);
-            // Reflow can move an outgoing join inside a row whose empty
-            // submission previously finalized the first fragment. When the
-            // only saved body belongs to the attached successor, a leading
-            // empty ending does not turn that body into a revision.
-            let compared_scopes = self.layout & Self::COMPARED_SCOPES != 0;
-            let finalizes_part = |column, kind: SubmissionEnd| !kind.leads_fragment() && (column != 0 || kind.follows_format()
-                || whole_row && next.map_or(false, |(join, detached)| join > column && (!compared_scopes || detached || recorded)));
-            while let Some((column, kind)) = ends.next_if(|&end| before_end(end)) {
-                finalized |= finalizes_part(column, kind);
-            }
-            if let Some((column, kind)) = inline_end.filter(|&end| before_end(end)) {
-                inline_end = None;
-                finalized |= finalizes_part(column, kind);
-            }
-            let comparison = RecordedRow::compare_items(
-                std::iter::from_fn(|| current.next_if(|item| before_join(item.key()))),
-                std::iter::from_fn(|| saved.next_if(saved_in_part)),
-            );
-            // Comparison only needs the first unmatched saved item to detect
-            // a deletion. Consume the rest of this fragment before the next.
-            while saved.next_if(saved_in_part).is_some() {}
-            self.include_part(comparison, recorded, finalized);
-            if let Some((column, detached)) = next {
-                at_join(column, detached, self);
-                self.finish_submission();
-            }
-        }
-    }
-
-    fn submission_revised(&self) -> bool {
-        self.revised || self.pending && self.layout & Self::FINALIZED_SUBMISSION != 0
-    }
-
-    fn scope_revised(&self) -> bool {
-        self.submission_revised() || self.layout & Self::SHORTENED != 0
-    }
-
-    fn finish_submission(&mut self) {
-        self.revised = self.submission_revised();
-        self.pending = false;
-        self.layout &= !Self::FINALIZED_SUBMISSION;
-    }
-}
-
-struct ClusterRedraw {
-    restored_before_redraw: bool,
-    text: Box<[u16]>,
-    width: usize,
-    recorded: Option<bool>,
-    inherited: bool,
-    retiring_prefix: Option<RedrawPrefix>,
-}
-
-#[derive(Clone, Copy)]
-struct RedrawPrefix {
-    receive_stamp: i64,
-    row_id: i64,
-    prefix: RetiringPrefix,
-}
-
-impl RecordedItem<'_> {
-    fn key(&self) -> RecordingItemKey {
-        recording_item_key(self.column, self.width != 0, self.preceding_fragment, self.collapsed_format)
-    }
-
-    fn positioned_width(&self) -> u8 {
-        self.width as u8
-            | if self.preceding_fragment { PRECEDING_FORMAT } else { 0 }
-            | if self.collapsed_format { COLLAPSED_FORMAT_ITEM } else { 0 }
-    }
-}
-
-fn compare_recorded_item<'a>(
-    recorded: &mut std::iter::Peekable<impl Iterator<Item = RecordedItem<'a>>>,
-    item: &RowItem<'_>,
-) -> (bool, bool, Option<RecordedTabColumn>) {
-    let key = item.key();
-    let mut revised = false;
-    while recorded.next_if(|prior| prior.key() < key).is_some() {
-        revised = true;
-    }
-    match recorded.next_if(|prior| prior.key() == key) {
-        Some(prior) => {
-            let same = prior.width == item.width && prior.text == item.text;
-            (revised || !same, same, prior.tab)
-        }
-        None => (revised, false, None),
-    }
-}
-
-impl RecordedRow {
-    fn recorded_positions(&self) -> &[RecordedColumn] {
-        &self.positions[..self.positions.len() - usize::from(self.boundary_count)]
-    }
-
-    fn embedded_submission_ends(&self) -> impl Iterator<Item = (usize, SubmissionEnd)> + '_ {
-        self.embedded_submission_ends_from(0)
-    }
-
-    fn boundaries_from(&self, column: usize) -> &[RecordedColumn] {
-        let boundaries = &self.positions[self.recorded_positions().len()..];
-        &boundaries[boundaries.partition_point(|position| (position.column as usize) < column)..]
-    }
-
-    fn embedded_submission_ends_from(&self, column: usize) -> impl Iterator<Item = (usize, SubmissionEnd)> + '_ {
-        self.boundaries_from(column).iter().filter_map(|position| {
-            let kind = SubmissionEnd::from_flags(position.width);
-            (kind != SubmissionEnd::None).then(|| (position.column as usize, kind))
-        })
-    }
-
-    fn submission_ends(&self) -> impl Iterator<Item = (usize, SubmissionEnd)> + '_ {
-        self.embedded_submission_ends().chain((self.end_kind != SubmissionEnd::None).then(|| (self.column_end(), self.end_kind)))
-    }
-
-    fn implicit_tail_finalized(&self, has_positioned_finalization: bool) -> bool {
-        self.finalized && !has_positioned_finalization
-    }
-
-    fn finalized_after_join(&self, join: usize) -> bool {
-        let mut positioned = self.submission_ends().filter(|&(_, kind)| kind.finalized());
-        let after = |(column, kind): (usize, SubmissionEnd)| column > join || column == join && kind.follows_format();
-        match positioned.next() {
-            Some(first) => after(first) || positioned.any(after),
-            None => self.implicit_tail_finalized(false),
-        }
-    }
-
-    fn starts_recorded_text_after_join(&self) -> bool {
-        self.submission_joins().next().map_or(false, |column| {
-            self.items().next().map_or(false, |item| item.key() >= submission_join_key(column))
-        })
-    }
-
-    fn keep_joined_boundaries(&mut self, prior: &Self) {
-        self.finalized = prior.finalized;
-        for (column, kind) in prior.embedded_submission_ends() {
-            self.remember_submission_end(column, kind);
-        }
-        if prior.end_kind != SubmissionEnd::None {
-            self.remember_submission_end(prior.column_end(), prior.end_kind.attach());
-        }
-        for (column, detached) in prior.recording_joins() {
-            self.remember_submission_join(column, detached);
-        }
-    }
-
-    fn detach_tail(&mut self) {
-        self.end_kind = SubmissionEnd::from_flags(self.end_kind as u8 | SubmissionEnd::DetachedFlush as u8);
-    }
-
-    fn finalize_tail(&mut self) {
-        let after_format = self.recorded_positions().last()
-            .map_or(false, |item| item.width() == 0 && item.width & PRECEDING_FORMAT == 0);
-        let kind = if after_format { SubmissionEnd::FinalizedAfterFormat } else { SubmissionEnd::Finalized };
-        self.remember_submission_end(self.column_end(), kind);
-    }
-
-    fn submission_joins(&self) -> impl Iterator<Item = usize> + '_ {
-        self.recording_joins().map(|(column, _)| column)
-    }
-
-    fn recording_joins(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
-        self.recording_joins_from(0)
-    }
-
-    fn recording_joins_from(&self, column: usize) -> impl Iterator<Item = (usize, bool)> + '_ {
-        self.boundaries_from(column).iter()
-            .filter(|position| position.width & EMBEDDED_SUBMISSION_JOIN != 0)
-            .map(|position| (position.column as usize, position.width & DETACHED_SUBMISSION_JOIN != 0))
-    }
-
-    fn remember_submission_join(&mut self, column: usize, detached: bool) {
-        self.has_detached_join |= detached;
-        self.push_embedded_boundary(column, EMBEDDED_SUBMISSION_JOIN | if detached { DETACHED_SUBMISSION_JOIN } else { 0 });
-    }
-
-    fn take_submission_join(&mut self, column: usize) -> Option<bool> {
-        let first = self.recorded_positions().len();
-        let offset = self.positions[first..].partition_point(|entry| entry.column < column as u32);
-        let index = first + offset;
-        let entry = match self.positions.get_mut(index) {
-            Some(entry) if entry.column as usize == column && entry.width & EMBEDDED_SUBMISSION_JOIN != 0 => entry,
-            _ => return None,
-        };
-        let detached = entry.width & DETACHED_SUBMISSION_JOIN != 0;
-        entry.width &= !(EMBEDDED_SUBMISSION_JOIN | DETACHED_SUBMISSION_JOIN);
-        if entry.width == 0 {
-            self.positions.remove(index);
-            self.boundary_count -= 1;
-        }
-        if detached {
-            let has_detached_join = self.recording_joins().any(|(_, detached)| detached);
-            self.has_detached_join = has_detached_join;
-        }
-        Some(detached)
-    }
-
-    fn clear_submission_joins(&mut self) {
-        if self.boundary_count == 0 { return; }
-        let cells = self.recorded_positions().len();
-        let mut index = 0;
-        self.positions.retain_mut(|entry| {
-            index += 1;
-            if index <= cells { return true; }
-            if entry.width & DETACHED_SUBMISSION_JOIN == 0 { entry.width &= !EMBEDDED_SUBMISSION_JOIN; }
-            entry.width != 0
-        });
-        self.boundary_count = (self.positions.len() - cells) as u16;
-    }
-
-    fn remember_submission_end(&mut self, column: usize, kind: SubmissionEnd) {
-        self.remember_submission_end_at(column, kind, self.column_end());
-    }
-
-    fn remember_submission_end_at(&mut self, column: usize, kind: SubmissionEnd, tail: usize) {
-        if kind == SubmissionEnd::CollapsedFormat {
-            self.push_embedded_boundary(column, kind as u8);
-            return;
-        }
-        self.finalized |= kind.finalized() && !kind.leads_fragment();
-        if column == tail {
-            if self.end_kind != SubmissionEnd::None && self.end_kind.follows_format() != kind.follows_format() {
-                if !kind.follows_format() {
-                    self.push_embedded_boundary(column, kind as u8);
-                    return;
-                }
-                self.push_embedded_boundary(column, self.end_kind.attach() as u8);
-                // An end can change its owner at the same column. The
-                // outgoing separation still belongs to the physical row.
-                self.end_kind = if self.end_kind.detached() { kind.detach() } else { kind };
-                return;
-            }
-            self.end_kind = SubmissionEnd::from_flags(SubmissionEnd::merge_flags(self.end_kind as u8, kind as u8));
-        } else {
-            self.push_embedded_boundary(column, kind as u8);
-        }
-    }
-
-    fn push_embedded_boundary(&mut self, column: usize, flags: u8) {
-        // Keep the uncommon interior boundaries after the cell positions.
-        // Ordinary rows need only the inline end kind.
-        let first = self.recorded_positions().len();
-        let boundary_key = |column, flags| {
-            let kind = SubmissionEnd::from_flags(flags);
-            (column, kind.follows_format(), kind == SubmissionEnd::CollapsedFormat)
-        };
-        let key = boundary_key(column as u32, flags);
-        let index = first + self.positions[first..].partition_point(|entry| boundary_key(entry.column, entry.width) < key);
-        if let Some(existing) = self.positions.get_mut(index).filter(|entry| boundary_key(entry.column, entry.width) == key) {
-            existing.width = SubmissionEnd::merge_flags(existing.width, flags);
-            return;
-        }
-        self.positions.insert(index, RecordedColumn {
-            start: 0, end: 0, column: column as u32, width: flags, tab: None,
-        });
-        self.boundary_count += 1;
-    }
-
-    fn is_collapsed_format(&self, column: usize) -> bool {
-        self.embedded_submission_ends_from(column)
-            .take_while(|&(end, _)| end == column).any(|(_, kind)| kind == SubmissionEnd::CollapsedFormat)
-    }
-
-    fn scope_end_key(&self, column: usize) -> RecordingItemKey {
-        let collapsed = self.is_collapsed_format(column);
-        recording_item_key(column, false, collapsed, collapsed)
-    }
-
-    fn live_columns(&self, row: &Row, end: usize) -> RecordedColumns {
-        if let Some(formats) = row.formats.as_deref().filter(|formats| formats.views.len() > end) {
-            if let Some(columns) = self.live_columns_with_format_runs(row, end, formats) { return columns; }
-        }
-        let mut columns = RecordedColumns {
-            formats: vec![false; row.format_views().len()],
-            ..RecordedColumns::default()
-        };
-        let mut recorded = self.items().peekable();
-        for item in row.items(end) {
-            let (_, same, tab) = compare_recorded_item(&mut recorded, &item);
-            if same && !item.tab_shape_changed(tab) && (!item.blank || item.tab.is_some()) {
-                if let Some(index) = item.format_index {
-                    columns.formats[index] = true;
-                } else {
-                    columns.add(item.column, item.column + usize::from(item.width));
-                }
-            }
-        }
-        columns
-    }
-
-    fn live_columns_with_format_runs(&self, row: &Row, end: usize, formats: &RowFormats) -> Option<RecordedColumns> {
-        let positions = self.recorded_positions();
-        if positions.is_empty() { return None; }
-        let mut columns = RecordedColumns { formats: vec![false; formats.views.len()], ..RecordedColumns::default() };
-        let mut first = 0;
-        let mut saved = 0;
-        while let Some(mark) = formats.views.get(first).filter(|mark| mark.column as usize <= end) {
-            let mut past = first + formats.views[first..].partition_point(|next| next.column == mark.column);
-            let flags = formats.flags.get(first).copied().unwrap_or(0);
-            if let Some(different) = formats.flags.get(first..past)
-                .and_then(|flags_at_column| flags_at_column.iter().position(|&next| next != flags))
-            {
-                past = first + different;
-            }
-            let key = recording_item_key(mark.column as usize, false, flags & PRECEDING_FORMAT != 0,
-                flags & COLLAPSED_FORMAT_ITEM != 0);
-            saved += positions[saved..].partition_point(|position| position.key() < key);
-            let matched = positions[saved..].partition_point(|position| position.key() == key).min(past - first);
-            // Every item in these runs is the same zero-width U+FEFF.
-            columns.formats[first..first + matched].fill(true);
-            first = past;
-            saved += matched;
-        }
-        let mut live = row.items(end);
-        live.formats = [].iter().enumerate().peekable();
-        for item in live.filter(|item| !item.blank || item.tab.is_some()) {
-            if self.positioned_cell_at(item.column).map_or(false, |saved| {
-                u16::from(saved.width()) == item.width
-                    && self.text[saved.start as usize..saved.end as usize] == *item.text
-                    && !item.tab_shape_changed(saved.tab)
-            }) {
-                columns.add(item.column, item.column + usize::from(item.width));
-            }
-        }
-        Some(columns)
-    }
-
-    fn matches_cell(&self, column: usize, value: &[u16], width: usize) -> bool {
-        if self.recorded_positions().is_empty() {
-            return width == 1 && value.len() == 1 && self.text.get(column) == value.first();
-        }
-        self.positioned_cell_at(column).map_or(false, |item| {
-            usize::from(item.width()) == width && !item.tab.map_or(false, |tab| tab.emitted)
-                && self.text[item.start as usize..item.end as usize] == *value
-        })
-    }
-
-    fn contains_format(&self, column: u32, occurrence: usize) -> bool {
-        let positions = self.recorded_positions();
-        let first = positions.partition_point(|item| item.column < column);
-        positions.get(first + occurrence).map_or(false, |item| item.column == column && item.width() == 0)
-    }
-
-    fn tab_at(&self, column: usize) -> Option<RecordedTabColumn> {
-        self.positioned_cell_at(column).and_then(|item| item.tab)
-    }
-
-    fn positioned_cell_at(&self, column: usize) -> Option<&RecordedColumn> {
-        let positions = self.recorded_positions();
-        let index = positions.partition_point(|item| {
-            (item.column as usize, item.width() != 0) < (column, true)
-        });
-        positions.get(index).filter(|item| item.column as usize == column && item.width() != 0)
-    }
-
-    fn materialize_positions(&mut self, length: u32) {
-        self.positions.splice(..0, (0..length).map(|column| RecordedColumn {
-            start: column, end: column + 1, column, width: 1, tab: None,
-        }));
-    }
-
-    fn accept_tab_spans(&mut self, columns: Range<usize>, spans: &[TabSpan]) {
-        if self.recorded_positions().is_empty() {
-            if spans.is_empty() { return; }
-            self.materialize_positions(self.text.len() as u32);
-        }
-        let count = self.recorded_positions().len();
-        let positions = &mut self.positions[..count];
-        let first = positions.partition_point(|item| (item.column as usize) < columns.start);
-        let mut spans = spans.iter().peekable();
-        for item in positions[first..].iter_mut().take_while(|item| (item.column as usize) < columns.end) {
-            if item.width() == 0 { continue; }
-            let column = item.column as usize;
-            while spans.next_if(|span| usize::from(span.end) <= column).is_some() {}
-            let emitted = item.tab.map_or(false, |tab| tab.emitted);
-            item.tab = spans.peek().filter(|span| usize::from(span.start) <= column)
-                .and_then(|span| span.recorded_column(column)).map(|tab| RecordedTabColumn { emitted, ..tab });
-        }
-    }
-
-    fn replace_items_at(&mut self, columns: Range<usize>, live: &Self) {
-        if self.recorded_positions().is_empty() { self.materialize_positions(self.text.len() as u32); }
-        let first = self.recorded_positions().partition_point(|item| item.key() < submission_join_key(columns.start));
-        let end_key = self.scope_end_key(columns.end);
-        let past = first + self.recorded_positions()[first..]
-            .partition_point(|item| item.key() < end_key);
-        let mut offset = self.recorded_positions().get(first).map_or(self.text.len() as u32, |item| item.start);
-        let end = if past == first { offset } else { self.positions[past - 1].end };
-        let removed = offset as usize..end as usize;
-        let delta = live.text.len() as i64 - removed.len() as i64;
-        self.text.splice(removed, live.text.iter().copied());
-        let replacement = live.items().map(|item| {
-            let start = offset;
-            offset += item.text.len() as u32;
-            RecordedColumn { start, end: offset, column: item.column as u32,
-                width: item.positioned_width(), tab: item.tab }
-        });
-        if delta != 0 {
-            // Only the following records' UTF-16 offsets change.
-            let count = self.recorded_positions().len();
-            for position in &mut self.positions[past..count] {
-                position.start = (i64::from(position.start) + delta) as u32;
-                position.end = (i64::from(position.end) + delta) as u32;
-            }
-        }
-        self.positions.splice(first..past, replacement);
-        self.complete = false;
-    }
-
-    fn push(&mut self, column: usize, item: RecordedItem<'_>) {
-        let RecordedItem { width, text, tab, .. } = item;
-        if self.end_kind != SubmissionEnd::None {
-            let kind = std::mem::take(&mut self.end_kind);
-            self.push_embedded_boundary(self.column_end(), kind as u8);
-        }
-        let start = self.text.len() as u32;
-        let needs_position = start as usize != column || width != 1 || text.len() != 1 || tab.is_some();
-        if self.recorded_positions().is_empty() && needs_position {
-            self.materialize_positions(start);
-        }
-        if !self.recorded_positions().is_empty() || needs_position {
-            self.positions.insert(self.recorded_positions().len(), RecordedColumn {
-                start, end: start + text.len() as u32, column: column as u32,
-                width: item.positioned_width(), tab,
-            });
-        }
-        self.text.extend_from_slice(text);
-    }
-
-    fn tail_start(&self) -> usize {
-        self.recorded_positions().last().map_or(self.text.len(), |position| {
-            position.column as usize + usize::from(position.width() != 0)
-        })
-    }
-
-    fn column_end(&self) -> usize {
-        let positions = self.recorded_positions();
-        let last = match positions.last() { Some(last) => last, None => return self.text.len() };
-        let mut end = last.column as usize + usize::from(last.width());
-        // A format mark can follow a wide cell at an overlapping column. Earlier
-        // cells can extend the end only within the maximum stored cell width.
-        let mut remaining = positions.len() - 1;
-        while remaining != 0 {
-            let item = &positions[remaining - 1];
-            if item.column as usize + usize::from(u8::MAX & !(PRECEDING_FORMAT | COLLAPSED_FORMAT_ITEM)) <= end { break; }
-            end = end.max(item.column as usize + usize::from(item.width()));
-            // Format runs occupy no cells. Their common column contributes
-            // once; the following visible item at that column was examined
-            // first because recording positions order marks before cells.
-            // Short runs cost less to visit directly than to binary-search
-            // the entire prefix. Probe once for a run of at least five marks.
-            remaining = if item.width() == 0 && remaining > 4
-                && positions[remaining - 5].column == item.column {
-                positions[..remaining].partition_point(|prior| prior.column < item.column)
-            } else { remaining - 1 };
-        }
-        end
-    }
-
-    fn items(&self) -> impl Iterator<Item = RecordedItem<'_>> {
-        self.items_from(0)
-    }
-
-    fn items_from(&self, column: usize) -> impl Iterator<Item = RecordedItem<'_>> {
-        let positions = self.recorded_positions();
-        let count = if positions.is_empty() { self.text.len() } else { positions.len() };
-        let first = if positions.is_empty() { column.min(count) }
-            else { positions.partition_point(|position| (position.column as usize) < column) };
-        let key = submission_join_key(column);
-        (first..count).map(move |index| {
-            if let Some(position) = positions.get(index) {
-                RecordedItem { text: &self.text[position.start as usize..position.end as usize],
-                    column: position.column as usize, width: u16::from(position.width()), tab: position.tab,
-                    preceding_fragment: position.width & PRECEDING_FORMAT != 0,
-                    collapsed_format: position.width & COLLAPSED_FORMAT_ITEM != 0 }
-            } else {
-                RecordedItem { text: &self.text[index..index + 1], column: index, width: 1, tab: None,
-                    preceding_fragment: false, collapsed_format: false }
-            }
-        }).skip_while(move |item| column != 0 && item.key() < key)
-    }
-
-    fn units(&self) -> impl Iterator<Item = (&u16, Option<RecordedTabColumn>)> {
-        self.items().flat_map(|item| item.text.iter().map(move |unit| (unit, item.tab)))
-    }
-
-    fn compare(&self, current: RowItems<'_>) -> RecordingComparison {
-        Self::compare_items(current, self.items())
-    }
-
-    fn compare_items<'a, 'b>(current: impl Iterator<Item = RowItem<'a>>,
-        recorded: impl Iterator<Item = RecordedItem<'b>>,
-    ) -> RecordingComparison {
-        let mut recorded = recorded.peekable();
-        let mut comparison = RecordingComparison::default();
-        for item in current {
-            let (changed, same, tab) = compare_recorded_item(&mut recorded, &item);
-            comparison.revised |= changed || !same && recorded.peek().is_some()
-                || same && item.replaces_emitted_tab(tab);
-            comparison.pending |= !same;
-            comparison.displaced_pending |= !same && item.recorded;
-            comparison.tab_shapes_changed |= same && item.tab_shape_changed(tab);
-        }
-        comparison.revised |= recorded.next().is_some();
-        comparison
-    }
-
-    fn split_at_boundary(&mut self, column: usize) -> Option<Self> {
-        let positions = self.recorded_positions();
-        let first = if positions.is_empty() {
-            column.min(self.text.len())
-        } else {
-            let boundary = submission_join_key(column);
-            positions.partition_point(|item| item.key() < boundary)
-        };
-        let text_end = if positions.is_empty() {
-            first
-        } else {
-            positions.get(first).map_or(self.text.len(), |item| item.start as usize)
-        };
-        // A new wrap past the recorded text leaves its boundary at the
-        // original end, even when the destination already has a submission.
-        if text_end == self.text.len() {
-            return None;
-        }
-        let ends: Vec<_> = self.submission_ends().collect();
-        let joins: Vec<_> = self.recording_joins().collect();
-        let saved_columns = positions.len();
-        let mut next = Self { finalized: self.implicit_tail_finalized(ends.iter().any(|&(_, kind)| kind.finalized())),
-            ..Self::default() };
-        for item in self.items().skip(first) {
-            next.push(item.column - column, item);
-        }
-        self.finalized = false;
-        self.text.truncate(text_end);
-        self.positions.truncate(first.min(saved_columns));
-        self.boundary_count = 0;
-        self.has_detached_join = false;
-        self.end_kind = SubmissionEnd::None;
-        for (end, kind) in ends {
-            if end <= column { self.remember_submission_end(end, kind); }
-            else { next.remember_submission_end(end - column, kind); }
-        }
-        for (join, detached) in joins {
-            if join <= column { self.remember_submission_join(join, detached); }
-            else { next.remember_submission_join(join - column, detached); }
-        }
-        Some(next)
-    }
-
-    fn prepend_wrapped(&mut self, mut earlier: Self) {
-        if earlier.text.is_empty() {
-            self.finalized |= earlier.finalized;
-            for (column, kind) in earlier.submission_ends() { self.remember_submission_end(column, kind); }
-            for (column, detached) in earlier.recording_joins() { self.remember_submission_join(column, detached); }
-            return;
-        }
-        // A narrower wrap can move saved text into a row that already has
-        // saved text. Preserve both fragments in their original order.
-        let offset = self.items().next().map_or(0, |item| earlier.tail_start().saturating_sub(item.column));
-        for item in self.items() {
-            earlier.push(offset + item.column, item);
-        }
-        for (column, kind) in self.submission_ends() { earlier.remember_submission_end(offset + column, kind); }
-        for (column, detached) in self.recording_joins() { earlier.remember_submission_join(offset + column, detached); }
-        earlier.finalized |= self.finalized;
-        *self = earlier;
-    }
-
-    fn attach_wrap_boundary(&mut self, column: usize) {
-        let column = column as u32;
-        let count = self.recorded_positions().len();
-        let positions = &mut self.positions[..count];
-        let first = positions.partition_point(|item| item.column < column);
-        for item in positions[first..].iter_mut().take_while(|item| item.column == column && item.width() == 0) {
-            item.width |= PRECEDING_FORMAT;
-        }
-    }
-
-    fn retained_suffix(&self, column: usize) -> Self {
-        let mut suffix = Self::default();
-        let boundary = submission_join_key(column);
-        for item in self.items().skip_while(|item| item.key() < boundary) {
-            suffix.push(item.column, item);
-        }
-        let mut has_explicit_finalization = false;
-        for (end, kind) in self.submission_ends() {
-            has_explicit_finalization |= kind.finalized();
-            if end > column || end == column && kind.follows_format() {
-                suffix.remember_submission_end(end, kind);
-            }
-        }
-        // A row-level bit without a positioned end belongs to the tail.
-        // Otherwise the retained ends supply the suffix's finalization.
-        suffix.finalized |= self.implicit_tail_finalized(has_explicit_finalization);
-        for (join, detached) in self.recording_joins().filter(|&(join, _)| join >= column) {
-            suffix.remember_submission_join(join, detached);
-        }
-        if self.end_kind.detached() { suffix.detach_tail(); }
-        suffix
-    }
-
-    fn shift_recording_columns(&mut self, start: usize, count: usize, width: usize, insert: bool,
-        continues_previous: bool,
-    ) -> bool {
-        let project = |column: usize| {
-            if column == usize::MAX { return column; }
-            if insert {
-                if column > start { (column + count).min(width) } else { column }
-            } else {
-                column - column.saturating_sub(start).min(count)
-            }
-        };
-        // Editing the last independent record leaves its saved baseline and
-        // the preceding records at their original positions.
-        if !self.recording_joins_from(start).any(|(column, _)| project(column) != column) { return false; }
-        let first_affected = self.recording_joins().take_while(|&(column, _)| column <= start)
-            .last().map_or(0, |(column, _)| column);
-        let mut snapshot = Self { finalized: self.finalized, ..Self::default() };
-        let mut items = self.items_from(first_affected).peekable();
-        let mut ends = self.submission_ends().filter(|&(column, kind)| {
-            first_affected == 0 || column > first_affected || column == first_affected && kind.follows_format()
-        }).peekable();
-        let mut first = first_affected;
-        let mut projected = Vec::new();
-        let mut shortened_previous = false;
-        let joins = self.recording_joins_from(first_affected).filter(|&(column, _)| first_affected == 0 || column > first_affected);
-        for (past, detached) in joins.chain([(usize::MAX, false)]) {
-            let mapped_first = project(first);
-            let mapped_past = project(past);
-            let survives = mapped_first < mapped_past;
-            let mut keeps_format = false;
-            // Move each record's baseline as a unit. Editing its cells does
-            // not itself submit the new text or change its saved spelling.
-            while let Some(item) = items.next_if(|item| item.key() < submission_join_key(past)) {
-                if item.column == past && item.preceding_fragment {
-                    if survives { projected.push((mapped_past, item)); }
-                    keeps_format = true;
-                } else if survives {
-                    let column = (mapped_first + item.column.saturating_sub(first)).min(mapped_past - 1);
-                    projected.push((column, item));
-                }
-            }
-            projected.sort_by_key(|(column, item)| RecordedItem { column: *column, ..*item }.key());
-            for (column, item) in projected.drain(..) { snapshot.push(column, item); }
-            while let Some((column, kind)) = ends.next_if(|&(column, kind)| {
-                column < past || column == past && !kind.follows_format()
-            }) {
-                if survives && (project(column) != mapped_first || kind.follows_format()) {
-                    snapshot.remember_submission_end(project(column), kind);
-                }
-            }
-            if (survives || keeps_format) && past != usize::MAX {
-                snapshot.remember_submission_join(mapped_past, detached);
-            }
-            if !survives && keeps_format {
-                snapshot.remember_submission_end(mapped_past, SubmissionEnd::CollapsedFormat);
-            }
-            if !survives && first == 0 && past != 0 && continues_previous {
-                snapshot.remember_submission_join(mapped_past, detached);
-                shortened_previous = true;
-            }
-            first = past;
-        }
-        drop((items, ends));
-        let detached = self.end_kind.detached();
-        if first_affected == 0 {
-            *self = snapshot;
-        } else {
-            // Leave the independent records before this boundary in place.
-            let count = self.recorded_positions().len();
-            let first = self.recorded_positions().partition_point(|item| item.key() < submission_join_key(first_affected));
-            let text_end = if count == 0 {
-                first_affected.min(self.text.len())
-            } else {
-                self.recorded_positions().get(first).map_or(self.text.len(), |item| item.start as usize)
-            };
-            self.text.truncate(text_end);
-            self.positions.drain(first..count);
-            let retained = self.positions[first..].partition_point(|item| {
-                (item.column as usize, SubmissionEnd::from_flags(item.width).follows_format()) <= (first_affected, false)
-            });
-            self.positions.truncate(first + retained);
-            self.boundary_count = retained as u16;
-            let has_detached_join = self.recording_joins().any(|(_, detached)| detached);
-            self.has_detached_join = has_detached_join;
-            self.end_kind = SubmissionEnd::None;
-            self.complete = false;
-            for item in snapshot.items() { self.push(item.column, item); }
-            for (column, kind) in snapshot.submission_ends() { self.remember_submission_end(column, kind); }
-            for (column, detached) in snapshot.recording_joins() { self.remember_submission_join(column, detached); }
-        }
-        if detached { self.detach_tail(); }
-        shortened_previous
-    }
-
-    fn without_scopes(&self, scopes: &[Range<usize>], preserve_format_at_start: bool) -> Self {
-        let mut retained = Self::default();
-        let mut ranges = scopes.iter().peekable();
-        for item in self.items() {
-            let key = item.key();
-            while ranges.next_if(|scope| submission_join_key(scope.end) <= key).is_some() {}
-            if ranges.peek().map_or(false, |scope| {
-                submission_join_key(scope.start) <= key
-                    && !(preserve_format_at_start && item.column == scope.start && item.width == 0)
-            }) && !item.collapsed_format { continue; }
-            retained.push(item.column, item);
-        }
-        let tail = retained.column_end();
-        let mut positioned_finalization = false;
-        for (column, kind) in self.submission_ends() {
-            positioned_finalization |= kind.finalized();
-            let index = scopes.partition_point(|scope| scope.end < column || scope.end == column && kind.follows_format());
-            let removed = scopes.get(index).map_or(false, |scope| {
-                scope.start < column || scope.start == column && kind.follows_format()
-            });
-            if !removed || kind == SubmissionEnd::CollapsedFormat {
-                retained.remember_submission_end_at(column, kind.attach(), tail);
-            }
-        }
-        retained.finalized |= scopes.last().map_or(true, |scope| scope.end != usize::MAX)
-            && self.implicit_tail_finalized(positioned_finalization);
-        for (column, detached) in self.recording_joins() {
-            let index = scopes.partition_point(|scope| scope.end <= column);
-            if detached || scopes.get(index).map_or(true, |scope| column <= scope.start) {
-                retained.remember_submission_join(column, detached);
-            }
-        }
-        if self.end_kind.detached() { retained.detach_tail(); }
-        retained
-    }
-}
-
-type RecordingPoint = (usize, usize);
-type RecordingScope = Range<RecordingPoint>;
-
-struct ScopeState {
-    columns: RecordingScope,
-    revised: bool,
-    finalized: bool,
-    pending: bool,
-    shortened: bool,
-    last_content: Option<usize>,
-    tab_shapes_changed: bool,
-}
-
-impl ScopeState {
-    fn new(columns: RecordingScope, comparison: &RecordingLineComparison, last_content: Option<usize>) -> Self {
-        Self {
-            columns,
-            revised: comparison.scope_revised(),
-            finalized: comparison.layout & RecordingLineComparison::FINALIZED_SUBMISSION != 0,
-            pending: comparison.any_pending,
-            shortened: comparison.layout & RecordingLineComparison::SHORTENED != 0,
-            last_content,
-            tab_shapes_changed: comparison.layout & RecordingLineComparison::TAB_SHAPES_CHANGED != 0,
-        }
-    }
-
-    fn continues_at(&self, row: usize) -> bool {
-        self.last_content.map_or(false, |last| row < last)
-    }
-
-    fn may_change_tab_spelling(&self) -> bool {
-        !self.revised && self.tab_shapes_changed
-    }
-}
-
-fn recording_scopes<'a>(rows: impl Iterator<Item = &'a Row>, line: &RecordingLine, first_row: usize) -> Vec<ScopeState> {
-    let mut result = Vec::new();
-    let mut first = (first_row, 0);
-    let mut comparison = RecordingLineComparison::default();
-    let mut finish_scope = |end, comparison: &mut RecordingLineComparison| {
-        if first < end {
-            result.push(ScopeState::new(first..end, comparison, None));
-        }
-        first = end;
-        *comparison = RecordingLineComparison::default();
-    };
-    for (offset, row) in rows.enumerate() {
-        let index = first_row + offset;
-        let continues = line.continues_at(offset);
-        comparison.include_with_joins(row, row.recording_end(continues), |column, detached, comparison| {
-            if detached { finish_scope((index, column), comparison); }
-        });
-        if row.soft && !row.recording_continues() && continues {
-            finish_scope((index + 1, 0), &mut comparison);
-        }
-    }
-    finish_scope((first_row + line.rows, 0), &mut comparison);
-    result
-}
-
-fn scope_columns(scope: &RecordingScope, row: usize) -> Range<usize> {
-    let start = if row == scope.start.0 { scope.start.1 } else { 0 };
-    let end = if row == scope.end.0 { scope.end.1 } else { usize::MAX };
-    start..end
-}
-
-fn scope_rows(scope: &RecordingScope) -> Range<usize> {
-    scope.start.0..scope.end.0 + usize::from(scope.end.1 != 0)
-}
-
-fn scope_last_content<'a>(columns: &RecordingScope, row_at: impl Fn(usize) -> &'a Row) -> Option<usize> {
-    scope_rows(columns).rev().find(|&index| row_at(index).has_text_in_recording_columns(scope_columns(columns, index)))
-}
-
-fn inspect_recording_scope<'a>(columns: RecordingScope, row_at: impl Fn(usize) -> &'a Row) -> ScopeState {
-    let rows = scope_rows(&columns);
-    let last_content = scope_last_content(&columns, &row_at);
-    let mut comparison = RecordingLineComparison::default();
-    for index in rows.clone() {
-        let row = row_at(index);
-        let end = row.recording_end(last_content.map_or(false, |last| index < last));
-        if let Some(prior) = &row.submitted {
-            comparison.include_joined_row(row, prior, end, scope_columns(&columns, index), false, |_, _, _| {});
-        } else {
-            comparison.include_part(row.compare_submission(end), false, false);
-        }
-        if index + 1 < rows.end && row.joins_submitted_line() { comparison.finish_submission(); }
-        if row.shortened_submission() { comparison.layout |= RecordingLineComparison::SHORTENED; }
-    }
-    ScopeState::new(columns, &comparison, last_content)
-}
-
-fn resolve_scope_tab_spelling<'a>(scope: &mut ScopeState, row_at: impl Fn(usize) -> &'a Row, context: RecordingContext<'_>) {
-    if !scope.may_change_tab_spelling() { return; }
-    let rows = scope_rows(&scope.columns);
-    let mut position = context.position.clone();
-    let mut tabs = TextTabs::default();
-    let live = rows.clone().flat_map(|index| {
-        let row = row_at(index);
-        let columns = scope_columns(&scope.columns, index);
-        let end = row.recording_end(scope.continues_at(index)).min(columns.end);
-        let mut encoder = TextEncoder { position: &mut position, unicode: context.unicode, ambiguous: context.ambiguous, output: None };
-        let first = submission_join_key(columns.start);
-        let past = submission_join_key(columns.end);
-        row.preview_recording_items(end, columns, (index + 1..rows.end).map(&row_at), &mut tabs, &mut encoder)
-            .skip_while(move |item| item.key() < first).take_while(move |item| item.key() < past)
-    });
-    let saved = rows.clone().flat_map(|index| {
-        let columns = scope_columns(&scope.columns, index);
-        let past = submission_join_key(columns.end);
-        row_at(index).submitted.iter().flat_map(move |prior| prior.items_from(columns.start))
-            .take_while(move |item| item.key() < past)
-            .flat_map(|item| item.text.iter().map(move |unit| (unit, item.tab)))
-    });
-    scope.revised = RecordingLine::match_recorded_prefix(live, saved, !scope.finalized, true).is_none();
-}
-
-fn advance_scope_output<'a>(scope: &ScopeState, output_rows: Range<usize>, row_at: impl Fn(usize) -> &'a Row,
-    position: &mut RecordedPosition, context: RecordingContext<'_>,
-) {
-    if !scope.revised && !scope.pending { return; }
-    let mut tabs = TextTabs::default();
-    let rows = scope_rows(&scope.columns);
-    let past = rows.end.min(output_rows.end);
-    for index in rows.start.max(output_rows.start)..past {
-        let row = row_at(index);
-        let columns = scope_columns(&scope.columns, index);
-        let end = row.recording_end(scope.continues_at(index)).min(columns.end);
-        tabs.joined = row.split_tab_to_join(end, (index + 1..past).map(&row_at), scope.revised);
-        let mut encoder = TextEncoder { position, unicode: context.unicode, ambiguous: context.ambiguous, output: None };
-        row.write_recording_columns(end, columns, !scope.revised, &mut tabs, &mut encoder);
-    }
-}
-
-fn scopes_by_row(scopes: &[RecordingScope], mut edit: impl FnMut(usize, &[Range<usize>])) {
-    let mut columns = Vec::new();
-    let mut previous = None;
-    for scope in scopes {
-        for row in scope.start.0..scope.end.0 + usize::from(scope.end.1 != 0) {
-            if previous != Some(row) {
-                if let Some(previous) = previous { edit(previous, &columns); }
-                columns.clear();
-                previous = Some(row);
-            }
-            columns.push(scope_columns(scope, row));
-        }
-    }
-    if let Some(previous) = previous { edit(previous, &columns); }
-}
-
-#[derive(Default)]
-struct RecordingLine {
-    rows: usize,
-    submitted_prefix: usize,
-    last_content: Option<usize>,
-    last_column_anchor: Option<usize>,
-    revised: bool,
-    shortened: bool,
-    finalized: bool,
-    excluded: bool,
-    restored: Option<RestoredPrefix>,
-    tracks_shifts: bool,
-    tab_shapes_changed: bool,
-    erased_detached_tail: bool,
-    has_detached_join: bool,
-}
-
-struct RetainedScrollPrefix {
-    first: usize,
-    // The archived rows before this boundary were already compared and
-    // still carry their original submissions.
-    fixed_end: Option<usize>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct RetiringPrefix {
-    rows: usize,
-    line_rows: usize,
-    tab_spelling: bool,
-}
-
-struct RetiringScopes {
-    continues: bool,
-    preserves_open_scope: bool,
-    revised: Vec<RecordingScope>,
-    verified: RetiringPrefix,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RecordingSplit {
-    Inspect,
-    KeepSnapshots,
-    PendingContinuation,
-}
-
-#[derive(Clone, Default)]
-struct RestoredPrefix {
-    remaining: usize,
-    tabs: VecDeque<(usize, RecordedTabColumn)>,
-    tab_shapes_changed: bool,
-}
-
-impl RestoredPrefix {
-    fn finish(mut self) -> Self {
-        for (index, _) in &mut self.tabs {
-            *index = self.remaining - *index;
-        }
-        self
-    }
-
-    fn next_tab(&mut self) -> Option<RecordedTabColumn> {
-        let remaining = self.remaining;
-        self.remaining -= 1;
-        self.tabs.front().filter(|(index, _)| *index == remaining)?;
-        self.tabs.pop_front().map(|(_, tab)| tab)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RecordingContext<'a> {
-    position: &'a RecordedPosition,
-    unicode: &'a Unicode,
-    ambiguous: usize,
-}
-
-#[derive(Default)]
-struct RecordingWrap {
-    end: usize,
-    last_anchor: Option<usize>,
-}
-
-impl RecordingWrap {
-    fn keeps_columns<'a>(&mut self, index: usize, row: &'a Row, live_end: usize, line: &RecordingLine,
-        following: impl Iterator<Item = &'a Row>,
-    ) -> bool {
-        if line.has_detached_join || !row.soft || live_end >= usize::from(row.wrapped_columns) { return true; }
-        if index >= self.end {
-            // Edit ownership can reach through multiple display parts. The
-            // columns of this wrap require an anchor in its own part.
-            self.end = index;
-            self.last_anchor = None;
-            for row in RecordingLine::through_end(std::iter::once(row).chain(following), |row| row.soft) {
-                if row.has_recording_column_anchor() { self.last_anchor = Some(self.end); }
-                self.end += 1;
-            }
-        }
-        self.last_anchor.map_or(false, |last| index < last)
-    }
-}
-
-impl RecordingLine {
-    fn start(mut row: usize, mut soft: impl FnMut(usize) -> bool) -> usize {
-        while row > 0 && soft(row - 1) { row -= 1; }
-        row
-    }
-
-    fn through_end<T>(rows: impl Iterator<Item = T>, mut soft: impl FnMut(&T) -> bool) -> impl Iterator<Item = T> {
-        let mut continues = true;
-        rows.take_while(move |row| std::mem::replace(&mut continues, soft(row)))
-    }
-
-    fn fragments<'a>(rows: impl Iterator<Item = &'a Row>) -> impl Iterator<Item = &'a Row> {
-        Self::through_end(rows, |row| row.soft || row.recording_continues())
-    }
-
-    fn inspect<'a>(rows: impl Iterator<Item = &'a Row> + Clone, context: Option<RecordingContext<'_>>) -> Self {
-        Self::inspect_fragments(rows, context, false)
-    }
-
-    fn inspect_reflow<'a>(rows: impl Iterator<Item = &'a Row> + Clone) -> Self {
-        Self::inspect_fragments(rows, None, true)
-    }
-
-    fn inspect_fragments<'a>(
-        rows: impl Iterator<Item = &'a Row> + Clone,
-        context: Option<RecordingContext<'_>>,
-        reflow: bool,
-    ) -> Self {
-        let mut line = Self::default();
-        let mut has_submission = false;
-        let mut has_tabs = false;
-        let mut comparison_column = None;
-        let mut detached = false;
-        for row in Self::through_end(rows.clone(), |row| {
-            row.soft || row.recording_continues() && (!reflow || row.state & ROW_PENDING_RECORDING_SPLIT != 0)
-        }) {
-            if reflow && detached && !row.soft && row.reflow_columns() == 0 && row.format_views().is_empty()
-                && row.has_recorded_content()
-            {
-                // Reflow folds this empty fragment into the previous display
-                // row. Its deleted text belongs to a different submission.
-                line.erased_detached_tail = true;
-                line.rows += 1;
-                break;
-            }
-            line.has_detached_join |= detached;
-            detached = row.soft && !row.recording_continues();
-            if line.submitted_prefix == line.rows && !row.excluded && row.fully_submitted() {
-                line.submitted_prefix += 1;
-            }
-            let anchored = row.has_recording_column_anchor();
-            if anchored || !row.format_views().is_empty() {
-                line.last_content = Some(line.rows);
-            }
-            if anchored {
-                line.last_column_anchor = Some(line.rows);
-            }
-            has_submission |= row.has_submission();
-            has_tabs |= !row.tabs.is_empty();
-            comparison_column = comparison_column.or(row.tab_comparison_column());
-            line.tracks_shifts |= row.shifted_submission.is_some();
-            line.has_detached_join |= row.submitted.as_ref().map_or(false, |prior| prior.has_detached_join);
-            line.finalized |= row.finalized_recording();
-            line.excluded |= row.excluded;
-            line.shortened |= row.shortened_submission();
-            line.rows += 1;
-        }
-        let recording_rows = line.rows - usize::from(line.erased_detached_tail);
-        if !line.excluded && has_submission {
-            line.compare_fragments(rows.clone().take(recording_rows), 0, RecordingLineComparison::default());
-        }
-        if !line.has_detached_join && (line.revised || line.tab_shapes_changed && context.is_some()) {
-            // Reflow can place saved cells on different rows from the restored
-            // cells. Match the old text at a whole-item boundary in the line.
-            let mut fragments = rows.clone().take(recording_rows).enumerate();
-            let mut tabs = TextTabs::default();
-            let mut position = context.filter(|_| has_tabs).map(|context| context.position.clone());
-            if let (Some(position), Some(column)) = (&mut position, comparison_column) {
-                position.column = usize::from(column);
-                position.cluster.clear();
-                position.cluster_breaks = GraphemeState::default();
-            }
-            let live = std::iter::from_fn(|| {
-                let (index, row) = fragments.next()?;
-                let end = row.recording_end(line.continues_at(index));
-                if let (Some(context), Some(position)) = (context, &mut position) {
-                    let plain_prefix = tabs.remaining == 0 && row.tabs.is_empty() && row.fully_submitted()
-                        && row.submitted.as_ref().map_or(false, |prior| {
-                            prior.recorded_positions().is_empty() && prior.text.len() == end
-                                && position.try_advance_ascii(&prior.text, context.unicode, context.ambiguous)
-                        });
-                    if !plain_prefix {
-                        let mut encoder = TextEncoder { position, unicode: context.unicode, ambiguous: context.ambiguous, output: None };
-                        return Some(row.preview_recording_items(end, 0..usize::MAX,
-                            fragments.clone().map(|(_, row)| row), &mut tabs, &mut encoder));
-                    }
-                }
-                Some(row.items(end))
-            }).flatten();
-            let saved = rows.take(recording_rows).flat_map(|row| {
-                row.submitted.iter().flat_map(RecordedRow::units)
-            });
-            let restored = Self::match_recorded_prefix(live, saved, !line.finalized, context.is_some());
-            line.tab_shapes_changed |= restored.as_ref().map_or(false, |prefix| prefix.tab_shapes_changed);
-            let content_revised = line.revised;
-            line.revised = restored.is_none();
-            if content_revised {
-                line.restored = restored;
-            }
-        }
-        line.include_shortening();
-        line
-    }
-
-    fn compare_fragments<'a>(&mut self, rows: impl Iterator<Item = &'a Row>, offset: usize,
-        mut comparison: RecordingLineComparison)
-    {
-        // Pending text inside a previously recorded line changes its
-        // revision, even when it falls between two physical fragments.
-        for (index, row) in rows.enumerate() {
-            comparison.include(row, row.recording_end(self.continues_at(offset + index)));
-        }
-        self.revised |= comparison.submission_revised();
-        self.tab_shapes_changed |= comparison.layout & RecordingLineComparison::TAB_SHAPES_CHANGED != 0;
-        self.shortened |= comparison.layout & RecordingLineComparison::SHORTENED != 0;
-    }
-
-    fn include_shortening(&mut self) {
-        if self.shortened {
-            self.revised = true;
-            self.restored = None;
-        }
-    }
-
-    fn match_recorded_prefix<'a>(
-        mut live: impl Iterator<Item = RowItem<'a>>,
-        saved: impl Iterator<Item = (&'a u16, Option<RecordedTabColumn>)>,
-        allow_suffix: bool,
-        compare_tab_spelling: bool,
-    ) -> Option<RestoredPrefix> {
-        let mut saved = saved.peekable();
-        let mut prefix = RestoredPrefix::default();
-        let mut tab_span_changed = false;
-        let mut tab_spelling_changed = false;
-        while let Some(item) = live.next() {
-            if saved.peek().is_none() {
-                // A suffix containing a displaced recorded item is a revision.
-                return (allow_suffix && prefix.remaining != 0 && !item.recorded && !live.any(|item| item.recorded))
-                    .then(|| prefix.finish());
-            }
-            for unit in item.text {
-                let (prior, tab) = saved.next()?;
-                let shape_changed = item.tab_shape_changed(tab);
-                if prior != unit { return None; }
-                if compare_tab_spelling {
-                    let live_tab = item.recording_item().tab;
-                    let continues = |tab: Option<RecordedTabColumn>| tab.map_or(false, |tab| tab.offset != 0);
-                    if item.width != 0 && !continues(tab) && !continues(live_tab) {
-                        tab_span_changed = false;
-                        tab_spelling_changed = false;
-                    }
-                    // A changed suffix may prevent the matching first
-                    // fragment of a previously literal tab from emitting.
-                    // Compare the spelling across both overlapping spans.
-                    let saved_literal = tab.filter(|tab| tab.emitted).map(|tab| tab.offset == 0);
-                    let live_literal = live_tab.filter(|_| item.tab_emitted).map(|tab| tab.offset == 0);
-                    tab_span_changed |= shape_changed;
-                    tab_spelling_changed |= saved_literal != live_literal;
-                    if tab_span_changed && tab_spelling_changed { return None; }
-                }
-                prefix.tab_shapes_changed |= shape_changed;
-                if let Some(tab) = tab {
-                    prefix.tabs.push_back((prefix.remaining, tab));
-                }
-            }
-            prefix.remaining += 1;
-        }
-        saved.next().is_none().then(|| prefix.finish())
-    }
-
-    fn continues_at(&self, index: usize) -> bool {
-        self.last_column_anchor.map_or(false, |last| index < last)
-    }
+fn through_end<T>(rows: impl Iterator<Item = T>, mut soft: impl FnMut(&T) -> bool) -> impl Iterator<Item = T> {
+    let mut continues = true;
+    rows.take_while(move |row| std::mem::replace(&mut continues, soft(row)))
 }
 
 // A tab may occupy several soft-wrapped rows. Its fragments remember where
@@ -2334,20 +820,6 @@ impl TabSpan {
             && self.offset + self.end - self.start == next.offset
     }
 
-    fn recorded_column(self, column: usize) -> Option<RecordedTabColumn> {
-        (self.width <= 8).then(|| RecordedTabColumn {
-            width: self.width as u8,
-            offset: (column - usize::from(self.start) + usize::from(self.offset)) as u8,
-            emitted: false,
-        })
-    }
-}
-
-#[derive(Default)]
-struct TextTabs {
-    joined: Option<u64>,
-    remaining: usize,
-    emitted: Vec<u16>,
 }
 
 struct RowItem<'a> {
@@ -2356,57 +828,13 @@ struct RowItem<'a> {
     width: u16,
     revision: i64,
     blank: bool,
-    tab: Option<TabSpan>,
-    format_index: Option<usize>,
-    preceding_fragment: bool,
-    collapsed_format: bool,
-    recorded: bool,
-    tab_emitted: bool,
-}
-
-impl<'a> RowItem<'a> {
-    fn matches_saved_item(&self, prior: &RecordedItem<'_>) -> bool {
-        self.key() == prior.key() && self.width == prior.width && self.text == prior.text
-            && !self.tab_shape_changed(prior.tab)
-    }
-
-    fn key(&self) -> RecordingItemKey {
-        self.recording_item().key()
-    }
-
-    fn recording_item(&self) -> RecordedItem<'a> {
-        RecordedItem { text: self.text, column: self.column, width: self.width,
-            tab: self.tab.and_then(|span| span.recorded_column(self.column)),
-            preceding_fragment: self.preceding_fragment, collapsed_format: self.collapsed_format }
-    }
-
-    fn tab_shape_changed(&self, prior: Option<RecordedTabColumn>) -> bool {
-        let tab = self.tab.and_then(|span| span.recorded_column(self.column));
-        match (prior, tab) {
-            (Some(prior), Some(tab)) => !prior.same_span(tab),
-            // An erased blank can still be covered by the earlier submission.
-            // A received space replacing a literal TAB changes its spelling.
-            (Some(prior), None) => prior.emitted && (!self.blank || self.tab.is_some()),
-            (None, Some(_)) => true,
-            (None, None) => false,
-        }
-    }
-
-    fn replaces_emitted_tab(&self, prior: Option<RecordedTabColumn>) -> bool {
-        !self.blank && self.tab.is_none() && prior.map_or(false, |tab| tab.emitted)
-    }
-
 }
 
 struct RowItems<'a> {
     row: &'a Row,
     column: usize,
     end: usize,
-    formats: std::iter::Peekable<std::iter::Enumerate<std::slice::Iter<'a, FormatView>>>,
-    tabs: std::iter::Peekable<std::slice::Iter<'a, TabSpan>>,
-    emitted_tabs: Vec<u16>,
-    detached_padding: std::vec::IntoIter<Range<usize>>,
-    recorded_wrap_padding: Range<u16>,
+    formats: std::iter::Peekable<std::slice::Iter<'a, FormatView>>,
 }
 
 impl<'a> Iterator for RowItems<'a> {
@@ -2415,62 +843,26 @@ impl<'a> Iterator for RowItems<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let column = self.column;
-            let shifted = self.row.shifted_submission.as_deref();
-            if let Some((index, mark)) = self.formats.next_if(|(_, mark)| mark.column as usize == column) {
-                let preceding_fragment = self.row.format_on_preceding_fragment(index);
+            if let Some(mark) = self.formats.next_if(|mark| mark.column as usize == column) {
                 return Some(RowItem {
                     text: &[0xfeff],
                     column,
                     width: 0,
                     revision: mark.revision,
                     blank: false,
-                    tab: None,
-                    format_index: Some(index),
-                    preceding_fragment,
-                    collapsed_format: self.row.format_flags(index) & COLLAPSED_FORMAT_ITEM != 0,
-                    recorded: shifted.map_or(false, |columns| columns.contains_format(index)),
-                    tab_emitted: false,
                 });
             }
             if column >= self.end { return None; }
-            if let Some(padding) = self.detached_padding.as_slice().first() {
-                if column >= padding.end {
-                    self.detached_padding.next();
-                    continue;
-                }
-                if column >= padding.start {
-                    self.column = padding.end;
-                    self.detached_padding.next();
-                    continue;
-                }
-            }
             let cell = self.row.cells.get(column).copied();
             self.column += 1;
             if cell.map_or(false, |cell| cell.width < 0) { continue; }
-            let tab = loop {
-                match self.tabs.peek() {
-                    Some(span) if span.end as usize <= column => { self.tabs.next(); }
-                    Some(span) if span.start as usize <= column => break Some(**span),
-                    _ => break None,
-                }
-            };
             let graphic = cell.filter(|cell| cell.width > 0);
-            if graphic.is_none() && tab.is_none() && (self.recorded_wrap_padding.contains(&(column as u16))
-                || cell.map_or(false, |c| c.blank.display_only())) {
-                continue;
-            }
             return Some(RowItem {
                 text: graphic.map_or(&[32u16][..], |cell| self.row.text(cell)),
                 column,
                 width: graphic.map_or(1, |cell| cell.width as u16),
                 revision: cell.map_or(0, |cell| cell.revision),
                 blank: graphic.is_none(),
-                tab,
-                format_index: None,
-                preceding_fragment: false,
-                collapsed_format: false,
-                recorded: shifted.map_or(false, |columns| columns.contains(column)),
-                tab_emitted: tab.map_or(false, |span| self.emitted_tabs.binary_search(&span.start).is_ok()),
             });
         }
     }
@@ -2496,17 +888,16 @@ impl Row {
         Self {
             id,
             logical: LogicalPosition::start(id),
+            entry_revision: 0,
+            break_revision: 0,
             revision: 1,
             content_revision: 1,
-            submitted_revision: -1,
             tab_revision: 0,
             cells: Vec::with_capacity(columns),
             arena: Vec::with_capacity(columns * 2),
             plain: Vec::new(),
+            display_padding: 0,
             positions: Vec::new(),
-            submitted: None,
-            shifted_submission: None,
-            split_recording: None,
             tabs: Vec::new(),
             formats: None,
             wrapped_columns: 0,
@@ -2519,7 +910,6 @@ impl Row {
             graphics: GraphicColumns::default(),
             positioned_wrap_anchors: PositionedWrapAnchors::default(),
             positioned_graphic_query: Default::default(),
-            excluded: false,
             soft: false,
             state: ROW_DIRTY,
         }
@@ -2527,18 +917,19 @@ impl Row {
     fn recycle(&mut self, id: i64) {
         self.id = id;
         self.logical = LogicalPosition::start(id);
+        self.entry_revision = 0;
+        self.break_revision = 0;
         self.revision = 1;
         self.content_revision = 1;
-        self.submitted_revision = -1;
         self.tab_revision = 0;
         self.cells.clear();
         self.graphics = GraphicColumns::default();
         self.positioned_wrap_anchors = PositionedWrapAnchors::default();
-        self.positioned_graphic_query.set(0);
+        self.positioned_graphic_query.set(Default::default());
         self.arena.clear();
         self.plain.clear();
+        self.display_padding = 0;
         self.positions = Vec::new();
-        self.reset_submission();
         self.tabs.clear();
         if let Some(formats) = &mut self.formats {
             formats.views.clear();
@@ -2550,348 +941,22 @@ impl Row {
         self.recorded_wrap_padding = 0..0;
         self.wrap_padding_flags = 0;
         self.reflow_padding_width = 0;
-        self.excluded = false;
         self.soft = false;
         self.state = ROW_DIRTY;
     }
     fn dirty(&self) -> bool { self.state & ROW_DIRTY != 0 }
-    fn owns_pending_edit_ending_at(&self, last_row: i64) -> bool {
-        self.split_edits().iter().any(|edit| edit.last_row == last_row && !self.split_edit_restored(edit))
-    }
-
-    fn has_pending_split_edit(&self) -> bool {
-        // Shortening may still be due after the cell edit was restored.
-        self.state & ROW_SPLIT_REVISION_SOURCE != 0 && self.has_cell_revision()
-    }
-
-    fn has_pending_recording_split(&self) -> bool { self.state & ROW_PENDING_RECORDING_SPLIT != 0 }
-    fn is_pending_recording_gap(&self) -> bool {
-        self.has_pending_recording_split() && self.wrapped_columns == 0 && !self.has_recording_content()
-    }
-    fn is_unedited_inserted_row(&self) -> bool {
-        self.is_inserted_recording_row() && self.split_edits().is_empty()
-    }
-
-    fn is_inserted_recording_row(&self) -> bool {
-        self.state & ROW_INSERTED_RECORDING_ROW != 0
-    }
-    fn finish_pending_recording_split(&mut self) {
-        self.finish_recording_split_link();
-        self.state &= !ROW_SPLIT_REVISION_SOURCE;
-        self.split_recording = None;
-    }
-
-    fn finish_recording_split_link(&mut self) {
-        self.state &= !(ROW_PENDING_RECORDING_SPLIT | ROW_RECORDING_CONTINUATION | ROW_RECORDING_BREAK
-            | ROW_INSERTED_RECORDING_ROW);
-        if !self.soft || self.wrap_padding_flags & SPLIT_EXTENSION_WRAP == 0 {
-            self.trim_recording_wrap();
-        }
-        self.wrap_padding_flags &= !SPLIT_EXTENSION_WRAP;
-    }
-
-    fn remember_split_edit(&mut self, first_row: i64, last_row: i64, empty_baseline: bool) {
-        self.state |= ROW_SPLIT_REVISION_SOURCE;
-        // Record every changed grapheme column, including the saved cells
-        // covered by a new wide glyph and the cells removed by an erase.
-        if let Some(prior) = self.submitted.as_ref().filter(|_| self.shifted_submission.is_none()) {
-            let mut saved = prior.items().peekable();
-            let mut columns = Vec::new();
-            for item in self.items(self.recording_end(self.soft)) {
-                let key = item.key();
-                while let Some(old) = saved.next_if(|old| old.key() < key) { columns.push(old.column as u16); }
-                let old = saved.next_if(|old| old.key() == key);
-                if !old.map_or(false, |old| item.matches_saved_item(&old)) { columns.push(item.column as u16); }
-            }
-            columns.extend(saved.map(|item| item.column as u16));
-            columns.dedup();
-            if let Some(split) = &self.split_recording {
-                // An edit made after this row was first split can belong to
-                // a smaller logical line, even on the same physical row.
-                columns.retain(|column| !split.edits.iter().any(|edit| edit.columns.binary_search_by_key(column, |slot| slot.column).is_ok()));
-            }
-            if !columns.is_empty() {
-                self.split_recording.get_or_insert_with(Box::default).edits.push(SplitEdit { first_row, last_row, columns: columns.into_iter().map(SplitColumn::new).collect(), restored_before_write: false, empty_baseline, candidates: Default::default() });
-            }
-        }
-    }
-
-    fn matches_split_column(&self, prior: &RecordedRow, column: u16, empty_baseline: bool) -> bool {
-        #[cfg(test)]
-        SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.set(visits.get() + 1));
-        let column = column as usize;
-        let mut live = self.items_from(self.recording_end(self.soft && !empty_baseline), column)
-            .take_while(|item| item.column == column)
-            .filter(|item| !empty_baseline || !item.blank || item.tab.is_some());
-        let mut saved = prior.items_from(column).take_while(|item| item.column == column);
-        loop {
-            match (live.next(), saved.next()) {
-                (Some(item), Some(old)) if item.matches_saved_item(&old) => {}
-                (None, None) => break true,
-                _ => break false,
-            }
-        }
-    }
-
-    fn split_edit_restored(&self, edit: &SplitEdit) -> bool {
-        edit.restored_before_write || self.submitted.as_ref().map_or(false, |prior| {
-            let matches = |column| self.matches_split_column(prior, column, edit.empty_baseline);
-            while let Some(head) = edit.candidates.get() {
-                let slot = &edit.columns[usize::from(head.get() - 1)];
-                if !matches(slot.column) { return false; }
-                edit.candidates.set(slot.next.take().filter(|&next| next != head));
-            }
-            // Reflow and structural edits can move a saved column. Verify
-            // the baseline before declaring the edit completely restored.
-            if let Some(index) = edit.columns.iter().position(|slot| !matches(slot.column)) {
-                edit.reconsider(index);
-                return false;
-            }
-            true
-        })
-    }
-
-    // A new write at a restored column starts another revision. Preserve
-    // the completion of the earlier edit even when the bytes differ again.
-    fn remember_completed_edits(&mut self, touched: Range<usize>) {
-        for i in 0..self.split_edits().len() {
-            let edit = &self.split_edits()[i];
-            let first = edit.columns.partition_point(|slot| usize::from(slot.column) < touched.start);
-            if edit.restored_before_write || !edit.columns.get(first).map_or(false, |slot| usize::from(slot.column) < touched.end) {
-                continue;
-            }
-            if self.split_edit_restored(edit) {
-                self.split_recording.as_mut().unwrap().edits[i].restored_before_write = true;
-            } else {
-                for index in first..edit.columns.len() {
-                    if usize::from(edit.columns[index].column) >= touched.end { break; }
-                    edit.reconsider(index);
-                }
-            }
-        }
-    }
-
-    fn remember_split_body(&mut self) {
-        if self.split_body().is_some() || !self.has_recording_content() { return; }
-        let mut body = Box::<RecordedColumns>::default();
-        body.formats.resize(self.format_views().len(), true);
-        for item in self.items(self.recording_end(self.soft)).filter(|item| item.width != 0 && (!item.blank || item.tab.is_some())) {
-            body.add(item.column, item.column + usize::from(item.width));
-        }
-        self.split_recording.get_or_insert_with(Box::default).body = Some(body);
-    }
-
-    fn split_body(&self) -> Option<&RecordedColumns> {
-        self.split_recording.as_ref().and_then(|split| split.body.as_deref())
-    }
-
-    fn split_edits(&self) -> &[SplitEdit] {
-        self.split_recording.as_ref().map_or(&[], |split| split.edits.as_slice())
-    }
-    fn joins_submitted_line(&self) -> bool { self.state & ROW_JOINS_SUBMISSION != 0 }
-    fn separates_submissions_at_edge(&self) -> bool { self.ends_text_submission() || self.joins_submitted_line() }
-    fn has_detached_end(&self) -> bool {
-        self.submitted.as_ref().map_or(false, |prior| prior.end_kind.detached())
-    }
-    fn separates_submissions(&self) -> bool {
-        self.separates_submissions_at_edge() || self.last_interior_submission_join().is_some()
-    }
-
-    fn has_fixed_recording_prefix(&self) -> bool {
-        !self.excluded && self.soft && self.tabs.iter().all(|tab| tab.intact()) && self.fully_submitted()
-            && !self.separates_submissions()
-            && self.submitted.as_ref().map_or(false, |prior| {
-                let end = self.recording_end(true);
-                if prior.recorded_positions().is_empty() { return self.tabs.is_empty() && prior.text.len() == end; }
-                let comparison = prior.compare(self.items(end));
-                !comparison.revised && !comparison.pending && !comparison.tab_shapes_changed
-            })
-    }
-
-    fn wholly_replaces_split_body(&self) -> bool {
-        if let Some(body) = self.split_body() {
-            return body.end() == 0 && !body.formats.contains(&true);
-        }
-        if self.state & ROW_SPLIT_REVISION_SOURCE != 0 { return false; }
-        let prior = match &self.submitted {
-            Some(prior) if !prior.text.is_empty() => prior,
-            _ => return false,
-        };
-        let mut saved = prior.items().peekable();
-        let mut body = self.items(self.recording_end(false)).peekable();
-        body.peek().is_some() && !body.any(|item| {
-            let key = item.key();
-            while saved.next_if(|old| old.key() < key).is_some() {}
-            saved.peek().map_or(false, |old| old.key() == key && old.text == item.text)
-        })
-    }
-    fn last_interior_submission_join(&self) -> Option<usize> {
-        self.submitted.as_ref().and_then(|prior| prior.submission_joins().last())
-    }
-    fn shortened_submission(&self) -> bool { self.state & ROW_SHORTENED_SUBMISSION != 0 }
-    fn mark_shortened_submission(&mut self) {
-        if let Some(split) = &mut self.split_recording {
-            split.inherited_scroll_revisions.clear();
-        }
-        self.state |= ROW_SHORTENED_SUBMISSION;
-    }
-
-    fn inherit_scroll_revision(&mut self, owner: i64) {
-        if !self.shortened_submission() || !self.inherited_scroll_revisions().is_empty() {
-            self.state |= ROW_SHORTENED_SUBMISSION;
-            let owners = &mut self.split_recording.get_or_insert_with(Box::default).inherited_scroll_revisions;
-            if !owners.contains(&owner) { owners.push(owner); }
-        }
-    }
-
-    fn inherit_extension_revision(&mut self, mut extension: Vec<i64>) {
-        if self.shortened_submission() && self.inherited_scroll_revisions().is_empty() { return; }
-        self.state |= ROW_SHORTENED_SUBMISSION;
-        let owners = &mut self.split_recording.get_or_insert_with(Box::default).inherited_scroll_revisions;
-        if !owners.is_empty() {
-            let existing: std::collections::HashSet<_> = owners.iter().copied().collect();
-            extension.retain(|id| !existing.contains(id));
-        }
-        if owners.is_empty() { *owners = extension; }
-        else { owners.append(&mut extension); }
-    }
-
-    fn release_inherited_revision(&mut self, owner: i64) {
-        if let Some(split) = &mut self.split_recording {
-            if let Some(index) = split.inherited_scroll_revisions.iter().position(|&id| id == owner) {
-                split.inherited_scroll_revisions.swap_remove(index);
-                if split.inherited_scroll_revisions.is_empty() { self.state &= !ROW_SHORTENED_SUBMISSION; }
-            }
-        }
-    }
-
-    fn inherited_scroll_revisions(&self) -> &[i64] {
-        self.split_recording.as_ref().map_or(&[], |split| split.inherited_scroll_revisions.as_slice())
-    }
-
-    fn promote_submission_join(&mut self, column: usize) {
-        let prior = match &mut self.submitted { Some(prior) => prior, None => return };
-        if prior.recording_joins_from(column).next() == Some((column, true))
-            && (prior.is_collapsed_format(column)
-                || prior.items_from(column).any(|item| item.key() >= submission_join_key(column)))
-        {
-            return;
-        }
-        match prior.take_submission_join(column) {
-            Some(true) => prior.detach_tail(),
-            Some(false) => self.state |= ROW_JOINS_SUBMISSION,
-            None => return,
-        }
-        if prior.text.is_empty() && prior.boundary_count == 0 && prior.end_kind == SubmissionEnd::None
-            && !prior.finalized && !prior.complete
-        {
-            self.submitted = None;
-        }
-    }
-
-    fn clear_submission_joins(&mut self) {
-        self.state &= !ROW_JOINS_SUBMISSION;
-        if let Some(prior) = &mut self.submitted {
-            prior.clear_submission_joins();
-        }
-    }
-
-    fn reopen_submission_suffix(&mut self, column: usize) {
-        if let Some(prior) = &mut self.submitted {
-            if prior.split_at_boundary(column).is_some() {
-                prior.complete = false;
-                self.shifted_submission = None;
-            }
-        }
-    }
-
-    fn reopen_submission_prefix(&mut self, column: usize) {
-        if let Some(prior) = &self.submitted {
-            self.submitted = Some(prior.retained_suffix(column));
-            self.shifted_submission = None;
-        }
-    }
-
     fn bytes(&self) -> usize {
         self.cells.capacity() * size_of::<CellView>()
             + self.arena.capacity() * 2
             + self.plain.capacity() * 2
             + self.positions.capacity() * size_of::<TextPosition>()
-            + self.submitted.as_ref().map_or(0, |s| {
-                s.text.capacity() * 2 + s.positions.capacity() * size_of::<RecordedColumn>()
-            })
-            + self.shifted_submission.as_ref().map_or(0, |columns| {
-                size_of::<RecordedColumns>() + columns.formats.capacity()
-            })
-            + self.split_recording.as_ref().map_or(0, |split| size_of::<SplitRecording>()
-                + split.inherited_scroll_revisions.capacity() * size_of::<i64>()
-                + split.edits.capacity() * size_of::<SplitEdit>()
-                + split.edits.iter().map(|edit| edit.columns.capacity() * size_of::<SplitColumn>()).sum::<usize>()
-                + split.body.as_ref().map_or(0, |body| size_of::<RecordedColumns>() + body.formats.capacity()))
             + self.tabs.capacity() * size_of::<TabSpan>()
             + self.formats.as_ref().map_or(0, |formats| formats.bytes())
     }
-    fn pending_units(&self) -> u64 {
-        if self.excluded || self.fully_submitted() {
-            0
-        } else {
-            self.potential_units()
-        }
-    }
-    fn has_pending_recording(&self) -> bool {
-        self.may_revise_submitted_text() || self.pending_units() != 0
-    }
-    fn fully_submitted(&self) -> bool {
-        self.submission_is_current() && self.submitted.as_ref().map_or(false, |prior| {
-            prior.complete && (self.wrapped_columns == 0 || prior.column_end() >= usize::from(self.wrapped_columns))
-        })
-    }
-
-    fn submission_is_current(&self) -> bool {
-        self.submitted_revision == self.content_revision && self.wrap_padding_flags & UNSUBMITTED_TAB_LAYOUT == 0
-    }
-
-    fn tab_comparison_column(&self) -> Option<u8> {
-        ((self.tab_revision >> 60) as u8).checked_sub(1)
-    }
-
-    fn set_tab_comparison_column(&mut self, column: Option<u8>) {
-        // Tabs use eight-column stops. Keep the unresolved comparison basis
-        // beside the revision without increasing every retained row's charge.
-        self.tab_revision = self.tab_revision & ((1 << 60) - 1)
-            | column.map_or(0, |column| u64::from(column + 1) << 60);
-    }
-
-    fn change_tab_revision(&mut self) {
-        self.tab_revision = self.tab_revision & !((1 << 60) - 1)
-            | (self.tab_revision.wrapping_add(1) & ((1 << 60) - 1));
-        self.wrap_padding_flags |= UNSUBMITTED_TAB_LAYOUT;
-    }
-
-    fn accept_submission(&mut self) {
-        self.submitted_revision = self.content_revision;
-        self.wrap_padding_flags &= !UNSUBMITTED_TAB_LAYOUT;
-    }
-
-    fn accept_recording_tab_spelling(&mut self, columns: Range<usize>) {
-        // A column edit retains its original receipt and comparison basis.
-        // Accepting an equivalent layout must not erase the inverse layout.
-        if self.tab_comparison_column().is_some() { return; }
-        if self.tabs.is_empty()
-            && self.wrap_padding_flags & UNSUBMITTED_TAB_LAYOUT == 0 { return; }
-        if let Some(prior) = &mut self.submitted {
-            let first = self.tabs.partition_point(|tab| usize::from(tab.end) <= columns.start);
-            let past = self.tabs.partition_point(|tab| (tab.start as usize) < columns.end);
-            prior.accept_tab_spans(columns, &self.tabs[first..past]);
-        }
-    }
-
-    fn has_pending_tab_context(&self) -> bool {
-        !self.tabs.is_empty() && self.wrap_padding_flags & UNSUBMITTED_TAB_LAYOUT != 0
-    }
+    fn change_tab_revision(&mut self) { self.tab_revision = self.tab_revision.wrapping_add(1); }
     fn potential_units(&self) -> u64 {
         (self.arena.len()
-            + self.cells.len().max(usize::from(self.wrapped_columns))
+            + self.cells.len().max(usize::from(self.wrapped_columns.max(self.display_wrap_columns)))
             + self.tab_extent()
             + self.format_units()) as u64
     }
@@ -2900,6 +965,9 @@ impl Row {
     }
     fn contains_recordable_text(&self) -> bool {
         self.wrapped_columns != 0 || self.has_text_content()
+    }
+    fn has_history_content(&self) -> bool {
+        self.has_live_graphic() || !self.format_views().is_empty()
     }
     fn has_text_content(&self) -> bool {
         !self.format_views().is_empty() || self.has_recording_cells()
@@ -2914,10 +982,18 @@ impl Row {
     }
 
     fn format_units(&self) -> usize {
-        self.format_views().len() + self.format_views().last().map_or(0, |mark| mark.column as usize)
+        self.format_views().len() + self.last_format_column()
     }
     fn format_views(&self) -> &[FormatView] {
         self.formats.as_ref().map_or(&[], |formats| formats.views.as_slice())
+    }
+
+    fn max_formats_per_column(&self, columns: usize) -> usize {
+        let mut run = FormatRun::default();
+        for mark in self.format_views().iter().take_while(|mark| mark.column as usize <= columns) {
+            run.push(mark.column as usize);
+        }
+        run.maximum
     }
 
     fn format_on_preceding_fragment(&self, index: usize) -> bool {
@@ -2932,12 +1008,10 @@ impl Row {
         let column = column as u32;
         let start = self.format_views().partition_point(|mark| mark.column < column);
         let end = self.format_views().partition_point(|mark| mark.column <= column);
-        if end - start >= 256 {
+        if end - start >= MAX_FORMATS_PER_COLUMN {
             return Err(RESOURCE);
         }
-        let index = if flags == PRECEDING_FORMAT {
-            (start..end).find(|&index| self.format_flags(index) & COLLAPSED_FORMAT_ITEM != 0).unwrap_or(end)
-        } else { end };
+        let index = end;
         self.formats.get_or_insert_with(Box::default).insert(
             index,
             FormatView {
@@ -2947,10 +1021,6 @@ impl Row {
             },
             flags,
         );
-        for columns in self.shifted_submission.iter_mut().chain(self.split_recording.iter_mut().flat_map(|split| &mut split.body)) {
-            columns.formats.resize(self.formats.as_ref().unwrap().views.len() - 1, false);
-            columns.formats.insert(index, false);
-        }
         self.invalidate();
         Ok(index)
     }
@@ -2960,8 +1030,8 @@ impl Row {
         // display address, including slots retained across earlier reflows.
         let gap = (self.wrap_padding_flags & STABLE_WRAP_PROJECTION != 0).then(|| self.recording_end(false)..column);
         let fills_exposed_tail = self.fills_exposed_tab_tail(column);
-        self.remember_completed_edits(column..column + 1);
         let flags = if preceding_fragment { PRECEDING_FORMAT } else if column != 0 { POSITIONED_FORMAT } else { 0 };
+        self.stamp_addressed_gap(column, revision);
         let index = self.add_format(column, revision, flags)?;
         if recording {
             let formats = self.formats.as_mut().unwrap();
@@ -2973,25 +1043,11 @@ impl Row {
         }
         self.keep_interior_wrap_padding(column, 0, false);
         if fills_exposed_tail { self.shorten_exposed_tab_tail(); }
-        self.extend_flushed_submission(column);
-        if let Some(prior) = &self.submitted {
-            let column = self.format_views()[index].column;
-            let first = self.format_views()[..index].partition_point(|mark| mark.column < column);
-            let recorded = prior.contains_format(column, index - first);
-            if let Some(columns) = &mut self.shifted_submission {
-                columns.formats[index] = recorded;
-            }
-            if recorded { self.check_restoration_after_edit(); }
-        }
         Ok(())
     }
 
     fn retain_formats(&mut self, mut keep: impl FnMut(&FormatView) -> bool) {
         let formats = match &mut self.formats { Some(formats) => formats, None => return };
-        let mut inherited = self.split_recording.as_mut().and_then(|split| split.body.as_mut());
-        for columns in self.shifted_submission.iter_mut().chain(inherited.iter_mut().map(|body| &mut **body)) {
-            columns.formats.resize(formats.views.len(), false);
-        }
         let flags = &mut formats.flags;
         let positioned = &mut formats.positioned;
         let mut index = 0;
@@ -2999,9 +1055,6 @@ impl Row {
         formats.views.retain(|mark| {
             let keep = keep(mark);
             if keep {
-                for columns in self.shifted_submission.iter_mut().chain(inherited.iter_mut().map(|body| &mut **body)) {
-                    columns.formats[retained] = columns.formats[index];
-                }
                 if !flags.is_empty() { flags[retained] = flags[index]; }
                 retained += 1;
             } else if flags.get(index).map_or(false, |&flags| flags & POSITIONED_FORMAT != 0) {
@@ -3011,9 +1064,6 @@ impl Row {
             keep
         });
         flags.truncate(retained);
-        for columns in self.shifted_submission.iter_mut().chain(inherited) {
-            columns.formats.truncate(retained);
-        }
     }
     fn invalidate(&mut self) {
         self.wrap_padding_flags &= !KNOWN_MARGIN_PREFIX;
@@ -3059,9 +1109,6 @@ impl Row {
 
     fn clear_glyph_cells(&mut self, Range { start, end }: Range<usize>, revision: i64, tab_glyph: Option<usize>) -> bool {
         self.invalidate_positioned_graphics(start..end);
-        for columns in self.shifted_submission.iter_mut().chain(self.split_recording.iter_mut().flat_map(|split| &mut split.body)) {
-            columns.clear(start, end);
-        }
         self.erase_tab_columns(start as u16, end as u16);
         if start >= self.cells.len() || end <= start {
             return false;
@@ -3124,9 +1171,10 @@ impl Row {
         if let Some(column) = tab_glyph.filter(|_| erased_tab_follower) {
             self.cells[column].blank.remember_erased_tab_follower(separated_tab_follower);
         }
-        while self
-            .cells
-            .last()
+        // A later fragment or zero-width mark can keep erased cells in
+        // history as spaces. Retain their revisions and any earlier gap.
+        let retain = start.max(self.history_gap_end()).max(self.last_format_column());
+        while self.cells.len() > retain && self.cells.last()
             .map_or(false, |c| c.width == 0 && c.blank == Default::default() && c.style() == Style::default())
         {
             self.cells.pop();
@@ -3143,11 +1191,6 @@ impl Row {
         let after = self.tabs.partition_point(|tab| tab.start < end);
         if first >= after {
             return false;
-        }
-        if let Some(body) = self.split_recording.as_mut().and_then(|split| split.body.as_mut()) {
-            for tab in &self.tabs[first..after] {
-                body.clear(usize::from(start.max(tab.start)), usize::from(end.min(tab.end)));
-            }
         }
         let mut left = self.tabs[first];
         let mut right = self.tabs[after - 1];
@@ -3199,7 +1242,7 @@ impl Row {
             }
         }
         let covered_input_space = width == 2 && self.cells.get(column + 1).map_or(false, |cell| {
-            cell.covered_input_space || cell.width == 1 && self.text(*cell) == [32]
+            cell.origin == CellOrigin::CoveredSpace || cell.width == 1 && self.text(*cell) == [32]
         });
         let same_footprint = self.cells.get(column).map_or(false, |cell| cell.width == width as i16);
         let glyph = self.glyph_columns(column, column + width);
@@ -3231,7 +1274,7 @@ impl Row {
             foreground: style.fg,
             background: style.bg,
             flags: style.flags,
-            covered_input_space: false,
+            origin: CellOrigin::Ordinary,
             glyph_flags: 0,
             anchors_wrap_padding: false,
             blank: Default::default(),
@@ -3239,7 +1282,7 @@ impl Row {
         if width == 2 {
             self.cells[column + 1] = CellView {
                 width: -1,
-                covered_input_space,
+                origin: if covered_input_space { CellOrigin::CoveredSpace } else { CellOrigin::Ordinary },
                 ..CellView::blank(style)
             };
         }
@@ -3270,11 +1313,6 @@ impl Row {
         let clears_wide_tail = self.cells.get(column + width).map_or(false, |cell| cell.width == -1);
         let exposes_tab_tail = clears_wide_tail && self.cells.get(column + width - 1)
             .map_or(false, |cell| cell.blank.replaced_tab_slot());
-        if !self.split_edits().is_empty() && !self.cells.get(column).map_or(false, |cell| cell.width == width as i16 && self.text(*cell) == value) {
-            self.remember_completed_edits(self.glyph_columns(column, column + width));
-        }
-        let writes_recorded_space = value == [32] && !clears_wide_tail && self.promoted_wrap_padding()
-            && self.recorded_wrap_padding.contains(&(column as u16));
         let fills_tab_tail = self.cells.get(column).map_or(false, |cell| cell.blank.after_tab());
         let fills_exposed_tail = self.fills_exposed_tab_tail(column);
         let tab = self.tabs.partition_point(|tab| usize::from(tab.end) <= column);
@@ -3300,7 +1338,13 @@ impl Row {
                 cell.blank.set_display_only(false);
             }
         }
+        self.stamp_addressed_gap(column, revision);
         if self.write(column, value, width, style, revision)? {
+            if self.erased_wrap() {
+                // Keep the physical span. Its trailing blanks remain display
+                // padding until a later fragment has content.
+                self.wrapped_columns = self.display_wrap_columns;
+            }
             if retains_position { self.set_wrap_anchor(column, true); }
             if fills_tab_tail { self.cells[column].blank.remember_tab_tail(); }
             if base < column && replaces_tab_slot && self.trimmed_wrap_padding() {
@@ -3324,7 +1368,6 @@ impl Row {
             if fills_exposed_tail {
                 self.shorten_exposed_tab_tail();
             }
-            let matches_saved = self.submitted.as_ref().map_or(false, |prior| prior.matches_cell(column, value, width));
             if clears_wide_tail && self.trimmed_wrap_padding() && !self.soft {
                 // Replacing a shifted wide cell can uncover part of the
                 // display gap before the continuation packed by reflow.
@@ -3351,19 +1394,10 @@ impl Row {
                 // The cleared trailing half abuts existing omitted padding.
                 self.recorded_wrap_padding.start = (column + width) as u16;
             }
-            if (clears_wide_tail || matches_saved && !writes_recorded_space) && !inside_narrow_wrap
+            if clears_wide_tail && !inside_narrow_wrap
                 && (value != [32] || !self.recorded_wrap_padding.is_empty())
             {
                 self.trim_projected_wrap();
-            }
-            self.extend_flushed_submission(column);
-            if let Some(prior) = &mut self.submitted {
-                if matches_saved {
-                    if let Some(columns) = &mut self.shifted_submission {
-                        columns.add(column, column + width);
-                    }
-                    prior.check_restoration = true;
-                }
             }
         }
         Ok(())
@@ -3399,10 +1433,6 @@ impl Row {
         if self.promoted_wrap_padding() && self.positioned_wrap_anchors.retains_following()
             && column >= start && column <= end { return; }
         if self.recorded_wrap_padding.is_empty() || column < start && (!replaces_left_content || self.trimmed_wrap_padding())
-            || self.submitted.as_ref().map_or(false, |prior| {
-                prior.recording_joins_from(column.min(start) + 1)
-                    .take_while(|&(join, _)| join <= column.max(start)).any(|(_, detached)| detached)
-            })
         {
             return;
         }
@@ -3413,78 +1443,6 @@ impl Row {
         }
     }
 
-    fn settle_restored_submission(&mut self) {
-        let check = self.submitted.as_mut().map_or(false, |prior| std::mem::take(&mut prior.check_restoration));
-        if !check || self.excluded { return; }
-        let end = self.recording_end(self.soft);
-        // An accepted equivalent layout is not an undo. Close the comparison
-        // lifetime only when the original item geometry has actually returned.
-        let comparison = if self.tab_comparison_column().is_some() {
-            self.submitted.as_ref().unwrap().compare(self.items(end))
-        } else { self.compare_submission(end) };
-        if comparison.revised || comparison.pending || comparison.tab_shapes_changed
-            || !self.recorded_columns_match(end, false)
-        { return; }
-        self.submitted.as_mut().unwrap().complete = true;
-        self.shifted_submission = None;
-        self.set_tab_comparison_column(None);
-        if self.trimmed_wrap_padding() && !self.recorded_wrap_padding.is_empty() {
-            self.state &= !ROW_SHORTENED_SUBMISSION;
-        }
-        self.accept_submission();
-    }
-
-    fn recorded_columns_match(&self, end: usize, matching_tab_spelling: bool) -> bool {
-        // Equal text can still contain an identical, unsubmitted cell
-        // moved into place by a column edit.
-        self.shifted_submission.as_ref().map_or(true, |columns| {
-            self.submitted.as_ref().map_or(false, |prior| {
-                let mut expected = prior.live_columns(self, end);
-                if matching_tab_spelling {
-                    for item in self.items(end).filter(|item| item.blank && item.tab.is_some()) {
-                        let column = item.column;
-                        if item.recorded { expected.add(column, column + 1); }
-                        else { expected.clear(column, column + 1); }
-                    }
-                }
-                **columns == expected
-            })
-        })
-    }
-
-    fn accept_matching_tab_spelling(&mut self, continues: bool) {
-        if !self.may_revise_submitted_text() { return; }
-        let end = self.recording_end(continues);
-        let comparison = self.compare_submission(end);
-        if comparison.tab_shapes_changed && !comparison.revised && !comparison.pending
-            && self.recorded_columns_match(end, true)
-        {
-            // The saved snapshot still describes the emitted bytes. Keep
-            // that spelling and accept the current row's equivalent content.
-            self.submitted.as_mut().unwrap().complete = true;
-            self.shifted_submission = None;
-            self.accept_submission();
-        }
-    }
-
-    fn check_restoration_after_edit(&mut self) {
-        if let Some(prior) = &mut self.submitted {
-            prior.check_restoration = true;
-        }
-    }
-
-    fn start_cluster_redraw(&self, column: usize, first: &[u16], retiring_prefix: Option<RedrawPrefix>) -> Option<ClusterRedraw> {
-        let inherited = self.split_body().map_or(false, |body| body.contains(column));
-        if !inherited && self.shifted_submission.is_none() && retiring_prefix.is_none() { return None; }
-        let cell = *self.cells.get(column)?;
-        let old = self.text(cell);
-        if old.len() <= first.len() || !old.starts_with(first) {
-            return None;
-        }
-        let recorded = self.shifted_submission.as_ref().map(|columns| columns.contains(column));
-        Some(ClusterRedraw { text: old.into(), width: cell.width as usize, recorded, inherited, retiring_prefix,
-            restored_before_redraw: false })
-    }
     fn has_items_in(&self, columns: Range<usize>) -> bool {
         let first_mark = self.format_views().partition_point(|mark| (mark.column as usize) < columns.start);
         self.cells[columns.start.min(self.cells.len())..columns.end.min(self.cells.len())].iter().any(|cell| cell.width != 0)
@@ -3499,22 +1457,25 @@ impl Row {
     }
 
     fn erase_glyphs(&mut self, Range { start, end }: Range<usize>, style: Style, revision: i64, tab_glyph: Option<usize>) {
-        if !self.split_edits().is_empty() && self.has_items_in(start..end) {
-            self.remember_completed_edits(start..end);
-        }
         let tab_extent = if self.tabs.is_empty() { None } else { Some(self.recording_end(true)) };
         let tab_revision = self.tab_revision;
         let margin_cache = self.unaffected_margin_cache(end);
+        let old_tail = self.history_suffix_length();
         let text_changed = self.clear_glyph_cells(start..end, revision, tab_glyph);
         let formats = self.format_views();
         let first = formats.partition_point(|mark| (mark.column as usize) < start);
         let removes_format = formats.get(first).map_or(false, |mark| (mark.column as usize) < end);
         if removes_format {
+            // Removing a mark exposes the underlying history item even when
+            // erasing the cell alone would have left a blank unchanged.
+            let column = formats[first].column as usize;
             self.retain_formats(|mark| !(start..end).contains(&(mark.column as usize)));
+            self.stamp_history_cells(column, end.min(self.history_columns()), revision);
         }
         let shortened_tab_tail = tab_extent.map_or(false, |end| end > self.recording_end(true));
         let content_changed = text_changed || removes_format || shortened_tab_tail;
         if content_changed {
+            self.record_shortened_suffix(old_tail, revision);
             self.invalidate();
             self.wrap_padding_flags |= margin_cache;
         } else {
@@ -3522,7 +1483,6 @@ impl Row {
         }
         if content_changed || self.tab_revision != tab_revision {
             // An erase adjoining the projected gap can extend that gap.
-            // Leave the submitted snapshot intact for the next comparison.
             if self.trimmed_wrap_padding() && !self.soft && (text_changed || self.tab_revision != tab_revision)
                 && self.recorded_wrap_padding.is_empty() && end + 1 == self.recording_end(false)
             {
@@ -3540,27 +1500,18 @@ impl Row {
                 {
                     // The erased prefix and retained continuation share this
                     // physical row. Keep the shortening due after reflow.
-                    self.mark_shortened_submission();
                 }
             }
             // Keep projected display columns when a narrowed tab loses
             // cells. The unused part of that tab contributes no Text.
             let live = self.recording_end(false) as u16;
-            if self.soft && self.trimmed_wrap_padding() && self.tab_revision != tab_revision
-                && live < self.wrapped_columns && self.wrapped_columns < self.reflow_padding_width
-                && self.submitted.as_ref().map_or(false, |prior| prior.complete)
-            {
-                self.recorded_wrap_padding = live..self.wrapped_columns;
-                self.mark_shortened_submission();
-            } else if self.soft && self.trimmed_wrap_padding() && text_changed && live < self.wrapped_columns
+            if self.soft && self.trimmed_wrap_padding() && text_changed && live < self.wrapped_columns
                 && end >= usize::from(self.wrapped_columns) && self.wrapped_columns >= self.reflow_padding_width
             {
                 self.recorded_wrap_padding = live..self.wrapped_columns;
-                self.mark_shortened_submission();
             } else if !self.soft || !self.recorded_wrap_padding.is_empty() {
                 self.trim_projected_wrap();
             }
-            self.check_restoration_after_edit();
         }
         if style != Style::default() {
             if self.cells.len() < end {
@@ -3577,50 +1528,21 @@ impl Row {
     }
     fn shift_cells(
         &mut self,
-        start: usize,
-        count: usize,
-        columns: usize,
+        shift: CellShift,
         content_end: usize,
-        insert: bool,
         style: Style,
         revision: i64,
-        continues_previous: bool,
         unpositioned_tail: bool,
-    ) -> bool {
+    ) {
+        let CellShift { start, count, columns, insert } = shift;
         let moves_recording_extent = unpositioned_tail && self.soft && !self.trimmed_wrap_padding()
             && self.recorded_wrap_padding.is_empty() && usize::from(self.wrapped_columns) <= content_end;
         let shifts_text = self.shift_reaches_body(start, content_end);
+        let old_tail = self.history_suffix_length();
         if !shifts_text && (start >= self.cells.len() && style == Style::default()
             || start + 1 == columns && self.cells.get(start).map_or(false, |cell| cell.width == 0 && cell.style() == style)
-                && self.shifted_submission.as_ref().map_or(true, |saved| !saved.contains(start))) {
-            return false;
-        }
-        let first = start - usize::from(self.cells.get(start).map_or(false, |cell| cell.width == -1));
-        if shifts_text { self.remember_completed_edits(first..columns); }
-        // Capture before editing, since clearing deleted cells may expand to
-        // cover both halves of a wide glyph.
-        let mut shifted = self.shifted_submission.take();
-        if shifted.is_none() {
-            if let Some(prior) = &self.submitted {
-                let end = start + count;
-                let format = self.format_views().last().map(|mark| mark.column as usize);
-                // When the entire last independent record is clipped, the
-                // saved baseline suffices if no surviving item moves.
-                let clips_suffix = if insert {
-                    end >= columns && self.format_views()
-                        .binary_search_by_key(&(start as u32), |mark| mark.column).is_err()
-                } else {
-                    end >= content_end.max(prior.column_end()) && format.map_or(true, |column| column < end)
-                };
-                let no_survivors_move = clips_suffix && !self.recording_continues() && prior.has_detached_join
-                    && prior.recording_joins_from(start + 1).next().is_none()
-                    && !self.cells.get(start).map_or(false, |cell| cell.width == -1);
-                if !no_survivors_move && (start < prior.column_end()
-                    || format.map_or(false, |column| column >= start))
-                {
-                    shifted = Some(Box::new(prior.live_columns(self, content_end)));
-                }
-            }
+        ) {
+            return;
         }
         if start < usize::from(self.recorded_wrap_padding.end) {
             self.recorded_wrap_padding.end = self.recorded_wrap_padding.end.min(start as u16);
@@ -3629,9 +1551,6 @@ impl Row {
         if insert {
             if self.cells.get(start).map_or(false, |cell| cell.width == -1) {
                 self.clear_cells(start, start + 1, revision);
-                if let Some(columns) = &mut shifted {
-                    columns.clear(start - 1, start + 1);
-                }
             }
             self.cells.resize(
                 self.cells.len().max(start) + count,
@@ -3647,14 +1566,6 @@ impl Row {
             self.shift_graphic_extent(start..start, count);
             clipped_wide = self.clip_cells(columns);
         } else {
-            if let Some(columns) = &mut shifted {
-                if self.cells.get(start).map_or(false, |cell| cell.width == -1) {
-                    columns.clear(start - 1, start);
-                }
-                if self.cells.get(start + count).map_or(false, |cell| cell.width == -1) {
-                    columns.clear(start + count, start + count + 1);
-                }
-            }
             self.clear_cells(start, start + count, revision);
             if start < self.cells.len() {
                 let end = (start + count).min(self.cells.len());
@@ -3674,39 +1585,11 @@ impl Row {
                 self.cells.resize(columns, CellView::blank(style));
             }
         }
-        for coverage in shifted.iter_mut().chain(self.split_recording.iter_mut().flat_map(|split| &mut split.body)) {
-            coverage.shift(start, count, columns, insert);
-            if clipped_wide {
-                coverage.clear(columns - 1, columns);
-            }
-        }
-        self.shifted_submission = shifted;
         if !shifts_text {
             self.revision += 1;
-            return false;
+            return;
         }
-        self.check_restoration_after_edit();
-        let mut shortened_previous = false;
-        if let Some(prior) = self.submitted.as_mut().filter(|prior| prior.has_detached_join) {
-            shortened_previous = prior.shift_recording_columns(start, count, columns, insert, continues_previous);
-        }
-        if !insert && self.submitted.as_ref().map_or(false, |prior| prior.is_collapsed_format(start)) {
-            // A surviving end mark of a deleted record is new output on
-            // its own. It must not mark the next record as displaced.
-            if let Some(formats) = &mut self.formats {
-                for (index, mark) in formats.views.iter().enumerate() {
-                    if mark.column as usize == start + count {
-                        if let Some(flags) = formats.flags.get_mut(index).filter(|flags| **flags & PRECEDING_FORMAT != 0) {
-                            *flags |= COLLAPSED_FORMAT_ITEM;
-                            if let Some(shifted) = &mut self.shifted_submission {
-                                shifted.formats[index] = false;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.shift_tabs(start as u16, count as u16, columns as u16, insert);
+        self.shift_tabs(shift);
         if moves_recording_extent && (!insert || self.recording_end(false) > start && !clipped_wide) {
             // A reflowed extent is a column in the edited body, not a
             // permanent minimum width. Transport it with the surviving cells.
@@ -3721,12 +1604,8 @@ impl Row {
             && self.recording_end(false) < columns && self.wrapped_columns as usize == columns
         {
             self.recorded_wrap_padding = self.recording_end(false) as u16..self.wrapped_columns;
-            self.mark_shortened_submission();
         } else {
             self.trim_projected_wrap();
-        }
-        for cell in self.cells.iter_mut().skip(start) {
-            cell.revision = revision;
         }
         if let Some(formats) = &mut self.formats {
             let first = formats.views.partition_point(|mark| (mark.column as usize) < start);
@@ -3735,17 +1614,19 @@ impl Row {
                 formats.views.partition_point(|mark| mark.column as usize <= columns - count)
             } else { formats.views.len() };
             let removed = if insert { retain_end..formats.views.len() } else { first..delete_end };
-            for shifted in self.shifted_submission.iter_mut().chain(self.split_recording.iter_mut().flat_map(|split| &mut split.body)) {
-                shifted.formats.resize(formats.views.len(), false);
-                shifted.formats.drain(removed.clone());
-            }
             formats.remove_columns_and_shift(removed, first, count, insert, revision);
         }
+        // Deletion can expose implicit spaces through the end of the wrap.
+        // Materialize those history positions before stamping the shifted suffix.
+        let end = self.cells.len().max(self.history_gap_end()).max(self.last_format_column());
+        self.stamp_history_cells(start, end, revision);
+        self.record_shortened_suffix(old_tail, revision);
         self.change_tab_revision();
         self.invalidate();
-        shortened_previous
     }
-    fn shift_tabs(&mut self, start: u16, count: u16, columns: u16, insert: bool) {
+    fn shift_tabs(&mut self, shift: CellShift) {
+        let CellShift { start, count, columns, insert } = shift;
+        let (start, count, columns) = (start as u16, count as u16, columns as u16);
         let first = self.tabs.partition_point(|tab| tab.start < start);
         let mut moving = first;
         if insert && first > 0 && self.tabs[first - 1].end > start {
@@ -3789,6 +1670,7 @@ impl Row {
             if terminal_recording { self.tabs[index].terminal_flags = CellView::UNWRITTEN; }
             return true;
         }
+        let old_extent = self.soft.then(|| self.display_blank_extent());
         let erased = self.erase_tab_columns(start as u16, end as u16);
         if erased {
             self.revision += 1;
@@ -3807,35 +1689,19 @@ impl Row {
             })
         }));
         if self.tabs.len() == span_count {
-            if erased { self.check_restoration_after_edit(); }
             return erased;
         }
         let added = self.tabs.len() - span_count;
         self.keep_interior_wrap_padding(usize::from(self.tabs[index].start), 0, false);
         self.keep_interior_wrap_padding(usize::from(self.tabs[index + added - 1].end) - 1, 1, false);
-        self.extend_flushed_submission(usize::from(self.tabs[index + added - 1].end) - 1);
-        if let (Some(columns), Some(prior)) = (&mut self.shifted_submission, &self.submitted) {
-            for span in self.tabs[index..].iter().take_while(|span| span.origin == tab.origin) {
-                for column in usize::from(span.start)..usize::from(span.end) {
-                    let recorded = match span.recorded_column(column) {
-                        Some(item) => prior.tab_at(column).map_or(false, |saved| saved.same_span(item)),
-                        // A nonstandard span can only serialize as spaces.
-                        None => prior.matches_cell(column, &[32], 1),
-                    };
-                    if recorded {
-                        columns.add(column, column + 1);
-                    } else {
-                        columns.clear(column, column + 1);
-                    }
-                }
-            }
-        }
-        if self.tabs[index..].first().map_or(false, |span| span.origin == tab.origin && !span.intact()) {
+        // Even an intact tab can extend the gap before a continuation.
+        // Refresh the cached text and its offsets together in that case.
+        if old_extent.map_or(false, |end| end != self.display_blank_extent())
+            || self.tabs[index..].first().map_or(false, |span| span.origin == tab.origin && !span.intact()) {
             self.state |= ROW_DIRTY;
             self.revision += 1;
         }
         self.change_tab_revision();
-        self.check_restoration_after_edit();
         true
     }
 
@@ -3850,300 +1716,165 @@ impl Row {
         }
     }
 
-    fn capture_submission(&self, end: usize, emitted: &[u16], preserve_spelling: bool) -> RecordedRow {
-        let mut saved = RecordedRow { text: Vec::with_capacity(end + self.format_views().len()), complete: true, ..RecordedRow::default() };
-        for item in self.items(end) {
-            let mut record = item.recording_item();
-            if let (Some(tab), Some(span)) = (&mut record.tab, item.tab) {
-                tab.emitted = emitted.binary_search(&span.start).is_ok()
-                    || preserve_spelling && self.submitted.as_ref().and_then(|prior| prior.tab_at(item.column))
-                        .map_or(false, |prior| prior.emitted && prior.same_span(*tab));
-            }
-            saved.push(item.column, record);
-        }
-        saved
-    }
-
-    fn restore_submission(&mut self, end: usize, prefix: &mut RestoredPrefix, finalized: bool) {
-        let mut snapshot = RecordedRow { finalized, ..RecordedRow::default() };
-        let mut items = self.items(end);
-        for item in items.by_ref().take(prefix.remaining) {
-            let mut record = item.recording_item();
-            record.tab = prefix.next_tab();
-            snapshot.push(item.column, record);
-        }
-        snapshot.complete = items.next().is_none();
-        self.submitted = (snapshot.complete || !snapshot.text.is_empty()).then_some(snapshot);
-        self.shifted_submission = None;
-        self.accept_submission();
-    }
-
-    fn prepare_recording_fragment(&mut self, line: &RecordingLine, index: usize, prefix: &mut Option<RestoredPrefix>) {
-        let detached = self.has_detached_end();
-        if let Some(prefix) = prefix {
-            let end = self.recording_end(line.continues_at(index));
-            self.restore_submission(end, prefix, line.finalized && index + 1 == line.rows);
-        } else if line.revised {
-            self.reset_submission();
-        }
-        if detached {
-            self.submitted.get_or_insert_with(RecordedRow::default).detach_tail();
-        }
-    }
-
-    fn cover_retired_tab(&mut self, remaining: &mut usize) {
-        let columns = self.tabs.first().map_or(0, |tab| usize::from(tab.end - tab.start)).min(*remaining);
-        let mut prefix = RecordedRow::default();
-        for item in self.items(columns).take_while(|item| item.column < columns) {
-            let mut record = item.recording_item();
-            if let Some(tab) = &mut record.tab { tab.emitted = true; }
-            prefix.push(item.column, record);
-        }
-        if let Some(prior) = self.submitted.as_mut() {
-            prior.prepend_wrapped(prefix);
-        } else {
-            self.submitted = Some(prefix);
-        }
-        self.submitted_revision = -1;
-        *remaining -= columns;
-    }
-
-    fn write_columns(
-        &self,
-        end: usize,
-        pending_only: bool,
-        tabs: &mut TextTabs,
-        encoder: &mut TextEncoder<'_>,
-    ) {
-        self.write_recording_items(end, 0..usize::MAX, true, pending_only, tabs, encoder);
-    }
-
-    fn write_recording_columns(
-        &self,
-        end: usize,
-        columns: Range<usize>,
-        pending_only: bool,
-        tabs: &mut TextTabs,
-        encoder: &mut TextEncoder<'_>,
-    ) -> bool {
-        self.write_recording_items(end, columns, false, pending_only, tabs, encoder)
-    }
-
-    fn write_recording_items(
-        &self,
-        end: usize,
-        columns: Range<usize>,
-        include_leading_mark: bool,
-        pending_only: bool,
-        tabs: &mut TextTabs,
-        encoder: &mut TextEncoder<'_>,
-    ) -> bool {
-        let mut changed = false;
-        tabs.emitted.clear();
-        if columns.is_empty() { return false; }
-        let mut items = self.items_from(end.min(columns.end), columns.start);
-        let mut recorded = self.submitted.iter().flat_map(|prior| prior.items_from(columns.start)).peekable();
-        let skipped_columns = self.tabs.first().map_or(0, |tab| {
-            let skip = tabs.remaining.min(usize::from(tab.end - tab.start));
-            if skip != 0 {
-                tabs.emitted.push(tab.start);
-            }
-            skip
-        });
-        tabs.remaining -= skipped_columns;
-        items.column = items.column.max(skipped_columns);
-        while let Some(item) = items.next() {
-            if item.key() >= submission_join_key(columns.end) { break; }
-            if !include_leading_mark && item.key() < submission_join_key(columns.start) { continue; }
-            if !include_leading_mark && item.collapsed_format { continue; }
-            let column = item.column;
-            if pending_only && compare_recorded_item(&mut recorded, &item).1 {
-                continue;
-            }
-            if let (Some(file_column), Some(tab)) = (encoder.position.column(), item.tab.filter(|tab| tab.start as usize == column)) {
-                let to = usize::from(tab.end);
-                let intact = !pending_only || recorded.peek().map_or(true, |prior| prior.column >= to);
-                if to <= columns.end && intact
-                    && (tab.intact() || tabs.joined == Some(tab.origin))
-                    && usize::from(tab.width) == 8 - file_column
-                    && items.formats.peek().map_or(true, |(_, mark)| mark.column as usize >= to)
-                {
-                    if !encoder.scalar(9) { break; }
-                    changed = true;
-                    tabs.emitted.push(tab.start);
-                    tabs.remaining = usize::from(tab.width) - (to - column);
-                    items.column = to;
-                    continue;
-                }
-            }
-            if !encoder.text(item.text) { break; }
-            changed = true;
-        }
-        changed
-    }
-
-    fn preview_recording_items<'a>(&'a self, end: usize, columns: Range<usize>, following: impl Iterator<Item = &'a Row>,
-        tabs: &mut TextTabs, encoder: &mut TextEncoder<'_>,
-    ) -> RowItems<'a> {
-        tabs.joined = self.split_tab_to_join(end, following, true);
-        self.write_recording_columns(end, columns.clone(), false, tabs, encoder);
-        let mut items = self.items_from(end, columns.start);
-        items.emitted_tabs = std::mem::take(&mut tabs.emitted);
-        items
-    }
-
-    fn submit_recording_columns(&mut self, end: usize, columns: Range<usize>, tabs: &mut TextTabs,
-        encoder: &mut TextEncoder<'_>) -> bool
-    {
-        if self.excluded || !self.write_recording_columns(end, columns.clone(), true, tabs, encoder) {
-            return false;
-        }
-        self.replace_recording_columns(end, columns, &tabs.emitted);
-        self.set_tab_comparison_column(None);
-        self.shifted_submission = None;
-        true
-    }
-
-    fn can_replace_recording_columns(&self, end: usize, columns: Range<usize>) -> bool {
-        let prior = match &self.submitted { Some(prior) => prior, None => return false };
-        let past = prior.scope_end_key(columns.end);
-        let saved = prior.items_from(columns.start).take_while(|item| item.key() < past)
-            .last().map(|item| item.column + usize::from(item.width));
-        let live = self.recording_items_in_columns(end, columns.clone())
-            .last().map(|item| item.column + usize::from(item.width));
-        saved.map_or(true, |end| end <= columns.end)
-            && live.map_or(true, |end| end <= columns.end)
-            && self.cells.get(columns.start).map_or(true, |cell| cell.width != -1)
-    }
-
-    fn recording_items_in_columns(&self, end: usize, columns: Range<usize>) -> impl Iterator<Item = RowItem<'_>> {
-        let first = submission_join_key(columns.start);
-        let past = submission_join_key(columns.end);
-        self.items_from(end.min(columns.end), columns.start)
-            .skip_while(move |item| item.key() < first).take_while(move |item| item.key() < past)
-            .filter(|item| !item.collapsed_format)
-    }
-
-    fn restore_matching_recording_columns(&mut self, end: usize, columns: Range<usize>) -> bool {
-        if self.shifted_submission.is_none() { return false; }
-        let recorded = match &self.submitted { Some(prior) => prior, None => return false };
-        let past = recorded.scope_end_key(columns.end);
-        let mut saved = recorded.items_from(columns.start).take_while(|item| item.key() < past);
-        let mut live = RecordedRow::default();
-        for item in self.recording_items_in_columns(end, columns.clone()) {
-            let prior = match saved.next() { Some(prior) => prior, None => return false };
-            if prior.width != item.width || prior.text != item.text || item.tab_shape_changed(prior.tab) { return false; }
-            live.push(item.column, RecordedItem { column: item.column, ..prior });
-        }
-        if saved.next().is_some() || live.text.is_empty() { return false; }
-        drop(saved);
-        self.submitted.as_mut().unwrap().replace_items_at(columns, &live);
-        true
-    }
-
-    fn revise_recording_columns_in_place(&mut self, end: usize, columns: Range<usize>, tabs: &mut TextTabs,
-        encoder: &mut TextEncoder<'_>,
-    ) -> bool {
-        if self.excluded { return false; }
-        let changed = self.write_recording_columns(end, columns.clone(), false, tabs, encoder);
-        let mut live = RecordedRow::default();
-        for item in self.recording_items_in_columns(end, columns.clone()) {
-            let mut saved = item.recording_item();
-            if let (Some(tab), Some(span)) = (&mut saved.tab, item.tab) {
-                tab.emitted = tabs.emitted.binary_search(&span.start).is_ok();
-            }
-            live.push(item.column, saved);
-        }
-        if !changed && !live.text.is_empty() { return false; }
-        self.submitted.as_mut().unwrap().replace_items_at(columns, &live);
-        self.shifted_submission = None;
-        self.submitted_revision = -1;
-        changed
-    }
-
-    fn replace_recording_columns(&mut self, end: usize, columns: Range<usize>, emitted: &[u16]) {
-        let live = self.capture_submission(end, emitted, true);
-        let mut submitted = RecordedRow::default();
-        let first = submission_join_key(columns.start);
-        let past = self.submitted.as_ref().map_or_else(|| submission_join_key(columns.end), |prior| prior.scope_end_key(columns.end));
-        let old = self.submitted.iter().flat_map(RecordedRow::items);
-        for item in old.take_while(|item| item.key() < first)
-            .chain(live.items().skip_while(|item| item.key() < first).take_while(|item| item.key() < past))
-            .chain(self.submitted.iter().flat_map(RecordedRow::items).skip_while(|item| item.key() < past))
-        {
-            submitted.push(item.column, item);
-        }
-        if let Some(previous) = &self.submitted {
-            submitted.keep_joined_boundaries(previous);
-            if previous.end_kind.detached() { submitted.detach_tail(); }
-        }
-        self.submitted = Some(submitted);
-        self.submitted_revision = -1;
-    }
-
-    fn trailing_split_tab(&self, end: usize, replay: bool) -> Option<TabSpan> {
-        let first = *self.tabs.last()?;
-        if !self.recording_continues() || first.offset != 0 || first.intact() || first.width > 8
-            || usize::from(first.end) != end || !self.can_emit_tab_fragment(first, false, replay)
-        {
-            return None;
-        }
-        Some(first)
-    }
-
-    fn split_tab_to_join<'a>(
-        &self,
-        end: usize,
-        following: impl Iterator<Item = &'a Row>,
-        replay: bool,
-    ) -> Option<u64> {
-        let first = self.trailing_split_tab(end, replay)?;
-        let mut length = first.end - first.start;
-        for row in following {
-            let fragment = *row.tabs.first()?;
-            if fragment.origin != first.origin || fragment.start != 0 || fragment.offset != length {
-                return None;
-            }
-            length += fragment.end;
-            let complete = length == first.width;
-            if !row.can_emit_tab_fragment(fragment, complete, replay) {
-                return None;
-            }
-            if complete {
-                return Some(first.origin);
-            }
-            if !row.recording_continues() || usize::from(fragment.end) != row.recording_end(true) {
-                return None;
-            }
-        }
-        None
-    }
-
-    fn can_emit_tab_fragment(&self, tab: TabSpan, complete: bool, replay: bool) -> bool {
-        let start = usize::from(tab.start);
-        let end = usize::from(tab.end);
-        let first_inside_mark = start + usize::from(tab.offset == 0);
-        !self.excluded
-            && !self.format_views().iter().any(|mark| {
-                let column = mark.column as usize;
-                column >= first_inside_mark && (column < end || !complete && column == end)
-            })
-            && (replay || !self.submitted.as_ref().map_or(false, |prior| {
-                prior.items().any(|item| {
-                    (start..end).contains(&item.column) && (item.width != 0 || item.column >= first_inside_mark)
-                })
-            }))
-    }
-
     fn tab_extent(&self) -> usize {
         self.tabs.last().map_or(0, |tab| usize::from(tab.end))
     }
 
     fn display_blank_extent(&self) -> usize {
+        // Inserting cells can move an intact tab past the original wrap.
+        // Its full span separates this fragment from the next glyph.
+        // Even a zero-width format on a later row has a display address.
+        // Terminal recording can omit columns that precede that address.
+        if self.soft {
+            let extent = if self.state & FORMAT_WRAP != 0 {
+                self.wrapped_columns.max(self.display_wrap_columns)
+            } else { self.wrapped_columns };
+            return self.tab_extent().max(usize::from(extent));
+        }
         self.tabs.iter().filter(|tab| !tab.intact())
             .map(|tab| usize::from(tab.end))
             .max().unwrap_or(0)
             .max(usize::from(self.wrapped_columns))
+    }
+
+    // A soft boundary is interior only when more text follows on the
+    // same logical line. A tab or a saved cursor can occupy several empty
+    // fragments without contributing any characters of its own.
+    fn mark_history_tails(rows: &mut VecDeque<Row>) {
+        Self::update_history_tails(rows, 0..rows.len(), None);
+    }
+
+    // Recompute the edited interval and any empty fragments leading into it.
+    // The first preceding text or hard boundary isolates the earlier rows.
+    // Return the continuation state only if the gap reaches scrollback.
+    fn update_history_tails(rows: &mut VecDeque<Row>, edited: Range<usize>, edit_stamp: Option<i64>) -> Option<HistoryTail> {
+        let mut follows = rows.get(edited.end).map_or(HistoryTail::End, Row::history_start);
+        for index in (0..edited.end).rev() {
+            let row = &mut rows[index];
+            if index < edited.start && !row.soft { return None; }
+            row.set_history_tail(follows, edit_stamp);
+            let anchored = row.has_history_content();
+            if index < edited.start && anchored { return None; }
+            follows = row.history_start();
+            if row.state & SHIFTED_CONTINUATION != 0 {
+                row.state &= !SHIFTED_CONTINUATION;
+                if let Some(stamp) = edit_stamp {
+                    Self::stamp_following_item(rows, index + 1, stamp);
+                }
+            }
+        }
+        Some(follows)
+    }
+
+    fn history_start(&self) -> HistoryTail {
+        if self.has_live_graphic() { HistoryTail::Graphic }
+        else if !self.format_views().is_empty() { HistoryTail::Format }
+        else { self.history_tail() }
+    }
+
+    fn history_tail(&self) -> HistoryTail {
+        if !self.has_interior_wrap() { HistoryTail::End }
+        else if self.state & FORMAT_WRAP != 0 { HistoryTail::Format }
+        else { HistoryTail::Graphic }
+    }
+
+    fn set_history_tail(&mut self, follows: HistoryTail, edit_stamp: Option<i64>) {
+        if !self.soft || self.history_tail() == follows { return; }
+        let old_extent = self.display_blank_extent();
+        let was_interior = self.has_interior_wrap();
+        self.state &= !(TRAILING_WRAP | FORMAT_WRAP);
+        self.state |= match follows {
+            HistoryTail::End => TRAILING_WRAP,
+            HistoryTail::Format => FORMAT_WRAP,
+            HistoryTail::Graphic => 0,
+        };
+        let end = self.display_blank_extent();
+        if end != old_extent {
+            self.revision += 1;
+            self.state |= ROW_DIRTY;
+        }
+        if let Some(stamp) = edit_stamp.filter(|_| self.has_interior_wrap()) {
+            self.stamp_history_gap(if was_interior { old_extent } else { 0 }, end, stamp);
+        }
+    }
+
+    // A resize between erasure and a later write can put the entire
+    // interval on one row. It then has no wrap transition to stamp.
+    fn stamp_addressed_gap(&mut self, column: usize, stamp: i64) {
+        // The graphics extent is an upper bound after erasure. Only an
+        // adjacent glyph proves that there is no gap before this write.
+        if column == 0 || self.cells.get(column - 1).map_or(false, |cell| cell.width != 0) {
+            return;
+        }
+        self.stamp_history_gap(self.history_gap_end(), column, stamp);
+    }
+
+    fn stamp_history_gap(&mut self, previous: usize, end: usize, stamp: i64) {
+        // Only the newly visible synthetic suffix changes. A typed space
+        // belongs to the surviving text and keeps its original revision.
+        if previous >= end { return; }
+        self.stamp_history_cells(self.text_end().max(previous), end, stamp);
+    }
+
+    fn stamp_history_cells(&mut self, start: usize, end: usize, stamp: i64) {
+        if start >= end { return; }
+        if self.cells.len() < end {
+            self.cells.resize(end, CellView::blank(Style::default()));
+        }
+        for cell in &mut self.cells[start..end] { cell.revision = stamp; }
+    }
+
+    fn has_interior_wrap(&self) -> bool {
+        self.soft && self.state & TRAILING_WRAP == 0
+    }
+
+    // Cells inside a wrap leave history spaces when erased. Beyond it,
+    // removing a glyph or format shifts the next fragment or hard break.
+    fn history_suffix_length(&self) -> usize {
+        let end = self.history_gap_end();
+        if self.graphics.extent() <= end && self.format_views().is_empty() { return 0; }
+        self.text_end().saturating_sub(end) + self.format_views().len()
+    }
+
+    fn record_shortened_suffix(&mut self, previous: usize, stamp: i64) {
+        if previous == 0 || previous <= self.history_suffix_length() { return; }
+        if self.soft {
+            self.state |= SHIFTED_CONTINUATION;
+        } else {
+            self.break_revision = stamp;
+        }
+    }
+
+    // A trailing soft wrap can contain no history units. The next item
+    // then belongs to a later fragment, possibly the hard break itself.
+    fn stamp_following_item(rows: &mut VecDeque<Row>, start: usize, stamp: i64) {
+        for row in rows.iter_mut().skip(start) {
+            if row.soft && !row.has_history_content() && row.history_gap_end() == 0 { continue; }
+            row.stamp_first_history_item(stamp);
+            break;
+        }
+    }
+
+    fn stamp_first_history_item(&mut self, stamp: i64) {
+        if let Some(mark) = self.formats.as_mut().and_then(|f| f.views.first_mut()).filter(|m| m.column == 0) {
+            mark.revision = stamp;
+        } else if self.has_history_content() || self.history_gap_end() != 0 {
+            self.stamp_history_cells(0, 1, stamp);
+        } else if !self.soft {
+            self.break_revision = stamp;
+        }
+    }
+
+    fn history_gap_end(&self) -> usize {
+        if self.has_interior_wrap() { self.display_blank_extent() } else { 0 }
+    }
+
+    fn history_columns(&self) -> usize {
+        self.text_end().max(self.history_gap_end())
+    }
+
+    fn history_padding(&self) -> usize {
+        if self.has_interior_wrap() { 0 } else { self.display_padding as usize }
     }
 
     fn recording_end(&self, continues: bool) -> usize {
@@ -4156,162 +1887,13 @@ impl Row {
             || self.format_views().last().map_or(false, |mark| mark.column as usize == column)
     }
 
-    fn has_retirement_text(&self, continues: bool) -> bool {
-        self.recording_end(continues) != 0 || !self.format_views().is_empty()
-    }
-
-    fn text_items_in_recording_columns(&self, columns: Range<usize>) -> impl Iterator<Item = RowItem<'_>> {
-        self.recording_items_in_columns(self.recording_end(false), columns)
-            .filter(|item| !item.blank || item.tab.is_some())
-    }
-
-    fn has_text_in_recording_columns(&self, columns: Range<usize>) -> bool {
-        self.text_items_in_recording_columns(columns).next().is_some()
-    }
-
-    fn has_retiring_text_in_scope(&self, columns: Range<usize>, continues: bool) -> bool {
-        self.recording_items_in_columns(self.recording_end(continues), columns).next().is_some()
-    }
-
-    fn compare_submission(&self, end: usize) -> RecordingComparison {
-        if self.excluded || self.fully_submitted() && end >= usize::from(self.wrapped_columns) {
-            return RecordingComparison::default();
-        }
-        match &self.submitted {
-            Some(prior) => prior.compare(self.items(end)),
-            None => RecordingComparison {
-                pending: end != 0 || !self.format_views().is_empty(),
-                displaced_pending: self.shifted_submission.is_some() && self.items(end).any(|item| item.recorded),
-                ..RecordingComparison::default()
-            },
-        }
-    }
-
-    fn has_submission(&self) -> bool {
-        !self.excluded && self.submitted.is_some()
-    }
-
-    fn has_recorded_content(&self) -> bool {
-        self.submitted.as_ref().map_or(false, |prior| !prior.text.is_empty())
-    }
-
-    fn has_recording_content(&self) -> bool {
-        self.has_text_content() || self.has_recorded_content()
-    }
-
-    fn finalized_recording(&self) -> bool {
-        self.submitted.as_ref().map_or(false, |prior| prior.finalized)
-    }
-
-    fn finalize_fragment(&mut self, independent: bool) {
-        let prior = self.submitted.get_or_insert_with(RecordedRow::default);
-        prior.finalize_tail();
-        if independent {
-            prior.fragment_end = FragmentEnd::Independent;
-            self.accept_submission();
-        }
-    }
-
-    fn has_current_independent_end(&self) -> bool {
-        self.submission_is_current() && self.submitted.as_ref().map_or(false, |s| s.fragment_end == FragmentEnd::Independent && s.finalized)
-    }
-
-    fn has_transferable_text_boundary(&self, paused: bool) -> bool {
-        self.submitted.as_ref().map_or(false, |prior| {
-            // During a pause an explicit boundary belongs to its original
-            // row, even if the row is now empty. A display-only reflow
-            // fragment can still carry the preceding line's boundary.
-            prior.finalized && !(prior.end_kind.finalized() && (paused || prior.text.is_empty()))
-        })
-    }
-
-    fn extend_flushed_submission(&mut self, column: usize) {
-        if self.submitted.as_ref().map_or(false, |prior| column >= prior.column_end()) {
-            self.continue_flushed_submission();
-        }
-    }
-
-    fn continue_flushed_submission(&mut self) {
-        if let Some(prior) = self.submitted.as_mut().filter(|prior| prior.end_kind == SubmissionEnd::Flushed) {
-            // An append removes this edit boundary, while reflow still needs
-            // to know that the owner's line has not received a newline.
-            prior.end_kind = SubmissionEnd::ContinuedFlush;
-        }
-    }
-
-    fn ends_text_submission(&self) -> bool {
-        self.submitted.as_ref().map_or(false, |prior| prior.end_kind.ends_submission())
-    }
-
-    fn recording_continues(&self) -> bool {
-        (self.soft || self.state & ROW_RECORDING_CONTINUATION != 0)
-            && !self.submitted.as_ref().map_or(false, |prior| prior.end_kind.detached())
-    }
-
-    fn may_revise_submitted_text(&self) -> bool {
-        !self.excluded && (self.shortened_submission() || self.has_cell_revision())
-    }
-
-    fn has_cell_revision(&self) -> bool {
-        !self.excluded && (self.shifted_submission.is_some()
-            || self.has_submission() && !self.fully_submitted() && !self.has_current_pending_suffix())
-    }
-
-    fn has_current_pending_suffix(&self) -> bool {
-        !self.soft && self.submission_is_current()
-            && self.submitted.as_ref().map_or(false, |prior| !prior.complete && !prior.finalized)
-    }
-
-    fn keep_pending_suffix(&mut self) {
-        if self.soft || self.shifted_submission.is_some() || self.submitted.is_none() { return; }
-        let comparison = self.compare_submission(self.recording_end(false));
-        if comparison.pending && !comparison.revised && !comparison.displaced_pending && !comparison.tab_shapes_changed {
-            self.submitted.as_mut().unwrap().complete = false;
-            self.accept_submission();
-        }
-    }
-
-    fn has_no_recorded_text(&self) -> bool {
-        !self.has_submission() && !self.may_revise_submitted_text()
-    }
-
-    fn reset_submission(&mut self) {
-        self.reopen_split_body();
-        self.split_recording = None;
-    }
-
-    fn reopen_split_body(&mut self) {
-        self.submitted = None;
-        self.shifted_submission = None;
-        self.state &= !ROW_SHORTENED_SUBMISSION;
-    }
-
-    fn reopen_recording_columns(&mut self, columns: &[Range<usize>]) {
-        if let Some(prior) = &self.submitted {
-            self.submitted = Some(prior.without_scopes(columns, false));
-            self.submitted_revision = -1;
-            self.shifted_submission = None;
-        }
-        self.state &= !ROW_SHORTENED_SUBMISSION;
-    }
-
-    fn track_shifted_submission(&mut self) -> &mut RecordedColumns {
-        if self.shifted_submission.is_none() {
-            let coverage = self.submitted.as_ref().map_or_else(RecordedColumns::default, |prior| {
-                prior.live_columns(self, self.recording_end(true))
-            });
-            self.shifted_submission = Some(Box::new(coverage));
-        }
-        self.shifted_submission.as_deref_mut().unwrap()
-    }
-
     fn wide_tail_covers_input_space(&self, column: usize) -> bool {
-        self.cells.get(column + 1).map_or(false, |cell| cell.width == -1 && cell.covered_input_space)
+        self.cells.get(column + 1).map_or(false, |cell| cell.width == -1 && cell.origin == CellOrigin::CoveredSpace)
     }
 
     fn reflow_columns(&self) -> usize {
         self.cells.len().max(self.tab_extent())
-            .max(self.format_views().last().map_or(0, |mark| mark.column as usize))
+            .max(self.last_format_column())
             .max(usize::from(self.wrapped_columns))
     }
 
@@ -4361,7 +1943,7 @@ impl Row {
     }
 
     fn shift_graphic_extent(&mut self, removed: Range<usize>, inserted: usize) {
-        self.positioned_graphic_query.set(0);
+        self.positioned_graphic_query.set(Default::default());
         if let Some(column) = self.graphics.witness() {
             self.graphics.set_witness(if removed.contains(&column) { None }
                 else if column >= removed.end { Some(column - removed.len() + inserted) }
@@ -4438,16 +2020,9 @@ impl Row {
 
     fn has_live_graphic(&self) -> bool { self.graphics.count() != 0 }
 
-    // One unchanged witness and one checked empty interval suffice for the
-    // complementary prefix/suffix queries. Pack the 1,024-column bounds into
-    // the row's inline cache without a separate allocation.
     fn invalidate_positioned_graphics(&self, columns: Range<usize>) {
         let mut query = self.positioned_graphic_query.get();
-        let start = (query & 1023) as usize;
-        let end = ((query >> 10) & 2047) as usize;
-        let witness = (query >> 21) as usize;
-        if witness != 0 && columns.contains(&(witness - 1)) { query &= (1 << 21) - 1; }
-        if columns.start < end && start < columns.end { query &= !((1 << 21) - 1); }
+        query.invalidate(columns);
         self.positioned_graphic_query.set(query);
     }
 
@@ -4460,17 +2035,18 @@ impl Row {
             return columns.contains(&column) && self.cells.get(column).map_or(false, owns_position);
         }
         let old = self.positioned_graphic_query.get();
-        let witness = (old >> 21) as usize;
-        if witness != 0 && columns.contains(&(witness - 1))
-            && self.cells.get(witness - 1).map_or(false, owns_position) { return true; }
-        let start = (old & 1023) as usize;
-        let end = ((old >> 10) & 2047) as usize;
-        if start < end && start <= columns.start && columns.end <= end { return false; }
+        if let Some(column) = old.witness().filter(|column| columns.contains(column)) {
+            if self.cells.get(column).map_or(false, owns_position) { return true; }
+        }
+        let empty = old.empty_columns();
+        if empty.start <= columns.start && columns.end <= empty.end { return false; }
         let end = columns.end.min(self.cells.len());
         if columns.start >= end { return false; }
         let witness = self.cells[columns.start..end].iter().position(owns_position).map(|offset| columns.start + offset);
-        let next = if let Some(column) = witness { (old & ((1 << 21) - 1)) | ((column as u32 + 1) << 21) }
-            else { (old & !((1 << 21) - 1)) | columns.start as u32 | ((end as u32) << 10) };
+        let next = match witness {
+            Some(column) => old.with_witness(column),
+            None => old.with_empty_columns(columns.start..end),
+        };
         self.positioned_graphic_query.set(next);
         witness.is_some()
     }
@@ -4491,13 +2067,12 @@ impl Row {
             || cell.width == 0 && cell.blank.wide_tab_tail())
     }
 
-
     fn preserves_preceding_columns(&self) -> bool {
         !self.positioned_wrap_anchors.is_empty() || self.cells.first()
             .map_or(false, |cell| cell.width > 0 && cell.anchors_wrap_padding)
     }
 
-    fn has_positioned_space_before(&self, end: usize, cache: &mut Option<(i64, i64, usize, usize)>) -> bool {
+    fn has_positioned_space_before(&self, end: usize, cache: &mut Option<PositionedSpace>) -> bool {
         let is_space = |cell: &CellView| {
             #[cfg(test)]
             TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(n.get() + 1));
@@ -4505,13 +2080,13 @@ impl Row {
         };
         if self.positioned_wrap_anchors.is_empty() { return false; }
         let end = end.min(self.cells.len());
-        let (mut witness, checked) = cache.filter(|&(id, _, _, _)| id == self.id)
-            .map_or((usize::MAX, 0), |(_, revision, witness, checked)| {
+        let (mut witness, checked) = cache.filter(|entry| entry.row == self.id)
+            .map_or((usize::MAX, 0), |PositionedSpace { revision, witness, checked, .. }| {
                 if revision == self.content_revision { (witness, checked) }
                 else { (self.cells.get(witness).filter(|cell| is_space(cell)).map_or(usize::MAX, |_| witness), 0) }
             });
         if witness < end {
-            *cache = Some((self.id, self.content_revision, witness, checked));
+            *cache = Some(PositionedSpace { row: self.id, revision: self.content_revision, witness, checked });
             return true;
         }
         if let Some(column) = self.positioned_wrap_anchors.single_column() {
@@ -4519,7 +2094,7 @@ impl Row {
         } else if checked < end {
             if let Some(offset) = self.cells[checked..end].iter().position(is_space) { witness = checked + offset; }
         }
-        *cache = Some((self.id, self.content_revision, witness, checked.max(end)));
+        *cache = Some(PositionedSpace { row: self.id, revision: self.content_revision, witness, checked: checked.max(end) });
         witness < end
     }
 
@@ -4547,75 +2122,31 @@ impl Row {
         if self.promoted_wrap_padding() { 0..0 } else { self.recorded_wrap_padding.clone() }
     }
 
-    fn items(&self, end: usize) -> RowItems<'_> {
-        self.items_from(end, 0)
-    }
-
-    fn items_from(&self, end: usize, first: usize) -> RowItems<'_> {
-        let mut items = self.row_items(end, self.detached_padding(first..end));
-        items.recorded_wrap_padding = self.omitted_wrap_padding();
-        items.column = first;
-        let marks = self.format_views().partition_point(|mark| (mark.column as usize) < first);
-        if marks != 0 { items.formats.nth(marks - 1); }
-        let tabs = self.tabs.partition_point(|tab| usize::from(tab.end) <= first);
-        if tabs != 0 { items.tabs.nth(tabs - 1); }
-        items
-    }
-
-    fn detached_padding(&self, columns: Range<usize>) -> Vec<Range<usize>> {
-        let mut padding = Vec::new();
-        let prior = match self.submitted.as_ref().filter(|prior| prior.has_detached_join) {
-            Some(prior) => prior,
-            None => return padding,
-        };
-        let mut first = columns.start;
-        for (join, _) in prior.recording_joins_from(first)
-            .take_while(|&(column, _)| column <= columns.end).filter(|&(_, detached)| detached)
-        {
-            let start = first.min(self.cells.len());
-            let limit = join.min(self.cells.len());
-            let text_end = self.cells[start..limit].iter().rposition(|cell| cell.width != 0)
-                .map_or(first, |last| start + last + 1);
-            let tab_end = self.tabs[..self.tabs.partition_point(|tab| (tab.start as usize) < join)]
-                .last().map_or(first, |tab| usize::from(tab.end).min(join));
-            let formats = self.format_views();
-            let count = formats.partition_point(|mark| mark.column as usize <= join);
-            let format_end = formats[..count].iter().enumerate().rev().find(|&(index, mark)| {
-                recording_item_key(mark.column as usize, false, self.format_on_preceding_fragment(index), false)
-                    < submission_join_key(join)
-            }).map_or(first, |(_, mark)| mark.column as usize);
-            let live_end = text_end.max(tab_end).max(format_end);
-            if live_end < join { padding.push(live_end..join); }
-            first = join;
-        }
-        padding
-    }
-
-    fn row_items(&self, end: usize, padding: Vec<Range<usize>>) -> RowItems<'_> {
+    fn row_items(&self, end: usize) -> RowItems<'_> {
         RowItems {
             row: self,
             column: 0,
             end,
-            formats: self.format_views().iter().enumerate().peekable(),
-            tabs: self.tabs.iter().peekable(),
-            emitted_tabs: Vec::new(),
-            detached_padding: padding.into_iter(),
-            recorded_wrap_padding: 0..0,
+            formats: self.format_views().iter().peekable(),
         }
     }
 
     fn display_items(&self) -> RowItems<'_> {
         self.row_items(self.cells.len().max(self.display_blank_extent())
-            .max(self.format_views().last().map_or(0, |mark| mark.column as usize)), Vec::new())
+            .max(self.last_format_column()))
+    }
+
+    fn history_text(&self) -> &[u16] {
+        &self.plain[..self.plain.len() - self.history_padding()]
     }
 
     fn spans(&self, mut visit: impl FnMut(usize, usize) -> bool) {
         if self.positions.is_empty() {
-            for offset in 0..self.plain.len() {
+            for offset in 0..self.history_text().len() {
                 if !visit(offset, offset + 1) { break; }
             }
         } else {
-            for position in &self.positions {
+            for position in &self.positions[..self.positions.len() - self.history_padding()] {
                 if !visit(position.start as usize, position.end as usize) { break; }
             }
         }
@@ -4623,7 +2154,7 @@ impl Row {
 
     fn continuation(&self) -> RowContinuation {
         let stored = if self.positions.is_empty() { self.plain.len() } else { self.positions.len() };
-        self.continuation_after(self.plain.len(), stored)
+        self.continuation_after(self.history_text().len(), stored - self.history_padding())
     }
 
     fn continuation_after(&self, utf16: usize, stored: usize) -> RowContinuation {
@@ -4639,7 +2170,7 @@ impl Row {
         // The display expands uncovered columns to individual spaces.
         // Replace their contributions with those of each actual glyph
         // and count the one-unit format marks without walking them.
-        let blanks = self.text_end().max(self.display_blank_extent());
+        let blanks = self.history_columns();
         let formats = self.format_views().len();
         let (mut utf16, mut stored) = (blanks + formats, blanks + formats);
         for cell in self.cells.iter().filter(|cell| cell.width > 0) {
@@ -4654,51 +2185,46 @@ impl Row {
         self.logical = prior.0.unwrap_or_else(|| LogicalPosition::start(self.id));
     }
 
-    fn advance(&mut self, soft: bool, column: usize) -> RowAdvance {
-        self.advance_recording(soft, column, false)
+    fn wrap(&mut self, column: usize, stamp: i64) -> RowAdvance {
+        // A wide glyph can wrap before a write reaches the addressed cell.
+        // The intervening blanks then become visible on the outgoing row.
+        let previous = self.history_gap_end();
+        let transition = self.advance(true, column);
+        self.stamp_history_gap(previous, self.history_gap_end(), stamp);
+        transition
     }
 
-    fn advance_recording(&mut self, soft: bool, column: usize, keep_continuation: bool) -> RowAdvance {
-        self.state &= !(ROW_RECORDING_CONTINUATION | ROW_PENDING_RECORDING_SPLIT | ROW_RECORDING_BREAK | ROW_INSERTED_RECORDING_ROW);
-        if keep_continuation { self.state |= ROW_RECORDING_CONTINUATION; }
-        if !soft { self.state &= !ROW_JOINS_SUBMISSION; }
+    fn hard_break(&mut self, stamp: i64) -> RowAdvance {
+        // A restored newline is a new history item. Advancing over an
+        // unchanged explicit break must leave its proof intact.
+        if self.soft { self.break_revision = stamp; }
+        self.advance(false, 0)
+    }
+
+    fn advance(&mut self, soft: bool, column: usize) -> RowAdvance {
+        if self.state & FORMAT_WRAP != 0 { self.state |= ROW_DIRTY; }
+        self.state &= !(ERASED_WRAP | TRAILING_WRAP | FORMAT_WRAP);
         if self.soft != soft {
             self.soft = soft;
             self.revision += 1;
-            if !soft && !keep_continuation { self.trim_recording_wrap(); }
+            if !soft { self.trim_recording_wrap(); }
         }
         self.display_wrap_columns = if soft { column.max(self.recording_end(false)) as u16 } else { 0 };
-        let mut recorded_tail = None;
         if soft {
-            if let Some(prior) = &mut self.submitted {
-                if prior.fragment_end == FragmentEnd::Independent {
-                    prior.fragment_end = FragmentEnd::Extended;
-                }
-                prior.end_kind = prior.end_kind.attach();
-            }
             let columns = self.recording_end(false).max(column) as u16;
             if self.wrapped_columns != columns {
                 self.wrapped_columns = columns;
-                self.submitted_revision = -1;
                 self.state |= ROW_DIRTY;
             }
             let column = usize::from(columns);
             let keep_formats = self.format_views().last().map_or(false, |mark| mark.column as usize == column);
             if keep_formats {
                 self.formats.as_mut().unwrap().attach_wrap_boundary(column);
-                if let Some(prior) = &mut self.submitted { prior.attach_wrap_boundary(column); }
-            }
-            recorded_tail = self.submitted.as_mut().and_then(|prior| prior.split_at_boundary(column));
-            if recorded_tail.is_some() {
-                self.submitted_revision = -1;
             }
         }
         RowAdvance {
             row_id: self.id,
             continuation: self.retiring_continuation(),
-            excluded: soft && self.excluded,
-            tracks_shifts: self.shifted_submission.is_some(),
-            recorded_tail,
         }
     }
 
@@ -4708,27 +2234,31 @@ impl Row {
         }
     }
 
-    fn trim_recording_wrap(&mut self) {
-        if self.wrapped_columns == 0 { return; }
-        let wrapped = std::mem::take(&mut self.wrapped_columns);
-        self.state |= ROW_DIRTY;
-        let end = self.recording_end(false);
-        if end < usize::from(wrapped) && self.fully_submitted() {
-            self.trim_submitted_wrap_padding(end);
+    fn restore_erased_wrap(&mut self, stamp: i64) {
+        // Reflow can split an erased interval across several rows. Restoring
+        // its physical width can expose more spaces than the tail change did.
+        let previous = self.history_gap_end();
+        self.wrapped_columns = self.display_wrap_columns;
+        self.state &= !(ERASED_WRAP | TRAILING_WRAP);
+        self.stamp_history_gap(previous, self.display_blank_extent(), stamp);
+        self.invalidate();
+    }
+
+    fn erased_wrap(&self) -> bool {
+        self.soft && self.state & ERASED_WRAP != 0
+    }
+
+    fn erase_wrap_suffix(&mut self) {
+        if self.soft {
+            if !self.has_text_content() { self.trim_recording_wrap(); }
+            self.state |= ERASED_WRAP | ROW_DIRTY;
         }
     }
 
-    fn trim_submitted_wrap_padding(&mut self, end: usize) {
-        let mut prior = self.capture_submission(end, &[], true);
-        let submitted = self.submitted.as_ref().unwrap();
-        prior.finalized = submitted.finalized;
-        for (column, kind) in submitted.submission_ends() {
-            prior.remember_submission_end(column.min(prior.column_end()), kind);
-        }
-        for (column, detached) in submitted.recording_joins() {
-            prior.remember_submission_join(column, detached);
-        }
-        self.submitted = Some(prior);
+    fn trim_recording_wrap(&mut self) {
+        if self.wrapped_columns == 0 { return; }
+        self.wrapped_columns = 0;
+        self.state |= ROW_DIRTY;
     }
 
     fn refresh_plain(&mut self) {
@@ -4739,13 +2269,14 @@ impl Row {
             plain.reserve(self.cells.len());
         }
         let mut positions = Vec::new();
-        self.visit_display(|text, column, width| append_display(&mut plain, &mut positions, text, column, width));
+        self.display_padding = self.visit_display(self.display_blank_extent(), |text, column, width|
+            append_display(&mut plain, &mut positions, text, column, width));
         self.plain = plain;
         self.positions = positions;
         self.state &= !ROW_DIRTY;
     }
 
-    fn visit_display(&self, mut visit: impl FnMut(&[u16], usize, u16)) {
+    fn visit_display(&self, blank_end: usize, mut visit: impl FnMut(&[u16], usize, u16)) -> u16 {
         let mut column = 0;
         for item in self.display_items().filter(|item| !item.blank) {
             for blank_column in column..item.column {
@@ -4754,16 +2285,22 @@ impl Row {
             visit(item.text, item.column, item.width);
             column = column.max(item.column + item.width as usize);
         }
-        for blank_column in column..self.display_blank_extent() {
+        for blank_column in column..blank_end {
             visit(&[32], blank_column, 1);
         }
+        // Received spaces are glyphs and have already advanced column.
+        blank_end.saturating_sub(column) as u16
     }
+    fn last_format_column(&self) -> usize {
+        self.format_views().last().map_or(0, |mark| mark.column as usize)
+    }
+
     fn text_end(&self) -> usize {
         self.cells
             .iter()
             .rposition(|cell| cell.width != 0)
             .map_or(0, |last| last + 1)
-            .max(self.format_views().last().map_or(0, |mark| mark.column as usize))
+            .max(self.last_format_column())
     }
 }
 fn append_display(
@@ -4790,33 +2327,110 @@ fn append_display(
     plain.extend_from_slice(text);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ParserState {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    String,
+    StringEscape,
+    Intermediate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ControlParser {
+    escape: ParserState,
+    osc: bool,
+    string_bytes: usize,
+}
+
 #[derive(Default)]
 struct Source {
     #[cfg(windows)]
     legacy: Option<Receiver>,
-    pending: [u8; 4],
-    pending_count: usize,
-    text_accounted_bytes: usize,
+    pending: SourceBytes,
     started: bool,
-    previous_cr: bool,
-    escape: u8,
-    osc: bool,
-    string_bytes: usize,
+    parser: ControlParser,
     parameters: Vec<u8>,
     last_graphic: Vec<u32>,
     graphic_breaks: GraphemeState,
     last_was_graphic: bool,
-    charset: Charset,
-    pending_interval: u32,
     escape_interval: u32,
     text_sequence: Vec<u8>,
     decoded_sequence: Vec<u8>,
     text_sequence_split: bool,
-    previous_interval: u32,
+}
+
+impl Source {
+    fn clear_text_sequence(&mut self, split: bool) {
+        self.text_sequence.clear();
+        self.decoded_sequence.clear();
+        self.text_sequence_split = split;
+    }
+
+    // A scalar other than backslash, an invalid unit or a codec operation
+    // rules out ST. Keep the ESC only if it belongs to this recording interval.
+    fn separate_string_escape(&mut self, log: &mut RecordingBuffer, legacy: bool) {
+        let recorded = self.text_sequence.last() == Some(&27);
+        if recorded { self.text_sequence.pop(); }
+        if !self.text_sequence.is_empty() {
+            log.hex_marker(b"FRG", &[&self.text_sequence]);
+        }
+        self.clear_text_sequence(!recorded);
+        if recorded {
+            self.text_sequence.push(27);
+            if legacy { self.decoded_sequence.push(27); }
+        }
+    }
+
+    fn visit_text_fragments(&self, mut emit: impl FnMut(&[u8], &[u8])) {
+        let pending = self.pending_bytes();
+        let suffix = pending.eligible();
+        let mut sequence = self.text_sequence.as_slice();
+        // A multibyte lead following ESC already rules out the ASCII ST
+        // terminator, even if no scalar has reached the parser at cutoff.
+        if self.parser.escape == ParserState::StringEscape && pending.len != 0 && sequence.len() > 1 && sequence.last() == Some(&27) {
+            let (string, escape) = sequence.split_at(sequence.len() - 1);
+            emit(string, &[]);
+            sequence = escape;
+        }
+        // A pending JIS ESC starts a different operation. A bare ESC in a
+        // string may still be the first byte of ST. Pending character bytes
+        // otherwise continue the same unfinished unit as the parser prefix.
+        let new_escape = pending.raw().starts_with(&[27]) && !(self.parser.escape == ParserState::String && pending.len == 1);
+        if new_escape && !sequence.is_empty() && !suffix.is_empty() {
+            emit(sequence, &[]);
+            emit(suffix, &[]);
+        } else if !sequence.is_empty() || !suffix.is_empty() {
+            emit(sequence, suffix);
+        }
+    }
+
+    fn pending_bytes(&self) -> &SourceBytes {
+        #[cfg(windows)]
+        if let Some(receiver) = &self.legacy { return &receiver.pending; }
+        &self.pending
+    }
+
+    fn interrupt_bytes(&mut self) {
+        #[cfg(windows)]
+        if let Some(receiver) = &mut self.legacy {
+            receiver.pending.skipped = receiver.pending.len;
+            return;
+        }
+        self.pending.skipped = self.pending.len;
+    }
 }
 
 #[derive(Clone, Copy, Default)]
 struct Charset(u8);
+
+// Source 2 exists for confirmed local echo on Telnet and serial sessions.
+// Only the completed G-set state is shared. Source 1 is SSH stderr.
+fn charset_slot(source: usize) -> usize {
+    usize::from(source == 1)
+}
 
 impl Charset {
     fn designate(&mut self, slot: u8, graphics: bool) {
@@ -4845,24 +2459,69 @@ impl Charset {
 }
 
 #[derive(Clone, Copy)]
+struct VisibleContinuation {
+    row: i64,
+    revision: i64,
+    first_graphic: usize,
+    first_character: usize,
+}
+
+impl VisibleContinuation {
+    fn matches(self, row: &Row) -> bool {
+        self.row == row.id && self.revision == row.content_revision
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PositionedSpace {
+    row: i64,
+    revision: i64,
+    witness: usize,
+    checked: usize,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CursorAffinity {
+    #[default]
+    Cell,
+    // Keep the trailing edge distinct from the start of the next glyph.
+    AfterCell,
+    // The gap before a wide glyph belongs to the preceding fragment.
+    WideMargin,
+    // A wider row can absorb an empty continuation without storing any cells.
+    EmptyContinuation { wide: bool },
+}
+
+#[derive(Clone, Copy, Default)]
 struct CursorAnchor {
     row: usize,
     column: usize,
-    wrap_pending: bool,
+    affinity: CursorAffinity,
 }
 
 impl CursorAnchor {
-    fn with_auto_wrap(mut self, auto_wrap: bool) -> Self {
-        if self.wrap_pending && !auto_wrap {
-            self.column += 1;
-            self.wrap_pending = false;
+    fn at(row: usize, column: usize, wrap_pending: bool) -> Self {
+        let affinity = if wrap_pending { CursorAffinity::AfterCell } else { CursorAffinity::Cell };
+        Self { row, column, affinity }
+    }
+
+    fn after_cell(self) -> bool {
+        self.affinity == CursorAffinity::AfterCell
+    }
+
+    fn with_auto_wrap(mut self, auto_wrap: bool, columns: usize) -> Self {
+        if self.after_cell() && !auto_wrap {
+            // Cancelling wrap leaves the displayed column unchanged.
+            if self.column + 1 < columns { self.column += 1; }
+            self.affinity = CursorAffinity::Cell;
         }
         self
     }
 
     fn visible_column(self, columns: usize) -> (usize, bool) {
-        let column = self.column.min(columns - 1);
-        (column, self.wrap_pending && column + 1 == columns)
+        let trailing = matches!(self.affinity, CursorAffinity::AfterCell | CursorAffinity::WideMargin);
+        let position = self.column + usize::from(trailing);
+        (position.min(columns - 1), self.after_cell() && position == columns)
     }
 }
 
@@ -4880,21 +2539,14 @@ struct RetainedCursor {
 
 #[derive(Clone, Copy, Default)]
 struct SavedPosition {
-    row: usize,
-    column: usize,
-    wrap_pending: bool,
+    screen: CursorAnchor,
     archived: Option<RetainedCursor>,
     archive_lost: bool,
-    normal_screen: bool,
 }
 
 impl SavedPosition {
     fn screen_anchor(self, archived: usize) -> CursorAnchor {
-        CursorAnchor {
-            row: archived + self.row,
-            column: self.column,
-            wrap_pending: self.wrap_pending,
-        }
+        CursorAnchor { row: archived + self.screen.row, ..self.screen }
     }
 
     fn discard_archive(&mut self) {
@@ -4911,12 +2563,10 @@ impl SavedPosition {
 
 struct Page {
     screen: VecDeque<Row>,
-    row: usize,
-    column: usize,
-    wrap: bool,
+    cursor: CursorAnchor,
     columns: usize,
     rows: usize,
-    offscreen_cursor: Option<CursorAnchor>,
+    projected_cursor: Option<CursorAnchor>,
 }
 
 const DEFAULT_TABS: [u64; 16] = [
@@ -4958,14 +2608,6 @@ impl Default for SavedCursor {
         }
     }
 }
-#[derive(Clone, Default)]
-struct RecordedPosition {
-    column: usize,
-    cluster: Vec<u32>,
-    cluster_breaks: GraphemeState,
-    known: bool,
-    initialized: bool,
-}
 struct PreparedOperation {
     valid: bool,
     generation: u64,
@@ -4980,6 +2622,7 @@ struct PreparedOperation {
 pub struct PreparedResize {
     owner: i64,
     generation: u64,
+    required: u64,
     columns: usize,
     rows: usize,
     page: ResizePage,
@@ -5005,85 +2648,21 @@ impl Default for PreparedOperation {
         }
     }
 }
-impl RecordedPosition {
-    fn try_advance_ascii(&mut self, text: &[u16], u: &Unicode, ambiguous: usize) -> bool {
-        if !text.iter().all(|unit| (0x20..=0x7e).contains(unit)) { return false; }
-        let (first, trailing) = match text.split_first() { Some(parts) => parts, None => return true };
-        self.append(u32::from(*first), u, ambiguous);
-        if let Some(last) = trailing.last() {
-            // The first scalar can join the preceding cluster. The rest
-            // are separate one-column clusters, including the last scalar.
-            self.column = self.column.wrapping_add(trailing.len() - 1) & 7;
-            self.cluster.clear();
-            self.cluster_breaks = GraphemeState::default();
-            self.append(u32::from(*last), u, ambiguous);
-        }
-        true
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RecordingPart {
+    owner: u32,
+    formats: u32,
+}
 
-    fn append(&mut self, c: u32, u: &Unicode, ambiguous: usize) {
-        if !self.initialized {
-            self.initialized = true;
-            self.known = true;
+impl RecordingPart {
+    fn new(formats: u32, owner: u32) -> Result<Self, i32> {
+        if owner == 0 || formats == 0 || formats & !Model::RECORDING_FORMATS != 0 {
+            return Err(1);
         }
-        if matches!(c, 9 | 10 | 13 | 0xfeff) {
-            if c != 0xfeff {
-                self.column = 0;
-                self.known = true;
-            }
-            self.cluster.clear();
-            self.cluster_breaks = GraphemeState::default();
-            return;
-        }
-        if self.cluster_breaks.push(u, c) {
-            self.cluster.clear();
-        }
-        if self.cluster.len() == 256 {
-            // The serialized stream retained the suffix. Its column can no
-            // longer be proven by the bounded spelling, so avoid literal TAB.
-            self.known = false;
-            return;
-        }
-        let before = if self.cluster.is_empty() {
-            0
-        } else {
-            u.width(&self.cluster, ambiguous)
-        };
-        self.cluster.push(c);
-        let after = u.width(&self.cluster, ambiguous);
-        self.column = self.column.wrapping_add(after).wrapping_sub(before) & 7;
-    }
-    fn column(&self) -> Option<usize> {
-        if !self.initialized || self.known {
-            Some(self.column)
-        } else {
-            None
-        }
+        Ok(Self { owner, formats })
     }
 }
 
-struct TextEncoder<'a> {
-    position: &'a mut RecordedPosition,
-    unicode: &'a Unicode,
-    ambiguous: usize,
-    output: Option<&'a mut RecordingBuffer>,
-}
-
-impl TextEncoder<'_> {
-    fn scalar(&mut self, scalar: u32) -> bool {
-        if let Some(output) = &mut self.output {
-            output.scalar(scalar);
-            if output.refused { return false; }
-        }
-        self.position.append(scalar, self.unicode, self.ambiguous);
-        true
-    }
-
-    fn text(&mut self, text: &[u16]) -> bool {
-        char::decode_utf16(text.iter().copied())
-            .all(|scalar| self.scalar(scalar.unwrap_or(char::REPLACEMENT_CHARACTER) as u32))
-    }
-}
 pub struct Model {
     id: i64,
     unicode: Unicode,
@@ -5100,22 +2679,21 @@ pub struct Model {
     column: usize,
     wrap_pending: bool,
     // Keep retained positions outside the viewport until input replaces them.
-    offscreen_cursor: Option<CursorAnchor>,
+    projected_cursor: Option<CursorAnchor>,
     archived_cluster: Option<CellAnchor>,
     style: Style,
     cluster: Vec<u32>,
     cluster_breaks: GraphemeState,
-    cluster_redraw: Option<ClusterRedraw>,
     layout_epoch: i64,
     cluster_row: i64,
     cluster_column: usize,
     cluster_width: usize,
     cluster_style: Style,
     sources: [Source; 3],
-    logging: Option<u32>,
+    charsets: [Charset; 2],
+    logging: u32,
     recording_interval: u32,
-    pub(crate) raw_interval: u32,
-    record_unit: bool,
+    part: Option<RecordingPart>,
     finished: bool,
     failed: bool,
     auto_wrap: bool,
@@ -5129,12 +2707,9 @@ pub struct Model {
     margin_top: usize,
     margin_bottom: usize,
     tab_stops: [u64; 16],
-    saved_cursor: SavedCursor,
-    saved_position: Option<SavedPosition>,
+    saved: PerScreen<SavedCursor>,
     parked: Option<Page>,
     alternate: Option<Page>,
-    normal_return: Option<SavedCursor>,
-    alternate_cr: Option<usize>,
     active_source: usize,
     line_feed_returns: bool,
     bracketed_paste: bool,
@@ -5156,12 +2731,10 @@ pub struct Model {
     observe: bool,
     observations: Vec<ReceiveObservation>,
     replies: Vec<u8>,
-    position: RecordedPosition,
     view_rows: Vec<RowView>,
     feed_bytes: u64,
     feed_batches: u64,
     snapshots: u64,
-    receive_only: bool,
     unsupported: u64,
     accounted: u64,
     peak_owned: u64,
@@ -5169,22 +2742,14 @@ pub struct Model {
     quota: u64,
     generation: u64,
     content_stamp: i64,
-    // An uninterrupted batch of inserted layout gaps. Physical row IDs in
-    // this interval are ordered by allocation and each row starts its own origin.
-    inserted_gaps: InsertedGaps,
-    // Unmodified inserted rows between split bodies after reflow. Track their
-    // ID bounds too, since a lookup may explicitly request one of those rows.
-    reflowed_gap: Option<(Range<usize>, Range<i64>)>,
     // Prefix of the last projected row whose cells have all been erased.
     erased_prefix: Option<ErasedPrefix>,
     erased_tab_suffix: Option<ErasedTabSuffix>,
     // Layout replacement clears both caches. In-place content edits advance
     // the row revisions, including independent tab changes.
-    visible_continuation: Option<(i64, i64, usize, usize)>,
-    positioned_space: Option<(i64, i64, usize, usize)>,
+    visible_continuation: Option<VisibleContinuation>,
+    positioned_space: Option<PositionedSpace>,
     tab_follower: Option<TabFollower>,
-    pending_tab_rows: PendingTabRows,
-    retiring_prefix: RetiringPrefix,
     prepared: PreparedOperation,
 
 }
@@ -5212,17 +2777,17 @@ impl Model {
             cursor_row: 0,
             column: 0,
             wrap_pending: false,
-            offscreen_cursor: None,
+            projected_cursor: None,
             archived_cluster: None,
             style: Style::default(),
             cluster: Vec::with_capacity(256),
             cluster_breaks: GraphemeState::default(),
-            cluster_redraw: None,
             layout_epoch: 0,
             cluster_row: 0,
             cluster_column: 0,
             cluster_width: 0,
             cluster_style: Style::default(),
+            charsets: [Charset::default(); 2],
             sources: [
                 Source::default(),
                 Source::default(),
@@ -5231,10 +2796,9 @@ impl Model {
                     ..Source::default()
                 },
             ],
-            logging: None,
+            logging: 0,
             recording_interval: 0,
-            raw_interval: 0,
-            record_unit: true,
+            part: None,
             finished: false,
             failed: false,
             auto_wrap: true,
@@ -5248,12 +2812,9 @@ impl Model {
             margin_top: 0,
             margin_bottom: rows - 1,
             tab_stops: DEFAULT_TABS,
-            saved_cursor: SavedCursor::default(),
-            saved_position: None,
+            saved: PerScreen::default(),
             parked: None,
             alternate: None,
-            normal_return: None,
-            alternate_cr: None,
             active_source: 0,
             line_feed_returns: false,
             bracketed_paste: false,
@@ -5275,12 +2836,10 @@ impl Model {
             observe: false,
             observations: Vec::new(),
             replies: Vec::with_capacity(2048),
-            position: RecordedPosition::default(),
             view_rows: Vec::new(),
             feed_bytes: 0,
             feed_batches: 0,
             snapshots: 0,
-            receive_only: false,
             unsupported: 0,
             accounted: 0,
             peak_owned: 0,
@@ -5288,15 +2847,11 @@ impl Model {
             quota: 0,
             generation: 0,
             content_stamp: 0,
-            inserted_gaps: Default::default(),
-            reflowed_gap: None,
             erased_prefix: None,
             erased_tab_suffix: None,
             visible_continuation: None,
             positioned_space: None,
             tab_follower: None,
-            pending_tab_rows: PendingTabRows::default(),
-            retiring_prefix: RetiringPrefix::default(),
             prepared: PreparedOperation::default(),
         };
         LIVE_MODELS.fetch_add(1, Ordering::Relaxed);
@@ -5318,8 +2873,6 @@ impl Model {
                 })
                 .sum::<usize>()
             + self.cluster.capacity() * 4
-            + self.cluster_redraw.as_ref().map_or(0, |redraw| redraw.text.len() * size_of::<u16>())
-            + self.position.cluster.capacity() * 4
             + self
                 .sources
                 .iter()
@@ -5393,6 +2946,7 @@ impl Model {
         }
     }
     fn start_call(&mut self, flags: u32) -> Result<(), i32> {
+        self.check_receive(flags)?;
         self.invalidate_prepared();
         self.content_stamp = self.content_stamp.checked_add(1).ok_or(RESOURCE)?;
         self.archived_during_operation = 0;
@@ -5401,16 +2955,6 @@ impl Model {
             return Err(UNSUPPORTED);
         }
         self.observe = flags & 4 != 0;
-        let flags = flags & 3;
-        if let Some(prior) = self.logging {
-            if prior != flags {
-                self.unsupported += 1;
-                self.failed = true;
-                return Err(UNSUPPORTED);
-            }
-        } else {
-            self.logging = Some(flags);
-        }
         Ok(())
     }
     fn finish_result(&mut self, result: Result<(), i32>) -> Result<(), i32> {
@@ -5420,14 +2964,6 @@ impl Model {
                 self.unsupported += 1;
             }
         } else {
-            if self.parked.is_none() && self.logging.unwrap_or(0) & 2 != 0 {
-                // A redraw may still receive more scalars in the next batch.
-                // Preserve its comparison until the grapheme ends or matches.
-                let redrawing = self.cluster_redraw.as_ref().map(|_| self.cluster_row);
-                for row in &mut self.screen {
-                    if Some(row.id) != redrawing { row.settle_restored_submission(); }
-                }
-            }
             if self.archived_during_operation != 0 {
                 // Once history is requested, keep newly archived rows indexed and
                 // work through any backlog faster than live output adds to it.
@@ -5444,30 +2980,31 @@ impl Model {
         }
         self.feed_batches += 1;
         self.feed_bytes += payload.len() as u64;
-        if payload.first().map_or(false, |byte| *byte != b'\n') { self.terminal_previous_cr = false; }
-        if self.receive_only && !payload.is_empty() {
+        if index < 2 && self.recording_text() && !payload.is_empty() {
             self.interrupt_text_sequences(Some(index), true);
         }
         self.active_source = index;
         let mut source = std::mem::take(&mut self.sources[index]);
         let result = self.decode(&mut source, payload, false);
+        // Even input that produced no scalar breaks a pair across reads.
+        if !payload.is_empty() && payload.last() != Some(&b'\r') { self.terminal_previous_cr = false; }
         self.sources[index] = source;
         self.finish_result(result)
     }
-    pub fn set_receive_only(&mut self) { self.receive_only = true; }
-
-    #[cfg(test)]
-    pub fn complete(&mut self, flags: u32) -> Result<(), i32> {
-        self.complete_receive(flags, false)
+    pub fn set_terminal_threshold(&mut self, cells: u64) {
+        if self.terminal_threshold != cells {
+            self.invalidate_prepared();
+            self.terminal_threshold = cells;
+        }
     }
 
-    pub fn complete_receive(&mut self, flags: u32, flush_text: bool) -> Result<(), i32> {
+    pub fn complete(&mut self, flags: u32) -> Result<(), i32> {
         self.start_call(flags)?;
         if self.finished {
             return Ok(());
         }
         let mut result = Ok(());
-        if self.receive_only { self.finish_text_prefix(); }
+        if self.recording_text() { self.finish_text_prefix(); }
         for index in 0..2 {
             self.active_source = index;
             #[cfg(all(test, windows))]
@@ -5484,132 +3021,116 @@ impl Model {
         }
         if result.is_ok() {
             self.finished = true;
-            if self.receive_only {
+            if self.recording_text() {
                 self.interrupt_text_sequences(None, true);
-            }
-            self.flush_alternate_cr();
-            if flush_text && flags & 2 != 0 && self.parked.is_none() {
-                self.flush_normal_text();
             }
         }
         self.finish_result(result)
     }
     pub fn flush(&mut self, flags: u32) -> Result<(), i32> {
-        self.reflowed_gap = None;
         self.start_call(flags)?;
-        if flags & 2 != 0 {
-            if self.parked.is_some() {
-                self.flush_alternate_cr();
-            } else {
-                self.flush_normal_text();
-            }
-        }
         self.update_accounting();
         Ok(())
     }
 
+    pub(super) const RECORD_TERMINAL: u32 = 1;
+    pub(super) const RECORD_TEXT: u32 = 2;
     const RECORD_RAW: u32 = 8;
 
-    pub fn check_recording_start(&self, flags: u32, interval: u32) -> Result<(), i32> {
-        if self.finished || self.failed || flags == 0 || flags & !(3 | Self::RECORD_RAW) != 0 || self.raw_interval != 0 {
-            return Err(1);
-        }
-        if self.logging.map_or(false, |active| active != 0) || flags & Self::RECORD_RAW != 0 && interval == 0 {
-            return Err(1);
-        }
+    pub(super) const RECORDING_FORMATS: u32 = Self::RECORD_TERMINAL | Self::RECORD_TEXT | Self::RECORD_RAW;
+
+    fn recording_terminal(&self) -> bool {
+        self.logging & Self::RECORD_TERMINAL != 0
+    }
+
+    fn recording_text(&self) -> bool {
+        self.logging & Self::RECORD_TEXT != 0
+    }
+
+    fn check_operation_flags(flags: u32) -> Result<(), i32> {
+        if flags & 0xf8 != 0 || flags >> 8 > MAX_REPLIES as u32 { return Err(1); }
         Ok(())
     }
 
-    pub fn begin_recording(&mut self, flags: u32, interval: u32) -> Result<(), i32> {
-        self.check_recording_start(flags, interval)?;
-        self.reflowed_gap = None;
-        if flags & Self::RECORD_RAW != 0 {
-            self.raw_interval = interval;
+    // Only Begin selects Text. Receive callers supply the current Terminal
+    // bit and may request observations, but cannot change the part's formats.
+    pub fn check_receive(&self, flags: u32) -> Result<u32, i32> {
+        Self::check_operation_flags(flags)?;
+        if flags & (Self::RECORD_TERMINAL | Self::RECORD_TEXT) != self.logging & Self::RECORD_TERMINAL {
+            return Err(1);
         }
-        let flags = flags & 3;
-        if flags == 0 { return Ok(()); }
-        self.logging = Some(flags);
+        Ok(self.part.filter(|part| part.formats & Self::RECORD_RAW != 0)
+            .map_or(0, |part| part.owner))
+    }
+
+    pub fn begin_part(&mut self, formats: u32, owner: u32) -> Result<(), i32> {
+        if self.finished || self.failed || self.logging != 0 || self.part.is_some() {
+            return Err(1);
+        }
+        self.part = Some(RecordingPart::new(formats, owner)?);
+        self.begin_recording(formats & (Self::RECORD_TERMINAL | Self::RECORD_TEXT), owner);
+        Ok(())
+    }
+
+    fn check_part_end(&self, formats: u32, owner: u32) -> Result<bool, i32> {
+        let requested = RecordingPart::new(formats, owner)?;
+        match self.part {
+            None => Ok(false),
+            Some(active) if active == requested => Ok(true),
+            Some(_) => Err(1),
+        }
+    }
+
+    pub fn part_end_required(&mut self, formats: u32, owner: u32) -> Result<Option<u64>, i32> {
+        if !self.check_part_end(formats, owner)? { return Ok(None); }
+        if self.logging == 0 { return Ok(Some(0)); } // Raw has no pending display effects.
+        self.preflight(2, 0, &[], formats & Self::RECORD_TERMINAL).map(Some)
+    }
+
+    pub fn end_part(&mut self, formats: u32, owner: u32, cutoff: u32, abort: bool) -> Result<bool, i32> {
+        if !self.check_part_end(formats, owner)? { return Ok(false); }
+        let terminal = formats & Self::RECORD_TERMINAL;
+        if !abort && self.logging != 0 { self.admit(2, 0, &[], terminal)?; }
+        self.cutoff_recording(terminal, cutoff, abort)?;
+        self.part = None;
+        Ok(true)
+    }
+
+    pub fn begin_recording(&mut self, flags: u32, interval: u32) {
+        self.invalidate_prepared();
+        self.logging = flags;
         self.terminal_last_line = None;
         self.terminal_previous_cr = false;
-        self.drop_redraw_prefix();
-        self.retiring_prefix = RetiringPrefix::default();
         self.recording_interval = interval;
-        self.position = RecordedPosition::default();
-        if flags & 2 != 0 {
-            let screen = if let Some(page) = &mut self.parked {
-                &mut page.screen
-            } else {
-                &mut self.screen
-            };
-            let mut carry = false;
-            let exclude = |row: &mut Row, carry: &mut bool| {
-                // Empty snapshots preserve a recorded blank line, including
-                // fragments that reflow placed before its line boundary.
-                if row.has_recording_content() {
-                    row.reset_submission();
-                } else {
-                    row.shifted_submission = None;
-                }
-                row.excluded = *carry || row.has_text_content();
-                *carry = row.soft && row.excluded;
-            };
-            self.history.edit_rows(false, |row| exclude(row, &mut carry));
-            screen.iter_mut().for_each(|row| exclude(row, &mut carry));
-            carry = false;
-            let extend = |row: &mut Row, carry: &mut bool| {
-                row.excluded |= row.soft && *carry;
-                *carry = row.excluded;
-            };
-            screen.iter_mut().rev().for_each(|row| extend(row, &mut carry));
-            self.history.edit_rows(true, |row| extend(row, &mut carry));
-        }
+        // Decoding and parsing continue between parts. Any open unit at
+        // activation has a prefix outside this part.
+        if self.recording_text() { self.interrupt_text_sequences(None, false); }
         self.update_accounting();
-        Ok(())
-    }
-
-    pub fn check_cutoff(&mut self, flags: u32, owner: u32, abort: bool) -> Result<(), i32> {
-        let projection = flags & 3;
-        let raw = if flags & Self::RECORD_RAW != 0 { owner } else { 0 };
-        if self.raw_interval != raw || self.logging.unwrap_or(0) != projection
-            || projection != 0 && self.recording_interval != owner {
-            return Err(1);
-        }
-        if !abort && projection != 0 { self.admit(2, 0, &[], projection)?; }
-        Ok(())
     }
 
     pub fn cutoff_recording(&mut self, flags: u32, interval: u32, abort: bool) -> Result<(), i32> {
-        if flags == Self::RECORD_RAW {
-            self.raw_interval = 0;
-            self.clear_effects();
-            return Ok(());
-        }
-        let flags = flags & !Self::RECORD_RAW;
-        self.reflowed_gap = None;
-        if abort {
+        self.invalidate_prepared();
+        if abort || self.logging == 0 {
             self.clear_effects();
             self.text_prefix_len = 0;
-            self.alternate_cr = None;
         } else {
-            self.admit(2, 0, &[], flags)?;
             self.flush(flags)?;
-            if self.receive_only { self.finish_text_prefix(); }
+            if self.recording_text() { self.finish_text_prefix(); }
         }
-        if self.receive_only { self.interrupt_text_sequences(None, !abort); }
-        if flags & 1 != 0 && (!abort || self.parked.is_none()) {
+        if self.recording_text() { self.interrupt_text_sequences(None, !abort); }
+        if self.recording_terminal() && (!abort || self.parked.is_none()) {
             self.capture_terminal(!abort);
         }
-        self.logging = Some(0);
-        self.raw_interval = 0;
-        self.drop_redraw_prefix();
-        self.retiring_prefix = RetiringPrefix::default();
+        self.logging = 0;
         self.recording_interval = interval;
         self.update_accounting();
         Ok(())
     }
+
     pub fn prepare_resize(&self, columns: usize, rows: usize) -> Result<PreparedResize, i32> {
         let rows = rows.min(self.retained);
-        if self.resize_required(columns, rows) > self.limit {
+        let required = self.resize_required(columns, rows);
+        if required > self.limit {
             return Err(5);
         }
         let page = if columns == self.columns && rows == self.screen_rows {
@@ -5622,7 +3143,6 @@ impl Model {
             ResizePage::Normal(reflow::normal(
                 self,
                 &self.screen,
-                self.reflow_cursors(self.reflow_cursor(), self.auto_wrap),
                 self.reflow_cluster(),
                 columns,
             )?)
@@ -5630,6 +3150,7 @@ impl Model {
         Ok(PreparedResize {
             owner: self.id,
             generation: self.generation,
+            required,
             columns,
             rows,
             page,
@@ -5637,12 +3158,14 @@ impl Model {
     }
 
     pub fn apply_resize(&mut self, plan: PreparedResize) -> Result<(), i32> {
-        if !self.can_apply_resize(&plan) {
+        if plan.owner != self.id || plan.generation != self.generation {
             return Err(1);
         }
+        // The caller can lower its allowance without changing the display.
+        if plan.required > self.limit {
+            return Err(5);
+        }
         self.clear_effects();
-        self.drop_redraw_prefix();
-        if !matches!(plan.page, ResizePage::Unchanged) { self.reflowed_gap = None; }
         let placement_changed = !self.terminal_threshold_deferred || match &plan.page {
             ResizePage::HeightOnly => (self.history.len() + self.screen.len()).saturating_sub(plan.rows) != self.history.len(),
             ResizePage::Normal(reflow) => {
@@ -5658,24 +3181,20 @@ impl Model {
         };
         match plan.page {
             ResizePage::Unchanged => return Ok(()),
-            ResizePage::Alternate => { self.inserted_gaps = Default::default(); self.clip_alternate(self.columns, plan.columns, plan.rows); }
+            ResizePage::Alternate => { self.clip_alternate(self.columns, plan.columns, plan.rows); }
             ResizePage::HeightOnly => self.resize_normal_height(plan.rows),
-            ResizePage::Normal(reflow) => { self.inserted_gaps = Default::default(); self.apply_reflow(reflow, plan.columns, plan.rows); }
+            ResizePage::Normal(reflow) => { self.apply_reflow(reflow, plan.columns, plan.rows); }
         }
-        if self.logging.unwrap_or(0) & 1 != 0 && self.parked.is_none() && (placement_changed || self.terminal_retirement.is_some()) {
+        // Only a terminal resize resets the scrolling region. An inactive
+        // page may catch up later, after the host has set new margins.
+        self.margin_top = 0;
+        self.margin_bottom = self.screen_rows - 1;
+        if self.recording_terminal() && self.parked.is_none() && (placement_changed || self.terminal_retirement.is_some()) {
             self.check_terminal_threshold(0);
         }
-        self.erased_prefix = None;
-        self.erased_tab_suffix = None;
-        self.visible_continuation = None;
-        self.positioned_space = None;
-        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.invalidate_layout();
         self.update_accounting();
         Ok(())
-    }
-
-    pub fn can_apply_resize(&self, plan: &PreparedResize) -> bool {
-        plan.owner == self.id && plan.generation == self.generation
     }
 
     #[cfg(test)]
@@ -5690,13 +3209,17 @@ impl Model {
         }
         if columns == self.columns {
             let history_after = (self.history.len() + self.screen.len()).saturating_sub(rows);
-            let can_capture = self.logging.unwrap_or(0) & 1 != 0 && self.terminal_threshold != 0
+            let can_capture = self.recording_terminal() && self.terminal_threshold != 0
                 && self.terminal_pending_bound > self.terminal_threshold
                 && (!self.terminal_threshold_deferred || history_after != self.history.len());
             let effect = if can_capture { self.height_resize_terminal_growth() } else { 0 };
             return staged + self.normal_height_growth(&self.screen, rows) + effect;
         }
-        self.reflow_required(&self.screen, columns) + size_of::<crate::ResizePlan>() as u64
+        let delivery = if self.recording_terminal() && (self.history.terminal_pending().1 != 0
+            || self.screen.iter().any(|row| row.terminal_pending().1 != 0)) {
+            self.terminal_log.peak_growth(RECORDING_EFFECT_LIMIT)
+        } else { 0 };
+        self.reflow_required(&self.screen, columns) + size_of::<crate::ResizePlan>() as u64 + delivery
     }
 
     fn height_resize_terminal_growth(&self) -> u64 {
@@ -5706,10 +3229,7 @@ impl Model {
         let bytes = if self.history.terminal_pending().1 == 0 {
             self.screen.iter().map(|row| 2 * (row.potential_units() + 2)).sum::<u64>().min(limit)
         } else { limit };
-        let capacity = self.terminal_log.bytes.capacity() as u64;
-        if capacity >= bytes { return 0; }
-        // Vec may double the last capacity on the append that crosses it.
-        (bytes * 2).max(8) - capacity
+        self.terminal_log.peak_growth(bytes as usize)
     }
 
     fn normal_height_growth(&self, screen: &VecDeque<Row>, rows: usize) -> u64 {
@@ -5724,8 +3244,6 @@ impl Model {
             }
         };
         let transferred = screen.iter().take(archived.saturating_sub(self.history.len()));
-        let (revised, owners) = Self::incoming_history_revisions(transferred.clone());
-        let revision_growth = self.history.revision_growth(revised) + self.history.inherited_revision_growth(owners);
         let index_growth = if self.history.index_is_current() {
             transferred
                 .filter(|row| row.dirty())
@@ -5734,45 +3252,27 @@ impl Model {
         } else {
             0
         };
-        growth(visible, screen.capacity()) as u64 + growth(archived, self.history.capacity()) as u64 + index_growth + revision_growth
-    }
-
-    fn incoming_history_revisions<'a>(rows: impl Iterator<Item = &'a Row>) -> (usize, usize) {
-        rows.fold((0, 0), |(revised, owners), row| {
-            (revised + usize::from(row.may_revise_submitted_text()), owners + row.inherited_scroll_revisions().len())
-        })
+        growth(visible, screen.capacity()) as u64 + growth(archived, self.history.capacity()) as u64 + index_growth
     }
 
     fn resize_normal_height(&mut self, rows: usize) {
         let cursor = self.reflow_cursor();
         let cluster = self.reflow_cluster();
-        let (saved_position, saved_cursor) = self.saved_resize_positions();
+        let saved_cursor = self.saved_resize_position();
         let archived = (self.history.len() + self.screen.len()).saturating_sub(rows);
         let moved_into_history = archived.saturating_sub(self.history.len());
         let returned = self.history.len().saturating_sub(archived);
         let index_is_current = self.history.index_is_current();
         // Reserve the final destination while its old buffer is still
         // charged. Intermediate growth can exceed the resize reservation.
-        if moved_into_history != 0 {
-            self.inserted_gaps.shift(0, self.screen_rows - 1, moved_into_history.min(self.screen_rows), false, false);
-            self.pending_tab_rows.shift(0, self.screen_rows - 1, moved_into_history.min(self.screen_rows), false);
-        } else if returned != 0 {
-            self.inserted_gaps.shift(0, rows - 1, returned.min(rows), true, false);
-            self.pending_tab_rows.shift(0, rows - 1, returned.min(rows), true);
-        }
+        if moved_into_history != 0 { Row::mark_history_tails(&mut self.screen); }
         self.screen.reserve(returned);
         self.history.reserve_rows(moved_into_history);
-        let (revised, owners) = Self::incoming_history_revisions(self.screen.iter().take(moved_into_history));
-        self.history.reserve_revision_indexes(revised, owners);
-        if moved_into_history != 0 { self.history.remember_screen_boundary(); }
         while self.history.len() < archived {
             self.history.push(self.screen.pop_front().unwrap());
         }
         while self.history.len() > archived {
             self.screen.push_front(self.history.pop_back().unwrap());
-        }
-        for index in 0..returned {
-            self.pending_tab_rows.set(index, self.screen[index].has_pending_tab_context());
         }
         if index_is_current {
             self.history.index_rows(moved_into_history);
@@ -5780,43 +3280,43 @@ impl Model {
         self.screen_rows = rows;
         self.place_reflow_cursor(cursor, true);
         self.place_reflow_cluster(cluster);
-        self.settle_visible_split_restorations(returned);
-        self.remap_saved_positions(saved_position, saved_cursor);
-        self.margin_top = 0;
-        self.margin_bottom = rows - 1;
+        self.remap_saved_position(saved_cursor);
+    }
+
+    fn screen_cursor(&self) -> CursorAnchor {
+        CursorAnchor::at(self.cursor_row, self.column, self.wrap_pending)
     }
 
     fn reflow_cursor(&self) -> CursorAnchor {
-        self.offscreen_cursor.unwrap_or(CursorAnchor {
-            row: self.history.len() + self.cursor_row,
-            column: self.column,
-            wrap_pending: self.wrap_pending,
-        })
+        let (projected, cursor) = match &self.parked {
+            Some(page) => (page.projected_cursor, page.cursor),
+            None => (self.projected_cursor, self.screen_cursor()),
+        };
+        projected.unwrap_or(CursorAnchor { row: self.history.len() + cursor.row, ..cursor })
     }
 
     fn position_after_reflow(&self, mut saved: SavedPosition, mapped: Option<CursorAnchor>) -> SavedPosition {
         saved.archived = None;
-        saved.archive_lost = saved.normal_screen && mapped.is_none();
+        saved.archive_lost = mapped.is_none();
         if let Some(anchor) = mapped {
             if anchor.row < self.history.len() {
                 saved.archived = Some(RetainedCursor { anchor, row_id: self.history[anchor.row].id });
             } else {
                 // A visible save uses a screen coordinate, even if the text scrolls.
-                saved.row = anchor.row - self.history.len();
-                saved.column = anchor.column;
-                saved.wrap_pending = anchor.wrap_pending;
+                saved.screen = CursorAnchor { row: anchor.row - self.history.len(), ..anchor };
             }
         }
         saved
     }
 
-    fn remap_saved_positions(&mut self, position: Option<CursorAnchor>, full: Option<CursorAnchor>) {
-        self.saved_position = self.saved_position.map(|saved| self.position_after_reflow(saved, position));
-        self.saved_cursor.position = self.saved_cursor.position.map(|saved| self.position_after_reflow(saved, full));
+    // Only the normal screen participates in retained history and reflow.
+    fn remap_saved_position(&mut self, mapped: Option<CursorAnchor>) {
+        self.saved.normal.position = self.saved.normal.position
+            .map(|saved| self.position_after_reflow(saved, mapped));
     }
 
     fn resolve_saved_position(&self, saved: SavedPosition) -> Option<CursorAnchor> {
-        if !saved.normal_screen || saved.archive_lost { return None; }
+        if saved.archive_lost { return None; }
         if let Some(archived) = saved.archived {
             return self.history.get(archived.anchor.row).filter(|row| row.id == archived.row_id)
                 .map(|_| archived.anchor);
@@ -5824,22 +3324,8 @@ impl Model {
         Some(saved.screen_anchor(self.history.len()))
     }
 
-    fn saved_resize_positions(&self) -> (Option<CursorAnchor>, Option<CursorAnchor>) {
-        (
-            self.saved_position.and_then(|saved| self.resolve_saved_position(saved)),
-            self.saved_cursor.position.and_then(|saved| self.resolve_saved_position(saved)),
-        )
-    }
-
-    fn reflow_cursors(&self, active: CursorAnchor, auto_wrap: bool) -> reflow::Cursors {
-        let (saved_position, saved_cursor) = self.saved_resize_positions();
-        reflow::Cursors {
-            active,
-            auto_wrap,
-            saved_position,
-            saved_cursor,
-            saved_auto_wrap: self.saved_cursor.auto_wrap,
-        }
+    fn saved_resize_position(&self) -> Option<CursorAnchor> {
+        self.saved.normal.position.and_then(|saved| self.resolve_saved_position(saved))
     }
 
     fn reflow_cluster(&self) -> Option<CellAnchor> {
@@ -5850,13 +3336,14 @@ impl Model {
     }
 
     fn place_reflow_cursor(&mut self, cursor: CursorAnchor, retained: bool) {
-        let cursor = cursor.with_auto_wrap(self.auto_wrap);
+        let cursor = cursor.with_auto_wrap(self.auto_wrap, self.columns);
         let archived = self.history.len();
         let visible = archived..archived + self.screen_rows;
         let offscreen = !visible.contains(&cursor.row) || cursor.column >= self.columns;
-        self.offscreen_cursor = (retained && offscreen).then_some(cursor);
         self.cursor_row = cursor.row.saturating_sub(archived).min(self.screen_rows - 1);
         (self.column, self.wrap_pending) = cursor.visible_column(self.columns);
+        let folded = cursor.affinity != CursorAffinity::Cell && !self.wrap_pending;
+        self.projected_cursor = (retained && (offscreen || folded)).then_some(cursor);
     }
 
     fn place_reflow_cluster(&mut self, cluster: Option<CellAnchor>) {
@@ -5875,7 +3362,7 @@ impl Model {
     }
 
     fn clear_archived_anchors(&mut self) {
-        self.offscreen_cursor = None;
+        self.projected_cursor = None;
         self.archived_cluster = None;
     }
 
@@ -5909,17 +3396,10 @@ impl Model {
     }
 
     fn apply_reflow(&mut self, mut planned: reflow::Reflow, columns: usize, rows: usize) {
-        let resumes_restoration = self.cluster_redraw.is_some() && self.reflow_cluster().map_or(false, |anchor| {
-            self.normal_row(anchor.row).submitted.as_ref().map_or(false, |prior| prior.check_restoration)
-        });
-        self.retiring_prefix = RetiringPrefix::default();
         let first = planned.rows.len().saturating_sub(rows);
+        self.history.reflow_joins(&self.screen, &planned.rows);
         self.screen = planned.rows.split_off(first);
-        self.pending_tab_rows = PendingTabRows::default();
-        for (index, row) in self.screen.iter().enumerate() {
-            self.pending_tab_rows.set(index, row.has_pending_tab_context());
-        }
-        self.history.replace(planned.rows, self.maintains_text_split());
+        self.history.replace(planned.rows);
         if planned.terminal.refused {
             self.terminal_log.refuse();
         } else if !planned.terminal.bytes.is_empty() || planned.terminal.pending_terminal_tab.is_some() {
@@ -5932,38 +3412,7 @@ impl Model {
         self.screen_rows = rows;
         self.place_reflow_cursor(planned.cursor, planned.cursor_retained);
         self.place_reflow_cluster(planned.cluster);
-        if resumes_restoration {
-            if let Some(anchor) = self.reflow_cluster() {
-                self.edit_retained_row(anchor.row, Row::check_restoration_after_edit);
-            }
-        }
-        self.settle_visible_split_restorations(self.screen.len());
-        if self.maintains_text_split() {
-            let mut start = 0;
-            for index in 0..=self.screen.len() {
-                if let Some(row) = self.screen.get(index).filter(|r| r.wrap_padding_flags & INSERTED_LAYOUT_GAP != 0
-                    && !r.has_recording_content() && r.split_edits().is_empty()) {
-                    self.inserted_gaps.remember(index, row.id);
-                }
-                if self.screen.get(index).map_or(false, Row::is_unedited_inserted_row) { continue; }
-                if index > start && self.reflowed_gap.as_ref().map_or(true, |(span, _)| index - start > span.len()) {
-                    let mut ids = self.screen.range(start..index).map(|row| row.id);
-                    let first = ids.next().unwrap();
-                    let (lo, hi) = ids.fold((first, first), |(lo, hi), id| (lo.min(id), hi.max(id)));
-                    self.reflowed_gap = Some((start..index, lo..hi + 1));
-                }
-                start = index + 1;
-            }
-        }
-        self.remap_saved_positions(planned.saved_position, planned.saved_cursor);
-        if planned.text.refused {
-            self.text_log.refuse();
-        } else {
-            self.text_log.append(&planned.text.bytes);
-        }
-        self.position = planned.position;
-        self.margin_top = 0;
-        self.margin_bottom = self.screen_rows - 1;
+        self.remap_saved_position(planned.saved_cursor);
     }
 
     fn clip_alternate(&mut self, old_columns: usize, columns: usize, rows: usize) {
@@ -5993,215 +3442,84 @@ impl Model {
         self.column = self.column.min(columns - 1);
         self.columns = columns;
         self.screen_rows = rows;
-        self.margin_top = 0;
-        self.margin_bottom = rows - 1;
     }
     fn decode(&mut self, source: &mut Source, payload: &[u8], flush: bool) -> Result<(), i32> {
+        let recording = self.active_source < 2 && self.recording_text();
+        if flush && recording {
+            // An incomplete character and the unfinished control containing it
+            // form one fragment. The display still processes its own EOF.
+            Self::interrupt_text_source(source, &mut self.text_log, recording);
+        }
         #[cfg(windows)]
         if let Some(mut receiver) = source.legacy.take() {
-            let requires_apartment = receiver.requires_apartment();
-            let mut emitted = false;
-            let mut batch = || {
-                let mut converter = BatchConverter::default();
-                for byte in payload
-                    .iter()
-                    .copied()
-                    .map(Some)
-                    .chain(flush.then_some(None))
-                {
-                    if self.receive_only {
-                        self.decode_legacy_text_byte(source, &mut receiver, &mut converter, byte)?;
-                        continue;
-                    }
-                    for item in receiver
-                        .decode_byte(&mut converter, byte, source.escape != 0, self.recording_interval)?
-                        .into_scalars()
-                    {
-                        emitted = true;
-                        self.apply(source, item.scalar, item.interval)?;
+            let batch = LegacyBatch::Live(&mut receiver, self.recording_interval, recording);
+            let result = batch.decode(payload, flush, source.parser.escape, |event, offset| {
+                match event {
+                    Event::Character(unit) => self.apply_scalar(source, unit, true, &payload[..offset])?,
+                    Event::Codec(bytes) | Event::Fragment(bytes) => {
+                        // A shift or a new prefix breaks CRLF adjacency on this
+                        // source. Flushing a prefix at EOF adds no input.
+                        if offset < payload.len() && self.observe && self.active_source < 2 {
+                            self.observations.push(ReceiveObservation {
+                                scalar: u32::from(bytes.data[0]),
+                                flags: self.active_source as u32,
+                            });
+                        }
+                        self.apply_codec_operation(source, bytes, matches!(event, Event::Fragment(_)))?;
                     }
                 }
-                Ok(())
-            };
-            let result = if requires_apartment {
-                in_receive_apartment(batch)
-            } else {
-                batch()
-            };
+                Ok(source.parser.escape)
+            });
             source.legacy = Some(receiver);
-            if result.is_ok() && !emitted && !payload.is_empty() { self.keep_redraw_prefix_current(); }
             return result;
         }
-        if self.receive_only {
-            return self.decode_received_utf8(source, payload, flush);
-        }
-        let mut emitted = false;
-        for &byte in payload {
-            let mut interval = if source.pending_count == 0 {
-                source.pending_interval = self.recording_interval;
-                self.recording_interval
-            } else {
-                source.pending_interval
-            };
-            for scalar in decode_utf8_byte(&mut source.pending, &mut source.pending_count, byte)? {
-                emitted = true;
-                self.emit(source, scalar, interval)?;
-                interval = self.recording_interval;
-                source.pending_interval = interval;
-            }
-        }
-        if let Some(scalar) = finish_utf8(flush, &mut source.pending_count) {
-            self.emit(source, scalar, source.pending_interval)?;
-        } else if !emitted && source.pending_count != 0 {
-            self.keep_redraw_prefix_current();
-        }
-        Ok(())
-    }
-    fn emit(&mut self, source: &mut Source, c: u32, interval: u32) -> Result<(), i32> {
-        if suppress_initial_bom(&mut source.started, c) {
-            return Ok(());
-        }
-        self.apply(source, c, interval)
-    }
-
-    #[cfg(windows)]
-    fn decode_legacy_text_byte(&mut self, source: &mut Source, receiver: &mut Receiver,
-        converter: &mut BatchConverter, byte: Option<u8>) -> Result<(), i32> {
-        let recording = self.logging.unwrap_or(0) & 2 != 0;
-        let in_vt = legacy_vt_byte(source.escape, byte, true);
-        let decoded = receiver.decode_byte(converter, byte, in_vt, self.recording_interval)?;
-        let byte = match byte {
-            Some(b) => b,
-            None => {
-                Self::interrupt_text_source(source, &mut self.text_log, recording);
-                source.pending_count = 0;
-                source.text_accounted_bytes = 0;
-                return Ok(());
-            }
-        };
-        let mut bytes = [0; 5];
-        let previous = source.pending_count;
-        bytes[..previous].copy_from_slice(&source.pending[..previous]);
-        bytes[previous] = byte;
-        let length = previous + 1;
-        let pending = receiver.buffered_bytes();
-        if pending > length || pending > source.pending.len() { return Err(RESOURCE); }
-        // A control can be delivered independently inside an incomplete JIS designation.
-        if pending == previous && pending != 0 && decoded.length == 1 && byte < 0x20 {
-            Self::interrupt_text_source(source, &mut self.text_log, recording);
-            return self.apply_scalar(source, u32::from(byte), self.recording_interval, Some(&[byte]));
-        }
-        let used = length - pending;
-        let mut accounted = if recording { source.text_accounted_bytes } else { length };
-        let count = decoded.length as usize;
-        let mut start = 0;
-        for (index, item) in decoded.into_scalars().enumerate() {
-            // Recovery first emits the faulty unit, then reprocesses the last byte.
-            // A VT escape released by the JIS converter consists of single ASCII bytes.
-            let end = if index == 0 { used.saturating_sub(count - 1) } else { start + 1 };
-            if end > used { return Err(RESOURCE); }
-            let raw = &bytes[start..end];
-            let skip = accounted.min(raw.len());
-            if skip != 0 && recording || item.scalar == 0xfffd {
-                self.legacy_text_fragment(source, raw, skip, recording, item.scalar == 0xfffd);
-            } else {
-                self.apply_scalar(source, item.scalar, self.recording_interval, Some(raw))?;
-            }
-            accounted -= skip;
-            start = end;
-        }
-        if count == 0 && used != 0 {
-            let raw = &bytes[..used];
-            let skip = accounted.min(used);
-            if recording && skip != 0 {
-                self.legacy_text_fragment(source, raw, skip, true, false);
-            } else if recording {
-                self.release_text_prefix();
-                if raw.starts_with(&[27]) && raw.len() > 1 {
-                    self.text_log.append(b"!![[ESC:");
-                    self.text_log.quoted(std::str::from_utf8(&raw[1..]).map_err(|_| RESOURCE)?);
-                    self.text_log.append(b"]]!!");
-                } else if raw.len() == 1 && matches!(raw[0], 14 | 15) {
-                    self.text_log.single_control(u32::from(raw[0]));
-                }
-            }
-            accounted -= skip;
-        }
-        source.pending[..pending].copy_from_slice(&bytes[used..length]);
-        source.pending_count = pending;
-        source.text_accounted_bytes = accounted;
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn legacy_text_fragment(&mut self, source: &mut Source, raw: &[u8], skip: usize, recording: bool, invalid: bool) {
-        if recording { self.release_text_prefix(); }
-        if !source.text_sequence.is_empty() {
-            self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
-            source.text_sequence.clear();
-            source.decoded_sequence.clear();
-        }
-        source.text_sequence_split = source.escape != 0;
-        if recording && skip < raw.len() {
-            if source.escape != 0 && !invalid {
-                source.text_sequence.extend_from_slice(&raw[skip..]);
-            } else {
-                self.text_log.hex_marker(if invalid && skip == 0 { b"BAD" } else { b"FRG" }, &[&raw[skip..]]);
-            }
-        }
-    }
-
-    fn decode_received_utf8(&mut self, source: &mut Source, bytes: &[u8], eof: bool) -> Result<(), i32> {
-        let recording = self.logging.unwrap_or(0) & 2 != 0;
-        for &byte in bytes {
-            source.pending[source.pending_count] = byte;
-            source.pending_count += 1;
-            if !recording { source.text_accounted_bytes = source.pending_count; }
-            while source.pending_count != 0 {
-                let pending = &source.pending[..source.pending_count];
-                let (value, used) = match next_utf8_unit(pending) {
-                    Some(unit) => unit,
-                    None => break,
-                };
-                let skip = used.min(source.text_accounted_bytes);
-                if value.is_none() || skip != 0 {
-                    if recording { self.release_text_prefix(); }
-                    if skip != 0 && recording && source.escape != 0 && value.is_some() {
-                        source.text_sequence.extend_from_slice(&pending[skip..used]);
-                    } else {
-                        if !source.text_sequence.is_empty() {
-                            self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
-                            source.text_sequence.clear();
-                            source.decoded_sequence.clear();
-                        }
-                        source.text_sequence_split = source.escape != 0;
-                        source.started = true;
-                        if recording && skip < used {
-                            let name = if skip == 0 && value.is_none() { b"BAD" } else { b"FRG" };
-                            self.text_log.hex_marker(name, &[&pending[skip..used]]);
-                        }
-                    }
-                    // Keep the parser in step even when an entire unit was paused.
-                    if !recording {
-                        if let Some(c) = value { self.apply(source, c, self.recording_interval)?; }
+        for (offset, &byte) in payload.iter().enumerate() {
+            for unit in source.pending.utf8_byte(byte, recording) {
+                let signature = suppress_initial_bom(&mut source.started, unit.scalar());
+                if signature {
+                    // Earlier bytes may already have been submitted as fragments.
+                    if recording && unit.bytes.skipped != 0 && !unit.bytes.eligible().is_empty() {
+                        self.release_text_prefix();
+                        self.text_log.hex_marker(b"FRG", &[unit.bytes.eligible()]);
                     }
                 } else {
-                    self.emit(source, value.unwrap(), self.recording_interval)?;
+                    self.apply_scalar(source, unit, false, &payload[..offset])?;
                 }
-                source.text_accounted_bytes -= skip;
-                source.pending.copy_within(used..source.pending_count, 0);
-                source.pending_count -= used;
             }
         }
-        if eof {
-            Self::interrupt_text_source(source, &mut self.text_log, recording);
-            source.pending_count = 0;
-            source.text_accounted_bytes = 0;
+        if flush && source.pending.len != 0 {
+            let bytes = std::mem::take(&mut source.pending);
+            self.apply_scalar(source, DecodedUnit { value: None, bytes }, false, &[])?;
         }
         Ok(())
     }
+
+    #[cfg(windows)]
+    fn apply_codec_operation(&mut self, source: &mut Source, bytes: SourceBytes, interrupted: bool) -> Result<(), i32> {
+        let raw = bytes.eligible();
+        if !raw.is_empty() {
+            self.release_text_prefix();
+            if source.parser.escape == ParserState::StringEscape { source.separate_string_escape(&mut self.text_log, true); }
+        }
+        if source.parser.escape != ParserState::Ground {
+            apply_codec_control(bytes, &mut source.parser.escape, Parameters::Live(&mut source.parameters));
+            Self::interrupt_text_source(source, &mut self.text_log, !raw.is_empty());
+        }
+        if raw.is_empty() { return Ok(()); }
+        if interrupted || bytes.skipped != 0 {
+            self.text_log.hex_marker(b"FRG", &[raw]);
+        } else if let [14 | 15] = raw {
+            self.text_log.single_control(u32::from(raw[0]));
+        } else if raw.starts_with(&[27]) {
+            self.text_log.escape_marker(raw)?;
+        } else {
+            self.text_log.hex_marker(b"BAD", &[raw]);
+        }
+        Ok(())
+    }
+
     fn capture_terminal(&mut self, submit: bool) {
-        self.capture_terminal_rows(submit, 0..self.screen.len(), false);
+        self.capture_terminal_rows(if submit { CaptureAction::Submit } else { CaptureAction::Discard }, 0..self.screen.len());
         self.terminal_pending_bound = 0;
         self.terminal_threshold_deferred = false;
     }
@@ -6236,7 +3554,7 @@ impl Model {
                     // old suffix keeps its pre-retirement line and spacing.
                     spacing = wrap_spacing;
                     Self::collect_terminal_columns(&mut self.screen[bottom], wrap_line, &mut self.terminal_log,
-                        &mut self.terminal_last_line, &mut spacing, false, true, false, 0..usize::MAX);
+                        &mut self.terminal_last_line, &mut spacing, TerminalCapture::SUBMIT, 0..usize::MAX);
                 }
                 first_line = first_suffix_line;
                 (0, bottom + 1..self.screen.len(), spacing)
@@ -6249,15 +3567,15 @@ impl Model {
             self.terminal_threshold_deferred = self.terminal_pending_bound > self.terminal_threshold;
         }
         let end_of_scope = if screen_rows.is_empty() { history_rows } else { archived + screen_rows.end };
-        self.collect_terminal_rows(true, history_rows, screen_rows, false, &mut spacing, first_line);
+        self.collect_terminal_rows(CaptureAction::Submit, history_rows, screen_rows, &mut spacing, first_line);
         self.finish_selected_tab(end_of_scope, &mut spacing, false);
     }
 
-    fn capture_terminal_rows(&mut self, submit: bool, screen_rows: Range<usize>, retiring: bool) {
+    fn capture_terminal_rows(&mut self, action: CaptureAction, screen_rows: Range<usize>) {
         let mut spacing = TerminalSpacing::default();
         let end = self.history.len() + screen_rows.end;
-        self.collect_terminal_rows(submit, self.history.len(), screen_rows, retiring, &mut spacing, None);
-        self.finish_selected_tab(end, &mut spacing, retiring);
+        self.collect_terminal_rows(action, self.history.len(), screen_rows, &mut spacing, None);
+        self.finish_selected_tab(end, &mut spacing, matches!(action, CaptureAction::Retire));
     }
 
     fn terminal_screen_line(&self, row: usize) -> i64 {
@@ -6269,15 +3587,17 @@ impl Model {
         else { self.history.terminal_continuation().unwrap_or(first.id) }
     }
 
-    fn collect_terminal_rows(&mut self, submit: bool, history_rows: usize, screen_rows: Range<usize>, retiring: bool,
+    fn collect_terminal_rows(&mut self, action: CaptureAction, history_rows: usize, screen_rows: Range<usize>,
         spacing: &mut TerminalSpacing, first_line: Option<i64>) {
         let alternate = self.parked.is_some();
+        let capture = TerminalCapture { alternate, action };
+        let retiring = matches!(action, CaptureAction::Retire);
         let spacing_continues = spacing.line.is_some();
         if !alternate {
             let buffer = &mut self.terminal_log;
             let last = &mut self.terminal_last_line;
             self.history.edit_terminal_pending(history_rows, spacing_continues, |row, line| {
-                Self::collect_terminal_row(row, line, buffer, last, spacing, alternate, submit, retiring)
+                Self::collect_terminal_row(row, line, buffer, last, spacing, capture)
             });
         }
         if !screen_rows.is_empty() {
@@ -6302,7 +3622,7 @@ impl Model {
             for row in self.screen.range_mut(screen_rows) {
                 let line = continuation.unwrap_or(row.id);
                 Self::collect_terminal_row(row, line, &mut self.terminal_log, &mut self.terminal_last_line,
-                    spacing, alternate, submit, retiring);
+                    spacing, capture);
                 continuation = row.soft.then_some(line);
             }
         }
@@ -6328,7 +3648,8 @@ impl Model {
     fn collect_tab_fragment(&mut self, index: usize, tab: TabSpan, line: i64, spacing: &mut TerminalSpacing, retiring: bool) {
         let buffer = &mut self.terminal_log;
         let last = &mut self.terminal_last_line;
-        let mut collect = |row: &mut Row| Self::collect_terminal_columns(row, line, buffer, last, spacing, false, true, retiring,
+        let mut collect = |row: &mut Row| Self::collect_terminal_columns(row, line, buffer, last, spacing,
+            if retiring { TerminalCapture::RETIRE } else { TerminalCapture::SUBMIT },
             usize::from(tab.start)..usize::from(tab.end));
         let archived = self.history.len();
         if index < archived { self.history.edit(index, collect); }
@@ -6378,15 +3699,18 @@ impl Model {
     }
 
     fn collect_terminal_row(row: &mut Row, line: i64, buffer: &mut RecordingBuffer, last_line: &mut Option<i64>,
-        spacing: &mut TerminalSpacing, alternate: bool, submit: bool, retiring: bool) {
-        Self::collect_terminal_columns(row, line, buffer, last_line, spacing, alternate, submit, retiring, 0..usize::MAX);
+        spacing: &mut TerminalSpacing, capture: TerminalCapture) {
+        Self::collect_terminal_columns(row, line, buffer, last_line, spacing, capture, 0..usize::MAX);
         if !row.soft { *spacing = TerminalSpacing::default(); }
     }
 
     fn collect_terminal_columns(row: &mut Row, line: i64, buffer: &mut RecordingBuffer, last_line: &mut Option<i64>,
-        spacing: &mut TerminalSpacing, alternate: bool, submit: bool, retiring: bool, columns: Range<usize>) {
+        spacing: &mut TerminalSpacing, capture: TerminalCapture, columns: Range<usize>) {
         #[cfg(test)]
         recording_work::visit(&recording_work::CAPTURE);
+        let TerminalCapture { alternate, action } = capture;
+        let submit = !matches!(action, CaptureAction::Discard);
+        let retiring = matches!(action, CaptureAction::Retire);
         if spacing.line != Some(line) { *spacing = TerminalSpacing::default(); }
         let mut tab_index = row.tabs.partition_point(|tab| usize::from(tab.end) <= columns.start);
         let mut mark_index = row.format_views().partition_point(|mark| (mark.column as usize) < columns.start);
@@ -6459,7 +3783,7 @@ impl Model {
             // either scope after the scroll, even across the history edge.
             let selected_end = if has_outside { archived.max(displaced.end) } else { archived + self.screen.len() };
             let mut spacing = TerminalSpacing::default();
-            self.collect_terminal_rows(true, displaced.end.min(archived), 0..displaced.end.saturating_sub(archived), false, &mut spacing, None);
+            self.collect_terminal_rows(CaptureAction::Submit, displaced.end.min(archived), 0..displaced.end.saturating_sub(archived), &mut spacing, None);
             self.collect_intact_tab_suffix(displaced.end, &mut spacing, true);
             self.terminal_retirement = Some(TerminalRetirement { remainder: RetirementRemainder::RetainedPrefix(selected_end - displaced.end), spacing });
             return;
@@ -6470,10 +3794,10 @@ impl Model {
             let mut spacing = TerminalSpacing::default();
             let wrap_line = self.terminal_screen_line(bottom);
             let first_suffix_line = self.screen.get(bottom + 1).map(|row| if self.screen[bottom].soft { wrap_line } else { row.id });
-            self.collect_terminal_rows(true, archived, 0..bottom, true, &mut spacing, None);
+            self.collect_terminal_rows(CaptureAction::Retire, archived, 0..bottom, &mut spacing, None);
             let row = &mut self.screen[bottom];
             Self::collect_terminal_columns(row, wrap_line, &mut self.terminal_log, &mut self.terminal_last_line,
-                &mut spacing, false, true, true, 0..usize::MAX);
+                &mut spacing, TerminalCapture::RETIRE, 0..usize::MAX);
             // Only the post-update selection can join the new glyph at the
             // wrap position. Keep the pre-scroll suffix's original boundary.
             let content_end = row.recording_end(false);
@@ -6494,383 +3818,8 @@ impl Model {
         };
         // Keep surviving cells in the post-update location/count test for this
         // operation, while excluding their already submitted bytes from its output.
-        self.capture_terminal_rows(true, selected, true);
+        self.capture_terminal_rows(CaptureAction::Retire, selected);
         self.retirement_capture = true;
-    }
-
-    fn text_scalar(&mut self, scalar: u32) {
-        self.text_log.scalar(scalar);
-        self.position.append(scalar, &self.unicode, self.ambiguous);
-    }
-
-    fn flush_normal_text(&mut self) {
-        self.accept_equivalent_tab_edits();
-        self.settle_interrupted_cluster_redraw();
-        self.retiring_prefix = RetiringPrefix::default();
-        let mut first = 0;
-        let mut pending_split = false;
-        let total = self.history.len() + self.screen.len();
-        for index in 0..total {
-            let row = self.normal_row(index);
-            pending_split |= row.state & ROW_PENDING_RECORDING_SPLIT != 0;
-            if !row.recording_continues() || index + 1 == total {
-                self.submit_text_line(first, index + 1, false);
-                if pending_split {
-                    let mut fragment_start = first;
-                    for boundary in first..index + 1 {
-                        let row = self.normal_row(boundary);
-                        if !row.has_pending_recording_split() { continue; }
-                        // A detached empty row stops keeping the gap on its
-                        // preceding wrap in the submitted text.
-                        if !row.has_text_content() && row.wrapped_columns != 0 {
-                            self.trim_preceding_recorded_gap(fragment_start..boundary);
-                        }
-                        fragment_start = boundary + 1;
-                    }
-                    self.finish_pending_recording_splits(first..index + 1);
-                }
-                pending_split = false;
-                first = index + 1;
-            }
-        }
-    }
-
-    fn finish_pending_recording_splits(&mut self, rows: Range<usize>) {
-        for index in rows {
-            if self.normal_row(index).state & (ROW_PENDING_RECORDING_SPLIT | ROW_INSERTED_RECORDING_ROW
-                | ROW_SPLIT_REVISION_SOURCE) != 0
-            {
-                self.edit_recording_row(index, Row::finish_pending_recording_split);
-            }
-        }
-    }
-
-    fn settle_visible_split_restorations(&mut self, rows: usize) {
-        // Reflow can put edits on separate physical rows. Release each
-        // restored source before settling the logical split clears its edits.
-        for index in 0..rows {
-            let row = &self.screen[index];
-            if row.state & ROW_SPLIT_REVISION_SOURCE != 0 && (self.cluster_redraw.is_none() || row.id != self.cluster_row) {
-                self.settle_inherited_scroll_revisions(self.history.len() + index);
-            }
-        }
-        // Settlement may clear the edit metadata of another row in the
-        // same line. Defer that while its grapheme can still be extended.
-        let pending_line = self.cluster_redraw.as_ref().and_then(|_| {
-            self.screen.iter().position(|row| row.id == self.cluster_row && row.state & ROW_SPLIT_REVISION_SOURCE != 0)
-        }).map(|index| self.screen_text_line_bounds(index));
-        for index in 0..rows {
-            let row = &self.screen[index];
-            if row.state & ROW_SPLIT_REVISION_SOURCE != 0
-                && !pending_line.as_ref().map_or(false, |line| line.contains(&index))
-                && (self.cluster_redraw.is_none() || row.id != self.cluster_row)
-            {
-                let absolute = self.history.len() + index;
-                if !self.settle_restored_split_at_archive_edge(absolute) {
-                    self.settle_restored_recording_splits(absolute);
-                }
-            }
-        }
-    }
-
-    fn settle_interrupted_cluster_redraw(&mut self) {
-        if self.cluster_redraw.take().is_none() { return; }
-        if let Some(anchor) = self.reflow_cluster() {
-            if anchor.row < self.history.len() {
-                self.settle_restored_split_at_archive_edge(anchor.row);
-            } else {
-                self.settle_restored_recording_splits(anchor.row);
-            }
-        }
-    }
-
-    fn settle_restored_split_at_archive_edge(&mut self, index: usize) -> bool {
-        let archived = self.history.len();
-        // Height reduction can archive part or all of the split. Settle
-        // the completed grapheme against its own retained recording line.
-        if index > archived {
-            return false;
-        }
-        let row = self.normal_row(index);
-        if !row.submitted.as_ref().map_or(false, |prior| prior.check_restoration)
-            || !row.split_edits().iter().any(|edit| row.split_edit_restored(edit))
-        { return false; }
-        self.settle_inherited_scroll_revisions(index);
-        let row = self.normal_row(index);
-        if row.split_edits().iter().any(|edit| !row.split_edit_restored(edit)) {
-            return self.settle_owned_split_edit(index, Row::fully_submitted);
-        }
-        let first = if index < archived {
-            self.history.line_start(index)
-        } else {
-            self.history.open_line_start().unwrap_or(index)
-        };
-        let mut start = self.history.next_revision_row(first)
-            .filter(|&revision| revision < index)
-            .unwrap_or(index);
-        let mut fragment = first;
-        while let Some(boundary) = self.history.pending_split_before(fragment) {
-            // A restored lower source can be separated from its upper
-            // neighbour by an inserted gap that is already in history.
-            if index >= archived || boundary + 1 != fragment || !self.history[boundary].is_inserted_recording_row() {
-                return false;
-            }
-            let preceding = match (0..boundary).rev().find(|&i| !self.history[i].is_inserted_recording_row()) {
-                Some(preceding) if self.history[preceding].has_pending_recording_split() => preceding,
-                _ => return false,
-            };
-            fragment = self.history.line_start(preceding);
-            start = self.history.next_revision_row(fragment)
-                .filter(|&revision| revision < preceding)
-                .unwrap_or(preceding);
-        }
-        let end = index + RecordingLine::through_end(index..archived + self.screen.len(), |i| {
-            self.normal_row(*i).recording_continues()
-        }).count();
-        if !(start..end).any(|i| self.normal_row(i).is_inserted_recording_row())
-            || (start..end).any(|i| self.normal_row(i).has_detached_end())
-        { return false; }
-        if (start..end).any(|i| i != index && self.normal_row(i).has_pending_split_edit()) {
-            return self.settle_owned_split_edit(index, Row::fully_submitted);
-        }
-        self.edit_retained_row(index, Row::settle_restored_submission);
-        self.finish_pending_recording_splits(start..end);
-        true
-    }
-
-    fn settle_inherited_scroll_revisions(&mut self, index: usize) {
-        let source = self.normal_row(index);
-        let edits = source.split_edits();
-        if !edits.iter().any(|edit| source.split_edit_restored(edit)) { return; }
-        let restored = edits.iter().all(|edit| source.split_edit_restored(edit));
-        let source_id = source.id;
-        // Height-only resize also settles restored edits. Check retained
-        // endpoints without allocating scratch storage.
-        let releases = |source: &Row, dependent: i64| {
-            if restored { return true; }
-            if dependent == 0 { return false; }
-            let mut matching = source.split_edits().iter()
-                .filter(|edit| edit.first_row == dependent || edit.last_row == dependent);
-            matching.next().map_or(false, |first| source.split_edit_restored(first)
-                && matching.all(|edit| source.split_edit_restored(edit)))
-        };
-        let mut start = 0;
-        while let Some(row) = self.history.next_inherited_revision_row(source_id, start) {
-            if releases(self.normal_row(index), self.history[row].id) {
-                self.history.release_inherited_revision(row, source_id);
-            }
-            start = row + 1;
-        }
-        for row in 0..self.screen.len() {
-            let dependent = &self.screen[row];
-            if dependent.inherited_scroll_revisions().contains(&source_id)
-                && releases(self.normal_row(index), dependent.id)
-            {
-                self.screen[row].release_inherited_revision(source_id);
-            }
-        }
-    }
-
-    fn settle_restored_recording_splits(&mut self, index: usize) {
-        let archived = self.history.len();
-        let row_index = match index.checked_sub(archived) { Some(index) => index, None => return };
-        if !self.screen[row_index].submitted.as_ref().map_or(false, |prior| prior.check_restoration) { return; }
-        self.settle_inherited_scroll_revisions(index);
-        // A restored edit can still be carrying a different active edit.
-        // Keep the split comparisons until that owner is settled.
-        if !self.screen[row_index].inherited_scroll_revisions().is_empty() { return; }
-        let archived_boundary = self.history.pending_split_before(archived);
-        let archived_split = archived_boundary.is_some();
-        if self.screen[row_index].state & ROW_SPLIT_REVISION_SOURCE == 0
-            && self.screen_text_line_bounds(row_index).start == 0
-        {
-            // A visible local undo cannot cancel an edit inherited across
-            // a split whose source is still in scrollback.
-            // The archive indexes both recording ends and edited rows.
-            // The source may be on an earlier wrap, before an inserted gap.
-            let first = self.history.open_split_recording_start();
-            let mut revised = self.history.next_revision_row(first);
-            while let Some(source) = revised {
-                if self.history[source].has_pending_split_edit() { return; }
-                revised = self.history.next_revision_row(source + 1);
-            }
-        }
-        if !archived_split && !self.screen.iter().any(Row::has_pending_recording_split) {
-            // Complete a local undo before a later edit can split the line,
-            // including when both arrive in the same receive operation.
-            self.screen[row_index].settle_restored_submission();
-            return;
-        }
-        self.screen[row_index].settle_restored_submission();
-        let matches_fragment = |row: &Row| row.fully_submitted()
-            || row.shifted_submission.is_some() && row.submitted.as_ref().map_or(false, |prior| {
-                let comparison = prior.compare(row.items(row.recording_end(false)));
-                !comparison.pending && !comparison.revised && !comparison.tab_shapes_changed
-            });
-        let restores_source = |row: &Row| matches_fragment(row) || !row.split_edits().is_empty()
-            && row.split_edits().iter().all(|edit| row.split_edit_restored(edit));
-        let screen = self.screen_text_line_bounds(row_index);
-        let owns_split_revision = self.screen[row_index].state & ROW_SPLIT_REVISION_SOURCE != 0;
-        if owns_split_revision && self.screen[row_index].split_edits().iter()
-            .any(|edit| edit.first_row != 0 && self.screen[row_index].split_edit_restored(edit))
-            && self.settle_owned_split_edit(index, matches_fragment)
-        {
-            return;
-        }
-        if !restores_source(&self.screen[row_index]) { return; }
-        let source_start = if owns_split_revision {
-            (screen.start..row_index).rev().find(|&i| self.screen[i].state & ROW_RECORDING_BREAK != 0)
-                .map_or(screen.start, |i| i + 1)
-        } else { screen.start };
-        let source_end = if owns_split_revision {
-            (row_index..screen.end).find(|&i| self.screen[i].state & ROW_RECORDING_BREAK != 0)
-                .map_or(screen.end, |i| i + 1)
-        } else { screen.end };
-        let active_source = |row: &Row| row.state & ROW_SPLIT_REVISION_SOURCE != 0 && !restores_source(row);
-        if self.screen.range(source_start..source_end).any(active_source) {
-            // Restoring a later edit does not cancel the revision inherited from an earlier split.
-            return;
-        }
-        if !owns_split_revision && screen.start == 0 && self.history.back().map_or(false, Row::recording_continues)
-            && self.screen.range(screen.clone()).any(|row| !row.is_inserted_recording_row()
-                && row.may_revise_submitted_text() && !matches_fragment(row))
-        {
-            // An outstanding visible edit makes an archived comparison unnecessary here.
-            return;
-        }
-        if !(self.screen.range(screen.clone()).any(Row::has_pending_recording_split) || screen.start == 0 && archived_split)
-            || !owns_split_revision && screen.start == 0 && self.history.open_line_start()
-                .and_then(|first| self.history.next_revision_row(first)).is_some()
-        { return; }
-        let (first, end) = self.text_line_bounds(index);
-        if (first..end).any(|i| self.normal_row(i).is_inserted_recording_row()) {
-            if owns_split_revision && !(first..end).any(|i| self.normal_row(i).has_detached_end()) {
-                // A later split can have an edit of its own. Keep its wrapped
-                // fragments due when removing the original split's links.
-                let next_source = (source_end..screen.end).find(|&i| active_source(&self.screen[i]));
-                let stop = next_source.and_then(|next| {
-                    (source_end..next).rev().find(|&i| self.screen[i].state & ROW_RECORDING_BREAK != 0)
-                        .map(|i| i + 1 + archived)
-                }).unwrap_or(end);
-                self.finish_pending_recording_splits(first..stop);
-                return;
-            }
-            if (first..end).all(|i| {
-                let row = self.normal_row(i);
-                row.is_inserted_recording_row() || matches_fragment(row)
-            }) {
-                self.finish_pending_recording_splits(first..end);
-                return;
-            }
-            // A matching fragment can detach from an independent later edit.
-            let start = (first..index).rev().find(|&i| self.normal_row(i).state & ROW_RECORDING_BREAK != 0).map_or(first, |i| i + 1);
-            let stop = (index..end).find(|&i| self.normal_row(i).state & ROW_RECORDING_BREAK != 0).map_or(end, |i| i + 1);
-            if (start..stop).all(|i| matches_fragment(self.normal_row(i))) {
-                self.finish_pending_recording_splits(start.saturating_sub(usize::from(start > first))..stop);
-                return;
-            }
-        }
-        if self.screen.range(screen).any(|row| !row.is_inserted_recording_row()
-            && row.may_revise_submitted_text() && !matches_fragment(row)) { return; }
-        let line = self.inspect_recording_line(first..end);
-        if !line.revised && !line.tab_shapes_changed {
-            self.restore_text_prefix(first, end, &line);
-            self.finish_pending_recording_splits(first..end);
-        }
-    }
-
-    fn settle_owned_split_edit(&mut self, index: usize, matches_fragment: impl Fn(&Row) -> bool) -> bool {
-        let (first, end) = self.text_line_bounds(index);
-        if (first..end).any(|i| self.normal_row(i).has_detached_end())
-        {
-            return false;
-        }
-        let source = self.normal_row(index);
-        let restored_source = source.split_edits().iter().all(|edit| source.split_edit_restored(edit));
-        // A restored endpoint still inherits a surviving edit in the
-        // same revision when a scroll has moved the original split.
-        if restored_source
-            && (first..index).any(|position| {
-                let row = self.normal_row(position);
-                row.split_edits().iter().any(|edit| !row.split_edit_restored(edit)
-                    && source.split_edits().iter().any(|restored| {
-                        (restored.first_row, restored.last_row) == (edit.first_row, edit.last_row)
-                    }))
-            })
-        {
-            return true;
-        }
-        let mut surviving = Vec::new();
-        for position in first..end {
-            let row = self.normal_row(position);
-            if row.state & ROW_SPLIT_REVISION_SOURCE == 0 || matches_fragment(row) { continue; }
-            let edits = row.split_edits();
-            if edits.is_empty() {
-                if row.inherited_scroll_revisions().is_empty() { return false; }
-                continue;
-            }
-            for edit in edits.iter().filter(|edit| !row.split_edit_restored(edit)) {
-                let start = (first..=position).rev().find(|&i| self.normal_row(i).id == edit.first_row)
-                    .or_else(|| (edit.first_row != 0 && (row.has_pending_recording_split() || row.shortened_submission()
-                        || edit.last_row == row.id
-                            && edits.iter().any(|other| row.split_edit_restored(other)))).then_some(position));
-                let last = (position..end).find(|&i| self.normal_row(i).id == edit.last_row)
-                    .or_else(|| {
-                        let restores_endpoint = restored_source && source.split_edits().iter().any(|edit| {
-                            edit.first_row == source.id || index > position && edit.last_row == source.id
-                        });
-                        if edit.last_row == 0 || restores_endpoint && row.wholly_replaces_split_body() { return None; }
-                        if row.split_recording.as_ref().map_or(false, |split| split.split_after_scroll) {
-                            return Some((position..end).find(|&i| self.normal_row(i).state & ROW_RECORDING_BREAK != 0)
-                                .unwrap_or(end - 1));
-                        }
-                        if row.soft {
-                            let tail = (position..end).find(|&i| {
-                                let row = self.normal_row(i);
-                                row.state & ROW_RECORDING_BREAK != 0 || !row.soft
-                            }).unwrap_or(end - 1);
-                            if tail == index || row.shortened_submission() && tail < index
-                                && self.normal_row(tail).split_recording.as_ref().map_or(false, |split| split.split_after_scroll)
-                            {
-                                return Some(tail);
-                            }
-                        }
-                        None
-                    });
-                match start.zip(last) {
-                    Some((start, last)) => surviving.push(start..last),
-                    None => return false,
-                }
-            }
-        }
-        for position in first..end {
-            let row = self.normal_row(position);
-            let closes_link = row.has_pending_recording_split() && !surviving.iter().any(|span| span.contains(&position));
-            let edits = row.split_edits();
-            let restored_edit = !edits.is_empty() && (matches_fragment(row) || edits.iter().any(|edit| row.split_edit_restored(edit)));
-            if closes_link || restored_edit {
-                self.edit_recording_row(position, |row| {
-                    if closes_link { row.finish_recording_split_link(); }
-                    if restored_edit {
-                        let mut edits = std::mem::take(&mut row.split_recording.as_mut().unwrap().edits);
-                        if !matches_fragment(row) { edits.retain(|edit| !row.split_edit_restored(edit)); }
-                        if edits.is_empty() { row.state &= !ROW_SPLIT_REVISION_SOURCE; }
-                        else { row.split_recording.as_mut().unwrap().edits = edits; }
-                    }
-                });
-            }
-        }
-        true
-    }
-
-    fn flush_alternate_cr(&mut self) {
-        if self.alternate_cr.take().is_some() {
-            self.text_scalar(10);
-        }
-    }
-
-    fn recording_alternate(&self) -> bool {
-        self.record_unit && self.parked.is_some() && self.logging.unwrap_or(0) & 2 != 0
     }
 
     fn ordinary_text(&mut self, c: u32) {
@@ -6905,30 +3854,23 @@ impl Model {
     }
 
     fn interrupt_text_sequences(&mut self, keep: Option<usize>, submit: bool) {
-        if submit && keep.is_some() && self.sources.iter().enumerate().any(|(i, source)| {
-            keep != Some(i) && (!source.text_sequence.is_empty() || source.text_accounted_bytes < source.pending_count)
+        if submit && keep.is_some() && self.sources[..2].iter().enumerate().any(|(i, source)| {
+            keep != Some(i) && (!source.text_sequence.is_empty() || !source.pending_bytes().eligible().is_empty())
         }) {
             self.release_text_prefix();
         }
-        for (index, source) in self.sources.iter_mut().enumerate() {
+        for (index, source) in self.sources[..2].iter_mut().enumerate() {
             if keep == Some(index) { continue; }
             Self::interrupt_text_source(source, &mut self.text_log, submit);
         }
     }
 
     fn interrupt_text_source(source: &mut Source, log: &mut RecordingBuffer, submit: bool) {
-        let pending = &source.pending[source.text_accounted_bytes..source.pending_count];
-        if submit && (!source.text_sequence.is_empty() || !pending.is_empty()) {
-            log.hex_marker(b"FRG", &[&source.text_sequence, pending]);
+        if submit {
+            source.visit_text_fragments(|first, second| log.hex_marker(b"FRG", &[first, second]));
         }
-        source.text_sequence.clear();
-        source.decoded_sequence.clear();
-        source.text_sequence_split = source.escape != 0;
-        source.text_accounted_bytes = source.pending_count;
-    }
-
-    fn apply(&mut self, source: &mut Source, c: u32, interval: u32) -> Result<(), i32> {
-        self.apply_scalar(source, c, interval, None)
+        source.clear_text_sequence(source.parser.escape != ParserState::Ground);
+        source.interrupt_bytes();
     }
 
     fn clear_terminal_retirement_flags(&mut self) {
@@ -6946,128 +3888,122 @@ impl Model {
         }
     }
 
-    fn apply_scalar(&mut self, source: &mut Source, c: u32, interval: u32, original: Option<&[u8]>) -> Result<(), i32> {
+    fn record_received_unit(&mut self, source: &mut Source, unit: &Unit, decoded: &DecodedUnit,
+        legacy: bool, prior_escape: ParserState, resolved: u32) -> Result<(), i32>
+    {
+        use ParserState::{Csi, Escape, Ground, Intermediate, String, StringEscape};
+        let c = decoded.scalar();
+        let prior_escape = if prior_escape == StringEscape && c != 92 {
+            source.separate_string_escape(&mut self.text_log, legacy);
+            Escape
+        } else { prior_escape };
+        if decoded.value.is_none() || decoded.bytes.skipped != 0 {
+            self.release_text_prefix();
+            let suffix = decoded.bytes.eligible();
+            if source.parser.escape == String && decoded.value.is_some() {
+                source.text_sequence.extend_from_slice(suffix);
+                source.text_sequence_split = true;
+            } else {
+                if !source.text_sequence.is_empty() {
+                    self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
+                }
+                source.clear_text_sequence(source.parser.escape != Ground);
+                if !suffix.is_empty() {
+                    let name = if decoded.bytes.skipped == 0 { b"BAD" } else { b"FRG" };
+                    self.text_log.hex_marker(name, &[suffix]);
+                }
+            }
+            return Ok(());
+        }
+        let in_sequence = prior_escape != Ground || c == 27;
+        let interrupted = prior_escape != Ground && (matches!(c, 24 | 26)
+            || !matches!(prior_escape, String | StringEscape) && (c < 32 || c > 126));
+        if interrupted {
+            if !source.text_sequence.is_empty() {
+                self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
+            }
+            source.clear_text_sequence(source.parser.escape != Ground && c != 27);
+        }
+        let sequence_byte = in_sequence && (!interrupted || c == 27);
+        if sequence_byte {
+            source.text_sequence.extend_from_slice(decoded.bytes.eligible());
+            if legacy && !source.text_sequence_split {
+                let mut bytes = [0; 4];
+                source.decoded_sequence.extend_from_slice(char::from_u32(c).unwrap().encode_utf8(&mut bytes).as_bytes());
+            }
+        }
+        if (!matches!(unit, Unit::Graphic) || (0x80..=0x9f).contains(&c)) && self.text_prefix_len != 0 {
+            self.release_text_prefix();
+        }
+        match unit {
+            _ if sequence_byte && source.text_sequence_split => {
+                if source.parser.escape == Ground && !source.text_sequence.is_empty() {
+                    self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
+                }
+            }
+            _ if (!matches!(prior_escape, String | StringEscape) || interrupted) && (0x80..=0x9f).contains(&c) => {
+                self.text_log.hex_marker(b"CTL", &[decoded.bytes.eligible()]);
+            }
+            _ if interrupted && c > 127 => self.ordinary_text(resolved),
+            _ if prior_escape == String && c == 7 && source.parser.osc || prior_escape == StringEscape && c == 92 => {
+                let sequence = if legacy { &source.decoded_sequence } else { &source.text_sequence };
+                self.text_log.string_marker(sequence, c == 7);
+            }
+            Unit::Escape(_) | Unit::SaveCursor | Unit::RestoreCursor if prior_escape != Csi => {
+                self.text_log.escape_marker(&source.text_sequence)?;
+            }
+            Unit::Ignored if sequence_byte && source.parser.escape == Ground && matches!(prior_escape, Escape | Intermediate) => {
+                self.text_log.hex_marker(b"UNK", &[&source.text_sequence]);
+            }
+            Unit::Graphic => self.ordinary_text(resolved),
+            _ if (!matches!(prior_escape, String | StringEscape) || interrupted) && (c < 32 && c != 27 || c == 127) => {
+                self.text_log.single_control(c);
+            }
+            _ if prior_escape == Csi && (0x40..=0x7e).contains(&c) && source.escape_interval == self.recording_interval => {
+                self.text_log.csi_marker(&source.parameters, c as u8);
+            }
+            _ => {}
+        }
+        if source.parser.escape == Ground { source.clear_text_sequence(false); }
+        Ok(())
+    }
+
+    fn current_charset(&mut self) -> &mut Charset {
+        &mut self.charsets[charset_slot(self.active_source)]
+    }
+
+    fn apply_scalar(&mut self, source: &mut Source, decoded: DecodedUnit, legacy: bool,
+        preceding: &[u8]) -> Result<(), i32>
+    {
+        let interval = self.recording_interval;
+        let c = decoded.scalar();
+        if is_control(c) {
+            source.last_was_graphic = false;
+        }
+        if c == 27 {
+            source.escape_interval = interval;
+        }
+        let prior_escape = source.parser.escape;
+        let unit = interpret_scalar(
+            c,
+            &mut source.parser,
+            Parameters::Live(&mut source.parameters),
+        )?;
         if self.observe && self.active_source < 2 {
-            let visible = source.escape == 0
-                || source.escape != 3 && source.escape != 4 && matches!(c, 9 | 10 | 13);
+            // ESC may have cancelled a control string. Only the parser knows
+            // whether this delimiter executed or belonged to the payload.
+            let visible = prior_escape == ParserState::Ground || matches!(unit, Unit::Graphic)
+                || matches!(unit, Unit::Control) && matches!(c, 9 | 10 | 13);
             self.observations.push(ReceiveObservation {
                 scalar: c,
                 flags: self.active_source as u32 | ((visible as u32) << 1),
             });
         }
-        if is_control(c) {
-            source.last_was_graphic = false;
-        }
-        let crlf = source.previous_cr && source.previous_interval == interval;
-        source.previous_cr = c == 13;
-        source.previous_interval = interval;
-        self.record_unit = interval == self.recording_interval;
-        if c == 27 {
-            source.escape_interval = interval;
-        }
-        let alternate_crlf = self.alternate_cr == Some(self.active_source) && c == 10;
-        if !alternate_crlf {
-            self.flush_alternate_cr();
-        }
-        let prior_escape = source.escape;
-        let previous_cr = std::mem::take(&mut self.terminal_previous_cr);
-        let unit = interpret_scalar(
-            c,
-            &mut source.escape,
-            &mut source.osc,
-            &mut source.string_bytes,
-            Parameters::Live(&mut source.parameters),
-        )?;
-        if self.receive_only {
-            let eligible = self.record_unit && self.logging.unwrap_or(0) & 2 != 0;
-            // ESC inside a string is ambiguous until the next byte distinguishes
-            // ST from an independent escape. Assign it to exactly one operation.
-            let prior_escape = if prior_escape == 4 && c != 92 {
-                let new_escape = source.text_sequence.last() == Some(&27);
-                if new_escape { source.text_sequence.pop(); }
-                if !source.text_sequence.is_empty() {
-                    self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
-                }
-                source.text_sequence.clear();
-                source.decoded_sequence.clear();
-                if new_escape {
-                    source.text_sequence.push(27);
-                    if original.is_some() { source.decoded_sequence.push(27); }
-                }
-                source.text_sequence_split = !new_escape;
-                1
-            } else { prior_escape };
-            let in_sequence = prior_escape != 0 || c == 27;
-            let interrupted = prior_escape != 0 && (matches!(c, 24 | 26)
-                || !matches!(prior_escape, 3 | 4) && (c < 32 || c > 126));
-            if interrupted {
-                if !source.text_sequence.is_empty() {
-                    self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
-                }
-                source.text_sequence.clear();
-                source.decoded_sequence.clear();
-                source.text_sequence_split = source.escape != 0 && c != 27;
-            }
-            let sequence_byte = in_sequence && (!interrupted || c == 27);
-            if sequence_byte {
-                if eligible {
-                    let mut bytes = [0; 4];
-                    let encoded = char::from_u32(c).unwrap().encode_utf8(&mut bytes).as_bytes();
-                    source.text_sequence.extend_from_slice(original.unwrap_or(encoded));
-                    if original.is_some() && !source.text_sequence_split {
-                        source.decoded_sequence.extend_from_slice(encoded);
-                    }
-                } else {
-                    source.text_sequence_split = true;
-                }
-            }
-            match unit {
-                Unit::Escape(Escape::Designate(slot, graphics)) => source.charset.designate(slot, graphics),
-                Unit::Control if c == 14 || c == 15 => source.charset.invoke(c == 14),
-                _ => {}
-            }
-            if eligible {
-                if (!matches!(unit, Unit::Graphic) || (0x80..=0x9f).contains(&c)) && self.text_prefix_len != 0 {
-                    self.release_text_prefix();
-                }
-                match unit {
-                    _ if sequence_byte && source.text_sequence_split => {
-                        if source.escape == 0 && !source.text_sequence.is_empty() {
-                            self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
-                        }
-                    }
-                    _ if (!matches!(prior_escape, 3 | 4) || interrupted) && (0x80..=0x9f).contains(&c) => {
-                        let mut encoded = [0; 4];
-                        let bytes = char::from_u32(c).unwrap().encode_utf8(&mut encoded);
-                        self.text_log.hex_marker(b"CTL", &[original.unwrap_or(bytes.as_bytes())]);
-                    }
-                    _ if interrupted && c > 127 => self.ordinary_text(source.charset.graphic(c)),
-                    _ if prior_escape == 3 && c == 7 && source.osc || prior_escape == 4 && c == 92 => {
-                        let sequence = if original.is_some() { &source.decoded_sequence } else { &source.text_sequence };
-                        self.text_log.string_marker(sequence, c == 7);
-                    }
-                    Unit::Escape(_) => {
-                        self.text_log.append(b"!![[ESC:");
-                        self.text_log.quoted(std::str::from_utf8(&source.text_sequence[1..]).unwrap());
-                        self.text_log.append(b"]]!!");
-                    }
-                    Unit::Ignored if sequence_byte && source.escape == 0 && matches!(prior_escape, 1 | 5) => {
-                        self.text_log.hex_marker(b"UNK", &[&source.text_sequence]);
-                    }
-                    Unit::Graphic => self.ordinary_text(source.charset.graphic(c)),
-                    _ if (!matches!(prior_escape, 3 | 4) || interrupted) && (c < 32 && c != 27 || c == 127) => self.text_log.single_control(c),
-                    _ if prior_escape == 2 && (0x40..=0x7e).contains(&c) && source.escape_interval == interval => {
-                        self.text_log.csi_marker(&source.parameters, c as u8);
-                    }
-                    _ => {}
-                }
-            }
-            if source.escape == 0 {
-                source.text_sequence.clear();
-                source.decoded_sequence.clear();
-                source.text_sequence_split = false;
-            }
-            return Ok(());
+        // Resolve graphics once, while the current source still owns the
+        // pre-edit character set. Macro observations use the decoded scalar.
+        let resolved = if matches!(unit, Unit::Graphic) { self.current_charset().graphic(c) } else { c };
+        if self.active_source < 2 && self.recording_text() {
+            self.record_received_unit(source, &unit, &decoded, legacy, prior_escape, resolved)?;
         }
         // Writes account for themselves. Only completed placement or erase
         // operations need a before/after comparison of deferred content.
@@ -7079,14 +4015,13 @@ impl Model {
         // Shifting an empty suffix on the last row of a wrap cannot move text
         // across its incoming wrap. Keep the wider check for moves within the
         // wrapped body and for edits that can settle a previous submission.
-        let local_edit = self.terminal_threshold_deferred && unit.edits_row_columns() && self.cluster_redraw.is_none()
+        let local_edit = self.terminal_threshold_deferred && unit.edits_row_columns()
             && self.screen.get(self.cursor_row).map_or(false, |row| {
                 if row.soft { return false; }
                 let previous = self.cursor_row.checked_sub(1).and_then(|i| self.screen.get(i))
                     .or_else(|| self.history.back());
                 !previous.map_or(false, |row| row.soft)
                     || matches!(unit, Unit::Csi(Csi::Edit(Edit::ShiftCells { .. })))
-                        && !row.submitted.as_ref().map_or(false, |prior| prior.check_restoration)
                         && !row.shift_reaches_body(self.column, row.recording_end(false))
             });
         let local_row = |model: &Self| capture_row((model.cursor_row, &model.screen[model.cursor_row]));
@@ -7095,7 +4030,13 @@ impl Model {
             (self.history.len(), self.screen.iter().enumerate().filter_map(capture_row).collect::<Vec<_>>())
         });
         self.terminal_threshold_checked = false;
-        let result = self.apply_display_unit(source, unit, c, previous_cr, crlf, alternate_crlf);
+        // Pair only a display CR with the very next input byte. A codec
+        // operation can consume bytes without reaching the display parser.
+        if c == 13 {
+            self.terminal_previous_cr = matches!(unit, Unit::Control) && self.recording_terminal() && self.parked.is_none();
+        }
+        let previous_cr = c == 10 && self.terminal_previous_cr && preceding.last().map_or(true, |&b| b == b'\r');
+        let result = self.apply_display_unit(source, unit, resolved, previous_cr);
         if !self.terminal_threshold_checked && (self.terminal_retirement.is_some() || self.retirement_capture
             || local_before.map_or(false, |before| before != local_row(self)) || prior.map_or(false, |(history, rows)| {
             history != self.history.len() || rows.into_iter().ne(self.screen.iter().enumerate().filter_map(capture_row))
@@ -7106,31 +4047,25 @@ impl Model {
         result
     }
 
-    fn apply_display_unit(&mut self, source: &mut Source, unit: Unit, c: u32, previous_cr: bool, crlf: bool, alternate_crlf: bool) -> Result<(), i32> {
-        // A local erase can affect the cached run only by changing membership
-        // of its addressed row. Other edits may settle owners on several rows.
-        let check_erased_gap = self.reflowed_gap.is_some() && self.cluster_redraw.is_none()
-            && matches!(unit, Unit::Csi(Csi::Edit(Edit::EraseRow(_) | Edit::EraseCells(_))));
-        let stationary_tab = matches!(unit, Unit::Control) && c == 9 && self.column + 1 == self.columns && self.record_unit;
-        if self.reflowed_gap.is_some() && !check_erased_gap && !stationary_tab && !unit.preserves_recording_gap(c) {
-            self.reflowed_gap = None;
-        }
+    fn apply_display_unit(&mut self, source: &mut Source, unit: Unit, c: u32, previous_cr: bool) -> Result<(), i32> {
         match unit {
             Unit::Ignored => {
-                self.keep_redraw_prefix_current();
                 return Ok(());
             }
             Unit::Bell => {
                 self.bells += 1;
-                self.keep_redraw_prefix_current();
                 return Ok(());
             }
-            Unit::Escape(command) => {
-                self.record_unit &= source.escape_interval == self.recording_interval;
-                return self.escape(source, command);
+            Unit::Escape(command) => return self.escape(command),
+            Unit::SaveCursor => {
+                self.save_cursor();
+                return Ok(());
+            }
+            Unit::RestoreCursor => {
+                self.restore_cursor();
+                return Ok(());
             }
             Unit::Csi(Csi::Repeat(count)) => {
-                self.record_unit &= source.escape_interval == self.recording_interval;
                 let mut spelling = [0; 256];
                 let spelling = copy_graphic(&source.last_graphic, &mut spelling);
                 if spelling.is_empty() {
@@ -7145,28 +4080,16 @@ impl Model {
                 return Ok(());
             }
             Unit::Csi(command) => {
-                self.record_unit &= source.escape_interval == self.recording_interval;
-                let result = self.csi(source, command);
-                if check_erased_gap && self.reflowed_gap.as_ref().map_or(false, |(gap, _)| gap.contains(&self.cursor_row))
-                    && !self.screen.get(self.cursor_row).map_or(false, Row::is_unedited_inserted_row)
-                {
-                    self.reflowed_gap = None;
-                }
-                return result;
+                return self.csi(source, command);
             }
             Unit::Control => {}
-            Unit::Graphic => return self.print(source, source.charset.graphic(c)),
+            Unit::Graphic => return self.print(source, c),
         }
         if control_clears_archived_cursor(c) {
-            self.settle_interrupted_cluster_redraw();
             self.clear_archived_anchors();
         }
         match c {
             13 => {
-                self.terminal_previous_cr = self.logging.unwrap_or(0) & 1 != 0 && self.parked.is_none();
-                if self.recording_alternate() {
-                    self.alternate_cr = Some(self.active_source);
-                }
                 self.cluster_row = 0;
                 self.column = 0;
                 self.wrap_pending = false;
@@ -7179,9 +4102,6 @@ impl Model {
                 return Ok(());
             }
             9 => {
-                if self.recording_alternate() {
-                    self.text_scalar(c);
-                }
                 self.cluster_row = 0;
                 let next = self.next_tab(self.column);
                 if next == self.column {
@@ -7189,46 +4109,25 @@ impl Model {
                     return Ok(());
                 }
                 self.ensure_cursor();
-                let index = self.history.len() + self.cursor_row;
-                self.exclude_unrecorded_unit(index);
-                let revision = self.screen[self.cursor_row].tab_revision;
-                let recording = self.logging.unwrap_or(0) & 1 != 0 && self.parked.is_none();
+                let recording = self.recording_terminal() && self.parked.is_none();
                 let wrote_tab = self.screen[self.cursor_row].add_tab(self.column, next, recording);
                 if recording && wrote_tab { self.check_terminal_threshold(next - self.column); }
-                if !self.record_unit || revision != self.screen[self.cursor_row].tab_revision {
-                    self.invalidate_retiring_prefix_at(index);
-                }
-                self.settle_restored_recording_splits(index);
                 self.column = next;
                 self.wrap_pending = false;
                 return Ok(());
             }
             10 | 11 | 12 => {
-                self.settle_interrupted_cluster_redraw();
-                if c == 10 && self.logging.unwrap_or(0) & 1 != 0 && self.parked.is_none() {
+                if c == 10 && self.recording_terminal() && self.parked.is_none() {
                     self.capture_terminal(true);
                     if previous_cr { self.terminal_log.append(b"\r\0"); }
                     self.terminal_log.append(b"\n\0");
                     self.terminal_last_line = None;
                 }
-                let mut split = self.non_submitting_recording_split();
-                if submits_text_on_advance(c) && self.record_unit && self.logging.unwrap_or(0) & 2 != 0 {
-                    if self.parked.is_some() {
-                        if alternate_crlf {
-                            self.text_scalar(13);
-                        }
-                        self.alternate_cr = None;
-                        self.text_scalar(10);
-                    } else {
-                        split = self.record_line_feed(crlf);
-                    }
-                }
-                self.move_down(self.line_feed_returns, split);
+                self.move_down(self.line_feed_returns);
                 return Ok(());
             }
             14 | 15 => {
-                source.charset.invoke(c == 14);
-                self.keep_redraw_prefix_current();
+                self.current_charset().invoke(c == 14);
                 return Ok(());
             }
             _ => {}
@@ -7246,36 +4145,30 @@ impl Model {
             source.last_graphic.push(c);
         }
         source.last_was_graphic = true;
-        if self.recording_alternate() {
-            self.text_scalar(c);
-        }
         if c == 0xfeff {
-            self.settle_interrupted_cluster_redraw();
-            self.invalidate_retiring_prefix_at(self.history.len() + self.cursor_row);
             self.clear_archived_anchors();
             self.cluster_row = 0;
-            self.cluster_redraw = None;
             self.ensure_cursor();
-            self.exclude_unrecorded_unit(self.history.len() + self.cursor_row);
+            let recording = self.recording_terminal() && self.parked.is_none();
             let row = &mut self.screen[self.cursor_row];
             let column = self.column + self.wrap_pending as usize;
             let preceding = self.wrap_pending || column != 0 && row.soft && column == usize::from(row.wrapped_columns);
             let prefix = self.erased_prefix.filter(|p| p.row == row.id && p.revision == row.revision);
-            let leading = self.visible_continuation.filter(|&(id, rev, ..)| (id, rev) == (row.id, row.content_revision));
+            let leading = self.visible_continuation.filter(|entry| entry.matches(row));
             let before = row.content_revision;
-            let recording = self.logging.unwrap_or(0) & 1 != 0 && self.parked.is_none();
+            let first_item = !row.has_history_content();
             row.receive_format(column, self.content_stamp, preceding, recording)?;
             if let Some(follower) = &mut self.tab_follower {
                 if follower.row_id == row.id && follower.revision == before { follower.revision = row.content_revision; }
             }
-            if let Some((id, _, first, character)) = leading {
-                self.visible_continuation = Some((id, row.content_revision, first, character));
+            if let Some(entry) = leading {
+                self.visible_continuation = Some(VisibleContinuation { revision: row.content_revision, ..entry });
             }
             if let Some(mut prefix) = prefix {
                 prefix.revision = row.revision;
                 self.erased_prefix = Some(prefix);
             }
-            self.settle_restored_recording_splits(self.history.len() + self.cursor_row);
+            if first_item { self.mark_preceding_gap_interior(); }
             if recording { self.check_terminal_threshold(0); }
             return Ok(());
         }
@@ -7284,8 +4177,6 @@ impl Model {
         }
         if !self.cluster_breaks.push(&self.unicode, c) {
             if let Some(anchor) = self.archived_cluster {
-                self.invalidate_retiring_prefix_at(anchor.row);
-                self.exclude_unrecorded_unit(anchor.row);
                 if self.cluster.len() == 256 { return Ok(()); }
                 self.cluster.push(c);
                 return self.extend_archived_cluster(anchor);
@@ -7295,26 +4186,17 @@ impl Model {
             } else {
                 self.screen.iter().position(|row| row.id == self.cluster_row).ok_or(RESOURCE)?
             };
-            self.discard_verified_prefix_at(self.history.len() + row);
-            if !self.record_unit { self.drop_redraw_prefix(); }
-            self.exclude_unrecorded_unit(self.history.len() + row);
             if self.cluster.len() == 256 {
                 return Ok(());
             }
             self.cluster.push(c);
-            self.offscreen_cursor = None;
+            self.projected_cursor = None;
             return self.extend_cluster(row);
         }
-        self.settle_interrupted_cluster_redraw();
         self.clear_archived_anchors();
         self.cluster.clear();
         self.cluster.push(c);
         let width = self.unicode.width(&self.cluster, self.ambiguous);
-        if !self.record_unit {
-            self.ensure_cursor();
-            self.invalidate_retiring_prefix_at(self.history.len() + self.cursor_row);
-            self.exclude_unrecorded_unit(self.history.len() + self.cursor_row);
-        }
         let skips_margin_cell = !self.wrap_pending && self.auto_wrap && self.column + width > self.columns;
         if skips_margin_cell {
             if let Some(row) = self.screen.get_mut(self.cursor_row) { row.anchor_tab_columns_before(self.column); }
@@ -7336,23 +4218,9 @@ impl Model {
         let revision = self.screen[self.cursor_row].content_revision;
 
         if self.insert {
-            self.shift_cursor_cells(width, true, false);
+            self.shift_cursor_cells(width, true);
         }
         let row = &self.screen[self.cursor_row];
-        let retiring_prefix = (!self.insert && self.record_unit && self.retiring_prefix.rows != 0
-            && self.history.len() + self.cursor_row < self.retiring_prefix.line_rows
-            && row.cells.get(self.column).map_or(false, |cell| cell.width >= width as i16))
-            .then_some(RedrawPrefix { receive_stamp: self.content_stamp, row_id: row.id, prefix: self.retiring_prefix });
-        let redraw = row.start_cluster_redraw(self.column, value, retiring_prefix).or_else(|| {
-            // Restoring the saved base can be the first scalar of an edit
-            // that still differs from the saved grapheme.
-            (row.split_edits().iter().any(|edit| edit.columns.binary_search_by_key(&(self.column as u16), |slot| slot.column).is_ok())
-                && row.submitted.as_ref().map_or(false, |prior| prior.matches_cell(self.column, value, width)))
-                .then(|| ClusterRedraw {
-                    text: (&*value).into(), width, recorded: None, inherited: false, retiring_prefix: None,
-                    restored_before_redraw: row.cells.get(self.column).map_or(false, |cell| cell.width > 0 && row.text(*cell) == value),
-                })
-        });
         let tail = self.column + width;
         let row_index = self.history.len() + self.cursor_row;
         let following = self.screen.get(self.cursor_row + 1);
@@ -7360,8 +4228,8 @@ impl Model {
             && tail + 1 == self.columns && self.columns < usize::from(row.reflow_padding_width)
             && row.cells.get(tail).map_or(false, |cell| {
                 if cell.width != -1 { return false; }
-                let keeps_space = cell.covered_input_space && following.map_or(false, |next| {
-                    next.has_cell_revision() || next.cells.first().map_or(false, |c| c.width == 1 && next.text(*c) == [32])
+                let keeps_space = cell.origin == CellOrigin::CoveredSpace && following.map_or(false, |next| {
+                    next.cells.first().map_or(false, |c| c.width == 1 && next.text(*c) == [32])
                 });
                 let follows_gap = following.map_or(false, |next| {
                     let padding = next.omitted_wrap_padding();
@@ -7377,19 +4245,20 @@ impl Model {
         let wrapped_on_empty = skips_margin_cell && width == 2 && row.soft && row.trimmed_wrap_padding()
             && !row.has_text_content();
         let starts_recording_line = value == [32] && self.column == 0
-            && (row_index == 0 || !self.normal_row(row_index - 1).recording_continues());
+            && (row_index == 0 || !self.normal_row(row_index - 1).soft);
         let prefix = self.erased_prefix.filter(|p| p.row == row.id && p.revision == row.revision);
         let Range {start: first_changed, end: last_changed} = row.glyph_columns(self.column, tail);
         let reopened = prefix.map_or(0, |p| (first_changed..last_changed.min(p.end))
             .filter(|&column| row.cells.get(column).map_or(false, |cell| cell.blank.erased())).count());
         // Writes after the first non-space cannot change either leading
         // position. Earlier redraws must also preserve the glyph's space class.
-        let continuation = self.visible_continuation.filter(|&(id, rev, first, first_character)| {
-            id == row.id && rev == row.content_revision && (first_changed > first_character
-                || first_changed > first && last_changed <= first_character && value == [32]
+        let continuation = self.visible_continuation.filter(|entry| {
+            entry.matches(row) && (first_changed > entry.first_character
+                || first_changed > entry.first_graphic && last_changed <= entry.first_character && value == [32]
                 || row.cells.get(self.column).map_or(false, |cell|
                     cell.width == width as i16 && (row.text(*cell) == [32]) == (value == [32])))
         });
+        let first_item = !self.screen[self.cursor_row].has_history_content();
         self.screen[self.cursor_row].write_received(
             self.column,
             value,
@@ -7399,12 +4268,12 @@ impl Model {
             self.content_stamp,
             starts_recording_line,
         )?;
-        if self.logging.unwrap_or(0) & 1 != 0 && self.parked.is_none() {
+        if self.recording_terminal() && self.parked.is_none() {
             self.screen[self.cursor_row].cells[self.column].glyph_flags |= CellView::UNWRITTEN;
         }
 
-        if let Some((id, _, first, character)) = continuation {
-            self.visible_continuation = Some((id, self.screen[self.cursor_row].content_revision, first, character));
+        if let Some(entry) = continuation {
+            self.visible_continuation = Some(VisibleContinuation { revision: self.screen[self.cursor_row].content_revision, ..entry });
         }
         if let Some(mut prefix) = prefix {
             prefix.live += reopened;
@@ -7420,27 +4289,48 @@ impl Model {
             row.recorded_wrap_padding = tail as u16..self.columns as u16;
             if restores_trimmed_tail { row.wrapped_columns = 0; }
         }
+        if first_item { self.mark_preceding_gap_interior(); }
         self.promote_interior_wrap_padding(skips_margin_cell, self.screen[self.cursor_row].content_revision != revision);
         self.update_positioned_space_after_edit(revision, first_changed..last_changed);
-        if self.insert || self.screen[self.cursor_row].content_revision != revision {
-            self.invalidate_retiring_prefix_at(self.history.len() + self.cursor_row);
-            // The first scalar may temporarily match the saved base before
-            // the rest of the replacement grapheme arrives.
-            if redraw.is_none() {
-                self.settle_restored_recording_splits(self.history.len() + self.cursor_row);
-            }
-        }
-        self.cluster_redraw = redraw;
         self.after_cluster();
-        if self.logging.unwrap_or(0) & 1 != 0 && self.parked.is_none() {
+        if self.recording_terminal() && self.parked.is_none() {
             self.check_terminal_threshold(width);
         }
         Ok(())
     }
+    fn update_history_tails(&mut self, edited: Range<usize>) {
+        if let Some(follows) = Row::update_history_tails(&mut self.screen, edited, Some(self.content_stamp)) {
+            if self.parked.is_none() { self.history.update_tail(self.history.len(), follows, self.content_stamp); }
+        }
+    }
+
+    fn mark_preceding_gap_interior(&mut self) {
+        let end = self.cursor_row;
+        if end == 0 || self.screen[end - 1].soft
+            && self.screen[end - 1].history_tail() != self.screen[end].history_start() {
+            self.update_history_tails(end..end);
+        }
+    }
+
     fn promote_interior_wrap_padding(&mut self, skips_margin_cell: bool, changed: bool) {
         let current = self.history.len() + self.cursor_row;
         if current == 0 || self.cursor_row == 0 && !self.history.has_trimmed_wraps() {
             return;
+        }
+        // A later glyph makes the whole preceding gap interior, including
+        // rows crossed by a tab or an early wrap before a wide glyph.
+        if changed && self.parked.is_none() {
+            let first = if self.history.has_trimmed_wraps() { 0 } else { self.history.len() };
+            for index in (first..current).rev() {
+                let row = self.normal_row(index);
+                if !row.soft { break; }
+                let anchored = row.has_history_content();
+                if row.erased_wrap() {
+                    let stamp = self.content_stamp;
+                    self.edit_retained_row(index, |row| row.restore_erased_wrap(stamp));
+                }
+                if anchored { break; }
+            }
         }
         // Every newly received continuation item owns the preceding projection,
         // even if another item already promoted it. Erasing that other item
@@ -7474,12 +4364,6 @@ impl Model {
         self.cursor_row = index;
         self.column = self.cluster_column;
         let width = self.unicode.width(&self.cluster, self.ambiguous);
-        if self.cluster_redraw.as_ref().map_or(false, |redraw| width > redraw.width) {
-            self.drop_redraw_prefix();
-        }
-        if self.cluster_redraw.as_ref().map_or(false, |redraw| redraw.restored_before_redraw) {
-            self.screen[index].remember_completed_edits(self.cluster_column..self.cluster_column + self.cluster_width);
-        }
         let covered_input_space = self.screen[index].wide_tail_covers_input_space(self.cluster_column);
         let end = self.cluster_column + self.cluster_width.max(width);
         let margin = self.screen[index].unaffected_margin_cache(self.screen[index].glyph_columns(self.cluster_column, end).end);
@@ -7503,7 +4387,10 @@ impl Model {
         let anchor = CellAnchor { row: self.history.len() + self.cursor_row, column: self.cluster_column };
         let wraps = crosses_margin && self.auto_wrap;
         self.write_extended_cluster(anchor, width, !crosses_margin && covered_input_space, wraps)?;
-        if wraps { self.promote_interior_wrap_padding(true, true); }
+        if wraps {
+            self.mark_preceding_gap_interior();
+            self.promote_interior_wrap_padding(true, true);
+        }
         self.after_cluster();
         Ok(())
     }
@@ -7514,13 +4401,11 @@ impl Model {
         let covered_input_space = self.history[anchor.row].wide_tail_covers_input_space(anchor.column);
         let previous_end = anchor.column + self.cluster_width;
         let stamp = self.content_stamp;
-        let restored = self.cluster_redraw.as_ref().map_or(false, |redraw| redraw.restored_before_redraw);
         let transition = self.history.edit_content(anchor.row, |row| {
-            if restored { row.remember_completed_edits(anchor.column..previous_end); }
             row.invalidate();
             row.clear_cells(anchor.column, previous_end, stamp);
             wrap.then(|| {
-                let transition = row.advance(true, anchor.column);
+                let transition = row.wrap(anchor.column, stamp);
                 row.promote_wrap_padding(self.columns, true);
                 transition
             })
@@ -7541,7 +4426,7 @@ impl Model {
             self.cluster_row = self.screen[anchor.row - self.history.len()].id;
         }
         let (column, wrap_pending) = self.cursor_after_cluster();
-        self.place_reflow_cursor(CursorAnchor { row: anchor.row, column, wrap_pending }, true);
+        self.place_reflow_cursor(CursorAnchor::at(anchor.row, column, wrap_pending), true);
         Ok(())
     }
 
@@ -7565,23 +4450,12 @@ impl Model {
                 .len();
         }
         let value = &text[..length];
-        let mut redraw = self.cluster_redraw.take().filter(|redraw| redraw.text.starts_with(value));
-        if let Some(redraw) = &mut redraw {
-            redraw.retiring_prefix = redraw.retiring_prefix
-                .filter(|redraw| self.content_stamp - redraw.receive_stamp <= 1 && self.normal_row(anchor.row).id == redraw.row_id)
-                .map(|redraw| RedrawPrefix { receive_stamp: self.content_stamp, ..redraw });
-        }
-        let restored = redraw.as_ref().filter(|redraw| length == redraw.text.len() && width == redraw.width);
-        let recorded = restored.and_then(|redraw| redraw.recorded);
-        let inherited = restored.map_or(false, |redraw| redraw.inherited);
-        let retiring_prefix = restored.and_then(|redraw| redraw.retiring_prefix);
-        self.cluster_redraw = redraw.filter(|redraw| length < redraw.text.len());
         let style = self.cluster_style;
         let stamp = self.content_stamp;
         let columns = self.columns;
         let starts_recording_line = value == [32] && anchor.column == 0
-            && (anchor.row == 0 || !self.normal_row(anchor.row - 1).recording_continues());
-        let record_terminal = self.logging.unwrap_or(0) & 1 != 0 && self.parked.is_none();
+            && (anchor.row == 0 || !self.normal_row(anchor.row - 1).soft);
+        let record_terminal = self.recording_terminal() && self.parked.is_none();
         self.edit_retained_row(anchor.row, |row| -> Result<(), i32> {
             let replaced_body = row.has_text_content();
 
@@ -7592,7 +4466,7 @@ impl Model {
             if record_terminal { row.cells[anchor.column].glyph_flags |= CellView::UNWRITTEN; }
             if replaced_tab_slot { row.cells[anchor.column].blank.remember_replaced_tab_slot(); }
             if width == 2 && covered_input_space {
-                row.cells[anchor.column + 1].covered_input_space = true;
+                row.cells[anchor.column + 1].origin = CellOrigin::CoveredSpace;
             }
             // A relocated wide glyph occupies the continuation. When erased,
             // only a space received under its trailing half contributes padding.
@@ -7605,30 +4479,9 @@ impl Model {
                     row.cells[anchor.column + 1].mark_trimmed_wide_wrap();
                 }
             }
-            // The complete redraw has the same provenance as the original grapheme.
-            match recorded {
-                Some(true) => row.track_shifted_submission().add(anchor.column, anchor.column + width),
-                Some(false) => {
-                    if let Some(columns) = &mut row.shifted_submission {
-                        columns.clear(anchor.column, anchor.column + width);
-                    }
-                }
-                None => {}
-            }
-            if inherited {
-                if let Some(body) = row.split_recording.as_mut().and_then(|split| split.body.as_mut()) {
-                    body.add(anchor.column, anchor.column + width);
-                }
-            }
             Ok(())
         })?;
         if record_terminal { self.check_terminal_threshold(width); }
-        if self.cluster_redraw.is_none() && !self.settle_restored_split_at_archive_edge(anchor.row) {
-            self.settle_restored_recording_splits(anchor.row);
-        }
-        if self.retiring_prefix.rows == 0 {
-            if let Some(redraw) = retiring_prefix { self.retiring_prefix = redraw.prefix; }
-        }
         Ok(())
     }
     fn after_cluster(&mut self) {
@@ -7652,14 +4505,10 @@ impl Model {
         while self.screen.len() <= self.cursor_row {
             let row = self.new_row();
             self.screen.push_back(row);
-            self.retire(0);
+            self.retire();
         }
     }
     fn advance(&mut self, soft: bool) {
-        self.advance_with_recording_split(soft, RecordingSplit::Inspect);
-    }
-
-    fn advance_with_recording_split(&mut self, soft: bool, split: RecordingSplit) {
         self.ensure_cursor();
         let motion = downward_motion(self.cursor_row, self.margin_bottom, self.screen_rows, 1);
         if soft && motion.scrolls == 0 && motion.row == self.cursor_row {
@@ -7667,22 +4516,8 @@ impl Model {
             // Keep its recorded text and boundary attached to that row.
             return;
         }
-        self.invalidate_retiring_prefix_at(self.history.len() + self.cursor_row);
-        let mut split = split;
-        if split == RecordingSplit::Inspect && !soft && self.screen[self.cursor_row].soft && self.maintains_text_split() {
-            let index = self.history.len() + self.cursor_row;
-            let screen = self.screen_text_line_bounds(self.cursor_row);
-            if self.screen.range(screen.clone())
-                .any(|row| row.submitted.as_ref().map_or(false, |prior| prior.has_detached_join))
-            {
-                let (first, end) = self.text_line_bounds(index);
-                split = self.split_with_saved_records(first..end, index);
-            } else if self.prepare_recording_split(index, screen, None, true, None) {
-                split = RecordingSplit::PendingContinuation;
-            }
-        }
         let shift = if soft { RowShift::Wrap } else { RowShift::Scroll };
-        if soft && motion.scrolls != 0 && self.parked.is_none() && self.logging.unwrap_or(0) & 1 != 0
+        if soft && motion.scrolls != 0 && self.parked.is_none() && self.recording_terminal()
             && !shift.archives(self.margin_top, self.margin_bottom, self.screen_rows, false)
         {
             // Freeze the suffix's line before the wrap redirects the bottom
@@ -7690,36 +4525,26 @@ impl Model {
             let first = self.history.len() + self.margin_top;
             self.before_terminal_displacement(first..first + 1, false, Some(self.margin_bottom));
         }
-        if soft && motion.scrolls != 0 && self.parked.is_none() && self.logging.unwrap_or(0) & 2 != 0
-            && !shift.archives(self.margin_top, self.margin_bottom, self.screen_rows, false)
-        {
-            // The wrap will continue on a new row. Submit the displacement
-            // before the bottom row's soft link is applied to its old neighbor.
-            self.prepare_displaced_text(self.margin_top..self.margin_top + 1, RowShift::Wrap, [None, None], None);
-        }
         if soft {
-            let joins_submission = motion.scrolls == 0 && self.screen.get(motion.row).map_or(false, |next| {
-                next.has_submission() || next.has_text_content() && self.screen[self.cursor_row].finalized_recording()
-            });
             let row = &mut self.screen[self.cursor_row];
             row.keep_interior_wrap_padding(self.column + usize::from(self.wrap_pending), 0, false);
-            if joins_submission {
-                if !row.recording_continues() { row.state |= ROW_JOINS_SUBMISSION; }
-            } else {
-                row.continue_flushed_submission();
-            }
         }
-        let inserted = self.screen[self.cursor_row].is_inserted_recording_row();
-        let keep_break = split == RecordingSplit::PendingContinuation && inserted;
-        let extends_insertion = soft && inserted && motion.scrolls == 0
-            && self.screen.get(motion.row).map_or(false, Row::is_inserted_recording_row);
-        let transition = self.screen[self.cursor_row]
-            .advance_recording(soft, self.column, split == RecordingSplit::PendingContinuation);
-        if split == RecordingSplit::PendingContinuation {
-            self.screen[self.cursor_row].state |= ROW_PENDING_RECORDING_SPLIT;
-            if keep_break { self.screen[self.cursor_row].state |= ROW_RECORDING_BREAK | ROW_INSERTED_RECORDING_ROW; }
+        let empty_fragment = !self.screen[self.cursor_row].has_history_content();
+        let joining = soft && !self.screen[self.cursor_row].soft && motion.scrolls == 0 && self.parked.is_none();
+        let cut = !soft && self.screen[self.cursor_row].soft;
+        let row = &mut self.screen[self.cursor_row];
+        let transition = if soft { row.wrap(self.column, self.content_stamp) }
+            else { row.hard_break(self.content_stamp) };
+        if joining {
+            if let Some(next) = self.screen.get(motion.row) { self.history.record_join(next.id); }
         }
-        if extends_insertion { self.screen[self.cursor_row].state |= ROW_INSERTED_RECORDING_ROW; }
+        if soft && empty_fragment { self.mark_preceding_gap_interior(); }
+        else if cut {
+            // The following fragment becomes a separate line again. Its
+            // former range must not revive even if the glyphs are identical.
+            Row::stamp_following_item(&mut self.screen, self.cursor_row + 1, self.content_stamp);
+            self.update_history_tails(self.cursor_row..self.cursor_row);
+        }
         if motion.scrolls != 0 {
             self.scroll_region(self.margin_top, self.margin_bottom, 1, false, shift);
         } else if motion.row != self.cursor_row {
@@ -7733,35 +4558,19 @@ impl Model {
         }
     }
 
-
     fn apply_row_advance(&mut self, index: usize, transition: RowAdvance) {
-        if let Some(i) = index.checked_sub(self.history.len()) {
-            self.inserted_gaps.remove(i);
-        }
-        let next = self.normal_row(index);
-        let joins_mixed_line = transition.continuation.0.is_some()
-            && transition.excluded != next.excluded && (!transition.excluded || next.soft)
-            && self.parked.is_none() && self.logging.unwrap_or(0) & 2 != 0;
         self.edit_retained_row(index, |row| transition.apply(row));
-        if joins_mixed_line {
-            let (first, end) = self.text_line_bounds(index);
-            self.exclude_text_rows(first..end);
-        }
     }
     fn scroll_region(&mut self, top: usize, bottom: usize, count: usize, down: bool, shift: RowShift) {
-        self.settle_interrupted_cluster_redraw();
         let normal = self.parked.is_none();
         let archives_rows = normal && shift.archives(top, bottom, self.screen_rows, down);
-        if !archives_rows {
-            self.invalidate_retiring_prefix_at(self.history.len() + top);
-        }
         self.cluster_row = 0;
         while self.screen.len() <= bottom {
             let row = self.new_row();
             self.screen.push_back(row);
         }
         let count = count.min(bottom - top + 1);
-        if normal && (shift == RowShift::Scroll || archives_rows) && self.logging.unwrap_or(0) & 1 != 0 {
+        if normal && (shift == RowShift::Scroll || archives_rows) && self.recording_terminal() {
             let archived = self.history.len();
             let displaced = if archives_rows {
                 0..(archived + self.screen.len() + count).saturating_sub(self.retained)
@@ -7771,1031 +4580,55 @@ impl Model {
             };
             self.before_terminal_displacement(displaced, archives_rows, None);
         }
-        let mut recording_gap = false;
-        let retires_gap = self.screen[bottom].is_inserted_recording_row();
-        let retires_inserted_body = retires_gap && self.screen[bottom].has_recording_content();
-        let restored_neighbor = (down && shift == RowShift::Scroll && self.maintains_text_split()
-            && self.screen.get(bottom + 1).map_or(false, Row::fully_submitted)).then(|| {
-            let retiring = self.screen.range(bottom + 1 - count..=bottom);
-            let retired = retiring.clone().rev().find(|row| row.has_recording_content()).unwrap_or(&self.screen[bottom]);
-            // A live edit to a still-joined physical continuation revises
-            // the whole fragment, including its surviving suffix.
-            if retired.soft && retiring.clone().rev()
-                .take_while(|row| row.soft && row.logical.id == retired.logical.id)
-                .any(|row| row.split_body().is_some() && row.compare_submission(row.recording_end(true)).revised)
-            {
-                return None;
-            }
-            let inserted_after_replacement = count > 1 && top == 0 && !self.history.is_empty()
-                && retired.is_inserted_recording_row()
-                && self.screen.range(bottom + 1 - count..bottom).any(|row| {
-                    !row.soft && !row.is_inserted_recording_row() && row.wholly_replaces_split_body()
-                });
-            let replacement_before_blank = count > 1 && !self.screen[bottom].has_recording_content()
-                && retired.wholly_replaces_split_body();
-            // A local rewrite after a restored split cannot reopen its former
-            // neighbor when every byte retired here came from a replacement.
-            let mut end = None;
-            let mut following_end = || *end.get_or_insert_with(|| bottom + 1 + RecordingLine::through_end(bottom + 1..self.screen.len(), |&i| {
-                #[cfg(test)]
-                SCROLL_NEIGHBOR_VISITS.with(|visits| visits.set(visits.get() + 1));
-                self.screen[i].soft
-            }).count());
-            // An inherited body can reach the margin after all its owners
-            // moved into history. Only owners of this particular split count.
-            if self.screen[bottom + 1].split_body().is_some() {
-                let end = following_end();
-                if self.screen.range(bottom + 1..end).all(Row::fully_submitted) {
-                    if let Some(covered) = self.restored_split_coverage(end - 1) {
-                        return (covered && !self.has_live_split_across(bottom + 1)).then_some(self.screen[end - 1].id);
-                    }
-                }
-            }
-            let next = &self.screen[bottom + 1];
-            let independent_gap = retired.is_inserted_recording_row() && !retired.soft && next.logical.id == next.id
-                && next.split_body().is_some() && !self.has_live_split_across(bottom + 1) && !self.screen.range(bottom + 1..following_end()).any(|row|
-                    row.split_edits().iter().any(|edit| !row.split_edit_restored(edit)));
-            if (!retired.recording_continues() || independent_gap) && next.split_body().is_some()
-                && retiring.clone().all(|row| !row.has_recording_content() || independent_gap && row.is_inserted_recording_row())
-            {
-                return Some(self.screen[following_end() - 1].id);
-            }
-            let completed = retired.split_edits().iter().any(|edit| retired.split_edit_restored(edit));
-            if !completed && retired.recording_continues() && (retired.soft || retired.state & ROW_RECORDING_BREAK == 0)
-                || retired.split_edits().is_empty() && !retired.has_pending_recording_split()
-                    && !inserted_after_replacement && !replacement_before_blank
-            {
-                return None;
-            }
-            let end = following_end();
-            let following = self.screen.range(bottom + 1..end);
-            let last = &self.screen[end - 1];
-            if !following.clone().all(Row::fully_submitted) { return None; }
-            let restored_owner = completed && retired.split_edits().iter().any(|edit| edit.last_row == last.id && retired.split_edit_restored(edit))
-                && !retired.owns_pending_edit_ending_at(last.id);
-            let independent = if following.clone().all(|row| row.split_edits().is_empty()) {
-                (inserted_after_replacement || retired.wholly_replaces_split_body() || restored_owner) && last.finalized_recording()
-                    && !retired.owns_pending_edit_ending_at(last.id)
-            } else {
-                following.clone().all(|row| row.split_edits().iter().all(|edit| {
-                    row.split_edit_restored(edit) && retired.split_edits().iter().all(|replaced| {
-                        if replaced.last_row != edit.last_row { return true; }
-                        // An inner fragment can be restored while its outer
-                        // split still belongs to an edit on an earlier row.
-                        retired.split_edit_restored(replaced) && (edit.last_row == last.id
-                            || !self.screen.range(..bottom + 1 - count)
-                                .chain(self.history.revised_rows_from(self.history.open_split_recording_start()))
-                                .any(|owner| owner.owns_pending_edit_ending_at(edit.last_row)))
-                    })
-                }))
-            };
-            (independent && !self.has_live_split_across(bottom + 1)).then_some(last.id)
-        }).flatten();
-        // Capture ownership before moving any rows. Retiring the owner submits
-        // its change, while an owner still in the model can undo that change.
-        self.reflowed_gap = None;
-        let retired_rows = bottom + 1 - count..bottom + 1;
-        let retiring_owner = down && shift == RowShift::Scroll && bottom + 1 < self.screen.len()
-            && self.screen.range(retired_rows.clone()).any(|row| !row.split_edits().is_empty()) && {
-                let mut following = self.screen.range(bottom + 1..);
-                let last = bottom + 1 + following.position(|row| !row.soft).unwrap_or(self.screen.len() - bottom - 2);
-                self.screen.range(retired_rows.clone()).any(|row| row.owns_pending_edit_ending_at(self.screen[last].id))
-            };
-        let neighbor_owners = restored_neighbor.map(|neighbor| {
-            self.history.revised_rows_from(self.history.open_split_recording_start())
-                .chain(self.rows_back_to_split_origin(bottom, self.screen[bottom + 1].logical.id))
-                .filter(|row| row.owns_pending_edit_ending_at(neighbor))
-                .map(|row| row.id)
-                .collect::<Vec<_>>()
-        });
-
-        let stop_before = neighbor_owners.as_ref().filter(|owners| owners.is_empty()).map(|_| bottom + 1);
-
         if !archives_rows {
-            let mut replacement_links = [false; 2];
-            let mut retained_prefix = None;
-            let displaced = displaced_rows(top, bottom, count, down);
             let edges = RowShiftEdges::before_shift(top, bottom, count, down, shift, |row| self.screen[row].soft);
-            let removes_only_insertion = self.screen.range(displaced.clone()).all(Row::is_inserted_recording_row);
-            if normal && (shift != RowShift::Wrap && self.logging.unwrap_or(0) & 2 != 0
-                || shift == RowShift::LineEdit && self.logging == Some(0))
-            {
-                let archived = self.history.len();
-                let cuts = [edges.cut_above.then_some(archived + top), edges.cut_inside.map(|row| archived + row + 1)];
-                (replacement_links, retained_prefix) = self.prepare_displaced_text(
-                    displaced.clone(), shift, cuts, stop_before,
-                );
-                if shift == RowShift::LineEdit {
-                    self.transfer_deleted_submission_join(&displaced);
+            let stamp = self.content_stamp;
+            if edges.cut_above && (top != 0 || normal && !self.history.is_empty()) {
+                let preceding = self.history.len() + top - 1;
+                self.edit_retained_row(preceding, |row| row.hard_break(stamp));
+                if top == 0 && !self.history[preceding].has_history_content() {
+                    self.history.update_tail(preceding, HistoryTail::End, self.content_stamp);
                 }
             }
-            let removes_only_gaps = self.screen.range(displaced.clone()).all(|row|
-                row.is_pending_recording_gap()
-                    || !row.has_recording_content() && !row.has_transferable_text_boundary(false));
-            if edges.cut_above {
-                if top != 0 {
-                    recording_gap = self.cut_scroll_link(self.history.len() + top - 1, &displaced,
-                        down || removes_only_gaps || removes_only_insertion, replacement_links[0], shift, retained_prefix.as_ref().map(|prefix| prefix.first));
-                } else if normal && !self.history.is_empty() {
-                    recording_gap = self.cut_scroll_link(self.history.len() - 1, &displaced,
-                        down || removes_only_gaps || removes_only_insertion, replacement_links[0], shift, retained_prefix.as_ref().map(|prefix| prefix.first));
-                }
-            }
-            if let Some(row) = edges.cut_inside {
-                let pending = &self.screen[row];
-                // Keep the comparison linked across a blank inserted after a
-                // surviving fragment whose inherited body is still due.
-                let preserves_body = pending.split_body().is_some() && (!down && pending.submitted.is_none() || removes_only_gaps)
-                    || pending.is_inserted_recording_row() && pending.has_pending_recording_split();
-                if self.cut_scroll_link(self.history.len() + row, &displaced,
-                    preserves_body || !down && removes_only_gaps || removes_only_insertion
-                        || self.screen.range(displaced.clone()).all(|other| other.logical.id != pending.logical.id)
-                        || pending.split_body().is_none() && !pending.has_pending_recording_split()
-                            && { let live_body = self.screen_text_line_bounds(row);
-                                displaced.start >= live_body.end || live_body.start >= displaced.end },
-                    replacement_links[1], shift, retained_prefix.as_ref().map(|prefix| prefix.first))
-                {
-                    self.screen[row].state |= ROW_RECORDING_BREAK;
-                    recording_gap = true;
-                }
-            }
-            if let Some(prefix) = retained_prefix {
-                self.edit_recording_row(prefix.first, Row::mark_shortened_submission);
-                if let Some(end) = prefix.fixed_end {
-                    self.history.cache_fixed_open_prefix(prefix.first..end);
-                }
-            }
+            if let Some(row) = edges.cut_inside { self.screen[row].hard_break(stamp); }
         }
-        if retiring_owner { self.screen[bottom + 1].mark_shortened_submission(); }
-        // Only an insertion between fragments of the same origin can bridge
-        // a split lookup. Blank rows inserted beyond its endpoint are independent.
-        let inserts_split_gap = down && shift == RowShift::LineEdit && top > 0
-            && self.screen[top - 1].logical.id == self.screen[top].logical.id;
-        self.inserted_gaps.shift(top, bottom, count, down, inserts_split_gap);
-        if self.parked.is_none() { self.pending_tab_rows.shift(top, bottom, count, down); }
-        for remaining in (0..count).rev() {
-            let mut old = self.screen.remove(if down { bottom } else { top }).unwrap();
+        for _ in 0..count {
+            let old = self.screen.remove(if down { bottom } else { top }).unwrap();
             if archives_rows {
-                old.settle_restored_submission();
                 self.history.push(old);
                 self.archived_during_operation += 1;
             }
             let mut row = self.new_row();
-            if inserts_split_gap { row.wrap_padding_flags |= INSERTED_LAYOUT_GAP; }
             row.erase(0, self.columns, self.style.erase(), self.content_stamp);
-            if recording_gap { row.state |= ROW_RECORDING_CONTINUATION | ROW_PENDING_RECORDING_SPLIT | ROW_INSERTED_RECORDING_ROW; }
             self.screen.insert(if down { top } else { bottom }, row);
-            self.retire(if archives_rows { remaining } else { 0 });
+            self.retire();
         }
-        if recording_gap {
-            // The inserted rows keep the original comparison connected until
-            // the revision settles, but each blank has its own LF boundary.
-            // Existing gaps already have their own boundaries.
-            let first = self.history.len() + if down { top } else { bottom + 1 - count };
-            for index in first.saturating_sub(1)..first + count {
-                if self.normal_row(index).recording_continues() {
-                    self.edit_recording_row(index, |row| row.state |= ROW_RECORDING_BREAK);
+        if !archives_rows {
+            // A shifted block keeps its own text. Only the joins at either
+            // end change, including a join to a newly inserted empty line.
+            let split = if down { top + count } else { bottom + 1 - count };
+            for index in [top, split, bottom + 1] {
+                if index < self.screen.len() && index != 0 && !self.screen[index - 1].soft {
+                    self.screen[index].entry_revision = self.content_stamp;
                 }
             }
-        }
-        if let Some(owners) = neighbor_owners.filter(|_| self.screen[bottom].is_inserted_recording_row()
-            || retires_gap && count > 1 && !self.screen[bottom].soft && self.screen[bottom].has_pending_recording_split()) {
-            if retires_inserted_body || stop_before.is_some() || count < bottom - top + 1 {
-                self.screen[bottom].finish_recording_split_link();
-            }
-            for owner in owners { self.screen[bottom + 1].inherit_scroll_revision(owner); }
+            // A cut immediately above the region can leave earlier soft
+            // fragments without their last visible continuation.
+            self.update_history_tails(top.saturating_sub(1)..bottom + 1);
         }
     }
 
-    fn rows_back_to_split_origin(&self, last: usize, origin: i64) -> impl Iterator<Item = &Row> {
-        // Independent inserted text may separate an owner from its fragment.
-        // Once the original row is reached, earlier screen rows are unrelated.
-        let rows = RecordingLine::through_end(self.screen.range(..=last).rev(), move |row| row.id != origin);
-        #[cfg(test)]
-        let rows = rows.inspect(|_| SCROLL_NEIGHBOR_VISITS.with(|visits| visits.set(visits.get() + 1)));
-        rows
-    }
-
-    fn has_live_split_across(&self, index: usize) -> bool {
-        // Reflow assigns separate display origins to separated fragments.
-        // The edit's mapped endpoints still identify its entire original span.
-        if self.screen[index].split_body().is_none() && !self.screen[index].is_inserted_recording_row() {
-            return false;
-        }
-        let related = |row: &&Row| row.split_body().is_some() || row.is_inserted_recording_row();
-        let rows = |range: Range<usize>, endpoint: Option<i64>| {
-            let skip = self.reflowed_gap.as_ref().filter(|(_, ids)| endpoint.map_or(true, |id| !ids.contains(&id)));
-            let from = skip.map_or(range.end, |(gap, _)| gap.start.clamp(range.start, range.end));
-            let to = skip.map_or(range.end, |(gap, _)| gap.end.clamp(range.start, range.end));
-            let rows = self.screen.range(range.start..from).chain(self.screen.range(to..range.end));
-            #[cfg(test)]
-            let rows = rows.inspect(|_| SPLIT_OWNER_VISITS.with(|visits| visits.set(visits.get() + 1)));
-            rows
-        };
-        let before = |id| rows(0..index + 1, id).rev().chain(self.history.iter().rev()).take_while(related);
-        let after = |id| rows(index..self.screen.len(), id).take_while(related);
-        before(None).chain(rows(index + 1..self.screen.len(), None).take_while(related)).any(|owner| owner.split_edits().iter().any(|edit| {
-            !owner.split_edit_restored(edit)
-                && before(Some(edit.first_row)).any(|row| row.id == edit.first_row)
-                && after(Some(edit.last_row)).any(|row| row.id == edit.last_row)
-        }))
-    }
-
-    // A later cut can place the original endpoint beyond the adjacent fragment.
-    fn restored_split_coverage(&self, last: usize) -> Option<bool> {
-        let neighbor = &self.screen[last];
-        // A rewrite on a still-joined prefix owns this suffix. An older
-        // restored edit beyond a separate layout gap cannot cancel it.
-        let joined = self.screen.range(..last).rev();
-        #[cfg(test)]
-        let joined = joined.inspect(|_| SCROLL_NEIGHBOR_VISITS.with(|visits| visits.set(visits.get() + 1)));
-        let joins_rewritten_prefix = joined.take_while(|row| row.soft && row.logical.id == neighbor.logical.id)
-            .any(|row| row.split_body().is_some() && row.compare_submission(row.recording_end(true)).revised || row.wholly_replaces_split_body());
-        let same_line = |row: &&Row| row.logical.id == neighbor.logical.id || row.is_inserted_recording_row()
-            || !joins_rewritten_prefix && row.wrap_padding_flags & INSERTED_LAYOUT_GAP != 0;
-        let earlier = self.rows_back_to_split_origin(last, neighbor.logical.id);
-        let later = |identity: i64| {
-            let mut next = last + 1;
-            let rows = std::iter::from_fn(move || {
-                if let Some((gap, ids)) = &self.reflowed_gap {
-                    if gap.contains(&next) && !ids.contains(&identity) { next = gap.end; }
-                }
-                if !joins_rewritten_prefix { next = self.inserted_gaps.next_row(next, identity); }
-                let row = self.screen.get(next)?;
-                next += 1;
-                Some(row)
-            }).take_while(same_line);
-            #[cfg(test)]
-            let rows = rows.inspect(|_| SCROLL_NEIGHBOR_VISITS.with(|visits| visits.set(visits.get() + 1)));
-            rows
-        };
-        let owners = self.history.revised_rows_from(self.history.open_split_recording_start())
-            .chain(earlier).chain(later(neighbor.logical.id)).filter(|row| row.logical.id == neighbor.logical.id);
-        let mut restored = false;
-        let mut pending = false;
-        for owner in owners {
-            for edit in owner.split_edits() {
-                if edit.last_row != neighbor.id && !later(edit.last_row).any(|row| row.id == edit.last_row) { continue; }
-                if later(edit.first_row).any(|row| row.id == edit.first_row) { continue; }
-                if owner.split_edit_restored(edit) { restored = true; } else { pending = true; }
-                if restored && pending { return Some(false); }
-            }
-        }
-        restored.then_some(true)
-    }
-
-    fn transfer_deleted_submission_join(&mut self, removed: &Range<usize>) {
-        if removed.end >= self.screen.len() { return; }
-        let last = &self.screen[removed.end - 1];
-        if !last.soft && !last.recording_continues() { return; }
-        if last.recording_continues() && !self.screen.range(removed.clone()).any(|row| {
-            row.has_detached_end() || row.joins_submitted_line() || row.last_interior_submission_join().is_some()
-        }) { return; }
-        if let Some(previous) = (self.history.len() + removed.start).checked_sub(1) {
-            if self.normal_row(previous).recording_continues() {
-                // The removed span joins independent submissions. Keep
-                // either survivor's next submission local to that survivor.
-                self.edit_recording_row(previous, |row| {
-                    row.submitted.get_or_insert_with(RecordedRow::default).detach_tail();
-                });
-            }
-        }
-    }
-
-    fn cut_scroll_link(&mut self, index: usize, displaced: &Range<usize>, keep_pending: bool, keeps_replacement: bool, shift: RowShift,
-        retained_prefix: Option<usize>,
-    ) -> bool {
-        let row = self.normal_row(index);
-        if !row.soft {
-            // The inherited body belongs to the pre-split revision even when
-            // the edited cell is on a sibling that does not move.
-            return (keep_pending || keeps_replacement || row.split_body().is_some()) && row.has_pending_recording_split();
-        }
-        let replaces_body = shift == RowShift::Scroll && row.split_body().is_some() && !row.fully_submitted()
-            && row.wholly_replaces_split_body();
-        let keep = if row.recording_continues() && (keeps_replacement
-            || keep_pending && row.submitted.is_none() && row.split_body().is_some()) {
-            true
-        } else if self.maintains_text_split() {
-            let screen = self.screen_text_line_bounds(index.saturating_sub(self.history.len()));
-            self.prepare_recording_split(index, screen, Some(displaced), keep_pending, retained_prefix)
-        } else { false };
-        if shift == RowShift::Scroll && index + 1 < self.history.len() + self.screen.len() {
-            let next = self.normal_row(index + 1);
-            let keeps_prefix = keep && RecordingLine::through_end(
-                self.screen.iter().skip(index + 1 - self.history.len()), |row| row.soft
-            ).enumerate().all(|(offset, row)| {
-                !displaced.contains(&(index + 1 - self.history.len() + offset))
-                    && row.wholly_replaces_split_body() && (row.soft || row.has_pending_recording_split())
-            });
-            let keeps_suffix = replaces_body
-                && !displaced.contains(&(index + 1 - self.history.len()))
-                && (next.has_pending_split_edit()
-                    || next.split_body().map_or(false, |body| body.end() != 0));
-            if keeps_prefix {
-                let first = (self.history.len()..index).rev().find(|&i| !self.normal_row(i).soft)
-                    .map_or(self.history.len().min(index), |i| i + 1);
-                self.edit_recording_row(first, Row::mark_shortened_submission);
-            }
-            if keeps_suffix {
-                self.edit_recording_row(index + 1, Row::mark_shortened_submission);
-            }
-        }
-        self.edit_retained_row(index, |row| {
-            let inserted = row.is_inserted_recording_row();
-            let transition = row.advance_recording(false, 0, keep);
-            if keep {
-                row.state |= ROW_PENDING_RECORDING_SPLIT;
-                if shift == RowShift::Scroll && row.split_body().is_some() {
-                    row.split_recording.as_mut().unwrap().split_after_scroll = true;
-                }
-                if inserted { row.state |= ROW_INSERTED_RECORDING_ROW; }
-            }
-            transition
-        });
-        keep
-    }
-
-    fn maintains_text_split(&self) -> bool {
-        self.parked.is_none() && self.logging.map_or(false, |flags| flags == 0 || flags & 2 != 0)
-    }
-
-    fn screen_text_line_bounds(&self, row: usize) -> Range<usize> {
-        let first = RecordingLine::start(row, |row| self.screen[row].recording_continues());
-        let end = row + RecordingLine::through_end(self.screen.iter().skip(row), |row| row.recording_continues()).count();
-        first..end
-    }
-
-    fn prepare_recording_split(&mut self, index: usize, screen: Range<usize>, displaced: Option<&Range<usize>>,
-        keep_pending: bool, retained_prefix: Option<usize>,
-    ) -> bool {
-        // A split at a temporary join restores two original submissions.
-        // Comparing both sides as one line would reopen an unchanged neighbor.
-        if !self.normal_row(index).recording_continues() || self.normal_row(index).joins_submitted_line() { return false; }
-        let archived = self.history.len();
-        let tail = index + 1 - archived..screen.end;
-        let paused = self.logging == Some(0);
-        let transfers_boundary = |row: &Row| row.has_transferable_text_boundary(paused);
-        if self.screen.range(tail.clone()).any(transfers_boundary)
-            && !self.screen.range(tail.clone()).any(Row::has_recording_content)
-        {
-            // The blank continuation carries the original line's CRLF.
-            self.mark_retained_text_boundary(index);
-            for row in self.screen.range_mut(tail.clone()) {
-                if transfers_boundary(row) {
-                    row.submitted.as_mut().unwrap().finalized = false;
-                }
-            }
-        }
-        // Displacement has already prepared revisions for intersecting lines.
-        let displaces_recording = displaced.map_or(false, |rows| {
-            let start = screen.start.max(rows.start);
-            let end = screen.end.min(rows.end);
-            start < end && (!keep_pending || self.screen.range(start..end).any(|row| !row.is_pending_recording_gap() && !row.is_inserted_recording_row()))
-        });
-        if paused || displaces_recording
-            || !self.screen.range(screen.clone()).any(Row::has_recording_content)
-        { return false; }
-        let keeps_extension = |row: &Row| row.split_edits().iter().any(|edit| edit.empty_baseline);
-        let split_row = self.normal_row(index);
-        if keep_pending && displaced.is_some() && (keeps_extension(split_row)
-            || (!split_row.fully_submitted() || split_row.has_pending_recording_split())
-                && self.screen.range(tail.clone()).any(keeps_extension))
-        {
-            // The first split already retained every owner of the append.
-            // Inserting another boundary does not submit that revision.
-            return true;
-        }
-        let end = screen.end + archived;
-        let archive_continues = screen.start == 0 && self.history.back().map_or(false, Row::recording_continues);
-        // Displacement already checked the archived prefix before altering
-        // its suffix. Reuse the boundary if the cut still crosses that wrap.
-        let inspect_suffix = |model: &Self, first, require_revision: bool| {
-            let compare_from = if !require_revision && !model.history[first].has_cell_revision() { first + 1 } else { first };
-            let revision = model.history.next_revision_row(compare_from).or_else(|| {
-                (!require_revision).then(|| archived.saturating_sub(1))
-            }).filter(|&i| i > first)?;
-            let suffix = model.inspect_recording_line(revision..end);
-            (!suffix.has_detached_join && !suffix.tab_shapes_changed && suffix.last_content.is_some()
-                && (!require_revision || suffix.revised)).then_some((revision, suffix))
-        };
-        let retained = retained_prefix.filter(|&first| {
-            archive_continues && self.history.open_line_start() == Some(first)
-        }).and_then(|first| inspect_suffix(self, first, false).map(|(revision, suffix)| (first, revision, suffix)));
-        let archive = if retained.is_none() && archive_continues { self.history.open_recording_line() } else { None };
-        // The archive and screen can each own a revision covering this
-        // fragment. A local undo or the ending on an inserted blank settles
-        // its own submission without releasing the archived owner's span.
-        let inherited_archive_edit = keep_pending && archive_continues && self.history
-            .revised_rows_from(self.history.open_split_recording_start())
-            .any(|owner| owner.owns_pending_edit_ending_at(self.screen[screen.end - 1].id));
-        if !inherited_archive_edit && retained.is_none() && !archive.map_or(false, |prefix| prefix.pending)
-            && !self.screen.range(screen.clone()).any(Row::has_pending_recording)
-        { return false; }
-        let start = retained.as_ref().map(|(first, _, _)| *first)
-            .or_else(|| archive.map(|prefix| prefix.first)).unwrap_or(screen.start + archived);
-        // An identical archived body cannot change whether the live and saved
-        // suffixes match. Compare only the visible suffix when keeping the
-        // snapshots, since no archived text or tab position is needed then.
-        let moves_only_gaps = displaced.map_or(false, |rows| {
-            self.screen.range(rows.clone()).all(|row| {
-                row.is_pending_recording_gap() && !row.has_transferable_text_boundary(false)
-            })
-        });
-        let can_keep_by_suffix = keep_pending && archive.map_or(false, |prefix| {
-            prefix.first_nonmatching.is_none() || moves_only_gaps && prefix.last_submission_end.is_none()
-        });
-        let clipped = retained.map(|(_, revision, suffix)| (revision, suffix)).or_else(|| archive.and_then(|prefix| {
-            if prefix.excluded || prefix.last_submission_end.is_some() { return None; }
-            if keep_pending && prefix.first_nonmatching.is_none() {
-                let suffix = RecordingLine::inspect(self.screen.range(screen.clone()), None);
-                if suffix.shortened && suffix.revised && suffix.last_content.is_some()
-                    && !suffix.has_detached_join && !suffix.tab_shapes_changed
-                {
-                    return Some((archived, suffix));
-                }
-            }
-            if prefix.first < archived.saturating_sub(1) && self.normal_row(prefix.first).shortened_submission()
-                && !self.normal_row(prefix.first).has_cell_revision() && self.history.next_revision_row(prefix.first + 1).is_none()
-            {
-                if let Some((revision, mut suffix)) = inspect_suffix(self, prefix.first, false) {
-                    suffix.shortened = true;
-                    suffix.revised = true;
-                    return Some((revision, suffix));
-                }
-            }
-            // A fixed archived prefix contributes identical items on both sides.
-            // A revised suffix with live text determines the same mismatch on its own.
-            if let Some(first_changed) = prefix.first_nonmatching.map(|row| row.get() - 1) {
-                if first_changed > prefix.first && first_changed + 1 == archived {
-                    let suffix = self.inspect_recording_line(first_changed..end);
-                    if suffix.revised && !suffix.has_detached_join && !suffix.tab_shapes_changed && suffix.last_content.is_some() {
-                        return Some((first_changed, suffix));
-                    }
-                }
-            }
-            if !keep_pending || index.checked_add(1) != Some(archived) { return None; }
-            if let Some(row) = prefix.first_nonmatching.map(|row| row.get() - 1) {
-                let first = self.normal_row(prefix.first);
-                let prefix_only = first.shortened_submission() && !first.has_cell_revision();
-                let earliest = self.history.next_revision_row(prefix.first + usize::from(prefix_only));
-                if row > prefix.first && earliest.map_or(true, |edit| edit >= row) {
-                    let suffix = self.inspect_recording_line(row..end);
-                    if !suffix.has_detached_join && !suffix.tab_shapes_changed && suffix.last_content.is_some() {
-                        return Some((row, suffix));
-                    }
-                }
-            }
-            inspect_suffix(self, prefix.first, true)
-        }));
-        let fragment_start = clipped.as_ref().map_or(start, |(revision, _)| *revision);
-        let line = if let Some((_, suffix)) = clipped {
-            suffix
-        } else if can_keep_by_suffix {
-            let suffix = RecordingLine::inspect(self.screen.range(screen.clone()), None);
-            if suffix.revised && suffix.last_content.is_some() && !suffix.shortened && !suffix.has_detached_join
-            {
-                suffix
-            } else {
-                self.inspect_screen_recording_line(start..end, archive)
-            }
-        } else {
-            self.inspect_screen_recording_line(start..end, archive)
-        };
-        // A matching visible suffix still inherits the archived edit. For a
-        // revised line, keep its own split snapshots before changing layout.
-        if inherited_archive_edit && !line.revised || keep_pending && line.tab_shapes_changed && !line.shortened { return true; }
-        if line.revised && line.has_detached_join {
-            // The archive caches the start of the display line. A detached
-            // boundary at an archived row edge can end a recording earlier.
-            let scope_start = archive.and_then(|line| line.last_submission_end)
-                .map(|end| end.get()).filter(|&end| self.normal_row(end - 1).has_detached_end())
-                .map_or(start, |end| start.max(end));
-            if let Some(scope) = self.recording_scope_at(scope_start..end, (index, self.columns)) {
-                if scope.revised && keep_pending && !scope.shortened { return true; }
-                self.reopen_scopes(std::slice::from_ref(&scope));
-            }
-        } else if line.revised && line.last_content.is_some() {
-            if keep_pending && !line.shortened {
-                let archive_start = start;
-                let start = (screen.start..index.saturating_sub(archived)).rev()
-                    .find(|&i| self.screen[i].state & ROW_RECORDING_BREAK != 0).map_or(screen.start, |i| i + 1);
-                let stop = (index + 1 - archived..screen.end).find(|&i| self.screen[i].state & ROW_RECORDING_BREAK != 0)
-                    .map_or(screen.end, |i| i + 1);
-                let (first_row, last_row) = if displaced.is_some() && start < stop {
-                    let first = if start == 0 { archive_start } else { archived + start };
-                    (self.normal_row(first).id, self.screen[stop - 1].id)
-                } else { (0, 0) };
-                let prefix = self.normal_row(index);
-                let appended = displaced.is_some() && !tail.is_empty()
-                    && prefix.submitted.as_ref().map_or(false, |prior| prior.finalized)
-                    && prefix.compare_submission(prefix.recording_end(true)) == RecordingComparison::default()
-                    && self.screen.range(tail.clone()).all(|row| {
-                        row.submitted.as_ref().map_or(true, |prior| {
-                            prior.text.is_empty() && prior.boundary_count == 0 && !prior.end_kind.finalized()
-                        })
-                    });
-                let mut extension_owners = Vec::new();
-                let extension = appended.then(|| (prefix.id, self.screen[tail.end - 1].id));
-                for (at, row) in self.screen.range_mut(start..stop).enumerate() {
-                    if row.is_inserted_recording_row() { continue; }
-                    if displaced.is_some() { row.remember_split_body(); }
-                    if let Some((prefix_id, tail_id)) = extension.filter(|_| tail.contains(&(start + at))) {
-                        if row.has_recording_content() {
-                            row.submitted = Some(RecordedRow::default());
-                            row.wrap_padding_flags |= SPLIT_EXTENSION_WRAP;
-                            row.remember_split_edit(prefix_id, tail_id, true);
-                            extension_owners.push(row.id);
-                        }
-                        continue;
-                    }
-                    // The split fixes the revision of a formerly independent
-                    // line to which new text has been appended.
-                    if !appended && displaced.is_some() && row.soft
-                        && row.submitted.as_ref().map_or(false, |prior| prior.fragment_end == FragmentEnd::Extended)
-                    {
-                        row.reopen_split_body();
-                    }
-                    if row.may_revise_submitted_text() { row.remember_split_edit(first_row, last_row, false); }
-                }
-                if !extension_owners.is_empty() {
-                    self.edit_recording_row(index, |prefix| {
-                        let prior = prefix.submitted.as_mut().unwrap();
-                        prior.finalized = false;
-                        prior.end_kind = SubmissionEnd::None;
-                        prefix.inherit_extension_revision(extension_owners);
-                    });
-                }
-                return true;
-            }
-            if fragment_start > start {
-                // The unchanged prefix is still part of the revision.
-                self.edit_recording_row(start, Row::mark_shortened_submission);
-                if archive.map_or(false, |prefix| prefix.first_nonmatching.is_none() && prefix.recorded && !prefix.excluded
-                    && prefix.last_submission_end.is_none()) {
-                    self.history.cache_fixed_open_prefix(start..archived);
-                }
-            }
-            self.prepare_text_fragments(fragment_start..end, fragment_start, &line, &mut None);
-        } else {
-            self.restore_text_prefix(fragment_start, end, &line);
-        }
-        false
-    }
-
-    fn prepare_displaced_text(&mut self, rows: Range<usize>, shift: RowShift, cuts: [Option<usize>; 2],
-        stop_before: Option<usize>,
-    ) -> ([bool; 2], Option<RetainedScrollPrefix>) {
-        let mut replacement_links = [false; 2];
-        let mut retained_prefix: Option<RetainedScrollPrefix> = None;
-        let line_edit = shift == RowShift::LineEdit;
-        let paused = self.logging == Some(0);
-        if line_edit {
-            for row in self.screen.range_mut(rows.clone()) {
-                // A redraw in this packet can already match its submission.
-                row.settle_restored_submission();
-            }
-            if !self.screen.range(rows.clone()).any(|row| row.finalized_recording() || row.has_recorded_content()) {
-                return (replacement_links, None);
-            }
-        }
-        let archived = self.history.len();
-        let mut next = rows.start;
-        // Downward scrolling removes the bottom row first, but Text follows
-        // the original row order in either direction.
-        while next < rows.end {
-            let mut linked = self.screen_text_line_bounds(next);
-            let first_removed_record = if line_edit {
-                (next..rows.end.min(linked.end)).find(|&row| self.screen[row].has_recorded_content())
-            } else { None };
-            if first_removed_record.is_some() {
-                // Attribute the removal to its display fragment before
-                // comparing the surviving parts across a temporary split.
-                if linked.start == 0 {
-                    let mut boundary = archived;
-                    while let Some(split) = self.history.pending_split_before(boundary) {
-                        self.finish_pending_recording_splits(split..split + 1);
-                        boundary = split;
-                    }
-                }
-                if self.screen.range(linked.clone()).any(Row::has_pending_recording_split) {
-                    self.finish_pending_recording_splits(linked.start + archived..linked.end + archived);
-                    linked = self.screen_text_line_bounds(next);
-                }
-            }
-            let first = linked.start;
-            // A restored neighbor keeps its independent submission even if
-            // a temporary split still connects it to the retiring fragment.
-            let line_end = linked.end.min(stop_before.unwrap_or(linked.end));
-            let last = rows.end.min(line_end);
-            let displaced = next + archived..last + archived;
-            if line_edit && !paused {
-                let mut submitted = self.screen.range(next..last).enumerate()
-                    .filter(|(_, row)| !row.excluded && row.has_recorded_content())
-                    .map(|(offset, _)| displaced.start + offset);
-                if let Some(start) = submitted.next() {
-                    let end = submitted.next_back().unwrap_or(start) + 1;
-                    self.prepare_deleted_submission(first..line_end, displaced, start..end);
-                    next = last;
-                    continue;
-                }
-            }
-            if line_edit {
-                if self.screen.range(next..last).any(Row::finalized_recording) {
-                    // A boundary-only transfer needs the extent, not a scan
-                    // of the archived fragments' recording state.
-                    let start = if next == 0 { self.history.open_line_start().unwrap_or(archived) } else { first + archived };
-                    if !(start < displaced.start && self.normal_row(displaced.start - 1).ends_text_submission()) {
-                        self.preserve_displaced_text_boundary(start..line_end + archived, displaced);
-                    }
-                }
-                next = last;
-                continue;
-            }
-            // A pending inserted gap has no text or saved ending to retire.
-            // The scroll still transfers its structural links below.
-            if shift == RowShift::Scroll && first == 0 && archived != 0
-                && self.screen.range(next..last).all(|row| {
-                row.is_pending_recording_gap() && !row.has_transferable_text_boundary(false)
-            }) {
-                next = last;
-                continue;
-            }
-            let screen = self.screen.range(first..line_end);
-            let archive = if first == 0 { self.history.open_recording_line() } else { None };
-            let archived_split = (first == 0).then(|| self.history.pending_split_before(archived)).flatten();
-            let mut replay_prefix = None;
-            let mut keeps_archived_link = false;
-            let fixed = archive.filter(|line| line.first_nonmatching.is_none()
-                && !line.excluded && line.recorded && line.last_submission_end.is_none());
-
-            let start = if shift == RowShift::Scroll && archived_split.is_none() && fixed.is_some()
-                && (next > 0 || self.screen.range(first..line_end).any(Row::has_cell_revision)
-                    || fixed.map_or(false, |line| self.normal_row(line.first).shortened_submission())) {
-                // At the first screen row an internal cut can use the verified archive
-                // directly. Other cuts also compare the fragment crossing the boundary.
-                let boundary = if next == 0 && cuts[0].is_none() && cuts[1].is_some()
-                    && !self.normal_row(archived - 1).has_pending_recording_split()
-                { archived } else { archived - 1 };
-                replay_prefix = fixed.filter(|line| line.first < boundary).map(|line| line.first);
-                boundary
-            } else if let Some(split) = archived_split {
-                // Only the archived revisions and the boundary can change
-                // the result of retiring rows from this screen fragment.
-                let earliest = self.history.open_split_recording_start();
-                let revision = self.history.next_revision_row(earliest);
-                // A shortened submission can mark an unchanged prefix as
-                // due without making it part of the cell comparison.
-                let retained = revision == Some(earliest) && earliest < split
-                    && self.normal_row(earliest).shortened_submission() && !self.normal_row(earliest).has_cell_revision();
-                let revision = if retained { self.history.next_revision_row(earliest + 1) } else { revision };
-                revision.filter(|&index| index < split || retained && index == split)
-                    .map(|revision| {
-                        if earliest < revision { replay_prefix = Some(earliest); }
-                        revision
-                    })
-                    .unwrap_or_else(|| {
-                        let original = earliest.min(archive.map_or(archived, |line| line.first));
-                        // A hard split at the end of this previously recorded
-                        // wrap can start comparison at the split. Retain the
-                        // prefix in the revision if the scroll submits text.
-                        if split + 1 == archived && original < split && self.history.line_start(split) == original {
-                            replay_prefix = Some(original);
-                            split
-                        } else { original }
-                    })
-            } else {
-                archive.map_or(first + archived, |line| {
-                    // A batched scroll can retire the gap together with a
-                    // replacement. Start at the same archived revision the
-                    // individual scrolls would use.
-                    let mixed_retirement = self.screen.range(next..last).any(Row::is_pending_recording_gap)
-                        && self.screen.range(next..last).any(Row::has_cell_revision);
-                    let cuts_above_region = shift == RowShift::Scroll && cuts[0].is_some();
-                    let suffix = line.first_nonmatching.map(|row| row.get() - 1).filter(|&row| {
-                        if shift != RowShift::Scroll || row <= line.first { return false; }
-                        // The cached first nonmatching row bounds the verified prefix
-                        // even when several fragments have returned to history.
-                        if row + 1 != archived {
-                            return next == 0 && cuts[0] == Some(archived)
-                                && self.normal_row(line.first).shortened_submission()
-                                && !self.normal_row(line.first).has_cell_revision()
-                                && self.history.next_revision_row(line.first + 1) == Some(row);
-                        }
-                        if next == 0 && cuts[0].is_none() && cuts[1].is_some() && self.normal_row(row).has_pending_split_edit() {
-                            return true;
-                        }
-                        let prefix = self.normal_row(line.first);
-                        if !prefix.shortened_submission() || prefix.has_cell_revision() { return false; }
-                        // A shortened prefix is still due for output, but an unchanged
-                        // stretch before the last archived edit needs no comparison.
-                        match self.history.next_revision_row(line.first + 1) {
-                            None => next == 0,
-                            Some(edit) => edit == row && cuts[0].map_or(false, |cut| cut > archived),
-                        }
-                    });
-                    if (mixed_retirement || cuts_above_region || suffix.is_some()) && line.last_submission_end.is_none() && !line.excluded {
-                        if let Some(revision) = suffix.or_else(|| self.history.next_revision_row(line.first).filter(|&i| i > line.first)) {
-                            let mut retired = self.screen.range(next..last);
-                            let retires_independent_insert = retired.clone()
-                                .any(|row| row.is_inserted_recording_row() && row.has_recording_content());
-                            let retires_inherited_body = retired
-                                .any(|row| !row.is_inserted_recording_row() && row.has_recording_content()
-                                    && !row.wholly_replaces_split_body());
-                            if !retires_independent_insert
-                                || self.screen.range(next..last).any(|row| !row.is_inserted_recording_row() && row.has_recording_content())
-                            {
-                                replay_prefix = Some(line.first);
-                            }
-                            // A counted scroll can remove the inherited
-                            // fragment and the inserted row together. Keep
-                            // the archived link that two single moves retain.
-                            keeps_archived_link = retires_independent_insert && retires_inherited_body
-                                && cuts[0] == Some(archived) && displaced.start == archived;
-                            return revision;
-                        }
-                    }
-                    line.first
-                })
-            };
-            let line_rows = start..line_end + archived;
-            if archive.map_or(false, |line| line.excluded) || screen.clone().any(|row| row.excluded) {
-                if let Some(line) = archive.filter(|line| line.eligible) {
-                    self.exclude_text_rows(line.first..archived);
-                }
-                self.exclude_text_rows(first + archived..line_end + archived);
-            } else {
-                let mut revised = false;
-                // Pending text in the archive cannot produce output from an
-                // empty screen fragment. Still transfer a surviving boundary.
-                let archived_revision = archived_split.is_some()
-                    && self.history.next_revision_row(start).map_or(false, |revision| revision < archived);
-                if screen.clone().any(Row::has_recording_content)
-                    && (archived_revision || archive.map_or(false, |line| line.pending) || screen.clone().any(Row::has_pending_recording))
-                {
-                    let line = if archived_split.is_some() || archive.map_or(false, |prefix| prefix.first < start) {
-                        self.inspect_recording_line(line_rows.clone())
-                    } else {
-                        self.inspect_screen_recording_line(line_rows.clone(), archive)
-                    };
-                    revised = line.revised;
-                    // A temporarily erased fragment still owns its pending revision.
-                    // Retiring another erased fragment can sever its only link to that
-                    // revision without writing any of the surviving fragment's bytes.
-                    let newest_erased_origin = if shift == RowShift::Scroll && revised {
-                        self.screen.range(next..last).filter(|row| row.has_cell_revision() && row.has_recorded_content()
-                            && !row.has_retirement_text(false))
-                            .map(|row| row.logical.id).min()
-                    } else { None };
-                    let submission = self.submit_text_range(line_rows.clone(), displaced.clone(), &line, false, cuts);
-                    if let Some(newest) = newest_erased_origin {
-                        // IDs decrease with allocation. Gaps newer than every
-                        // displaced origin cannot contain any of its survivors.
-                        let mut index = self.inserted_gaps.next_row(last, newest);
-                        while index < line_end {
-                            let row = &mut self.screen[index];
-                            if row.split_body().is_some()
-                                && row.has_cell_revision() && row.has_recorded_content() && !row.has_text_content()
-                            {
-                                row.reopen_split_body();
-                            }
-                            index = self.inserted_gaps.next_row(index + 1, newest);
-                        }
-                    }
-                    if let Some(prefix) = replay_prefix.filter(|_| submission.changed || revised) {
-                        if shift == RowShift::Scroll {
-                            // Cut the visible links before changing the archived prefix summary.
-                            let fixed_end = archive.filter(|line| {
-                                cuts[0].map_or(true, |cut| cut > archived) && cuts[1].is_some() && prefix == line.first
-                                    && line.first_nonmatching.map(|row| row.get()) == Some(start + 1)
-                                    && start + 1 == archived && self.history.next_revision_row(prefix).map_or(true, |row| row >= start)
-                            }).map(|_| start).or_else(|| fixed.map(|_| archived));
-                            retained_prefix = Some(match retained_prefix {
-                                None => RetainedScrollPrefix { first: prefix, fixed_end },
-                                Some(previous) => RetainedScrollPrefix { first: previous.first.min(prefix), fixed_end: None },
-                            });
-                        } else {
-                            self.edit_recording_row(prefix, Row::mark_shortened_submission);
-                        }
-                    }
-                    if keeps_archived_link && submission.changed { replacement_links[0] = true; }
-                    if submission.keeps_replacement_link {
-                        for (keep, cut) in replacement_links.iter_mut().zip(cuts) {
-                            *keep |= cut.map_or(false, |edge| line_rows.start < edge && edge < line_rows.end);
-                        }
-                    }
-                }
-                if !revised {
-                    self.preserve_displaced_text_boundary(line_rows, displaced);
-                }
-            }
-            next = last;
-        }
-        (replacement_links, retained_prefix)
-    }
-
-    fn prepare_deleted_submission(&mut self, screen: Range<usize>, removed: Range<usize>, submitted: Range<usize>) {
-        let archived = self.history.len();
-        let screen_start = archived + screen.start;
-        // A multi-row edit can remove unsubmitted text next to an entire
-        // independent submission. Only removed recorded rows reopen coverage.
-        let starts_inside_removed_row = self.normal_row(submitted.start).submitted.as_ref()
-            .map_or(false, RecordedRow::starts_recorded_text_after_join);
-        let left = if starts_inside_removed_row {
-            Some(submitted.start)
-        } else {
-            (screen_start..submitted.start).rev().find(|&index| self.normal_row(index).separates_submissions())
-        };
-        let archive = if left.is_none() && screen.start == 0 { self.history.open_recording_line() } else { None };
-        let start = archive.filter(|line| line.recorded).map_or(screen_start, |line| line.first);
-        let left = left.or(archive.and_then(|line| line.last_submission_end).map(|end| end.get() - 1));
-        let first = left.map_or(start, |index| index + 1);
-        let screen_end = archived + screen.end;
-        let mut end = screen_end;
-        let mut right_continues_submission = false;
-        for index in submitted.end - 1..screen_end {
-            let row = self.normal_row(index);
-            if index >= removed.end {
-                if let Some(column) = row.submitted.as_ref().and_then(|prior| prior.submission_joins().next()) {
-                    self.edit_recording_row(index, |row| row.reopen_submission_prefix(column));
-                    end = index;
-                    right_continues_submission = true;
-                    break;
-                }
-            }
-            if row.separates_submissions_at_edge() {
-                end = index + 1;
-                break;
-            }
-        }
-        let mut joins_surviving_suffix = false;
-        if let Some(index) = left.filter(|&index| index < removed.start) {
-            let row = self.normal_row(index);
-            if !row.separates_submissions_at_edge() {
-                if let Some(column) = row.last_interior_submission_join() {
-                    let detached = row.submitted.as_ref().map_or(false, |prior| {
-                        prior.recording_joins_from(column).next() == Some((column, true))
-                    });
-                    self.edit_recording_row(index, |row| row.reopen_submission_suffix(column));
-                    // Across a detached join the suffix already belongs to
-                    // the independent record being shortened by this edit.
-                    joins_surviving_suffix = (detached || index < archived) && index + 1 == removed.start;
-                }
-            }
-        }
-        if first >= removed.start && end <= removed.end { return; }
-        if first < archived && left.is_none() && end == screen_end {
-            // Keep the retained snapshot intact until the revised line is
-            // emitted. A sequence of DLs can shorten it many times.
-            let surviving = if removed.end < end {
-                Some(end - 1)
-            } else if first < removed.start {
-                Some(removed.start - 1)
-            } else {
-                None
-            };
-            if let Some(index) = surviving {
-                if removed.end < end
-                    && (removed.start..removed.end).any(|index| {
-                        let row = self.normal_row(index);
-                        row.has_detached_end() || row.joins_submitted_line() || row.last_interior_submission_join().is_some()
-                    })
-                {
-                    // The affected archived prefix and the screen survivor
-                    // belong to different submissions.
-                    self.edit_recording_row(removed.start - 1, Row::mark_shortened_submission);
-                }
-                self.edit_recording_row(index, Row::mark_shortened_submission);
-                return;
-            }
-        }
-        let revision = RecordingLine { revised: true, ..RecordingLine::default() };
-        self.prepare_surviving_text_revision(&(first..end), &removed, &revision);
-        if let Some(left) = left.filter(|_| first == removed.start && !right_continues_submission && !joins_surviving_suffix) {
-            self.edit_recording_row(left, |row| {
-                if let Some(prior) = &mut row.submitted {
-                    prior.end_kind = prior.end_kind.detach();
-                }
-            });
-        }
-    }
-
-    fn inspect_screen_recording_line(&self, line_rows: Range<usize>, archive: Option<history::OpenRecordingLine>) -> RecordingLine {
-        let archived = self.history.len();
-        let screen = self.screen.range(line_rows.start.saturating_sub(archived)..line_rows.end - archived);
-        let offset = archived.saturating_sub(line_rows.start);
-        let mut from_end = screen.clone().enumerate().rev();
-        let last = from_end.find(|(_, row)| row.has_text_content());
-        let last_content = last.map(|(index, _)| offset + index);
-        let last_column_anchor = last.and_then(|(index, row)| {
-            if row.has_recording_column_anchor() { Some(offset + index) }
-            else { from_end.find(|(_, row)| row.has_recording_column_anchor()).map(|(index, _)| offset + index) }
-        });
-        let mut line = RecordingLine { last_content, last_column_anchor, ..RecordingLine::default() };
-        if archive.map_or(false, |line| line.recorded) || screen.clone().any(|row| !row.has_no_recorded_text()) {
-            if let Some(prefix) = archive.filter(|_| last_column_anchor.is_some()) {
-                line.finalized = prefix.finalized || screen.clone().any(Row::finalized_recording);
-                line.compare_fragments(screen, offset, prefix.comparison);
-                if !line.revised && !line.tab_shapes_changed {
-                    line.include_shortening();
-                    return line;
-                }
-            }
-            return self.inspect_recording_line(line_rows);
-        }
-        line
-    }
-
-    fn preserve_displaced_text_boundary(&mut self, line: Range<usize>, removed: Range<usize>) {
-        // Reflow can put a recorded CRLF on a fragment with no live text.
-        // Keep it with the unchanged line if that fragment leaves retention.
-        let paused = self.logging == Some(0);
-        if !removed.clone().any(|index| self.normal_row(index).has_transferable_text_boundary(paused)) { return; }
-        let index = if removed.start > line.start {
-            if self.normal_row(removed.start - 1).joins_submitted_line() { return; }
-            removed.start - 1
-        } else if removed.end < line.end {
-            line.end - 1
-        } else {
-            return;
-        };
-        self.mark_retained_text_boundary(index);
-    }
-
-    fn mark_retained_text_boundary(&mut self, index: usize) {
-        self.edit_recording_row(index, |row| row.submitted.get_or_insert_with(RecordedRow::default).finalized = true);
-    }
-
-    fn edit_recording_row(&mut self, index: usize, edit: impl FnOnce(&mut Row)) {
-        let archived = self.history.len();
-        if index < archived {
-            self.history.edit(index, edit);
-        } else {
-            edit(&mut self.screen[index - archived]);
-        }
-    }
-
-    fn mark_retained_submission_end(&mut self, index: usize, kind: SubmissionEnd) {
-        self.edit_recording_row(index, |row| {
-            let prior = row.submitted.get_or_insert_with(RecordedRow::default);
-            prior.remember_submission_end(prior.column_end(), kind);
-        });
-    }
-
-    fn prepare_surviving_text_revision(&mut self, line_rows: &Range<usize>, removed: &Range<usize>, line: &RecordingLine) {
-        let first = line_rows.start;
-        self.prepare_text_fragments(first..removed.start, first, line, &mut None);
-        self.prepare_text_fragments(removed.end..line_rows.end, first, line, &mut None);
-    }
-
-    fn move_down(&mut self, left: bool, split: RecordingSplit) {
-        self.settle_interrupted_cluster_redraw();
+    fn move_down(&mut self, left: bool) {
         self.clear_archived_anchors();
         self.cluster_row = 0;
-        self.advance_with_recording_split(false, split);
+        self.advance(false);
         if left {
             self.column = 0;
         }
         self.wrap_pending = false;
     }
 
-    fn non_submitting_recording_split(&self) -> RecordingSplit {
-        if self.screen.get(self.cursor_row).map_or(false, |row| row.state & ROW_PENDING_RECORDING_SPLIT != 0) {
-            RecordingSplit::PendingContinuation
-        } else {
-            RecordingSplit::Inspect
-        }
-    }
-    fn invalidate_retiring_prefix_at(&mut self, row: usize) {
-        if self.cluster_redraw.as_ref().and_then(|redraw| redraw.retiring_prefix)
-            .map_or(false, |redraw| row < redraw.prefix.line_rows)
-        {
-            self.drop_redraw_prefix();
-        }
-        self.discard_verified_prefix_at(row);
-    }
-
-    fn drop_redraw_prefix(&mut self) {
-        if let Some(redraw) = &mut self.cluster_redraw { redraw.retiring_prefix = None; }
-    }
-
-    fn keep_redraw_prefix_current(&mut self) {
-        // Parser and rendition changes that leave the verified text
-        // unchanged may span another receive without losing the prefix.
-        if let Some(redraw) = self.cluster_redraw.as_mut().and_then(|redraw| redraw.retiring_prefix.as_mut()) {
-            if self.content_stamp - redraw.receive_stamp == 1 {
-                redraw.receive_stamp = self.content_stamp;
-            }
-        }
-    }
-
-    fn discard_verified_prefix_at(&mut self, row: usize) {
-        if self.retiring_prefix.rows != 0 && row < self.retiring_prefix.line_rows {
-            self.retiring_prefix = RetiringPrefix::default();
-        }
-    }
-
-    fn retire(&mut self, incoming_archive_rows: usize) {
+    fn retire(&mut self) {
         if self.parked.is_some() {
             return;
         }
@@ -8803,11 +4636,9 @@ impl Model {
             if self.history.is_empty() {
                 break;
             }
-            self.drop_redraw_prefix();
             let mut old = self.history.pop_front(self.screen.front_mut()).unwrap();
-            if let Some(saved) = &mut self.saved_position { saved.retire_front(); }
-            if let Some(saved) = &mut self.saved_cursor.position { saved.retire_front(); }
-            self.offscreen_cursor = self.offscreen_cursor.and_then(|mut cursor| {
+            if let Some(saved) = &mut self.saved.normal.position { saved.retire_front(); }
+            self.projected_cursor = self.projected_cursor.and_then(|mut cursor| {
                 cursor.row = cursor.row.checked_sub(1)?;
                 Some(cursor)
             });
@@ -8815,39 +4646,6 @@ impl Model {
                 anchor.row = anchor.row.checked_sub(1)?;
                 Some(anchor)
             });
-            if self.logging.unwrap_or(0) & 2 != 0 && !old.excluded {
-                let continues = self.prepare_retiring_row(&mut old);
-                if old.shortened_submission() && old.recording_continues() && self.history.len() + self.screen.len() != 0 {
-                    self.edit_recording_row(0, Row::mark_shortened_submission);
-                }
-                // A full-screen scroll commits its row count at once. Only
-                // those additional evictions may complete a split tab here.
-                let retiring = (self.history.len() + self.screen.len() + incoming_archive_rows)
-                    .saturating_sub(self.retained);
-                let following = self.history.iter().chain(&self.screen).take(retiring);
-                let joined = old.split_tab_to_join(old.recording_end(continues), following, false);
-                let mut tabs = TextTabs { joined, ..TextTabs::default() };
-                record_retirement(
-                    &mut old,
-                    continues,
-                    self.logging,
-                    &mut self.text_log,
-                    &mut self.position,
-                    &self.unicode,
-                    self.ambiguous,
-                    &mut tabs,
-                );
-                if !self.text_log.refused {
-                    for index in 0..retiring.min(self.history.len()) {
-                        if tabs.remaining == 0 { break; }
-                        self.history.edit(index, |row| row.cover_retired_tab(&mut tabs.remaining));
-                    }
-                    for row in self.screen.iter_mut().take(retiring.saturating_sub(self.history.len())) {
-                        if tabs.remaining == 0 { break; }
-                        row.cover_retired_tab(&mut tabs.remaining);
-                    }
-                }
-            }
             if self.spares.len() < 2 {
                 old.recycle(0);
                 self.spares.push(old);
@@ -8855,173 +4653,6 @@ impl Model {
         }
     }
 
-    fn prepare_retiring_row(&mut self, old: &mut Row) -> bool {
-        if self.retiring_prefix.rows != 0 {
-            self.retiring_prefix.rows -= 1;
-            self.retiring_prefix.line_rows -= 1;
-            return true;
-        }
-        let reaches_screen = old.soft
-            && RecordingLine::through_end(self.screen.iter(), |row| row.recording_continues()).any(Row::may_revise_submitted_text)
-            && self.history.front_recording_reaches_screen();
-        if reaches_screen {
-            for row in RecordingLine::through_end(self.screen.iter_mut(), |row| row.recording_continues()) {
-                row.settle_restored_submission();
-            }
-        }
-        let has_wrapped_gap = old.recording_continues() && usize::from(old.wrapped_columns) > old.recording_end(false);
-        // A hard display split can still carry the prefix of an open
-        // recording revision whose edit is in a later fragment.
-        let has_submitted_split_prefix = old.has_pending_recording_split() && old.has_recorded_content();
-        if old.may_revise_submitted_text() || has_wrapped_gap && old.fully_submitted()
-            || has_submitted_split_prefix
-            || old.soft && (
-                self.history.first_revision_continues_front_recording()
-                || reaches_screen && RecordingLine::through_end(self.screen.iter(), |row| row.recording_continues())
-                    .any(Row::may_revise_submitted_text)
-        )
-        {
-            let mut boundary = None;
-            if let Some(plan) = self.retiring_recording_scopes(old) {
-                scopes_by_row(&plan.revised, |index, columns| {
-                    if index == 0 {
-                        old.reopen_recording_columns(columns);
-                    } else {
-                        self.edit_recording_row(index - 1, |row| row.reopen_recording_columns(columns));
-                        self.history.include_retired_edit(index - 1, &mut boundary);
-                    }
-                });
-                if plan.preserves_open_scope { self.preserve_open_recording_scope(0); }
-                self.retiring_prefix = plan.verified;
-                return plan.continues;
-            }
-            let rows = std::iter::once(&*old).chain(self.history.iter().chain(&self.screen));
-            let line = RecordingLine::inspect(rows, Some(self.recording_context()));
-            let continues = line.continues_at(0);
-            if line.revised && !old.has_retirement_text(continues) {
-                // No revision leaves retention here. Keep the following rows'
-                // saved text and boundary available for a later redraw.
-                return continues;
-            }
-            let archived = (line.rows - 1).min(self.history.len());
-            let mut restored = line.restored.clone();
-            if line.revised || restored.is_some() {
-                // Keep the line's submission decision after its first fragment leaves retention.
-                old.prepare_recording_fragment(&line, 0, &mut restored);
-                for index in 0..line.rows - 1 {
-                    let mut closes_gap = false;
-                    self.edit_recording_row(index, |row| {
-                        closes_gap = line.revised && row.is_pending_recording_gap();
-                        row.prepare_recording_fragment(&line, index + 1, &mut restored);
-                        if closes_gap { row.finish_pending_recording_split(); }
-                    });
-                    self.history.include_retired_edit(index, &mut boundary);
-                    // The revised prefix has left. Its inserted display gap
-                    // keeps an independent newline if it returns to view.
-                    if closes_gap && index > 0 {
-                        self.finish_pending_recording_splits(index - 1..index);
-                    }
-                }
-            } else if line.tab_shapes_changed {
-                old.accept_matching_tab_spelling(line.continues_at(0));
-                let mut next = 0;
-                while let Some(index) = self.history.next_revision_row(next).filter(|&index| index < archived) {
-                    self.history.edit(index, |row| row.accept_matching_tab_spelling(line.continues_at(index + 1)));
-                    next = index + 1;
-                }
-                for (index, row) in self.screen.iter_mut().take(line.rows - 1 - archived).enumerate() {
-                    row.accept_matching_tab_spelling(line.continues_at(archived + index + 1));
-                }
-            } else if !line.finalized {
-                match line.rows - 1 {
-                    0 => old.keep_pending_suffix(),
-                    index if index <= archived => self.history.edit(index - 1, Row::keep_pending_suffix),
-                    index => self.screen[index - archived - 1].keep_pending_suffix(),
-                }
-            }
-            if !line.revised && line.restored.is_none() {
-                // Full-screen scrolling retains the order and spelling of the
-                // still-submitted prefix, even if a later cell is pending.
-                self.retiring_prefix = RetiringPrefix {
-                    rows: line.submitted_prefix.min(line.last_content.unwrap_or(0)).saturating_sub(1),
-                    line_rows: line.rows - 1,
-                    tab_spelling: line.tab_shapes_changed,
-                };
-            }
-            return continues;
-        }
-        has_wrapped_gap && RecordingLine::fragments(self.history.iter().chain(&self.screen)).any(Row::has_text_content)
-    }
-
-    fn retiring_recording_scopes(&self, old: &Row) -> Option<RetiringScopes> {
-        let mut ends = Vec::new();
-        if let Some(prior) = old.submitted.as_ref().filter(|prior| prior.has_detached_join) {
-            ends.extend(prior.recording_joins().filter_map(|(column, detached)| detached.then_some((0, column))));
-        }
-        let mut end = (1, 0);
-        let mut separated = old.soft && !old.recording_continues();
-        if old.recording_continues() {
-            for (index, row) in self.history.iter().chain(&self.screen).enumerate() {
-                let index = index + 1;
-                if let Some(column) = row.submitted.as_ref().filter(|prior| prior.has_detached_join)
-                    .and_then(|prior| prior.recording_joins().find_map(|(column, detached)| detached.then_some(column)))
-                {
-                    end = (index, column);
-                    separated = true;
-                    break;
-                }
-                end = (index + 1, 0);
-                if !row.recording_continues() {
-                    separated = row.soft;
-                    break;
-                }
-            }
-        }
-        if ends.is_empty() && !separated { return None; }
-        ends.push(end);
-        let mut start = (0, 0);
-        let mut continues = false;
-        let mut preserves_open_scope = false;
-        let mut revised = Vec::new();
-        let mut verified = RetiringPrefix::default();
-        let row_at = |index| if index == 0 { old } else { self.normal_row(index - 1) };
-        let mut scopes: Vec<_> = ends.into_iter().filter(|&end| end != (0, 0)).map(|end| {
-            let scope = inspect_recording_scope(start..end, row_at);
-            start = end;
-            scope
-        }).collect();
-        self.resolve_ordered_tab_spelling(&mut scopes, 0..1, row_at);
-        for scope in scopes {
-            continues = scope.continues_at(0);
-            preserves_open_scope = continues && !scope.revised && scope.pending;
-            if scope.revised {
-                let columns = scope_columns(&scope.columns, 0);
-                if old.has_retiring_text_in_scope(columns.clone(), continues) {
-                    revised.push(scope.columns);
-                } else {
-                    // Drop stale coverage on the retiring row, keeping the
-                    // comparison for any continuation still in retention.
-                    revised.push(scope.columns.start..if columns.end == usize::MAX { (1, 0) } else { (0, columns.end) });
-                }
-            } else if continues && !scope.pending && !scope.tab_shapes_changed {
-                let rows = scope_rows(&scope.columns).end - 1;
-                verified = RetiringPrefix {
-                    rows: rows.min(scope.last_content.unwrap()).saturating_sub(1),
-                    line_rows: rows,
-                    tab_spelling: false,
-                };
-            }
-        }
-        Some(RetiringScopes { continues, preserves_open_scope, revised, verified })
-    }
-
-    fn preserve_open_recording_scope(&mut self, index: usize) {
-        if self.normal_row(index).submitted.as_ref().map_or(false, |prior| prior.end_kind == SubmissionEnd::ContinuedFlush) {
-            // The detached boundary that kept this record open was in the
-            // discarded prefix. Its surviving fragment still starts a scope.
-            self.edit_recording_row(index, |row| row.submitted.as_mut().unwrap().remember_submission_join(0, true));
-        }
-    }
     fn normal_row(&self, index: usize) -> &Row {
         if index < self.history.len() {
             &self.history[index]
@@ -9030,1018 +4661,63 @@ impl Model {
         }
     }
 
-    fn restore_text_prefix(&mut self, first: usize, end: usize, line: &RecordingLine) {
-        if line.restored.is_some() {
-            self.prepare_text_fragments(first..end, first, line, &mut line.restored.clone());
-        }
-    }
-
-    fn prepare_text_fragments(&mut self, rows: Range<usize>, first: usize, line: &RecordingLine, prefix: &mut Option<RestoredPrefix>) {
-        let archived = self.history.len();
-        for index in rows {
-            let mut prepare = |row: &mut Row| {
-                if prefix.is_some() || !row.is_inserted_recording_row() {
-                    row.prepare_recording_fragment(line, index - first, prefix);
-                }
-            };
-            if index < archived {
-                self.history.edit(index, prepare);
-            } else {
-                prepare(&mut self.screen[index - archived]);
-            }
-        }
-    }
-
-    fn exclude_text_rows(&mut self, rows: Range<usize>) {
-        let archived = self.history.len();
-        for index in rows {
-            if index >= archived {
-                self.screen[index - archived].excluded = true;
-            } else if !self.history[index].excluded {
-                self.history.edit(index, |row| row.excluded = true);
-            }
-        }
-    }
-
-    fn exclude_unrecorded_unit(&mut self, index: usize) {
-        if self.record_unit || self.normal_row(index).excluded { return; }
-        // Apply the source interval before a wrap can split or evict a row.
-        let (first, end) = if self.parked.is_none() && self.logging.unwrap_or(0) & 2 != 0 {
-            self.text_line_bounds(index)
-        } else {
-            (index, index + 1)
-        };
-        self.exclude_text_rows(first..end);
-    }
-
-    fn inspect_recording_line(&self, rows: Range<usize>) -> RecordingLine {
-        RecordingLine::inspect(rows.map(|index| self.normal_row(index)), Some(self.recording_context()))
-    }
-
-    fn submit_text_line(&mut self, first: usize, end: usize, boundary: bool) -> bool {
-        let line = if first + 1 == end && !self.normal_row(first).may_revise_submitted_text() {
-            RecordingLine::default()
-        } else {
-            self.inspect_recording_line(first..end)
-        };
-        let changed = self.submit_text_range(first..end, first..end, &line, boundary, [None, None]).changed;
-        if changed && !boundary {
-            if let Some(last) = (first..end).rev().find(|&index| self.normal_row(index).has_recorded_content()) {
-                self.mark_retained_submission_end(last, SubmissionEnd::Flushed);
-            }
-        }
-        changed
-    }
-
-    fn reopen_scopes(&mut self, scopes: &[ScopeState]) {
-        let revised: Vec<_> = scopes.iter().filter(|scope| scope.revised).map(|scope| scope.columns.clone()).collect();
-        scopes_by_row(&revised, |index, columns| {
-            self.edit_recording_row(index, |row| row.reopen_recording_columns(columns));
-        });
-    }
-
-    fn resolve_ordered_tab_spelling<'a>(&self, scopes: &mut [ScopeState], output_rows: Range<usize>,
-        row_at: impl Fn(usize) -> &'a Row,
-    ) {
-        let last_tab = match scopes.iter().rposition(ScopeState::may_change_tab_spelling) {
-            Some(index) => index,
-            None => return,
-        };
-        let mut position = self.position.clone();
-        for (index, scope) in scopes[..=last_tab].iter_mut().enumerate() {
-            let context = RecordingContext { position: &position, ..self.recording_context() };
-            resolve_scope_tab_spelling(scope, &row_at, context);
-            if index != last_tab {
-                advance_scope_output(scope, output_rows.clone(), &row_at, &mut position, self.recording_context());
-            }
-        }
-    }
-
-    fn recording_output_end(&self, index: usize, rows: Range<usize>, line: &RecordingLine,
-        scoped_continuations: Option<&[bool]>, erased_tail: Option<usize>,
-        empty_wrap_end: &mut usize, recording_wrap: &mut RecordingWrap,
-    ) -> usize {
-        let first = rows.start;
-        let end = rows.end;
-        let row = self.normal_row(index);
-        let continues = scoped_continuations.map_or_else(
-            || line.continues_at(index - first), |rows| rows[index - first]);
-        let continues = continues && row.state & ROW_RECORDING_BREAK == 0
-            && erased_tail.map_or(true, |last| index < last);
-        // A format mark at the start of a continuation has no display
-        // width. Retain empty preceding rows only for positioned text.
-        if continues && row.soft && index >= *empty_wrap_end && !row.has_recording_column_anchor() {
-            *empty_wrap_end = index + RecordingLine::through_end(index..end, |&i| self.normal_row(i).soft)
-                .take_while(|&i| !self.normal_row(i).has_recording_column_anchor()).count();
-        }
-        let trailing_erased = index < *empty_wrap_end && (*empty_wrap_end == end
-            || !self.normal_row(*empty_wrap_end - 1).soft);
-        let live_end = row.recording_end(false);
-        let keeps_columns = continues && !trailing_erased && recording_wrap.keeps_columns(index, row, live_end, line,
-            (index + 1..end).map(|i| self.normal_row(i)));
-        if keeps_columns { live_end.max(usize::from(row.wrapped_columns)) } else { live_end }
-    }
-
-    fn submit_text_range(&mut self, line_rows: Range<usize>, rows: Range<usize>, line: &RecordingLine, boundary: bool,
-        cuts: [Option<usize>; 2],
-    ) -> TextSubmission {
-        let first = line_rows.start;
-        let end = line_rows.end;
-        self.invalidate_retiring_prefix_at(first);
-        if line.excluded { return TextSubmission::default(); }
-        if line.revised && !boundary && line.last_content.is_none() {
-            return TextSubmission::default();
-        }
-        self.restore_text_prefix(first, end, line);
-        if !line.has_detached_join && !line.revised && line.tab_shapes_changed {
-            // An equivalent spelling is a receipt even when no bytes are due.
-            // Freeze it before a boundary changes the output tab column.
-            for index in rows.clone() {
-                self.edit_recording_row(index, |row| row.accept_recording_tab_spelling(0..usize::MAX));
-            }
-        }
-        let scoped_continuations = line.has_detached_join.then(|| {
-            let mut scopes = recording_scopes(line_rows.clone().map(|index| self.normal_row(index)), line, first);
-            let mut continues = vec![false; end - first];
-            for scope in &mut scopes {
-                if scope.revised && scope_rows(&scope.columns).len() > 1 {
-                    *scope = inspect_recording_scope(scope.columns.clone(), |index| self.normal_row(index));
-                }
-                scope.last_content = scope_last_content(&scope.columns, |index| self.normal_row(index));
-                if let Some(last) = scope.last_content {
-                    continues[scope.columns.start.0 - first..last - first].fill(true);
-                }
-                self.restore_matching_shifted_scope(scope);
-            }
-            self.resolve_ordered_tab_spelling(&mut scopes, rows.clone(), |index| self.normal_row(index));
-            for scope in scopes.iter().filter(|scope| scope.may_change_tab_spelling() && !scope.pending) {
-                self.accept_scope_tab_spelling(scope);
-            }
-            self.reopen_scopes(&scopes);
-            if rows.start == first && rows.end < end && scopes.iter().any(|scope| {
-                !scope.revised && scope.pending && scope.columns.start.0 < rows.end && scope.continues_at(rows.end - 1)
-            }) {
-                self.preserve_open_recording_scope(rows.end);
-            }
-            continues
-        });
-        let replay_line = line.revised && !line.has_detached_join;
-        let retires_revision = replay_line && (rows.start != first || rows.end != end)
-            && !rows.clone().all(|i| self.normal_row(i).is_inserted_recording_row()) && (
-            boundary || rows.clone().any(|index| {
-                let row = self.normal_row(index);
-                row.has_retirement_text(line.continues_at(index - first))
-                    || row.has_cell_revision() && row.has_recorded_content() && !row.has_text_content()
-            }) || rows.clone().any(|index| self.normal_row(index).has_recorded_content())
-                && (rows.end..end).all(|index| !self.normal_row(index).has_recording_content())
-        );
-        // A removed scope stops at its inserted neighbour. Its trailing
-        // erased cells cannot borrow content from the other scope.
-        let erased_tail = (!boundary && rows.end < end).then(|| {
-            let next = (rows.end..end).find(|&i| {
-                let row = self.normal_row(i);
-                row.is_inserted_recording_row() || row.has_text_content()
-            });
-            next.filter(|&i| self.normal_row(i).is_inserted_recording_row()).map(|_| {
-                rows.clone().rev().find(|&i| self.normal_row(i).has_text_content()).unwrap_or(rows.start)
-            })
-        }).flatten();
-        let mut replacement_empty_end = 0;
-        let mut replacement_wrap = RecordingWrap::default();
-        // A replacement with no surviving saved cells belongs only to the
-        // independently edited fragment. Its output leaves the original
-        // comparison available to the other fragments. Wrapped blank columns
-        // instead belong to the shared revision even without a visible glyph.
-        let replaces_split_body = retires_revision
-            && rows.clone().all(|index| {
-                let row = self.normal_row(index);
-                row.is_inserted_recording_row() || row.wholly_replaces_split_body()
-                    && (row.has_text_content() || self.recording_output_end(index, line_rows.clone(), line,
-                        scoped_continuations.as_deref(), erased_tail, &mut replacement_empty_end, &mut replacement_wrap) == 0)
-            })
-            && ((first..rows.start).chain(rows.end..end).any(|index| self.normal_row(index).has_pending_split_edit())
-                || rows.clone().any(|index| {
-                    self.normal_row(index).split_recording.as_ref().map_or(false, |split| split.split_after_scroll)
-                }));
-        let mut keeps_replacement_link = replaces_split_body;
-        // Finalizing a fully replaced fragment records its own new body.
-        // The original comparison on its siblings remains available for undo.
-        // Retirement below additionally resolves the removed layout links.
-        let retains_original_revision = replaces_split_body && rows.clone().any(|i| self.normal_row(i).has_text_content())
-            && (first..rows.start).chain(rows.end..end).any(|index| {
-            let row = self.normal_row(index);
-            row.split_edits().iter().any(|edit| !edit.empty_baseline && !row.split_edit_restored(edit))
-        }) && rows.clone().all(|submitted| self.normal_row(submitted).split_edits().iter().all(|edit|
-            self.normal_row(submitted).split_edit_restored(edit)
-                || (first..rows.start).chain(rows.end..end).any(|owner| self.normal_row(owner).split_edits().iter().any(|other|
-                    (edit.first_row, edit.last_row) == (other.first_row, other.last_row)
-                        && !self.normal_row(owner).split_edit_restored(other)))));
-        let independent_replacement = retains_original_revision
-            && (rows.start == 0 || !self.normal_row(rows.start - 1).soft) && !self.normal_row(rows.end - 1).soft;
-        if replaces_split_body && (!boundary || rows.clone().any(|index| !self.normal_row(index).split_edits().is_empty())) {
-            // A replacement can shorten its own fragment without committing
-            // the original revision. Keep the surviving body due, with its
-            // provenance intact in case a later retirement submits it.
-            let left = (first..rows.start).rev().find(|&index| {
-                self.normal_row(index).state & ROW_RECORDING_BREAK != 0
-            }).map_or(first, |index| index + 1);
-            let left = (first..left).rev().find(|&index| !self.normal_row(index).is_inserted_recording_row())
-                .filter(|&index| self.normal_row(index).split_recording.as_ref().map_or(false, |split| split.split_after_scroll))
-                .map_or(left, |index| {
-                    (first..index).rev().find(|&prior| !self.normal_row(prior).soft)
-                        .map_or(first, |prior| prior + 1)
-                });
-            let right = (rows.end - 1..end).find(|&index| {
-                self.normal_row(index).state & ROW_RECORDING_BREAK != 0
-            }).map_or(end, |index| index + 1);
-            let original_ends = rows.clone().flat_map(|index| self.normal_row(index).split_edits())
-                .map(|edit| edit.last_row).collect::<Vec<_>>();
-            let right = (right..end).rev().find(|&index| original_ends.contains(&self.normal_row(index).id))
-                .map_or(right, |index| index + 1);
-            // If the replacement removes the entire prefix between a gap
-            // and the surviving edit, that shortened fragment is independent.
-            let last_body = rows.clone().rev().find(|&index| !self.normal_row(index).is_inserted_recording_row())
-                .map(|index| self.normal_row(index));
-            let prefix = (first..rows.start).rev().find(|&index| !self.normal_row(index).is_inserted_recording_row());
-            let shortened_prefix = prefix.filter(|&index| {
-                let row = self.normal_row(index);
-                let removes_gap = rows.clone().any(|i| self.normal_row(i).is_inserted_recording_row());
-                (row.soft || row.split_recording.as_ref().map_or(false, |split| split.split_after_scroll)
-                    || index < self.history.len() && rows.clone().any(|i| {
-                        let owner = self.normal_row(i);
-                        owner.split_edits().iter().any(|edit|
-                            edit.first_row == row.id && !owner.split_edit_restored(edit))
-                    }))
-                    && (removes_gap || rows.end < end && self.normal_row(rows.end).is_inserted_recording_row()
-                        || index + 1 < rows.start && last_body.map_or(false, Row::has_pending_recording_split)
-                        || row.soft && last_body.map_or(false, |last| last.soft)
-                            && RecordingLine::through_end(rows.end..end, |i| self.normal_row(*i).soft)
-                                .all(|i| self.normal_row(i).wholly_replaces_split_body()))
-            }).map(|index| (first..index).rev().find(|&prior| !self.normal_row(prior).soft)
-                .map_or(first, |prior| prior + 1));
-            let shortens_successor = last_body.map_or(false, |row| {
-                row.soft || row.split_recording.as_ref().map_or(false, |split| split.split_after_scroll)
-                    || row.split_edits().iter().any(|edit| edit.last_row != row.id)
-            });
-            let has_scrolled_end = last_body.and_then(|row| row.split_recording.as_ref())
-                .map_or(false, |split| split.split_after_scroll);
-            let removed_continuation = last_body.map_or(false, |row| row.soft) || has_scrolled_end;
-            let retires_insert_at_archived_boundary = first < self.history.len() && cuts[0] == Some(self.history.len())
-                && self.normal_row(rows.end - 1).is_inserted_recording_row()
-                && last_body.is_some() && !removed_continuation;
-            let next_body = (rows.end..end).find(|&index| !self.normal_row(index).is_inserted_recording_row());
-            let inherits_scroll_revision = prefix.zip(next_body).and_then(|(prefix, tail)| {
-                if cuts[0] != Some(prefix + 1) || !self.normal_row(prefix).has_pending_recording_split()
-                    || !(prefix + 1..rows.start).all(|i| self.normal_row(i).is_inserted_recording_row())
-                    || !(self.normal_row(tail).soft || prefix > first && self.normal_row(prefix - 1).soft
-                        || self.normal_row(prefix).has_pending_split_edit()
-                        || rows.clone().filter(|&i| !self.normal_row(i).is_inserted_recording_row()).count() > 1)
-                    || !removed_continuation
-                    || !self.normal_row(tail).split_body().map_or(false, |body| body.end() != 0)
-                { return None; }
-                let first_prefix = (first..prefix).rev().find(|&i| !self.normal_row(i).soft).map_or(first, |i| i + 1);
-                let owners: Vec<_> = (tail..end).filter_map(|i| {
-                    let owner = self.normal_row(i);
-                    owner.split_edits().iter().any(|edit| edit.first_row == self.normal_row(first_prefix).id
-                        && !owner.split_edit_restored(edit)).then_some(owner.id)
-                }).collect();
-                (!owners.is_empty()).then_some((first_prefix, owners))
-            });
-            let inherits_scroll_revision = inherits_scroll_revision.or_else(|| {
-                // A counted scroll can retire the gap and only part of its
-                // replacement. Keep the original prefix tied to an active
-                // edit beyond the remaining replacement until it is removed.
-                let prefix = prefix?;
-                let next = next_body.filter(|&next| self.normal_row(next).wholly_replaces_split_body())?;
-                let retires_gap = cuts[0] == Some(prefix + 1)
-                    && rows.clone().any(|index| self.normal_row(index).is_inserted_recording_row());
-                let moves_gap = prefix + 1 == rows.start && self.normal_row(prefix).has_pending_recording_split()
-                    && (next + 1..end).any(|index| self.normal_row(index).is_inserted_recording_row());
-                if !removed_continuation || !(retires_gap || moves_gap) { return None; }
-                let first_prefix = (first..prefix).rev().find(|&i| !self.normal_row(i).soft).map_or(first, |i| i + 1);
-                let original = self.normal_row(first_prefix).id;
-                let owners: Vec<_> = (next + 1..end).filter_map(|index| {
-                    let row = self.normal_row(index);
-                    row.split_edits().iter().any(|edit| edit.first_row == original && !row.split_edit_restored(edit))
-                        .then_some(row.id)
-                }).collect();
-                (!owners.is_empty()).then_some((first_prefix, owners))
-            });
-            let shortens_following_line = next_body.filter(|&index| {
-                index == rows.end && last_body.map_or(false, |row| row.soft)
-                    && (rows.clone().any(|i| self.normal_row(i).is_inserted_recording_row())
-                        || rows.start > first && self.normal_row(rows.start - 1).is_inserted_recording_row())
-            });
-            let inherited_from = cuts[0].filter(|&cut| {
-                has_scrolled_end && cut > first && cut <= rows.start
-                    && self.normal_row(cut - 1).has_pending_split_edit()
-            }).map(|cut| self.normal_row(cut - 1).id);
-            if let Some(next) = shortens_following_line {
-                // The retired replacement shortened this fragment even
-                // if its surviving cells later match the old snapshot.
-                self.edit_recording_row(next, Row::mark_shortened_submission);
-            } else if let (Some(next), Some(owner)) = (next_body, inherited_from) {
-                self.edit_recording_row(next, |row| row.inherit_scroll_revision(owner));
-            }
-            if let (Some(prefix), Some(next)) = (shortened_prefix, next_body) {
-                let lower = self.normal_row(next);
-                let owners: Vec<_> = (prefix..rows.start).filter_map(|index| {
-                    let source = self.normal_row(index);
-                    source.split_edits().iter().any(|edit| !source.split_edit_restored(edit)
-                        && lower.split_edits().iter().any(|lower| (lower.first_row, lower.last_row) == (edit.first_row, edit.last_row)))
-                        .then_some(source.id)
-                }).collect();
-                if !owners.is_empty() {
-                    self.edit_recording_row(next, |row| {
-                        for owner in owners { row.inherit_scroll_revision(owner); }
-                    });
-                }
-            }
-            // Keep the opposite edit linked for comparison. The surviving
-            // tail itself was shortened even if that edit is later undone.
-            let serial_replacement = has_scrolled_end && shortened_prefix.is_some();
-            let linked_extent = next_body.map(|next| {
-                if serial_replacement {
-                    next + RecordingLine::through_end(next..end, |i| self.normal_row(*i).soft).count()
-                } else { next + 1 }
-            });
-            let linked_tail = next_body.zip(linked_extent).filter(|&(next, stop)| shortens_successor && prefix.map_or(false, |index| {
-                let row = self.normal_row(index);
-                let tail = self.normal_row(stop - 1);
-                !row.soft && row.has_pending_recording_split()
-                    && rows.clone().filter(|&i| !self.normal_row(i).is_inserted_recording_row()).count() == 1
-                    && (next..stop).any(|i| self.normal_row(i).split_edits().iter()
-                        .any(|edit| edit.first_row == row.id && edit.last_row == tail.id))
-            })).map(|(next, stop)| next..stop);
-            if let Some(tail) = &linked_tail {
-                if serial_replacement {
-                    // A previously displaced replacement does not commit
-                    // the revision still owned by this surviving end.
-                    let owners: Vec<_> = tail.clone().filter_map(|i| {
-                        let row = self.normal_row(i);
-                        row.split_edits().iter().any(|edit| !row.split_edit_restored(edit)).then_some(row.id)
-                    }).collect();
-                    self.edit_recording_row(tail.start, |row| {
-                        for owner in owners { row.inherit_scroll_revision(owner); }
-                    });
-                } else {
-                    self.edit_recording_row(tail.start, Row::mark_shortened_submission);
-                }
-            }
-            let isolated = next_body.filter(|_| linked_tail.is_none()).and_then(|next| {
-                // The downward shift discarded the last replacement on the
-                // upper side. The intervening gap still separates its neighbor.
-                if cuts == [Some(first), Some(rows.start)] && (next > rows.end || has_scrolled_end)
-                    && (first..rows.start).all(|index| self.normal_row(index).is_inserted_recording_row())
-                {
-                    return None;
-                }
-                let keeps_original_prefix = cuts[0].filter(|&cut| cut < rows.start)
-                    .map_or(false, |cut| (cut..rows.start).any(|index| self.normal_row(index).has_recording_content()));
-                if !shortens_successor || keeps_original_prefix
-                    || (first..rows.start).any(|index| self.normal_row(index).has_pending_split_edit()) {
-                    return None;
-                }
-                let stop = next + RecordingLine::through_end(next..end, |index| self.normal_row(*index).soft).count();
-                // Retiring a restored owner does not sever another outstanding
-                // edit that still spans the prefix and this surviving suffix.
-                if (next..stop).any(|i| {
-                    let owner = self.normal_row(i);
-                    owner.split_edits().iter().any(|edit| edit.first_row == self.normal_row(first).id
-                        && !owner.split_edit_restored(edit) && rows.clone().any(|j| {
-                            self.normal_row(j).split_edits().iter().any(|other|
-                                other.last_row == edit.last_row && (other.first_row == edit.first_row || self.normal_row(j).split_edit_restored(other)))
-                        }))
-                }) { return None; }
-                (next..stop).any(|index| {
-                    let row = self.normal_row(index);
-                    row.has_pending_split_edit() && !row.has_pending_recording_split()
-                }).then_some(next..stop)
-            });
-            let right = right.max(isolated.as_ref().map_or(right, |retained| retained.end));
-            // A hard replacement and the inserted row retire independently
-            // of an already submitted successor outside the scroll region.
-            let right = if retires_insert_at_archived_boundary && next_body.map_or(false, |next| {
-                (next..end).all(|i| self.normal_row(i).fully_submitted())
-            }) { rows.end } else { right };
-            if let Some(retained) = &isolated {
-                keeps_replacement_link = false;
-                // End the comparison on both edges of the gap. The retained
-                // fragment still occupies its own display rows after shifting.
-                for index in (first..rows.start).rev() {
-                    let row = self.normal_row(index);
-                    let inserted = row.is_inserted_recording_row();
-                    if !row.soft && row.has_pending_recording_split() {
-                        // Text on an independent inserted row settles only that row.
-                        // Neither that output nor retiring blanks submits the archived prefix.
-                        if index < self.history.len()
-                            && rows.clone().all(|i| {
-                                let retiring = self.normal_row(i);
-                                retiring.is_inserted_recording_row() || !retiring.has_retirement_text(false)
-                            })
-                        { break; }
-                        self.edit_recording_row(index, Row::finish_recording_split_link);
-                    }
-                    if !inserted { break; }
-                }
-                for index in rows.end..retained.start {
-                    self.edit_recording_row(index, Row::finish_recording_split_link);
-                }
-            }
-            let keeps_isolated_comparison = serial_replacement && isolated.as_ref().map_or(false, |tail| {
-                shortened_prefix.map_or(false, |prefix| {
-                    let id = self.normal_row(prefix).id;
-                    tail.clone().any(|index| self.normal_row(index).split_edits().iter().any(|edit| edit.first_row == id))
-                })
-            });
-            for index in (left..rows.start).chain(rows.end..right) {
-                if independent_replacement { continue; }
-                if serial_replacement && linked_tail.as_ref().map_or(false, |tail| tail.contains(&index))
-                    || keeps_isolated_comparison && isolated.as_ref().map_or(false, |tail| tail.contains(&index))
-                { continue; }
-                let inherited_by_preceding_scope = has_scrolled_end && cuts[0]
-                    .and_then(|cut| cut.checked_sub(1)).filter(|&preceding| preceding < first)
-                    .map_or(false, |preceding| {
-                        let source = self.normal_row(index).id;
-                        let start = RecordingLine::start(preceding, |row| self.normal_row(row).recording_continues());
-                        (start..=preceding).any(|row| self.normal_row(row).inherited_scroll_revisions().contains(&source))
-                    });
-                self.edit_recording_row(index, |row| {
-                    if !row.is_inserted_recording_row()
-                        && (isolated.as_ref().map_or(false, |retained| retained.contains(&index)) || !row.has_pending_split_edit())
-                    {
-                        if inherited_by_preceding_scope
-                            || inherits_scroll_revision.as_ref().map_or(false, |(_, owners)| owners.contains(&row.id))
-                            || !row.split_edits().is_empty() && row.split_edits().iter().all(|edit| row.split_edit_restored(edit))
-                        {
-                            row.mark_shortened_submission();
-                        } else if !row.has_current_independent_end() {
-                            row.reopen_split_body();
-                        }
-                    }
-                });
-            }
-            if let Some(index) = shortened_prefix.filter(|_| !independent_replacement) {
-                self.edit_recording_row(index, Row::mark_shortened_submission);
-            }
-            if let Some((prefix, owners)) = inherits_scroll_revision {
-                self.edit_recording_row(prefix, |row| {
-                    for owner in owners { row.inherit_scroll_revision(owner); }
-                });
-            }
-            if let Some(prefix) = shortened_prefix.filter(|_| has_scrolled_end && !boundary
-                && !(first..rows.start).any(|i| self.normal_row(i).has_pending_split_edit())) {
-                if let Some(next) = next_body.filter(|_| {
-                    (rows.end..end).all(|i| {
-                        let row = self.normal_row(i);
-                        row.is_inserted_recording_row() || row.fully_submitted()
-                    })
-                })
-                {
-                    self.finish_pending_recording_splits(prefix..next);
-                    keeps_replacement_link = false;
-                }
-            }
-        }
-        let archived = self.history.len();
-        let whole_line = rows == line_rows;
-        let mut joins = Vec::new();
-        let mut changed = false;
-        let mut tabs = TextTabs::default();
-        let settles_survivors = retires_revision && !replaces_split_body;
-        let retires_changed_body = settles_survivors && rows.clone().any(|index| {
-            let row = self.normal_row(index);
-            !row.is_inserted_recording_row() && row.may_revise_submitted_text()
-                && !(row.has_text_content() && row.wholly_replaces_split_body())
-        });
-        let mut commits_revision = false;
-        let submitted_end = rows.end;
-        let mut empty_wrap_end = 0;
-        let mut recording_wrap = RecordingWrap::default();
-        for index in rows.clone() {
-            let row = self.normal_row(index);
-            if whole_line && replay_line && (row.joins_submitted_line()
-                || row.submitted.as_ref().map_or(false, |prior| prior.submission_joins().next().is_some()))
-            {
-                joins.push(index);
-            }
-            let row_end = self.recording_output_end(index, line_rows.clone(), line,
-                scoped_continuations.as_deref(), erased_tail, &mut empty_wrap_end, &mut recording_wrap);
-            tabs.joined = row.split_tab_to_join(
-                row_end,
-                (index + 1..submitted_end).map(|next| self.normal_row(next)),
-                replay_line,
-            );
-            let independent_submission = !row.soft && row.submitted.as_ref().map_or(false, |prior| prior.fragment_end == FragmentEnd::Independent) || replay_line && index > first
-                && row.finalized_recording() && row.fully_submitted() && row.split_body().is_none()
-                && self.normal_row(index - 1).is_inserted_recording_row();
-            let mut submit_row = |row: &mut Row| {
-                let output_start = self.text_log.bytes.len();
-                let owns_revision = settles_survivors && !row.is_inserted_recording_row() && !(row.has_text_content() && row.wholly_replaces_split_body());
-                let detached = row.submitted.as_ref().map_or(false, |prior| prior.end_kind.detached());
-                let padding = row.detached_padding(0..row_end).pop();
-                if replay_line && !row.is_inserted_recording_row() && !independent_submission {
-                    row.reset_submission();
-                }
-                let changed = submit(row, row_end, boundary, scoped_continuations.is_some(), &mut self.text_log, &mut self.position,
-                    &self.unicode, self.ambiguous, &mut tabs);
-                commits_revision |= owns_revision && self.text_log.bytes.len() != output_start;
-                if let Some(gap) = padding.filter(|_| changed) {
-                    // The replacement snapshot can consume the join that excluded this padding.
-                    row.recorded_wrap_padding = gap.start as u16..gap.end as u16;
-                }
-                if detached {
-                    // An edited or first-time submission keeps its outgoing
-                    // separation at the end of the replacement snapshot.
-                    row.submitted.get_or_insert_with(RecordedRow::default).detach_tail();
-                }
-                if boundary && index + 1 == end {
-                    if let Some(prior) = &mut row.submitted {
-                        prior.finalized = true;
-                    }
-                }
-                changed
-            };
-            changed |= if index < archived {
-                self.history.edit(index, submit_row)
-            } else {
-                submit_row(&mut self.screen[index - archived])
-            };
-        }
-        if retires_revision && !replaces_split_body {
-            // Only bytes emitted by this revision commit it. Inserted independent
-            // rows have separate receipts, even when they retire in the same range.
-            // A projected blank can emit nothing before a zero-width mark.
-            // The surviving fragments keep their own newline boundaries.
-            for surviving in [first..rows.start, rows.end..end] {
-                let mut start = surviving.start;
-                while start < surviving.end {
-                    // Scroll has yet to move the rows. Assign the surviving
-                    // revision at the boundaries that the move will cut.
-                    let edge = cuts.into_iter().flatten().find(|&edge| start < edge && edge < surviving.end)
-                        .unwrap_or(surviving.end);
-                    let stop = (start..edge).find(|&index| self.normal_row(index).has_pending_recording_split())
-                        .map_or(edge, |index| index + 1);
-                    // Once part of the revision is written, every surviving
-                    // fragment is owed. A fragment which still owns an edit
-                    // can continue comparing against its original snapshot.
-                    let owns_edit = !commits_revision && !boundary && (start..stop).any(|index| {
-                        self.normal_row(index).may_revise_submitted_text()
-                    });
-                    let retains_mark_receipt = !commits_revision && !boundary && !retires_changed_body
-                        && (start..stop).all(|index| !self.normal_row(index).has_recording_column_anchor())
-                        && (start..stop).any(|index| !self.normal_row(index).format_views().is_empty());
-                    // A separately finalized sibling already owns its body
-                    // and end receipt. Submitting this part cannot reopen it.
-                    let retains_independent_receipt = (start..stop).all(|index| self.normal_row(index).fully_submitted())
-                        && self.normal_row(stop - 1).has_current_independent_end();
-                    if retains_mark_receipt || retains_independent_receipt { start = stop; continue; }
-                    if !owns_edit {
-                        self.prepare_text_fragments(start..stop, first, line, &mut None);
-                    }
-                    if self.normal_row(stop - 1).has_pending_recording_split() {
-                        self.edit_recording_row(stop - 1, Row::finish_pending_recording_split);
-                    }
-                    start = stop;
-                }
-            }
-        }
-        if changed {
-            for index in joins {
-                self.edit_recording_row(index, Row::clear_submission_joins);
-            }
-        }
-        TextSubmission { changed, keeps_replacement_link }
-    }
-    fn text_line_bounds(&self, cursor: usize) -> (usize, usize) {
-        let first = RecordingLine::start(cursor, |row| self.normal_row(row).recording_continues());
-        let total = self.history.len() + self.screen.len();
-        let end = cursor + RecordingLine::through_end(cursor..total, |index| self.normal_row(*index).recording_continues()).count();
-        (first, end)
-    }
-
-    fn recording_context(&self) -> RecordingContext<'_> {
-        RecordingContext { position: &self.position, unicode: &self.unicode, ambiguous: self.ambiguous }
-    }
-
-    fn recording_tail_finalized(&self, rows: Range<usize>) -> bool {
-        let tail = rows.end - 1;
-        let mut continuation_has_text = false;
-        for index in rows.rev() {
-            let row = self.normal_row(index);
-            if index != tail && row.joins_submitted_line() { break; }
-            if let Some(join) = row.last_interior_submission_join() {
-                let has_suffix = continuation_has_text || row.recording_end(false) > join
-                    || row.format_views().iter().enumerate().rev()
-                        .take_while(|(_, mark)| mark.column as usize >= join)
-                        .any(|(index, mark)| recording_item_key(mark.column as usize, false,
-                            row.format_on_preceding_fragment(index), false) >= submission_join_key(join));
-                return if has_suffix {
-                    row.submitted.as_ref().unwrap().finalized_after_join(join)
-                } else {
-                    row.finalized_recording()
-                };
-            }
-            if row.finalized_recording() {
-                // An empty replacement for a separately received line has
-                // its own ending, even when no body bytes will be emitted.
-                let erased_body = !row.submission_is_current() && row.has_recorded_content() && !row.has_text_content();
-                return !erased_body;
-            }
-            continuation_has_text = continuation_has_text || row.has_text_content();
-        }
-        false
-    }
-
-    fn record_line_feed(&mut self, crlf: bool) -> RecordingSplit {
-        self.accept_equivalent_tab_edits();
-        self.ensure_cursor();
-        let cursor = self.history.len() + self.cursor_row;
-        let (first, end) = self.text_line_bounds(cursor);
-        let mut submitted = first..end;
-        if (first..end).any(|index| {
-            let row = self.normal_row(index);
-            if row.state & ROW_RECORDING_BREAK != 0 {
-                if index < cursor {
-                    submitted.start = index + 1;
-                } else {
-                    submitted.end = submitted.end.min(index + 1);
-                }
-            }
-            row.excluded
-        }) {
-            self.exclude_text_rows(first..end);
-            return RecordingSplit::Inspect;
-        }
-        let position = (cursor, self.column + usize::from(self.wrap_pending));
-        if submitted != (first..end) {
-            if submitted.clone().all(|i| self.normal_row(i).is_inserted_recording_row()) {
-                let last = submitted.end - 1;
-                let finalized = self.recording_tail_finalized(submitted.clone());
-                if self.submit_text_line(submitted.start, submitted.end, true) || !finalized {
-                    self.edit_recording_row(last, |row| row.finalize_fragment(submitted.len() == 1));
-                    self.append_recording_newline(crlf);
-                }
-                return RecordingSplit::PendingContinuation;
-            }
-            // Keep the comparison across the moved rows, but a received LF
-            // belongs to the fragment between the surrounding scroll breaks.
-            let line = self.inspect_recording_line(first..end);
-            if !line.has_detached_join {
-                let last = submitted.end - 1;
-                let finalized = self.recording_tail_finalized(submitted.clone());
-                // Once this fragment has received its own newline, its
-                // snapshot travels with it. A later edit replaces that
-                // snapshot even if the inserted neighbour has moved away.
-                let independent = submitted.len() == 1 && (self.normal_row(last).submitted.as_ref()
-                    .map_or(false, |prior| prior.fragment_end == FragmentEnd::Independent)
-                    || submitted.start > first && self.normal_row(submitted.start - 1).is_inserted_recording_row());
-                if independent && self.normal_row(last).has_current_independent_end()
-                    || finalized && submitted.start > first && self.normal_row(submitted.start - 1).is_inserted_recording_row()
-                    && submitted.clone().all(|i| self.normal_row(i).fully_submitted() && self.normal_row(i).split_body().is_none())
-                { return RecordingSplit::KeepSnapshots; }
-                let changed = if line.revised {
-                    self.submit_text_range(first..end, submitted.clone(), &line, true, [None, None]).changed
-                } else {
-                    self.submit_text_line(submitted.start, submitted.end, true)
-                };
-                if !changed && finalized {
-                    return RecordingSplit::KeepSnapshots;
-                }
-                if submitted.start > first && (!line.revised || self.normal_row(submitted.start - 1).is_inserted_recording_row()) {
-                    // The local snapshot now owns this body and its newline.
-                    // A later flush of the prefix must not compare them again.
-                    self.edit_recording_row(submitted.start - 1, Row::finish_recording_split_link);
-                }
-                let single_fragment = submitted.len() == 1;
-                let submitted_start = submitted.start;
-                self.finish_pending_recording_splits(submitted);
-                self.edit_recording_row(last, |row| row.finalize_fragment(single_fragment));
-                if cursor != last {
-                    if !self.normal_row(cursor).has_text_content() {
-                        self.trim_preceding_recorded_gap(submitted_start..cursor);
-                    }
-                    self.edit_recording_row(cursor, |row| {
-                        row.submitted.get_or_insert_with(RecordedRow::default).finalize_tail();
-                    });
-                }
-                self.append_recording_newline(crlf);
-                return RecordingSplit::KeepSnapshots;
-            }
-        }
-        if let Some(mut scope) = self.recording_scope_at(first..end, position) {
-            self.restore_matching_shifted_scope(&mut scope);
-            resolve_scope_tab_spelling(&mut scope, |index| self.normal_row(index), self.recording_context());
-            let submitted = self.finalize_recording_scope(cursor, &scope);
-            if submitted {
-                self.reopen_body_before_split_padding(first, cursor);
-                self.append_recording_newline(crlf);
-            }
-            // If the wrap carries a pending revision in another record,
-            // keep its saved comparison until that revision is submitted.
-            if scope.columns.end.0 == cursor && scope.columns.end.1 != 0
-                && self.has_pending_recording_continuation(first..end, cursor)
-            {
-                return RecordingSplit::PendingContinuation;
-            }
-            if cursor + 1 < end {
-                if !self.normal_row(cursor).has_text_content() {
-                    self.trim_preceding_recorded_gap(scope.columns.start.0..cursor);
-                }
-                let finalized_fragment = cursor + 1 < scope_rows(&scope.columns).end;
-                let start = scope_columns(&scope.columns, cursor).start;
-                // The next row now starts independently. Remove only padding
-                // that was part of the old recording wrap.
-                self.edit_recording_row(cursor, |row| {
-                    let end = row.recording_end(false).max(row.format_views().last()
-                        .map_or(0, |mark| mark.column as usize));
-                    if let Some(prior) = &mut row.submitted {
-                        if end >= start && prior.column_end() > end && usize::from(row.wrapped_columns) > end {
-                            // This gap was included in the original submitted
-                            // wrap. A later explicit space is new output.
-                            row.recorded_wrap_padding = end as u16..row.wrapped_columns;
-                            let mut trimmed = prior.without_scopes(&[end..usize::MAX], true);
-                            if finalized_fragment { trimmed.finalize_tail(); }
-                            *prior = trimmed;
-                        }
-                        if finalized_fragment && end == start {
-                            prior.remember_submission_end(start, SubmissionEnd::FinalizedAfterFormat);
-                        }
-                    }
-                });
-            }
-            return RecordingSplit::KeepSnapshots;
-        }
-        let finalized = self.recording_tail_finalized(first..end);
-        let changed = self.submit_text_line(first, end, true);
-        let closes_continuation = cursor + 1 < end;
-        if closes_continuation {
-            // Submission covers the logical body before LF changes its links.
-            // Normalize its receipts for that split, including zero-width items.
-            self.trim_preceding_recorded_gap(first..cursor + 1);
-            // The cursor's LF will split this row from the continuation we just recorded.
-            if let Some(prior) = &mut self.screen[self.cursor_row].submitted {
-                prior.finalize_tail();
-            }
-        }
-        if changed || !finalized {
-            self.edit_recording_row(end - 1, |row| {
-                row.submitted.get_or_insert_with(RecordedRow::default).finalize_tail();
-            });
-            self.append_recording_newline(crlf);
-        }
-        if closes_continuation { RecordingSplit::KeepSnapshots } else { RecordingSplit::Inspect }
-    }
-
-    fn trim_preceding_recorded_gap(&mut self, rows: Range<usize>) {
-        // The split removes trailing blanks from the submitted comparison.
-        // Keep their screen columns available to the next actual edit.
-        for index in rows.rev() {
-            self.edit_recording_row(index, |row| {
-                let end = row.recording_end(false);
-                let wrapped = usize::from(row.wrapped_columns);
-                if end < wrapped && (row.fully_submitted() || row.submitted.as_ref().map_or(false, |prior| {
-                    let comparison = prior.compare(row.items(wrapped));
-                    !comparison.pending && !comparison.revised && !comparison.tab_shapes_changed
-                })) {
-                    row.trim_submitted_wrap_padding(end);
-                }
-            });
-            if self.normal_row(index).has_recording_column_anchor() { break; }
-        }
-    }
-
-    fn reopen_body_before_split_padding(&mut self, first: usize, cursor: usize) {
-        // Closing the later fragment removes the old padding from the
-        // earlier body's snapshot. Reflow can place the padding on the
-        // body's last row or on a continuation of its own.
-        let preceding = (first..cursor).rev().find(|&index| {
-            let row = self.normal_row(index);
-            !row.is_inserted_recording_row() || row.has_recording_content()
-        });
-        if let Some(padding) = preceding {
-            let row = self.normal_row(padding);
-            let live_end = row.recording_end(false);
-            let prefix = if row.last_interior_submission_join().is_some() {
-                Some(padding)
-            } else if !row.has_text_content() && padding > first
-                && self.normal_row(padding - 1).last_interior_submission_join().is_some()
-            {
-                Some(padding - 1)
-            } else { None };
-            if let Some(prefix) = prefix.filter(|_| row.has_pending_recording_split()
-                && live_end < usize::from(row.wrapped_columns) && row.submitted.as_ref().map_or(false, |prior| {
-                    prior.column_end() > live_end && prior.items_from(live_end).all(|item| item.text == [u16::from(b' ')])
-                }))
-            {
-                self.edit_recording_row(prefix, |row| row.reopen_recording_columns(&[0..usize::MAX]));
-                self.edit_recording_row(padding, Row::finish_pending_recording_split);
-            }
-        }
-    }
-
-    fn split_with_saved_records(&self, rows: Range<usize>, cursor: usize) -> RecordingSplit {
-        if self.has_pending_recording_continuation(rows, cursor) {
-            RecordingSplit::PendingContinuation
-        } else {
-            RecordingSplit::KeepSnapshots
-        }
-    }
-
-    fn has_pending_recording_continuation(&self, rows: Range<usize>, cursor: usize) -> bool {
-        self.normal_row(cursor).recording_continues()
-            && self.recording_scope_at(rows, (cursor, self.columns))
-                .map_or(false, |neighbor| neighbor.pending || neighbor.revised || neighbor.tab_shapes_changed)
-    }
-
-    fn recording_scope_at(&self, rows: Range<usize>, (cursor, column): RecordingPoint) -> Option<ScopeState> {
-        let joins = |index| self.normal_row(index).submitted.as_ref().filter(|prior| prior.has_detached_join);
-        let first = (rows.start..=cursor).rev().find_map(|index| {
-            let limit = if index == cursor { column + 1 } else { usize::MAX };
-            joins(index).and_then(|prior| {
-                let boundaries = prior.boundaries_from(0);
-                let past = boundaries.partition_point(|boundary| (boundary.column as usize) < limit);
-                boundaries[..past].iter().rfind(|boundary| boundary.width & DETACHED_SUBMISSION_JOIN != 0)
-                    .map(|boundary| (index, boundary.column as usize))
-            })
-        });
-        let past = (cursor..rows.end).find_map(|index| {
-            let start = if index == cursor { column + 1 } else { 0 };
-            joins(index).and_then(|prior| prior.recording_joins_from(start)
-                .find_map(|(column, detached)| detached.then_some((index, column))))
-        });
-        if first.is_none() && past.is_none() { return None; }
-        let columns = first.unwrap_or((rows.start, 0))..past.unwrap_or((rows.end, 0));
-        Some(inspect_recording_scope(columns, |index| self.normal_row(index)))
-    }
-
-    fn finalize_recording_scope(&mut self, cursor: usize, scope: &ScopeState) -> bool {
-        let last = scope_rows(&scope.columns).end - 1;
-        if scope.finalized && !scope.revised && !scope.pending {
-            if scope.tab_shapes_changed { self.accept_scope_tab_spelling(scope); }
-            if cursor < last {
-                self.edit_recording_row(cursor, |row| {
-                    row.submitted.get_or_insert_with(RecordedRow::default).finalize_tail();
-                });
-            }
-            return false;
-        }
-        self.invalidate_retiring_prefix_at(scope.columns.start.0);
-        let joins_original_row = scope_rows(&scope.columns).any(|index| !self.normal_row(index).is_inserted_recording_row());
-        let mut changed = false;
-        let mut tabs = TextTabs::default();
-        for index in scope.columns.start.0..=last {
-            let columns = scope_columns(&scope.columns, index);
-            let row = self.normal_row(index);
-            let row_end = row.recording_end(scope.continues_at(index));
-            tabs.joined = row.split_tab_to_join(row_end,
-                (index + 1..=last).map(|next| self.normal_row(next)), scope.revised);
-            let mut encoder = TextEncoder { position: &mut self.position, unicode: &self.unicode,
-                ambiguous: self.ambiguous, output: Some(&mut self.text_log) };
-            let mut submit = |row: &mut Row| {
-                if joins_original_row && row.has_text_content() { row.state &= !ROW_INSERTED_RECORDING_ROW; }
-                if scope.revised && scope.finalized && !scope.shortened
-                    && row.can_replace_recording_columns(row_end, columns.clone())
-                {
-                    return row.revise_recording_columns_in_place(row_end, columns.clone(), &mut tabs, &mut encoder);
-                }
-                if scope.revised { row.reopen_recording_columns(std::slice::from_ref(&columns)); }
-                row.submit_recording_columns(row_end, columns.clone(), &mut tabs, &mut encoder)
-            };
-            changed |= if index < self.history.len() {
-                self.history.edit(index, submit)
-            } else {
-                submit(&mut self.screen[index - self.history.len()])
-            };
-        }
-        if cursor < last {
-            self.edit_recording_row(cursor, |row| {
-                row.submitted.get_or_insert_with(RecordedRow::default).finalize_tail();
-            });
-        }
-        if changed || scope.revised || !scope.finalized {
-            self.edit_recording_row(last, |row| {
-                let prior = row.submitted.get_or_insert_with(RecordedRow::default);
-                if scope.columns.end.1 != 0 {
-                    prior.remember_submission_end(scope.columns.end.1, SubmissionEnd::Finalized);
-                } else if scope.last_content != Some(last) {
-                    let start = scope_columns(&scope.columns, last).start;
-                    // A finalized empty fragment has its own boundary at
-                    // column zero or on the right side of an interior join.
-                    prior.remember_submission_end(start, SubmissionEnd::FinalizedAfterFormat);
-                } else {
-                    prior.finalize_tail();
-                }
-            });
-            return true;
-        }
-        false
-    }
-
-    fn accept_scope_tab_spelling(&mut self, scope: &ScopeState) {
-        for index in scope_rows(&scope.columns) {
-            let columns = scope_columns(&scope.columns, index);
-            self.edit_recording_row(index, |row| row.accept_recording_tab_spelling(columns));
-        }
-    }
-
-    fn restore_matching_shifted_scope(&mut self, scope: &mut ScopeState) {
-        let rows = scope_rows(&scope.columns);
-        if !scope.revised || !scope.finalized || scope.shortened || rows.len() != 1 { return; }
-        let index = rows.start;
-        let columns = scope_columns(&scope.columns, index);
-        self.edit_recording_row(index, |row| {
-            if row.restore_matching_recording_columns(row.recording_end(false), columns) {
-                scope.revised = false;
-                scope.pending = false;
-            }
-        });
-    }
-
-    fn append_recording_newline(&mut self, crlf: bool) {
-        if self.retiring_prefix.tab_spelling {
-            self.retiring_prefix = RetiringPrefix::default();
-        }
-        if crlf {
-            self.text_log.append(&[13]);
-            self.position.append(13, &self.unicode, self.ambiguous);
-        }
-        self.text_log.append(&[10]);
-        self.position.append(10, &self.unicode, self.ambiguous);
-    }
     fn next_tab(&self, column: usize) -> usize {
         next_tab_stop(column, self.columns, &self.tab_stops)
     }
 
-    fn capture_position(&self, save_wrap: bool) -> SavedPosition {
-        let normal_screen = self.parked.is_none();
+    fn capture_position(&self) -> SavedPosition {
         let saved = SavedPosition {
-            row: self.cursor_row,
-            column: self.column,
-            wrap_pending: save_wrap && self.wrap_pending,
-            archived: None,
-            archive_lost: false,
-            normal_screen,
+            screen: self.screen_cursor(),
+            ..SavedPosition::default()
         };
-        if normal_screen {
-            let mut anchor = self.reflow_cursor();
-            anchor.wrap_pending &= save_wrap;
-            self.position_after_reflow(saved, Some(anchor))
+        if self.parked.is_none() {
+            self.position_after_reflow(saved, Some(self.reflow_cursor()))
         } else {
             saved
         }
     }
 
     fn restore_position(&mut self, saved: SavedPosition) {
-        self.settle_interrupted_cluster_redraw();
         self.clear_archived_anchors();
         self.cluster_row = 0;
-        if self.parked.is_none() && saved.normal_screen {
+        if self.parked.is_none() {
             let resolved = self.resolve_saved_position(saved);
             let cursor = resolved.unwrap_or_else(|| saved.screen_anchor(self.history.len()));
             self.place_reflow_cursor(cursor, resolved.is_some());
         } else {
-            self.cursor_row = saved.row.min(self.screen_rows - 1);
-            self.column = saved.column.min(self.columns - 1);
-            self.wrap_pending = saved.wrap_pending && self.column == self.columns - 1;
+            self.cursor_row = saved.screen.row.min(self.screen_rows - 1);
+            self.column = saved.screen.column.min(self.columns - 1);
+            self.wrap_pending = saved.screen.after_cell() && self.column == self.columns - 1;
         }
-        if self.origin {
+        self.reconcile_cursor_modes();
+    }
+
+    fn reconcile_cursor_modes(&mut self) {
+        if self.origin && !(self.margin_top..=self.margin_bottom).contains(&self.cursor_row) {
+            // Origin correction moves the cursor. A later save must capture
+            // this row even if the pre-correction row is still in history.
             self.cursor_row = self.cursor_row.clamp(self.margin_top, self.margin_bottom);
+            self.projected_cursor = None;
+        }
+        if !self.auto_wrap {
+            self.wrap_pending = false;
+            if let Some(cursor) = &mut self.projected_cursor {
+                *cursor = cursor.with_auto_wrap(false, self.columns);
+            }
         }
     }
 
-    fn save_cursor(&mut self, charset: Charset) {
-        self.saved_cursor = self.capture_cursor(charset);
-        self.keep_redraw_prefix_current();
-    }
-
-    fn capture_cursor(&self, charset: Charset) -> SavedCursor {
-        SavedCursor {
-            position: Some(self.capture_position(true)),
-            style: self.style,
-            origin: self.origin,
-            auto_wrap: self.auto_wrap,
-            charset,
-        }
-    }
-
-    fn restore_cursor(&mut self, source: &mut Source, saved: SavedCursor) {
-        self.style = saved.style;
-        self.origin = saved.origin;
-        self.auto_wrap = saved.auto_wrap;
-        source.charset = saved.charset;
-        self.restore_position(saved.position.unwrap_or_default());
-    }
-
-    fn reset(&mut self, charset: &mut Charset, hard: bool) {
-        self.settle_interrupted_cluster_redraw();
-        self.clear_archived_anchors();
-        self.inserted_gaps = Default::default();
+    fn invalidate_layout(&mut self) {
         self.erased_prefix = None;
         self.erased_tab_suffix = None;
         self.visible_continuation = None;
         self.positioned_space = None;
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+
+    fn reset(&mut self, hard: bool) {
+        self.clear_archived_anchors();
+        self.invalidate_layout();
         self.cluster_row = 0;
         self.style = Style::default();
         self.insert = false;
@@ -10053,18 +4729,17 @@ impl Model {
         self.wrap_pending = false;
         self.margin_top = 0;
         self.margin_bottom = self.screen_rows - 1;
-        self.saved_cursor = SavedCursor::default();
-        self.saved_position = None;
         self.cursor_visible = true;
-        if hard {
-            self.retiring_prefix = RetiringPrefix::default();
-            if self.parked.is_some() && self.logging.unwrap_or(0) & 1 != 0 {
+        if !hard {
+            *self.current_charset() = Charset::default();
+            *self.saved.active(self.parked.is_some()) = SavedCursor::default();
+        } else {
+            if self.parked.is_some() && self.recording_terminal() {
                 self.capture_terminal(true);
             }
-            self.flush_alternate_cr();
             self.parked = None;
             self.alternate = None;
-            self.normal_return = None;
+            self.saved = PerScreen::default();
             self.screen.clear();
             let row = self.new_row();
             self.screen.push_back(row);
@@ -10078,130 +4753,32 @@ impl Model {
             self.mouse_sgr = false;
             self.mouse_generation = self.mouse_generation.wrapping_add(1);
             self.tab_stops = DEFAULT_TABS;
-            self.sources
-                .iter_mut()
-                .for_each(|source| source.charset = Charset::default());
-            *charset = Charset::default();
+            self.charsets = [Charset::default(); 2];
         }
     }
 
     fn take_page(&mut self) -> Page {
         Page {
             screen: std::mem::take(&mut self.screen),
-            row: self.cursor_row,
-            column: self.column,
-            wrap: self.wrap_pending,
+            cursor: self.screen_cursor(),
             columns: self.columns,
             rows: self.screen_rows,
-            offscreen_cursor: self.offscreen_cursor.take(),
+            projected_cursor: self.projected_cursor.take(),
         }
     }
 
     fn use_page(&mut self, page: Page) {
         self.screen = page.screen;
-        self.cursor_row = page.row;
-        self.column = page.column;
-        self.wrap_pending = page.wrap;
-        self.offscreen_cursor = page.offscreen_cursor;
+        self.cursor_row = page.cursor.row;
+        self.column = page.cursor.column;
+        self.wrap_pending = page.cursor.after_cell();
+        self.projected_cursor = page.projected_cursor;
     }
 
-    fn select_screen(&mut self, source: &mut Source, mode: u32, enable: bool) -> Result<(), i32> {
-        if enable && self.observe && self.active_source < 2 {
-            self.observations.push(ReceiveObservation {
-                scalar: 0,
-                flags: 4,
-            });
-        }
-        if self.parked.is_some() == enable {
-            self.keep_redraw_prefix_current();
-            return Ok(());
-        }
-        if self.logging.unwrap_or(0) & 1 != 0 {
-            self.capture_terminal(true);
-        }
-        self.settle_interrupted_cluster_redraw();
-        self.cluster_row = 0;
-        self.archived_cluster = None;
-        if enable {
-            if self.logging.unwrap_or(0) & 2 != 0 {
-                self.flush_normal_text();
-            }
-            if mode == 1049 {
-                self.normal_return = Some(self.capture_cursor(source.charset));
-                self.alternate = None;
-            }
-            self.parked = Some(self.take_page());
-            if let Some(alternate) = self.alternate.take() {
-                let old_columns = alternate.columns;
-                let changed =
-                    alternate.columns != self.columns || alternate.rows != self.screen_rows;
-                self.use_page(alternate);
-                if changed {
-                    self.clip_alternate(old_columns, self.columns, self.screen_rows);
-                }
-            } else {
-                let row = self.new_row();
-                self.screen.push_back(row);
-                self.cursor_row = 0;
-                self.column = 0;
-                self.wrap_pending = false;
-            }
-        } else {
-            let parked = self.parked.as_ref().unwrap();
-            let return_state = if mode == 1049 { self.normal_return } else { None };
-            let auto_wrap = return_state.map_or(self.auto_wrap, |saved| saved.auto_wrap);
-            let height_changed = parked.rows != self.screen_rows;
-            let planned = if parked.columns != self.columns {
-                let active = parked.offscreen_cursor.unwrap_or(CursorAnchor {
-                    row: self.history.len() + parked.row,
-                    column: parked.column,
-                    wrap_pending: parked.wrap,
-                });
-                Some(reflow::normal(
-                    self,
-                    &parked.screen,
-                    self.reflow_cursors(active, auto_wrap),
-                    None,
-                    self.columns,
-                )?)
-            } else {
-                None
-            };
-            self.flush_alternate_cr();
-            let normal = self.parked.take().unwrap();
-            self.alternate = if mode == 1047 {
-                None
-            } else {
-                Some(self.take_page())
-            };
-            self.use_page(normal);
-            if let Some(saved) = return_state {
-                self.normal_return = None;
-                self.style = saved.style;
-                self.origin = saved.origin;
-                self.auto_wrap = saved.auto_wrap;
-                source.charset = saved.charset;
-            }
-            if let Some(planned) = planned {
-                self.apply_reflow(planned, self.columns, self.screen_rows);
-            } else if height_changed {
-                self.resize_normal_height(self.screen_rows);
-            }
-        }
-        self.inserted_gaps = Default::default();
-        self.erased_prefix = None;
-        self.erased_tab_suffix = None;
-        self.visible_continuation = None;
-        self.positioned_space = None;
-        self.layout_epoch = self.layout_epoch.wrapping_add(1);
-        Ok(())
-    }
-
-    fn escape(&mut self, source: &mut Source, command: Escape) -> Result<(), i32> {
+    fn escape(&mut self, command: Escape) -> Result<(), i32> {
         match command {
-            Escape::Index(left) => self.move_down(left, self.non_submitting_recording_split()),
+            Escape::Index(left) => self.move_down(left),
             Escape::ReverseIndex => {
-                self.settle_interrupted_cluster_redraw();
                 self.clear_archived_anchors();
                 self.cluster_row = 0;
                 self.wrap_pending = false;
@@ -10210,20 +4787,15 @@ impl Model {
                     None => self.scroll_region(self.margin_top, self.margin_bottom, 1, true, RowShift::Scroll),
                 }
             }
-            Escape::Save => self.save_cursor(source.charset),
-            Escape::Restore => self.restore_cursor(source, self.saved_cursor),
             Escape::Tab => {
                 self.tab_stops[self.column / 64] |= 1 << (self.column % 64);
-                self.keep_redraw_prefix_current();
             }
             Escape::Keypad(application) => {
                 self.application_keypad = application;
-                self.keep_redraw_prefix_current();
             }
-            Escape::Reset => self.reset(&mut source.charset, true),
+            Escape::Reset => self.reset(true),
             Escape::Designate(slot, graphics) => {
-                source.charset.designate(slot, graphics);
-                self.keep_redraw_prefix_current();
+                self.current_charset().designate(slot, graphics);
                 return Ok(());
             }
         }
@@ -10231,11 +4803,7 @@ impl Model {
     }
 
     fn csi(&mut self, source: &mut Source, command: Csi) -> Result<(), i32> {
-        if command.preserves_recorded_cells() {
-            self.keep_redraw_prefix_current();
-        }
         if let Csi::Reply(reply) = command {
-            if self.receive_only { return Ok(()); }
             use std::io::Write;
             let length_at = self.replies.len();
             self.replies.push(0);
@@ -10279,47 +4847,33 @@ impl Model {
                 match mode {
                     Mode::Wrap => {
                         self.auto_wrap = set;
-                        if !set {
-                            self.wrap_pending = false;
-                            if let Some(cursor) = &mut self.offscreen_cursor {
-                                cursor.wrap_pending = false;
-                            }
-                        }
-                        self.keep_redraw_prefix_current();
+                        self.reconcile_cursor_modes();
                     }
                     Mode::Cursor => {
                         self.cursor_visible = set;
-                        self.keep_redraw_prefix_current();
                     }
                     Mode::Paste => {
                         self.bracketed_paste = set;
-                        self.keep_redraw_prefix_current();
                     }
                     Mode::Newline => {
                         self.line_feed_returns = set;
-                        self.keep_redraw_prefix_current();
                     }
                     Mode::Insert => {
                         self.insert = set;
-                        self.keep_redraw_prefix_current();
                     }
                     Mode::ApplicationCursor => {
                         self.application_cursor = set;
-                        self.keep_redraw_prefix_current();
                     }
                     Mode::Mouse(tracking) => {
                         self.mouse_tracking = if set { tracking } else { 0 };
                         self.mouse_generation = self.mouse_generation.wrapping_add(1);
-                        self.keep_redraw_prefix_current();
                     }
                     Mode::MouseCoordinates => {
                         self.mouse_sgr = set;
                         self.mouse_generation = self.mouse_generation.wrapping_add(1);
-                        self.keep_redraw_prefix_current();
                     }
-                    Mode::Screen(mode) => self.select_screen(source, mode, set)?,
+                    Mode::ScreenCursor(mode) => self.set_cursor_mode(mode, set)?,
                     Mode::Origin => {
-                        self.settle_interrupted_cluster_redraw();
                         self.clear_archived_anchors();
                         self.origin = set;
                         self.cursor_row = if set { self.margin_top } else { 0 };
@@ -10327,21 +4881,24 @@ impl Model {
                         self.cluster_row = 0;
                         self.wrap_pending = false;
                     }
-                    Mode::SaveCursor => {
-                        if set {
-                            self.save_cursor(source.charset);
-                        } else {
-                            self.restore_cursor(source, self.saved_cursor);
-                        }
-                    }
                 }
             }
             return Ok(());
         } else if matches!(command, Csi::Reset) {
-            self.reset(&mut source.charset, false);
+            self.reset(false);
         } else if let Csi::Edit(edit) = command {
-            if !self.apply_edit(edit) {
-                return Ok(());
+            let affected = match edit {
+                Edit::EraseScreen(_) => Some(0..self.screen_rows),
+                Edit::EraseRow(_) | Edit::EraseCells(_) | Edit::ShiftCells { .. } => {
+                    Some(self.cursor_row..self.cursor_row + 1)
+                }
+                _ => None,
+            };
+            if self.apply_edit(edit) {
+                if let Some(rows) = affected {
+                    let end = rows.end.min(self.screen.len());
+                    self.update_history_tails(rows.start..end);
+                }
             }
         }
         Ok(())
@@ -10363,19 +4920,14 @@ impl Model {
                     else { relative_cursor_coordinate(self.column, columns, (0, self.columns - 1)) };
             }
             Edit::EraseRow(range) => {
-                self.settle_interrupted_cluster_redraw();
-                self.invalidate_retiring_prefix_at(self.history.len() + self.cursor_row);
                 self.clear_archived_anchors();
                 self.cluster_row = 0;
                 self.ensure_cursor();
                 let (start, end) = range.columns(self.column, self.columns);
                 self.erase_recording_cells(start, end);
-                self.settle_restored_recording_splits(self.history.len() + self.cursor_row);
                 return true;
             }
             Edit::EraseScreen(EraseRange::All) => {
-                self.settle_interrupted_cluster_redraw();
-                self.invalidate_retiring_prefix_at(self.history.len());
                 self.clear_archived_anchors();
                 self.cluster_row = 0;
                 while self.screen.len() < self.screen_rows {
@@ -10384,16 +4936,12 @@ impl Model {
                 }
                 for row in &mut self.screen {
                     row.erase(0, self.columns, self.style.erase(), self.content_stamp);
-                }
-                for row in 0..self.screen.len() {
-                    self.settle_restored_recording_splits(self.history.len() + row);
+                    row.erase_wrap_suffix();
                 }
                 return true;
             }
             Edit::EraseScreen(range) => {
-                self.settle_interrupted_cluster_redraw();
                 let first = if range == EraseRange::After { self.cursor_row } else { 0 };
-                self.invalidate_retiring_prefix_at(self.history.len() + first);
                 self.ensure_cursor();
                 let last = if range == EraseRange::Before { self.cursor_row + 1 } else { self.screen.len() };
                 for (offset, row) in self.screen.range_mut(first..last).enumerate() {
@@ -10403,50 +4951,34 @@ impl Model {
                         (0, self.columns)
                     };
                     row.erase(start, end, self.style.erase(), self.content_stamp);
-                }
-                for row in first..last {
-                    self.settle_restored_recording_splits(self.history.len() + row);
+                    if range == EraseRange::After { row.erase_wrap_suffix(); }
                 }
             }
             Edit::ClearScrollback => {
                 if self.parked.is_none() {
-                    self.retiring_prefix = RetiringPrefix::default();
                     let removed = self.history.len();
-                    self.offscreen_cursor = self.offscreen_cursor.and_then(|mut cursor| {
+                    self.projected_cursor = self.projected_cursor.and_then(|mut cursor| {
                         cursor.row = cursor.row.checked_sub(removed)?;
                         Some(cursor)
                     });
-                    if let Some(saved) = &mut self.saved_position { saved.discard_archive(); }
-                    if let Some(saved) = &mut self.saved_cursor.position { saved.discard_archive(); }
+                    if let Some(saved) = &mut self.saved.normal.position { saved.discard_archive(); }
                     self.archived_cluster = None;
                     self.history.clear(self.screen.front_mut());
                 }
                 return true;
             }
             Edit::EraseCells(count) => {
-                self.settle_interrupted_cluster_redraw();
-                self.invalidate_retiring_prefix_at(self.history.len() + self.cursor_row);
                 self.ensure_cursor();
                 let end = self.column + count.min(self.columns - self.column);
                 self.erase_recording_cells(self.column, end);
-                self.settle_restored_recording_splits(self.history.len() + self.cursor_row);
             }
             Edit::ShiftCells { count, insert } => {
-                self.settle_interrupted_cluster_redraw();
-                let index = self.history.len() + self.cursor_row;
-                self.invalidate_retiring_prefix_at(index);
                 self.ensure_cursor();
-                let row = &mut self.screen[self.cursor_row];
-                if self.column < row.tab_extent() && row.has_submission() && row.tab_comparison_column().is_none()
-                    && self.position.known {
-                    row.set_tab_comparison_column(Some((self.position.column % 8) as u8));
-                }
                 let row = &self.screen[self.cursor_row];
                 let wrap_extent = row.wrapped_columns.max(row.recorded_wrap_padding.end);
                 let keeps_wrap = row.soft && row.trimmed_wrap_padding()
                     && self.columns < usize::from(row.reflow_padding_width)
-                    && (self.column < row.text_end() || !insert && row.text_end() == 0 && row.has_submission()
-                        && row.recorded_wrap_padding.contains(&(self.column as u16)))
+                    && self.column < row.text_end()
                     && self.screen.get(self.cursor_row + 1).map_or(false, |next| {
                         next.trimmed_wrap_padding() && next.recorded_wrap_padding.start == 0
                             && !next.recorded_wrap_padding.is_empty()
@@ -10485,8 +5017,7 @@ impl Model {
                     && ((self.column + 1 == self.columns || self.column + count >= self.columns
                             && self.screen[self.cursor_row + 1].cells[0].width == 1) && row.cells.get(self.column).map_or(false, |c| c.width == 1 && row.text(*c) == [32])
                         || self.column == 0 && row.cells.first().map_or(false, |c| c.width == 2 && c.width as usize == self.columns));
-                let continues_previous = !insert && index != 0 && self.normal_row(index - 1).recording_continues();
-                let shortened = self.shift_cursor_cells(count.min(self.columns - self.column), insert, continues_previous);
+                self.shift_cursor_cells(count.min(self.columns - self.column), insert);
                 if keeps_wrap || shifts_promoted_gap || shifts_tab {
                     let row = &mut self.screen[self.cursor_row];
                     row.wrapped_columns = wrap_extent;
@@ -10501,32 +5032,22 @@ impl Model {
                         omitted..wrap_extent
                     };
                     row.set_promoted_wrap_padding(false);
-                    if !shifts_promoted_gap || row.has_recording_content() || row.has_submission() {
-                        row.mark_shortened_submission();
-                    }
                 }
                 if deletes_wide_prefix {
                     let row = &mut self.screen[self.cursor_row];
                     row.wrapped_columns = wrap_extent;
                     row.recorded_wrap_padding = wrap_extent.saturating_sub(count as u16)..wrap_extent;
-                    row.mark_shortened_submission();
                 }
                 if preserves_anchored_columns {
                     let row = &mut self.screen[self.cursor_row];
                     row.wrapped_columns = wrap_extent;
                     row.recorded_wrap_padding = wrap_extent..wrap_extent;
                 }
-                if shortened { self.edit_recording_row(index - 1, Row::mark_shortened_submission); }
                 if !insert && moves_content { self.restore_promoted_wrap_padding(); }
-                self.settle_restored_recording_splits(index);
-                if self.parked.is_none() {
-                    self.pending_tab_rows.set(self.cursor_row, self.screen[self.cursor_row].has_pending_tab_context());
-                }
             }
             Edit::ShiftRows { count, shift, down } => {
                 let top = if shift == RowShift::LineEdit { self.cursor_row } else { self.margin_top };
                 if !(self.margin_top..=self.margin_bottom).contains(&top) {
-                    self.keep_redraw_prefix_current();
                     return true;
                 }
                 self.scroll_region(top, self.margin_bottom, count, down, shift);
@@ -10535,7 +5056,6 @@ impl Model {
                 let bottom = match scroll_margin_bottom(top, bottom, self.screen_rows) {
                     Some(bottom) => bottom,
                     None => {
-                        self.keep_redraw_prefix_current();
                         return false;
                     }
                 };
@@ -10549,71 +5069,19 @@ impl Model {
             }
             Edit::ClearTab => {
                 self.tab_stops[self.column / 64] &= !(1 << (self.column % 64));
-                self.keep_redraw_prefix_current();
                 return true;
             }
             Edit::ClearTabs => {
                 self.tab_stops = [0; 16];
-                self.keep_redraw_prefix_current();
-                return true;
-            }
-            Edit::SavePosition => {
-                self.saved_position = Some(self.capture_position(false));
-                self.keep_redraw_prefix_current();
-                return true;
-            }
-            Edit::RestorePosition => {
-                if let Some(saved) = self.saved_position {
-                    self.restore_position(saved);
-                } else {
-                    self.keep_redraw_prefix_current();
-                }
                 return true;
             }
         }
-        self.settle_interrupted_cluster_redraw();
         self.clear_archived_anchors();
         self.cluster_row = 0;
         self.wrap_pending = false;
         true
     }
 
-    fn accept_equivalent_tab_edits(&mut self) {
-        if self.logging != Some(2) || self.parked.is_some() { return; }
-        let mut cursor = 0;
-        let history = self.history.len();
-        loop {
-            let archived = if cursor < history && self.history.has_pending_tabs() {
-                self.history.next_revision_row(cursor)
-            } else { None };
-            let index = match archived.or_else(|| self.pending_tab_rows.next(cursor.saturating_sub(history)).map(|row| history + row)) {
-                Some(index) if index < history + self.screen.len() => index,
-                _ => break,
-            };
-            cursor = index + 1;
-            if !self.normal_row(index).has_pending_tab_context() {
-                if index >= history { self.pending_tab_rows.set(index - history, false); }
-                continue;
-            }
-            let (first, end) = self.text_line_bounds(index);
-            let line = self.inspect_recording_line(first..end);
-            if !line.has_detached_join && !line.revised && line.tab_shapes_changed {
-                self.restore_text_prefix(first, end, &line);
-                // The accepted revision and the original comparison basis
-                // survive output from unrelated bodies and inverse edits.
-                for index in first..end {
-                    self.edit_recording_row(index, |row| {
-                        row.accept_recording_tab_spelling(0..usize::MAX);
-                        row.wrap_padding_flags &= !UNSUBMITTED_TAB_LAYOUT;
-                    });
-                    if index >= history { self.pending_tab_rows.set(index - history, false); }
-                }
-            }
-            // A genuinely different body stays unresolved. Visiting an
-            // already-covered independent ending must not discard its receipt.
-            cursor = end.max(cursor);
-        }
-    }
     pub fn screen_state(&self) -> ScreenState {
         let flags = (self.cursor_visible as u32)
             | ((self.parked.is_some() as u32) << 1)
@@ -10712,7 +5180,7 @@ impl Model {
         self.view_rows.clear();
         let mut previous = None;
         let history_size = if self.parked.is_none() {
-            self.history.edit_rows(false, |row| {
+            self.history.edit_rows(|row| {
                 row.refresh_plain();
                 normalize_row(row, &mut previous);
                 self.view_rows.push(view(row));
@@ -10759,8 +5227,7 @@ impl Model {
     pub fn creation_required(columns: usize, rows: usize, retained: usize) -> u64 {
         // VecDeque may round to a power-of-two allocation on older Rust toolchains.
         let row_capacity = (retained + 1).next_power_of_two() + (rows + 1).next_power_of_two() + 4;
-        (size_of::<Self>() + row_capacity * size_of::<Row>() + columns * 80 + 128 * 1024
-            + history::Scrollback::recording_index_required(retained)) as u64
+        (size_of::<Self>() + row_capacity * size_of::<Row>() + columns * 80 + 128 * 1024) as u64
     }
     pub fn set_limit(&mut self, limit: u64) -> Result<(), i32> {
         if limit < self.quota {
@@ -10777,19 +5244,8 @@ impl Model {
     fn restore_promoted_wrap_padding(&mut self) -> bool {
         let index = self.history.len() + self.cursor_row;
         if self.screen[self.cursor_row].positioned_wrap_anchors.retains_following()
-            && self.screen[self.cursor_row].recording_continues()
+            && self.screen[self.cursor_row].soft
             && self.screen.get(self.cursor_row + 1).map_or(false, Row::preserves_preceding_columns) {
-            return false;
-        }
-        if self.screen[self.cursor_row].recording_continues()
-            && !self.screen[self.cursor_row].promoted_wrap_padding()
-            && self.screen[self.cursor_row].tabs.is_empty()
-            && self.screen[self.cursor_row].has_positioned_graphic(0..usize::from(self.screen[self.cursor_row].recorded_wrap_padding.start))
-            && !self.screen[self.cursor_row].recorded_wrap_padding.is_empty()
-            && self.screen[self.cursor_row].submitted.as_ref().map_or(false, |prior| prior.check_restoration)
-            && self.screen.get(self.cursor_row + 1).map_or(false, |next| next.cells.first()
-                .map_or(false, |cell| cell.width > 0 && cell.anchors_wrap_padding && next.text(*cell) != [32])) {
-            self.screen[self.cursor_row].set_promoted_wrap_padding(true);
             return false;
         }
         let preceding = index > 0 && (self.cursor_row > 0 || self.history.has_trimmed_wraps())
@@ -10804,10 +5260,6 @@ impl Model {
         }
         let last = current.graphics.extent().saturating_sub(1);
         let last = last.saturating_sub(usize::from(current.cells.get(last).map_or(false, |cell| cell.width == -1)));
-        if (preceding || current.promoted_wrap_padding()) && current.cells.get(last).map_or(false, |cell| cell.width > 0 && current.text(*cell) == [32]
-            && current.submitted.as_ref().map_or(false, |prior| prior.matches_cell(last, current.text(*cell), cell.width as usize))) {
-            return false;
-        }
         // A positioned prefix owns the columns before it, not the temporary
         // gap before an unpositioned suffix sharing its reflowed display row.
         // Release only that row's interval; retain the preceding projection.
@@ -10819,7 +5271,7 @@ impl Model {
             && current.format_views().get(current.format_views().partition_point(|mark|
                 mark.column <= u32::from(current.recorded_wrap_padding.start)))
                 .map_or(true, |mark| mark.column >= u32::from(current.recorded_wrap_padding.end))
-            && !(current.recording_continues() && self.screen.get(self.cursor_row + 1).map_or(false, Row::preserves_preceding_columns))
+            && !(current.soft && self.screen.get(self.cursor_row + 1).map_or(false, Row::preserves_preceding_columns))
             && current.has_positioned_graphic(0..usize::from(current.recorded_wrap_padding.start))
             && !current.has_positioned_graphic(usize::from(current.recorded_wrap_padding.start)..current.cells.len())
         {
@@ -10829,26 +5281,13 @@ impl Model {
         // A surviving received item retains the preceding logical columns.
         // A glyph replacing a tab slot retains that tab's projection instead;
         // erasing the final such anchor must still release the obsolete gap.
-        if preceding && (current.preserves_preceding_columns() || last > 0
-            && !current.recorded_wrap_padding.contains(&(last as u16))
-            && !(current.recorded_wrap_padding.start == 0 && usize::from(current.recorded_wrap_padding.end) == last)
-            && self.normal_row(index - 1).submitted.as_ref().map_or(false, |prior|
-                prior.column_end() >= usize::from(self.normal_row(index - 1).recorded_wrap_padding.end))
-            && current.submitted.as_ref().map_or(false, |prior|
-                prior.matches_cell(last, current.text(current.cells[last]), current.cells[last].width.max(0) as usize)))
+        if preceding && current.preserves_preceding_columns()
             && current.cells.get(last).map_or(false, |cell| cell.width > 0
                 && !cell.blank.replaced_tab_slot()) {
             return false;
         }
-        if self.screen[self.cursor_row].promoted_wrap_padding() && self.screen[self.cursor_row].recording_continues()
-            && self.screen.get(self.cursor_row + 1).map_or(false, |next| {
-                let comparison = next.compare_submission(next.recording_end(next.soft));
-                comparison.pending || comparison.revised
-            })
-        { return false; }
-        // Removing the last continuation item invalidates its temporary
-        // projection even when that item was submitted before the erase.
-        // Submission coverage is handled separately below.
+        if self.screen[self.cursor_row].promoted_wrap_padding() && self.screen[self.cursor_row].soft
+            && self.screen.get(self.cursor_row + 1).map_or(false, Row::has_text_content) { return false; }
         if preceding && !current.has_text_content() && current.tabs.is_empty() {
             self.edit_retained_row(index - 1, |prior| {
                 prior.wrap_padding_flags &= !STABLE_WRAP_PROJECTION;
@@ -10884,16 +5323,13 @@ impl Model {
         // already submitted. An empty continuation or an unpositioned leading
         // glyph no longer needs the temporary projection of the previous gap.
         let head = if row.recorded_wrap_padding.start == 0 {
-            let last = row.graphics.extent().saturating_sub(1);
-            let unchanged = row.cells.get(last).map_or(false, |cell| cell.width > 0
-                && row.submitted.as_ref().map_or(false, |prior| prior.matches_cell(last, row.text(*cell), cell.width as usize)));
-            usize::from(row.recorded_wrap_padding.end).min(if unchanged { last } else { usize::MAX })
+            usize::from(row.recorded_wrap_padding.end)
         } else { 0 };
         let unpositioned_head = (interval_end.is_some() || anchored_prefix) && !row.preserves_preceding_columns()
             && (row.graphics.extent() == 0 || row.graphics.count() == 1
                 && row.graphics.extent() == head + 1 && row.cells[head].width == 1
                 && !row.cells[head].blank.replaced_tab_slot());
-        if !unpositioned_head && row.compare_submission(row.recording_end(row.soft)) != RecordingComparison::default() {
+        if !unpositioned_head && row.has_text_content() {
             row.set_promoted_wrap_padding(promoted);
             return false;
         }
@@ -10917,9 +5353,7 @@ impl Model {
             self.edit_retained_row(index - 1, |prior| {
                 prior.set_promoted_wrap_padding(false);
                 if prior.text_end() > usize::from(prior.recorded_wrap_padding.end) {
-                    let comparison = prior.compare_submission(prior.recording_end(true));
-                    prior.set_promoted_wrap_padding((comparison.pending || comparison.revised)
-                        && prior.has_positioned_graphic(usize::from(prior.recorded_wrap_padding.start)..prior.cells.len()));
+                prior.set_promoted_wrap_padding(prior.has_positioned_graphic(usize::from(prior.recorded_wrap_padding.start)..prior.cells.len()));
                 }
             });
         }
@@ -10929,7 +5363,6 @@ impl Model {
     fn erase_recording_cells(&mut self, requested_start: usize, requested_end: usize) {
         let row = &self.screen[self.cursor_row];
         let Range { start, end } = row.glyph_columns(requested_start, requested_end);
-        let shortened_before = row.shortened_submission();
         let starts_line = self.cursor_row.checked_sub(1).and_then(|i| self.screen.get(i))
             .or_else(|| self.history.back()).map_or(true, |previous| !previous.soft);
         // Erased cells retain their display addresses. Once every column of a
@@ -10972,14 +5405,16 @@ impl Model {
         let complete = completes_clear || start == 0 && end == self.columns;
         let continuation = self.screen.get(self.cursor_row + 1);
         let (first_graphic, first_character) = continuation.filter(|_| complete && tracks_erases).map_or((usize::MAX, usize::MAX), |next| {
-            if let Some((id, revision, first, character)) = self.visible_continuation {
-                if (id, revision) == (next.id, next.content_revision) { return (first, character); }
+            if let Some(entry) = self.visible_continuation.filter(|entry| entry.matches(next)) {
+                return (entry.first_graphic, entry.first_character);
             }
             let first = next.cells.iter().position(|cell| cell.width > 0).unwrap_or(usize::MAX);
             let character = (first < next.cells.len()).then_some(first)
                 .and_then(|i| next.cells[i..].iter().position(|cell| cell.width > 0 && next.text(*cell) != [32]).map(|offset| i + offset))
                 .unwrap_or(usize::MAX);
-            self.visible_continuation = Some((next.id, next.content_revision, first, character));
+            self.visible_continuation = Some(VisibleContinuation {
+                row: next.id, revision: next.content_revision, first_graphic: first, first_character: character,
+            });
             (first, character)
         });
         let continuation_text = self.columns < usize::from(row.reflow_padding_width) && first_graphic != usize::MAX;
@@ -11017,10 +5452,10 @@ impl Model {
         let addressed_continuation = continuation.filter(|_| first_character < self.columns && continuation_reaches_margin)
             .and_then(|next| next.cells.get(first_graphic))
             .map_or(false, |cell| cell.anchors_wrap_padding && first_graphic < first_character);
-        let following_tab_part = leads_tab && continuation.map_or(false, |next| next.soft && next.recording_continues());
-        let tab_tail_anchor = following_tab_part && !continuation_reaches_margin && RecordingLine::through_end(
-            self.screen.iter().skip(self.cursor_row + 2), |next| next.soft && next.recording_continues())
-            .take_while(|next| !next.is_inserted_recording_row())
+        let following_tab_part = leads_tab && continuation.map_or(false, |next| next.soft);
+        let tab_tail_anchor = following_tab_part && !continuation_reaches_margin && through_end(
+            self.screen.iter().skip(self.cursor_row + 2), |next| next.soft)
+
             .any(|next| if first_graphic == usize::MAX {
                 !next.positioned_wrap_anchors.is_empty() || next.cells.first()
                     .map_or(false, |cell| cell.width > 0 && cell.anchors_wrap_padding)
@@ -11033,16 +5468,14 @@ impl Model {
                 || row.format_views().iter().any(|mark| mark.column as usize + 2 >= self.columns
                 || leads_tab || first_character == first_graphic || row.promoted_wrap_padding()
                 || first_character < self.columns && first_graphic > 0));
-        let last_tab_before_mark = !starts_line && !row.tabs.is_empty() && row.trimmed_wrap_padding()
-            && row.submitted.is_some() && continuation.map_or(false, |next| next.format_views().first().map_or(false, |m| m.column == 0));
         let anchored_next_mark = !starts_line && row.soft && row.trimmed_wrap_padding()
             && self.columns < usize::from(row.reflow_padding_width) && continuation.map_or(false, |next|
                 next.format_views().first().map_or(false, |mark| mark.column == 0)
                     && next.cells.first().map_or(false, |cell| cell.width > 0 && cell.anchors_wrap_padding));
         let revision = (row.content_revision, row.tab_revision);
-        let retained_leading_positions = self.visible_continuation.filter(|&(id, rev, first, character)| {
-            row.id == id && row.content_revision == rev && (end <= first || start > character
-                || start > first && end <= character)
+        let retained_leading_positions = self.visible_continuation.filter(|entry| {
+            entry.matches(row) && (end <= entry.first_graphic || start > entry.first_character
+                || start > entry.first_graphic && end <= entry.first_character)
         });
         let promoted_position = row.promoted_wrap_padding() && row.has_positioned_space_before(end, &mut self.positioned_space);
         let following_position = continuation.map_or(false, |next| next.preserves_preceding_columns()
@@ -11058,8 +5491,7 @@ impl Model {
             && row.graphics.extent() > end
             && row.graphics.extent() < usize::from(extent)
             && row.cells.get(row.graphics.extent() - 1).map_or(false, |cell| cell.width != 0)
-            && (row.submitted.as_ref().map_or(false, |prior| prior.column_end() >= usize::from(extent))
-                || row.promoted_wrap_padding() && following_position)
+            && row.promoted_wrap_padding() && following_position
             && continuation.map_or(false, Row::has_live_graphic) || inherited_position || following_position
             && row.text_end() < usize::from(extent) && !row.positioned_wrap_anchors.is_empty();
         let retained_space = retained_following_position && row.has_positioned_space_before(start, &mut self.positioned_space);
@@ -11100,12 +5532,11 @@ impl Model {
                 self.edit_retained_row(previous - 1, |row| row.set_promoted_wrap_padding(false));
             }
         }
-        if let Some((id, _, first, character)) = retained_leading_positions {
-            self.visible_continuation = Some((id, self.screen[self.cursor_row].content_revision, first, character));
+        if let Some(entry) = retained_leading_positions {
+            self.visible_continuation = Some(VisibleContinuation { revision: self.screen[self.cursor_row].content_revision, ..entry });
         }
         let row = &mut self.screen[self.cursor_row];
         let lost_last_item = (row.content_revision, row.tab_revision) != revision && row.tabs.is_empty()
-            && (anchored_next_mark || last_tab_before_mark)
             && row.format_views().is_empty() && !row.has_live_graphic();
         if anchored_next_mark && lost_last_item {
             // The received glyph at the mark still anchors the entire preceding
@@ -11117,12 +5548,6 @@ impl Model {
             if self.normal_row(previous).soft && self.normal_row(previous).trimmed_wrap_padding() {
                 self.edit_retained_row(previous, |row| row.set_promoted_wrap_padding(true));
             }
-        } else if last_tab_before_mark && lost_last_item {
-            let index = self.history.len() + self.cursor_row - 1;
-            let previous = self.normal_row(index);
-            if previous.soft && previous.promoted_wrap_padding()
-                && previous.text_end() <= usize::from(previous.recorded_wrap_padding.start)
-            { self.edit_retained_row(index, |row| row.set_promoted_wrap_padding(false)); }
         }
         if addressed_after_tab {
             // The erased row contributes no text. The tab-only continuation
@@ -11168,10 +5593,6 @@ impl Model {
             if inherited_position { row.set_promoted_wrap_padding(true); }
             if retained_space || interior_graphic {
                 row.recorded_wrap_padding = extent..extent;
-                if !shortened_before && row.shortened_submission()
-                    && row.compare_submission(row.recording_end(true)) == RecordingComparison::default() {
-                    row.state &= !ROW_SHORTENED_SUBMISSION;
-                }
             }
             // Keep the established padding projection: the surviving item
             // retains its position, not every display cell before it.
@@ -11188,7 +5609,7 @@ impl Model {
         self.erased_prefix = Some(ErasedPrefix { row: row.id, revision: row.revision, end, live, projected_mark });
     }
 
-    fn shift_cursor_cells(&mut self, width: usize, insert: bool, continues_previous: bool) -> bool {
+    fn shift_cursor_cells(&mut self, width: usize, insert: bool) {
         let row = &self.screen[self.cursor_row];
         let cleared = self.erased_prefix.filter(|p| p.row == row.id && p.revision == row.revision
             && self.column < p.end);
@@ -11198,11 +5619,11 @@ impl Model {
             lost.filter(|&i| !row.cells.get(i).map_or(false, |c| c.blank.erased())).count()
         });
         let content_end = row.recording_end(false);
-        let unpositioned_tail = if row.soft && row.recording_continues() && row.shift_reaches_body(self.column, content_end) {
+        let unpositioned_tail = if row.soft && row.shift_reaches_body(self.column, content_end) {
             let mut mark = false;
             let mut positioned = false;
-            for next in RecordingLine::through_end(self.screen.iter().skip(self.cursor_row + 1),
-                |next| next.soft && next.recording_continues()).take_while(|next| !next.is_inserted_recording_row()) {
+            for next in through_end(self.screen.iter().skip(self.cursor_row + 1),
+                |next| next.soft) {
                 mark |= !next.format_views().is_empty();
                 positioned |= next.has_recording_cells()
                     || next.formats.as_ref().map_or(false, |formats| formats.positioned != 0);
@@ -11210,15 +5631,13 @@ impl Model {
             }
             mark && !positioned
         } else { false };
-        let shortened = self.screen[self.cursor_row].shift_cells(
-            self.column,
-            width,
-            self.columns,
+        let shift = CellShift { start: self.column, count: width, columns: self.columns, insert };
+        self.history.shift_joins(row, shift);
+        self.screen[self.cursor_row].shift_cells(
+            shift,
             content_end,
-            insert,
             self.style.erase(),
             self.content_stamp,
-            continues_previous,
             unpositioned_tail,
         );
         if let Some(mut prefix) = cleared {
@@ -11236,17 +5655,17 @@ impl Model {
             prefix.revision = row.revision;
             self.erased_prefix = Some(prefix);
         }
-        shortened
     }
 
     fn update_positioned_space_after_edit(&mut self, revision: i64, changed: Range<usize>) {
         let row = &self.screen[self.cursor_row];
-        if let Some((id, old, witness, checked)) = self.positioned_space {
-            if id == row.id && old == revision {
+        if let Some(entry) = &mut self.positioned_space {
+            if entry.row == row.id && entry.revision == revision {
                 // Unchanged prefix cells retain their negative search result.
                 // A changed witness is rediscovered only if it is still a space.
-                let witness = if changed.contains(&witness) { usize::MAX } else { witness };
-                self.positioned_space = Some((id, row.content_revision, witness, checked.min(changed.start)));
+                if changed.contains(&entry.witness) { entry.witness = usize::MAX; }
+                entry.revision = row.content_revision;
+                entry.checked = entry.checked.min(changed.start);
             }
         }
     }
@@ -11254,10 +5673,6 @@ impl Model {
     fn apply_recording_erase(&mut self, start: usize, end: usize, glyph: Range<usize>, starts_line: bool) {
         let row = &mut self.screen[self.cursor_row];
         let empty = !row.has_items_in(start..end);
-        let preserves_submitted_gap = row.promoted_wrap_padding() && empty
-            && row.submitted.as_ref().map_or(false, |prior| prior.complete)
-            && row.recorded_wrap_padding.contains(&(start as u16)) && end <= usize::from(row.recorded_wrap_padding.end);
-        let beyond_body = empty && row.promoted_wrap_padding() && row.fully_submitted() && start >= row.recording_end(false);
         let empty_before_margin_glyph = empty && row.soft && row.trimmed_wrap_padding() && !starts_line
             && end <= self.columns.saturating_sub(2)
             && row.cells.get(self.columns.saturating_sub(2)).map_or(false, |cell| cell.width == 2 && (cell.blank.beyond_wrap() || cell.anchors_wrap_padding))
@@ -11272,10 +5687,7 @@ impl Model {
             };
         let emptied_margin = empty && row.soft && row.trimmed_wrap_padding() && row.wrapped_columns == 0
             && row.recorded_wrap_padding == (self.columns as u16..self.columns as u16);
-        let blank_wrap = empty && row.soft && row.trimmed_wrap_padding() && row.fully_submitted()
-            && row.text_end() == 0 && row.recorded_wrap_padding.is_empty();
-        if empty_before_margin_glyph || emptied_margin || blank_wrap || preserves_submitted_gap || beyond_body || !row.soft && empty && start >= row.text_end()
-            && row.submitted.as_ref().map_or(false, |prior| prior.complete) {
+        if empty_before_margin_glyph || emptied_margin {
             row.erase_glyphs(glyph.clone(), self.style.erase(), self.content_stamp, None);
             return;
         }
@@ -11293,39 +5705,14 @@ impl Model {
                 next.trimmed_wrap_padding() && next.recorded_wrap_padding.start == 0
                     && !next.recorded_wrap_padding.is_empty()
             });
-        let covered_tab_prefix = row.soft && row.trimmed_wrap_padding()
-            && end == self.columns && row.text_end() <= start
-            && row.tabs.iter().any(|tab| usize::from(tab.end) > start)
-            && next.map_or(false, |next| {
-                (self.columns < usize::from(row.reflow_padding_width) && row.fully_submitted()
-                    && next.cells.first().map_or(false, |cell| cell.width > 0))
-                    || (self.columns == usize::from(row.reflow_padding_width)
-                        && next.fully_submitted() && row.text_end() == 0
-                        && row.submitted.as_ref().map_or(false, |prior| {
-                            prior.column_end() == start && prior.text.iter().all(|&unit| unit == 32)
-                        }))
-            });
-        // A shifted tab can overlap the old explicit space or character at
-        // the margin. Keep any remaining tab columns, but omit a tail whose
-        // entire tab and saved character have been erased.
-        let edited_tab_tail = row.soft && row.trimmed_wrap_padding()
-            && self.columns == usize::from(row.reflow_padding_width) && end == self.columns
-            && row.text_end() <= start && next.map_or(false, Row::fully_submitted)
-            && row.submitted.as_ref().map_or(false, |prior| !prior.complete && prior.column_end() == end);
         let split_tab_tail = row.text_end() == 0 && row.soft && row.trimmed_wrap_padding()
             && self.columns == usize::from(row.reflow_padding_width) && end == self.columns
             && row.tabs.last().map_or(false, |tail| usize::from(tail.end) == end
                 && (end - start > 1 && usize::from(tail.start) < start
                     || row.tabs.iter().any(|tab| tab.origin == tail.origin && tab.start < tail.start
                         && usize::from(tab.start) < start && usize::from(tail.start) >= start)));
-        let tab_padding_start = row.tabs.last().filter(|tab| (edited_tab_tail || split_tab_tail) && usize::from(tab.end) == end)
+        let tab_padding_start = row.tabs.last().filter(|tab| split_tab_tail && usize::from(tab.end) == end)
             .map(|tab| if usize::from(tab.start) < start { start as u16 } else { 0 });
-        let erases_shifted_tab = row.soft && row.trimmed_wrap_padding()
-            && self.columns == usize::from(row.reflow_padding_width) && end == self.columns
-            && row.text_end() == 0 && row.tabs.last().map_or(false, |tab| usize::from(tab.end) == end)
-            && row.tabs.first().map_or(false, |tab| usize::from(tab.start) >= start)
-            && next.map_or(false, Row::fully_submitted)
-            && row.submitted.as_ref().map_or(false, |prior| !prior.complete && prior.text.iter().all(|&unit| unit == 32));
         let trims_tab_tail = row.soft && row.trimmed_wrap_padding() && row.text_end() != 0
             && end == self.columns && row.tabs.last().map_or(false, |tab| usize::from(tab.end) == end && usize::from(tab.start) < end);
         let unused_before_wide_wrap = row.soft && start + 1 == self.columns
@@ -11333,18 +5720,11 @@ impl Model {
             && next.and_then(|next| next.cells.first()).map_or(false, |cell| cell.width == 2);
         let before_wide_wrap = row.soft && usize::from(row.display_wrap_columns) + 1 == self.columns
             && next.and_then(|next| next.cells.first()).map_or(false, |cell| cell.width == 2);
-        let next_revised = next.map_or(false, |r| r.has_cell_revision() && r.format_views().is_empty() && !r.fully_submitted());
         let continuation_at_margin = next.and_then(|r| r.cells.first())
             .map_or(false, |cell| cell.width > 0 && cell.anchors_wrap_padding);
         let continuation_mark = next.map_or(false, |r| !r.format_views().is_empty());
         let edited_continuation = !unused_before_wide_wrap && row.promoted_wrap_padding()
-            && row.recording_continues() && next.map_or(false, |next| {
-            let comparison = next.compare_submission(next.recording_end(next.soft));
-            comparison.pending || comparison.revised
-        });
-        let continuation_restored = next.map_or(false, Row::fully_submitted) && row.submitted.is_none()
-            && self.cursor_row.checked_sub(1).and_then(|index| self.screen.get(index)).map_or(false, |previous|
-                previous.soft && previous.promoted_wrap_padding() && previous.recorded_wrap_padding.end == previous.display_wrap_columns);
+            && row.soft && next.map_or(false, Row::has_text_content);
         let preserves_addressed_tail = !empty && row.soft && row.trimmed_wrap_padding() && !starts_line
             && self.columns < usize::from(row.reflow_padding_width)
             && next.map_or(false, |next| !next.positioned_wrap_anchors.is_empty());
@@ -11358,8 +5738,7 @@ impl Model {
         let wide_at_tab_end = row.cells.get(glyph.start).map_or(false, |c| c.width == 2)
             && row.tabs.last().map_or(false, |tab| usize::from(tab.end) == glyph.start);
         let short_recorded_wrap = space_before_margin_glyph || row.wrapped_columns < wrap_extent
-            && (row.submitted.as_ref().map_or(false, |p| p.complete && p.column_end() == usize::from(row.wrapped_columns))
-                || wide_at_tab_end)
+            && wide_at_tab_end
             && row.cells.get(glyph.start).map_or(false, |cell| cell.width > 0 && (row.text(*cell) == [32]
                 || cell.width == 2 && !row.tabs.is_empty() || effective_end > glyph.start + cell.width as usize
                 || cell.width == 1 && row.text_end() == glyph.start + 1 && !cell.blank.replaced_tab_slot()
@@ -11369,8 +5748,6 @@ impl Model {
         // The displaced slot and the following glyph belong to the same
         // erase whether the following glyph is live or already erased.
         let clips_tab_slot = wide_at_tab_end && row.cells[glyph.start].blank.replaced_tab_slot();
-        let submitted_slot = clips_tab_slot && row.submitted.as_ref().map_or(false, |prior|
-            prior.complete && (glyph.start + 1..=glyph.start + 2).contains(&prior.column_end()));
         let follower = glyph.start + 2;
         let next_glyph = row.cells.get(follower).copied().filter(|_| follower < effective_end);
         let erased_follower = row.cells.get(follower).copied().filter(|cell| cell.blank.erased());
@@ -11379,11 +5756,9 @@ impl Model {
         });
         let separated_follower = clipped_wide.filter(|column| glyph.contains(column)).map_or(false, |column| {
             let tab_changed = glyph.start < column;
-            let was_submitted = row.submitted.as_ref().map_or(false, |prior| prior.complete
-                && (column + 1..=column + 2).contains(&prior.column_end()));
             let follower = row.cells[column].blank;
             row.trimmed_wrap_padding() && (follower.separated_tab_follower_erased()
-                || (tab_changed || was_submitted) && (follower.erased_tab_follower()
+                || tab_changed && (follower.erased_tab_follower()
                     || row.display_wrap_columns > row.wrapped_columns
                         && row.cells.get(column + 2).map_or(true, |cell| cell.width == 0)
                         && row.cells.get(column + 3..effective_end.min(row.cells.len())).map_or(false, |cells| {
@@ -11393,10 +5768,8 @@ impl Model {
         let clipped_prefix = clipped_wide.filter(|&column| !empty && column + 2 <= glyph.start
             && !row.cells[column].blank.erased_tab_follower());
         let cleared_tab_suffix = separated_follower || clips_tab_slot && (next_glyph.map_or(false, |cell| cell.width == 2)
-            || erased_follower.map_or(false, |cell| cell.blank.wide_tab_tail())
-            || submitted_slot && (next_glyph.map_or(false, |cell| cell.width > 0)
-                || erased_follower.map_or(false, |cell| cell.blank.after_tab())));
-        let exposes_display_suffix = clips_tab_slot && !submitted_slot && !cleared_tab_suffix
+            || erased_follower.map_or(false, |cell| cell.blank.wide_tab_tail()));
+        let exposes_display_suffix = clips_tab_slot && !cleared_tab_suffix
             && next_glyph.map_or(false, |cell| cell.width == 1 && cell.blank.after_tab())
             && row.trimmed_wrap_padding() && row.display_wrap_columns > row.wrapped_columns;
         let format_before_tab_follower = !empty && row.soft && row.trimmed_wrap_padding()
@@ -11425,11 +5798,9 @@ impl Model {
             // the display tail. Its erasure exposes that tail across reflow.
             let beyond_tab_gap = outside_tab && row.tabs.last().map_or(false, |tab|
                 tab.end == row.wrapped_columns && usize::from(tab.end) < i && start >= usize::from(tab.end)
-                    && row.format_views().last().map_or(true, |mark| mark.column < u32::from(tab.end)))
-                && row.submitted.as_ref().map_or(true, |prior| !prior.complete);
+                && row.format_views().last().map_or(true, |mark| mark.column < u32::from(tab.end)));
             let restores_display_tail = !row.cells[i].inherited_tab_slot() && (!outside_tab || beyond_tab_gap) && row.cells[i].blank.after_tab()
-                && row.cells.get(tail).map_or(false, |cell| cell.blank.after_tab() && cell.blank.display_only())
-                && row.submitted.as_ref().map_or(true, |s| !s.complete || !s.finalized && s.column_end() >= tail);
+                && row.cells.get(tail).map_or(false, |cell| cell.blank.after_tab() && cell.blank.display_only());
             ((restores_display_tail || clipped_tab && row.cells.get(tail).map_or(false, |cell| cell.blank.display_only() || cell.blank.beyond_wrap()))
                 && !row.format_views().iter().any(|mark| mark.column as usize >= tail)).then_some((tail, beyond_tab_gap))
         }).flatten();
@@ -11466,9 +5837,6 @@ impl Model {
                 wide.filter(|column| glyph.contains(column))
             }
         });
-        let replaced_tab_endpoint = tab_end.filter(|&column| row.cells.get(column).map_or(false, |cell| {
-            cell.width == 0 && cell.blank.replaced_tab_slot() && !cell.blank.erased()
-        }));
         let former_mark_anchor = erased_format.zip(tab_end).filter(|_| row.soft && row.trimmed_wrap_padding()).and_then(|(mark, tab)| {
             row.cells.get(tab..mark).and_then(|cells| cells.iter().rposition(|cell| cell.width > 0))
                 .map(|offset| tab + offset).filter(|&column| {
@@ -11515,12 +5883,8 @@ impl Model {
             && row.cells.get(start).map_or(false, |c| c.width == 1 && row.text(*c) == [32])
             && row.cells.iter().skip(end).any(|c| c.width > 0);
         let margin_glyph = self.columns.saturating_sub(2);
-        let clears_projected_wide = !starts_line && row.soft && row.trimmed_wrap_padding() && effective_end == self.columns && start < self.columns && !next_revised
-            && row.cells.get(margin_glyph).map_or(false, |cell| cell.width == 2 && (cell.blank.beyond_wrap() || continuation_restored));
-        let submitted_interior = promoted && row.soft && row.fully_submitted() && row.has_items_in(start..end)
-            && row.cells.get(glyph.start).map_or(false, |cell| cell.anchors_wrap_padding)
-            && row.format_views().iter().any(|mark| mark.column < glyph.start as u32
-                && !row.tabs.iter().any(|tab| u32::from(tab.start) >= mark.column && usize::from(tab.end) <= glyph.start));
+        let clears_projected_wide = !starts_line && row.soft && row.trimmed_wrap_padding() && effective_end == self.columns && start < self.columns
+            && row.cells.get(margin_glyph).map_or(false, |cell| cell.width == 2 && (cell.blank.beyond_wrap()));
         // An erased endpoint can shorten the tab and change the padding range.
         // Preserve omitted display slots before the tab independently of it.
         if erased_mark && !promoted && row.trimmed_wrap_padding() {
@@ -11537,7 +5901,7 @@ impl Model {
         // Keep the tab-to-mark relation when the boundary mark is erased
         // first. Each covered slot can then be removed in either order.
         let anchor = row.format_views().last().map(|mark| mark.column as usize);
-        if row.trimmed_wrap_padding() && (row.submitted.is_some() || anchor == Some(effective_end)) {
+        if row.trimmed_wrap_padding() && anchor == Some(effective_end) {
             for tab in &row.tabs {
                 if tab.intact() { continue; }
                 let tab_start = usize::from(tab.start);
@@ -11620,7 +5984,6 @@ impl Model {
                 && row.cells[glyph.end..row.graphics.extent()].iter()
                     .any(|cell| cell.width > 0 && !cell.blank.replaced_tab_slot());
             let mut previous_origin = None;
-            let mut recorded_wrap_extent = None;
             let mut live_tab = first;
             for tab in row.tabs[first.saturating_sub(1)..(after + 1).min(row.tabs.len())].iter()
                 .filter(|_| !(retains_mark_column || retains_following_columns)) {
@@ -11659,19 +6022,9 @@ impl Model {
                     let cell = row.cells.get(column);
                     let replaced = cell.map_or(false, |cell| cell.blank.replaced_tab_slot()
                         || cell.width == -1 && column > 0 && row.cells[column - 1].blank.replaced_tab_slot());
-                    let base = column.saturating_sub(usize::from(cell.map_or(false, |cell| cell.width == -1)));
-                    // A receipt that already reached the wrap boundary owns
-                    // that spacing independently of the replaced tab cell.
-                    // Otherwise erasing a submitted narrow replacement still
-                    // consumes its original slot. Resolve the extent once.
-                    let recorded_projection = row.cells.get(base).map_or(false, |cell| cell.width > 0
-                        && row.submitted.as_ref().map_or(false, |prior| prior.tab_at(base).is_none()
-                            && prior.matches_cell(base, row.text(*cell), cell.width as usize)
-                            && row.soft && *recorded_wrap_extent.get_or_insert_with(||
-                                prior.column_end() >= usize::from(row.display_wrap_columns))));
                     while row.tabs.get(live_tab).map_or(false, |span| usize::from(span.end) <= column) { live_tab += 1; }
                     let live_slot = row.tabs.get(live_tab).map_or(false, |span| usize::from(span.start) <= column);
-                    if live_slot || replaced && !recorded_projection {
+                    if live_slot || replaced {
                         consumed_tab_slots[column / 64] |= 1 << (column % 64);
                     }
                 }
@@ -11758,41 +6111,7 @@ impl Model {
                     cells.iter().any(|cell| cell.width == 0 && cell.blank.wide_tab_tail() && (ends_in_mark || cell.blank.before_mark()))
                 })
         };
-        let received_tab_end_space = row.soft && tab_end == body_end.checked_sub(1)
-            && body_end.checked_sub(1).and_then(|column| row.cells.get(column)).map_or(false, |cell| {
-                cell.width == 1 && cell.blank.replaced_tab_slot() && row.text(*cell) == [32]
-            });
-        let shortened_recorded_tab = (tab_ends_body || received_tab_end_space) && content_changed && row.trimmed_wrap_padding()
-            && row.cells.get(body_end).map_or(false, |cell| {
-                // An overlap can remove the tab slot before the erase reaches it.
-                cell.width == 0 && (cell.blank.erased() && !cell.blank.replaced_tab_slot()
-                    || cell.blank.replaced_tab_slot() && row.submitted.as_ref().map_or(false, |prior| {
-                        // An erased interior slot is evidence of a shortened
-                        // tab even when separate glyph erases reached its end.
-                        // Replacing only the endpoint can instead retain the
-                        // original projected gap beyond the tab.
-                        body_end + 1 < prior.column_end() && (cell.blank.erased()
-                            || glyph.start <= body_end && glyph.end >= prior.column_end())
-                            || row.cells.get(glyph.end..prior.column_end()).map_or(false, |cells| cells.iter()
-                            .any(|cell| cell.width == 0 && cell.blank.replaced_tab_slot() && cell.blank.erased()))
-                    })
-                    || replaced_tab_endpoint == Some(body_end))
-            })
-            && row.submitted.as_ref().map_or(false, |prior| {
-                // Require a recorded tab at the end of the fragment. A tab
-                // followed by an older glyph still participates in that wrap.
-                prior.complete && prior.recorded_positions().last().map_or(false, |last| {
-                    last.tab.map_or(false, |tail| {
-                        prior.items_from(body_end).next().map_or(false, |item| {
-                            item.column == body_end && item.tab.map_or(false, |tab| {
-                                tab.width == tail.width && item.column + usize::from(tail.offset)
-                                    == last.column as usize + usize::from(tab.offset)
-                            })
-                        })
-                    })
-                })
-            });
-        if resolves_mark_tail || shortened_recorded_tab || removed_tab_suffix || cuts_interior_tab && content_changed {
+        if resolves_mark_tail || removed_tab_suffix || cuts_interior_tab && content_changed {
             row.wrapped_columns = wrap_extent;
             row.recorded_wrap_padding = body_end as u16..wrap_extent;
             row.set_promoted_wrap_padding(false);
@@ -11827,7 +6146,7 @@ impl Model {
             row.recorded_wrap_padding = row.recording_end(false) as u16..wrap_extent;
         }
         let clears_projected_tab = row.soft && row.trimmed_wrap_padding() && revision.1 != row.tab_revision
-            && !next_revised && !continuation_at_margin && !preserves_addressed_tail
+            && !continuation_at_margin && !preserves_addressed_tail
             && row.cells.get(margin_glyph).map_or(false, |cell| cell.width == 0 && cell.blank.wide_tab_tail());
         if clears_projected_wide || clears_projected_tab {
             let remaining = row.cells.iter().rposition(|c| c.width > 0).map_or(0, |i| i + 1) as u16;
@@ -11838,18 +6157,17 @@ impl Model {
                 row.set_promoted_wrap_padding(false);
             }
         }
-        let pending_projected_tab = row.submitted.is_none() && row.wrap_padding_flags & HAS_ERASED_WIDE_TAB_TAIL != 0;
+        let pending_projected_tab = row.wrap_padding_flags & HAS_ERASED_WIDE_TAB_TAIL != 0;
         if content_changed && !starts_line && row.soft && row.trimmed_wrap_padding()
             && body_end == 0 && row.format_views().is_empty() && continuation_mark
             && !continuation_at_margin && !preserves_addressed_tail && row.wrapped_columns < wrap_extent
-            && row.submitted.as_ref().map_or(pending_projected_tab, |prior| prior.complete
-                && prior.items_from(margin_glyph).next().map_or(false, |item| item.column == margin_glyph && item.width == 2))
+            && pending_projected_tab
         {
             // The last received item of the projected wrap was removed.
             // The following fragment still has its own body columns.
             row.recorded_wrap_padding = 0..wrap_extent;
             row.set_promoted_wrap_padding(false);
-            if pending_projected_tab {
+            {
                 row.wrapped_columns = 0;
                 let previous = self.history.len() + self.cursor_row - 1;
                 let prefix = self.normal_row(previous);
@@ -11951,12 +6269,6 @@ impl Model {
             row.set_promoted_wrap_padding(false);
             return;
         }
-        if submitted_interior {
-            row.wrapped_columns = wrap_extent;
-            row.recorded_wrap_padding = wrap_extent..wrap_extent;
-            row.set_promoted_wrap_padding(false);
-            return;
-        }
         if promoted_suffix && content_changed {
             row.recorded_wrap_padding = start as u16..projected_end.max(wrap_extent);
             row.wrapped_columns = wrap_extent;
@@ -11975,21 +6287,12 @@ impl Model {
             if restored { return; }
         }
         let row = &mut self.screen[self.cursor_row];
-        if let Some(first_blank) = tab_padding_start.or_else(|| erases_shifted_tab.then_some(0)) {
+        if let Some(first_blank) = tab_padding_start {
             row.wrapped_columns = wrap_extent;
             row.recorded_wrap_padding = first_blank.max(row.recording_end(false) as u16)..wrap_extent;
-            row.mark_shortened_submission();
-        } else if covered_tab_prefix {
-            row.recorded_wrap_padding = 0..0;
-            row.state &= !ROW_SHORTENED_SUBMISSION;
-            row.trim_submitted_wrap_padding(usize::from(row.wrapped_columns));
         } else if preserves_wrap_padding || trims_tab_tail {
             row.wrapped_columns = wrap_extent;
             row.recorded_wrap_padding = row.recording_end(false) as u16..wrap_extent;
-            let comparison = row.compare_submission(row.recording_end(true));
-            if preserves_wrap_padding || comparison.revised || comparison.pending {
-                row.mark_shortened_submission();
-            }
         }
         if !row.cells.get(self.columns.saturating_sub(2)).map_or(false, |cell| cell.width == 2)
             || effective_end >= self.columns - 1
@@ -12029,6 +6332,34 @@ impl Model {
         }
         Ok(required)
     }
+    // Only the selected page can receive a mark. A parked normal page
+    // catches up with a resize on its first return, before the next write.
+    fn format_capacity(&self, alternate: bool) -> usize {
+        let count = |row: &Row| row.max_formats_per_column(self.columns);
+        let maximum = if alternate == self.parked.is_some() {
+            self.screen.iter().map(count).max()
+        } else if alternate {
+            // clip_alternate keeps the top rows and the marks through the
+            // right margin. Discarded marks cannot constrain the new page.
+            self.alternate.iter().flat_map(|page| &page.screen)
+                .take(self.screen_rows).map(count).max()
+        } else {
+            let page = self.parked.as_ref().unwrap();
+            // Width changes are projected once in switch_screen, even
+            // for a return with no subsequent marks.
+            debug_assert_eq!(page.columns, self.columns);
+            let returned = if page.rows != self.screen_rows {
+                self.screen_rows.saturating_sub(page.screen.len())
+            } else {
+                0
+            };
+            page.screen.iter().rev().take(self.screen_rows)
+                .chain(self.history.iter().rev().take(returned))
+                .map(count).max()
+        };
+        MAX_FORMATS_PER_COLUMN.saturating_sub(maximum.unwrap_or(0))
+    }
+
     fn estimate_operation(
         &self,
         operation: u32,
@@ -12040,123 +6371,59 @@ impl Model {
             return Err(UNSUPPORTED);
         }
         let pending_replies = (flags >> 8) as usize;
-        let last_operation = 3;
-        if operation > last_operation
-            || source > 2
-            || flags & 0xf8 != 0
-            || pending_replies > MAX_REPLIES
-        {
-            return Err(1);
+        if operation > 3 || source > 2 { return Err(1); }
+        if operation <= 2 {
+            self.check_receive(flags)?;
+        } else {
+            Self::check_operation_flags(flags)?;
         }
         let observe = flags & 4 != 0;
-        let flags = flags & 3;
-        if operation <= 2 {
-            if self.logging.map_or(false, |prior| prior != flags) {
-                return Err(UNSUPPORTED);
-            }
-        }
-        let mut revisits_rows = false;
         let mut row_moves = 0;
         let mut repeated_bytes = 0;
         let mut screen_changes = 0;
-        let mut processes_initial_normal_text = operation == 2 && self.parked.is_none();
-        let mut screen_revisions = None;
-        let mut screen_local_submissions = false;
-        let mut projected_archive_growth = None;
-        let mut scrollback_text = if processes_initial_normal_text { ScrollbackText::Revise } else { ScrollbackText::None };
         let mut restores_initial_parked_page = false;
-        let mut may_emit_outside_line_feeds = true;
         if operation == 0 {
             if (self.finished && source != 2) || payload.len() > 1024 * 1024 {
                 return Err(UNSUPPORTED);
             }
-            let mut probe = Probe::from_source(&self.sources[source], self);
+            let mut probe = Probe::from_source(source, self);
             probe.decode_source(&self.sources[source], payload, false)?;
-            if !self.receive_only && probe.reply_count + pending_replies > MAX_REPLIES {
+            if probe.reply_count + pending_replies > MAX_REPLIES {
                 return Err(4);
             }
-            revisits_rows = probe.revisits_rows;
             row_moves = probe.row_moves.min(self.retained) as u64;
             repeated_bytes = probe.repeated_bytes as u64;
             screen_changes = probe.screen_changes as u64;
-            processes_initial_normal_text = probe.processes_initial_normal_text;
-            screen_revisions = probe.screen_revisions;
-            scrollback_text = probe.scrollback_text;
             restores_initial_parked_page = probe.restores_initial_parked_page;
-            may_emit_outside_line_feeds = self.parked.is_some() || probe.may_emit_outside_line_feeds;
-            let scoped_screen_text = (screen_revisions.is_some() || probe.wraps_submitted_screen_line)
-                && probe.visible_rows.is_some() && !processes_initial_normal_text && screen_changes == 0;
-            if scoped_screen_text {
-                projected_archive_growth = Some(probe.archive_growth.maximum.min(self.retained) as u64);
-                screen_local_submissions = probe.archive_growth.maximum == 0 && !may_emit_outside_line_feeds && row_moves == 0;
-            }
         } else if operation == 1 {
-            let mut probe = Probe::from_source(&self.sources[0], self);
+            let mut probe = Probe::from_source(0, self);
             #[cfg(all(test, windows))]
             check_eof_converter(&self.sources[0], EofConverterWalk::Estimate(0))?;
             probe.decode_source(&self.sources[0], &[], true)?;
-            probe.replace_source(&self.sources[1]);
+            probe.replace_source(1);
             #[cfg(all(test, windows))]
             check_eof_converter(&self.sources[1], EofConverterWalk::Estimate(1))?;
             probe.decode_source(&self.sources[1], &[], true)?;
-            // Receive completion may flush the normal page after decoding.
-            probe.note_normal_text_work();
-            processes_initial_normal_text = probe.processes_initial_normal_text;
-            screen_revisions = probe.screen_revisions;
-            scrollback_text = probe.scrollback_text;
             restores_initial_parked_page = probe.restores_initial_parked_page;
             screen_changes = probe.screen_changes as u64;
         }
         let owned = self.quota;
-        if operation == 2 && flags & 2 == 0 {
-            // An orderly Terminal cutoff can submit retained UTF-16 content.
-            // The effect buffer refuses the entire batch at its fixed limit.
-            return Ok(if flags & 1 == 0 { owned } else {
-                owned + RECORDING_EFFECT_LIMIT.saturating_sub(self.terminal_log.bytes.capacity()) as u64
-            });
+        if operation == 2 {
+            let terminal = if self.recording_terminal() {
+                self.terminal_log.peak_growth(RECORDING_EFFECT_LIMIT)
+            } else { 0 };
+            let text = if self.recording_text() {
+                let fragment = |n| if n == 0 { 0 } else { b"!![[FRG:hex=]]!!".len() + 2 * n };
+                let mut pending = fragment(self.text_prefix_len);
+                for source in &self.sources[..2] {
+                    source.visit_text_fragments(|first, second| pending += fragment(first.len() + second.len()));
+                }
+                self.text_log.peak_growth(pending.min(RECORDING_EFFECT_LIMIT))
+            } else { 0 };
+            return Ok(owned + terminal + text);
         }
-        // An edit to a submitted fragment can make its retained logical line pending.
-        let can_revise = |row: &Row| {
-            row.may_revise_submitted_text() || (operation <= 1 && row.has_submission())
-        };
         let parked_resize = self.parked.as_ref().filter(|_| restores_initial_parked_page);
         let reflows_normal_text = parked_resize.map_or(false, |page| page.columns != self.columns);
-        let revises_scrollback = flags & 2 != 0 && (scrollback_text == ScrollbackText::Revise || reflows_normal_text);
-        let normal = self.parked.as_ref().map_or(&self.screen, |page| &page.screen);
-        let archived_text = if revises_scrollback {
-            let revisable_tail = RecordingLine::fragments(normal.iter()).any(can_revise)
-                && self.history.back().map_or(false, |row| row.soft);
-            self.history.pending_units() + self.history.revision_units(revisable_tail)
-        } else if let (true, ScrollbackText::Retire { rows, edited_from, screen_revision }) = (flags & 2 != 0, scrollback_text) {
-            self.retirement_text_units(normal, rows, edited_from, screen_revision)
-        } else {
-            0
-        };
-        let screen_revision = revises_scrollback && (self.history.may_revise_submitted_text()
-            || normal.iter().any(Row::may_revise_submitted_text))
-            || flags & 2 != 0 && (processes_initial_normal_text || reflows_normal_text) && normal.iter().any(can_revise);
-        let pending = archived_text
-            + self
-                .screen
-                .iter()
-                .enumerate()
-                .map(|(index, row)| {
-                    let revises_row = screen_revisions.map_or(false, |(start, end)| (start..end).contains(&index));
-                    if screen_revision || revises_row
-                        || operation == 0 && !screen_local_submissions && (revisits_rows || index >= self.cursor_row)
-                    {
-                        row.potential_units()
-                    } else {
-                        row.pending_units()
-                    }
-                })
-                .sum::<u64>()
-            + self
-                .parked
-                .iter()
-                .flat_map(|p| &p.screen)
-                .map(Row::potential_units)
-                .sum::<u64>();
         let required = if operation <= 2 {
             let bytes = if operation == 0 {
                 payload.len() as u64 + repeated_bytes
@@ -12165,34 +6432,27 @@ impl Model {
             } else {
                 0
             };
-            let line_feeds = if operation == 0 {
-                payload.iter().filter(|&&byte| submits_text_on_advance(u32::from(byte))).count() as u64
-            } else {
-                0
-            };
-            let text_effect = if flags & 2 != 0 {
-                let emissions = (line_feeds + screen_changes + u64::from(may_emit_outside_line_feeds)).max(1);
-                (pending + bytes) * emissions * 3 + 2
-            } else {
-                0
-            };
-            let terminal_effect = if flags & 1 != 0 { bytes * 3 + 8192 } else { 0 };
+            // A received control can expand to a printable marker. Include a
+            // partial control from the preceding call, independently of rows.
+            let text_effect = if self.recording_text() && (operation != 0 || source < 2) {
+                (bytes + 8192) * 32
+            } else { 0 };
+            let terminal_effect = if self.recording_terminal() { bytes * 3 + 8192 } else { 0 };
             let recording = text_effect.min(RECORDING_EFFECT_LIMIT as u64)
                 + terminal_effect.min(RECORDING_EFFECT_LIMIT as u64);
             let observations = if observe {
+                // A decoded scalar or a silent codec operation consumes at
+                // least one byte. Allow another event for screen changes,
+                // plus carried prefixes and up to 32 modes from a prior CSI.
                 (2 * payload.len() as u64 + 64) * 32
             } else {
                 0
             };
-            let row_growth = if operation <= 1 {
-                // The viewport covers visible rows, including replacements
-                // from partial scrolls. A projected scroll also counts each
-                // row that can grow retained history.
-                let extra_rows = projected_archive_growth.unwrap_or(bytes + row_moves + screen_changes + 1);
-                (self.screen_rows as u64 + extra_rows) * (self.columns as u64 * 80 + size_of::<Row>() as u64 + 128) * 2
-            } else {
-                0
-            };
+            // Include the viewport, replacements from partial scrolls and
+            // each scroll that can add a row to retained history.
+            let extra_rows = bytes + row_moves + screen_changes + 1;
+            let row_growth = (self.screen_rows as u64 + extra_rows)
+                * (self.columns as u64 * 80 + size_of::<Row>() as u64 + 128) * 2;
             let resize_growth = parked_resize.map_or(0, |page| {
                 if reflows_normal_text {
                     self.reflow_required(&page.screen, self.columns) - owned
@@ -12223,64 +6483,6 @@ impl Model {
         Ok(required)
     }
 
-    fn retirement_text_units(
-        &self, normal: &VecDeque<Row>, mut count: usize, edited_from: Option<usize>, screen_revision: bool,
-    ) -> u64 {
-        let archived = self.history.len();
-        let revised_tail = screen_revision.then(|| self.history.open_line_start()).flatten();
-        if count <= archived && edited_from.map_or(true, |first| first >= archived) {
-            // Revision positions identify the affected logical lines even
-            // when their changed fragments survive this retirement.
-            let mut revisions = self.history.revised_lines().peekable();
-            if self.history.pending_units() == 0 && revised_tail.map_or(true, |first| first >= count)
-                && revisions.peek().map_or(true, |&first| first >= count)
-            {
-                return 0;
-            }
-            let mut revised = false;
-            let mut starts = true;
-            return self.history.iter().take(count).enumerate().map(|(index, row)| {
-                if starts {
-                    while revisions.peek().map_or(false, |&first| first < index) { revisions.next(); }
-                    revised = revisions.peek() == Some(&index) || revised_tail == Some(index);
-                }
-                starts = !row.soft;
-                if revised && !row.excluded { row.potential_units() } else { row.pending_units() }
-            }).sum();
-        }
-        let may_revise = screen_revision || edited_from.is_some() || self.history.may_revise_submitted_text()
-            || normal.iter().any(Row::may_revise_submitted_text);
-        let rows = self.history.iter().chain(normal);
-        if !may_revise {
-            return rows.take(count).map(Row::pending_units).sum();
-        }
-
-        // A surviving continuation can revise the retiring rows, but retirement
-        // writes only the prefix that leaves retention.
-        let mut rows = rows.enumerate();
-        let mut total = 0;
-        while count != 0 {
-            let mut pending = 0;
-            let mut potential = 0;
-            let mut revised = false;
-            let (mut index, mut row) = match rows.next() { Some(row) => row, None => break };
-            loop {
-                revised |= row.may_revise_submitted_text() || edited_from.map_or(false, |first| index >= first)
-                    || index < archived && revised_tail.map_or(false, |first| index >= first);
-                if count != 0 {
-                    count -= 1;
-                    if !row.excluded {
-                        pending += row.pending_units();
-                        potential += row.potential_units();
-                    }
-                }
-                if !row.soft || count == 0 && (revised || pending == potential) { break; }
-                (index, row) = match rows.next() { Some(row) => row, None => break };
-            }
-            total += if revised { potential } else { pending };
-        }
-        total
-    }
     pub fn admit(
         &mut self,
         operation: u32,
@@ -12330,116 +6532,21 @@ fn view(r: &Row) -> RowView {
         soft_wrap: r.soft as u32,
     }
 }
-fn record_retirement(
-    row: &mut Row,
-    continues: bool,
-    logging: Option<u32>,
-    output: &mut RecordingBuffer,
-    position: &mut RecordedPosition,
-    unicode: &Unicode,
-    ambiguous: usize,
-    tabs: &mut TextTabs,
-) {
-    if logging.unwrap_or(0) & 2 != 0 {
-        let end = row.recording_end(continues);
-        submit(row, end, false, false, output, position, unicode, ambiguous, tabs);
-    }
-}
-
-fn submit(
-    row: &mut Row,
-    end: usize,
-    boundary: bool,
-    compared_scopes: bool,
-    output: &mut RecordingBuffer,
-    pos: &mut RecordedPosition,
-    u: &Unicode,
-    ambiguous: usize,
-    tabs: &mut TextTabs,
-) -> bool {
-    if row.excluded || output.refused {
-        return false;
-    }
-    if row.fully_submitted() && end >= usize::from(row.wrapped_columns) {
-        return false;
-    }
-    // A display-only fragment introduced by reflow has no new text or
-    // boundary of its own. LF supplies the boundary of the logical line.
-    if row.submitted.is_none() && end == 0 && row.format_views().is_empty() {
-        return false;
-    }
-    let RecordingComparison { revised, pending, displaced_pending, tab_shapes_changed } = row.submitted.as_ref()
-        .map_or(RecordingComparison { pending: true, ..RecordingComparison::default() }, |prior| prior.compare(row.items(end)));
-    let joined = row.submitted.as_ref().filter(|prior| prior.submission_joins().next().is_some()).filter(|prior| {
-        let mut comparison = RecordingLineComparison::default();
-        if compared_scopes { comparison.layout |= RecordingLineComparison::COMPARED_SCOPES; }
-        comparison.include_joined_row(row, prior, end, 0..usize::MAX, true, |_, _, _| {});
-        !comparison.submission_revised()
-    });
-    let revised = revised && joined.is_none();
-    if !revised && !pending {
-        if row.recorded_columns_match(end, false) {
-            if tab_shapes_changed { row.accept_recording_tab_spelling(0..usize::MAX); }
-            row.submitted.as_mut().unwrap().complete = true;
-            row.shifted_submission = None;
-            row.accept_submission();
-        }
-        return false;
-    }
-    let partially_recorded = !revised && !displaced_pending
-        && row.submitted.as_ref().map_or(false, |prior| !prior.text.is_empty() && (!prior.finalized || joined.is_some()));
-    if let Some(prior) = row.submitted.as_ref().filter(|prior| revised
-        && RecordingLine::match_recorded_prefix(row.items(end), prior.units(), false, false).is_some())
-    {
-        let mut revision = row.capture_submission(end, &[], true);
-        revision.finalized = prior.finalized;
-        row.submitted = Some(revision);
-        row.shifted_submission = None;
-        row.accept_submission();
-        return false;
-    }
-    let mut encoder = TextEncoder { position: pos, unicode: u, ambiguous, output: Some(output) };
-    let write_snapshot = row.tabs.is_empty() && !partially_recorded;
-    if write_snapshot {
-        tabs.emitted.clear();
-    } else {
-        row.write_columns(end, partially_recorded, tabs, &mut encoder);
-    }
-    let mut revision = row.capture_submission(end, &tabs.emitted, partially_recorded);
-    if let Some(prior) = joined {
-        revision.keep_joined_boundaries(prior);
-    }
-    row.set_tab_comparison_column(None);
-    if write_snapshot {
-        encoder.text(&revision.text);
-    }
-    if !revision.text.is_empty() || boundary {
-        row.submitted = Some(revision);
-        row.shifted_submission = None;
-        row.accept_submission();
-    }
-    true
-}
-
 // Match the managed parser: ESC inside OSC ends the ignored string and the
 // next scalar is interpreted as an ordinary ESC continuation, not only ST.
-fn consume_control_string(
-    escape: &mut u8,
-    osc: bool,
-    string_bytes: &mut usize,
-    scalar: u32,
-) -> Result<bool, i32> {
-    if *escape == 4 {
-        *escape = 1;
+fn consume_control_string(parser: &mut ControlParser, scalar: u32) -> Result<bool, i32> {
+    let ControlParser { escape, osc, string_bytes } = parser;
+    if *escape == ParserState::StringEscape {
+        *escape = ParserState::Escape;
         return Ok(false);
     }
-    if *escape != 3 {
+    if *escape != ParserState::String {
         return Ok(false);
     }
-    if matches!(scalar, 24 | 26) || (scalar == 7 && osc) {
-        *escape = 0;
+    if matches!(scalar, 24 | 26) || (scalar == 7 && *osc) {
+        *escape = ParserState::Ground;
     } else if scalar == 27 {
-        *escape = 4;
+        *escape = ParserState::StringEscape;
     } else {
         *string_bytes += char::from_u32(scalar)
             .unwrap_or(char::REPLACEMENT_CHARACTER)
@@ -12461,6 +6568,8 @@ enum Unit {
     Graphic,
     Control,
     Escape(Escape),
+    SaveCursor,
+    RestoreCursor,
     Csi(Csi),
 }
 
@@ -12475,27 +6584,11 @@ impl Unit {
             || matches!(self, Self::Control) && matches!(scalar, 11 | 12)
     }
 
-    fn preserves_recording_gap(&self, scalar: u32) -> bool {
-        match self {
-            Self::Control => matches!(scalar, 8 | 13..=15),
-            Self::Escape(Escape::Save | Escape::Restore | Escape::Keypad(_) | Escape::Designate(..) | Escape::Tab)
-                | Self::Csi(Csi::Edit(Edit::SavePosition | Edit::RestorePosition | Edit::ClearTab | Edit::ClearTabs)) => true,
-            Self::Csi(Csi::Modes(modes, _, _)) => modes.iter().flatten().all(|mode|
-                !matches!(mode, Mode::Screen(_) | Mode::Origin)),
-            Self::Ignored | Self::Bell => true,
-            Self::Csi(command) if command.preserves_recorded_cells() => true,
-            Self::Csi(Csi::Edit(Edit::Margins { .. } | Edit::Position { .. } | Edit::Move { .. }
-                | Edit::MoveTabs { .. } | Edit::ShiftRows { .. })) => true,
-            _ => false,
-        }
-    }
 }
 
 enum Escape {
     Index(bool),
     ReverseIndex,
-    Save,
-    Restore,
     Tab,
     Keypad(bool),
     Reset,
@@ -12539,25 +6632,24 @@ impl Parameters<'_> {
 
 fn interpret_scalar(
     scalar: u32,
-    escape: &mut u8,
-    osc: &mut bool,
-    string_bytes: &mut usize,
+    parser: &mut ControlParser,
     mut parameters: Parameters<'_>,
 ) -> Result<Unit, i32> {
-    if *escape == 4 {
+    if parser.escape == ParserState::StringEscape {
         parameters.clear();
     }
-    if consume_control_string(escape, *osc, string_bytes, scalar)? {
+    if consume_control_string(parser, scalar)? {
         return Ok(Unit::Ignored);
     }
+    let ControlParser { escape, osc, string_bytes } = parser;
     match scalar {
         27 => {
-            *escape = 1;
+            *escape = ParserState::Escape;
             parameters.clear();
             return Ok(Unit::Ignored);
         }
         24 | 26 => {
-            *escape = 0;
+            *escape = ParserState::Ground;
             return Ok(Unit::Ignored);
         }
         7 => return Ok(Unit::Bell),
@@ -12566,34 +6658,34 @@ fn interpret_scalar(
         _ => {}
     }
     match *escape {
-        0 => return Ok(Unit::Graphic),
-        1 => {
-            *escape = 0;
+        ParserState::Ground => return Ok(Unit::Graphic),
+        ParserState::Escape => {
+            *escape = ParserState::Ground;
             match scalar {
-                91 => *escape = 2,
+                91 => *escape = ParserState::Csi,
                 93 | 80 | 88 | 94 | 95 => {
-                    *escape = 3;
+                    *escape = ParserState::String;
                     *osc = scalar == 93;
                     *string_bytes = 0;
                 }
                 92 => {}
                 68 | 69 => return Ok(Unit::Escape(Escape::Index(scalar == 69))),
                 77 => return Ok(Unit::Escape(Escape::ReverseIndex)),
-                55 => return Ok(Unit::Escape(Escape::Save)),
-                56 => return Ok(Unit::Escape(Escape::Restore)),
+                55 => return Ok(Unit::SaveCursor),
+                56 => return Ok(Unit::RestoreCursor),
                 72 => return Ok(Unit::Escape(Escape::Tab)),
                 61 | 62 => return Ok(Unit::Escape(Escape::Keypad(scalar == 61))),
                 99 => return Ok(Unit::Escape(Escape::Reset)),
                 0x20..=0x2f => {
                     parameters.push(scalar as u8)?;
-                    *escape = 5;
+                    *escape = ParserState::Intermediate;
                 }
                 _ => {}
             }
         }
-        5 if (0x20..=0x2f).contains(&scalar) => parameters.push(scalar as u8)?,
-        5 => {
-            *escape = 0;
+        ParserState::Intermediate if (0x20..=0x2f).contains(&scalar) => parameters.push(scalar as u8)?,
+        ParserState::Intermediate => {
+            *escape = ParserState::Ground;
             let slot = match parameters.as_slice() {
                 b"(" => 0,
                 b")" => 1,
@@ -12603,889 +6695,178 @@ fn interpret_scalar(
                 return Ok(Unit::Escape(Escape::Designate(slot, scalar == 48)));
             }
         }
+        ParserState::Csi if scalar > 159 => {
+            *escape = ParserState::Ground;
+            return Ok(Unit::Graphic);
+        }
         _ if (0x40..=0x7e).contains(&scalar) => {
-            *escape = 0;
+            *escape = ParserState::Ground;
             return parse_csi(parameters.as_slice(), scalar as u8);
         }
         _ if (0x20..=0x3f).contains(&scalar) => parameters.push(scalar as u8)?,
-        _ => *escape = 0,
+        _ => *escape = ParserState::Ground,
     }
     Ok(Unit::Ignored)
 }
 
-#[derive(Clone, Copy, Default)]
-struct PreviewSavedPosition {
-    row: Option<usize>,
-    column: Option<usize>,
-    wrap_pending: bool,
-    archived: Option<CursorAnchor>,
-    archive_lost: bool,
-    normal_screen: bool,
-}
-
-#[derive(Clone, Copy)]
-enum PreviewCursorLocation {
-    Screen,
-    // The anchor's row is relative to the screen and can be below it.
-    ClippedScreen(CursorAnchor),
-    Scrollback(CursorAnchor),
-}
-
-impl PreviewSavedPosition {
-    fn from_position(position: SavedPosition) -> Self {
-        // Keep the saved screen coordinates even when the archived anchor
-        // takes precedence. Clearing history restores these coordinates.
-        Self {
-            row: Some(position.row),
-            column: Some(position.column),
-            wrap_pending: position.wrap_pending,
-            archived: position.archived.map(|saved| saved.anchor),
-            archive_lost: position.archive_lost,
-            normal_screen: position.normal_screen,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ScrollbackText {
-    None,
-    Retire { rows: usize, edited_from: Option<usize>, screen_revision: bool },
-    Revise,
-}
-
-struct ArchiveGrowth {
-    headroom: usize,
-    minimum: usize,
-    maximum: usize,
-}
-
-impl ArchiveGrowth {
-    fn scroll(&mut self, rows: usize, certain: bool) -> usize {
-        let prior = self.maximum.saturating_sub(self.headroom);
-        if certain { self.minimum = self.minimum.saturating_add(rows); }
-        self.maximum = self.maximum.saturating_add(rows);
-        self.maximum.saturating_sub(self.headroom) - prior
-    }
-
-    fn contains_original_row(&self, row: usize) -> Option<bool> {
-        if row < self.minimum.saturating_sub(self.headroom) { Some(false) }
-        else if row >= self.maximum.saturating_sub(self.headroom) { Some(true) }
-        else { None }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PreviewTextLine {
-    Unknown,
-    Initial(usize),
-    Unsubmitted(usize),
-    Screen { column: usize, first: usize, end: usize },
-    Known(usize),
-}
-
-impl PreviewTextLine {
-    fn column(self) -> Option<usize> {
-        match self {
-            Self::Initial(column) | Self::Unsubmitted(column) | Self::Known(column) | Self::Screen { column, .. } => Some(column),
-            Self::Unknown => None,
-        }
-    }
-
-    fn at_column(self, column: usize) -> Self {
-        match self {
-            Self::Initial(_) => Self::Initial(column),
-            Self::Unsubmitted(_) => Self::Unsubmitted(column),
-            Self::Screen { first, end, .. } => Self::Screen { column, first, end },
-            Self::Known(_) => Self::Known(column),
-            Self::Unknown => Self::Unknown,
-        }
-    }
-}
-
-enum PreviewGraphic {
-    Cluster,
-    AsciiRun(usize),
-}
-
-#[derive(Clone, Copy, Default)]
-struct PreviewRow {
-    original: Option<std::num::NonZeroU16>,
-    soft: bool,
-    recording_link: bool,
-    revises: bool,
-}
-
-impl PreviewRow {
-    fn may_continue_recording(&self) -> bool {
-        self.soft || self.recording_link
-    }
-
-    fn split_wrap(&mut self) -> bool {
-        self.recording_link |= self.soft;
-        self.soft = false;
-        self.recording_link
-    }
-}
-
-// Project only the screen topology. Original rows retain their preflight
-// text charges when they move, and new rows have no prior text to reserve.
-struct VisibleRows {
-    rows: [PreviewRow; 512],
-}
-
-impl VisibleRows {
-    fn new(screen: &VecDeque<Row>) -> Self {
-        let mut rows = [PreviewRow::default(); 512];
-        for (index, row) in screen.iter().enumerate() {
-            rows[index] = PreviewRow {
-                original: std::num::NonZeroU16::new((index + 1) as u16),
-                soft: row.soft,
-                recording_link: !row.soft && row.recording_continues(),
-                revises: row.may_revise_submitted_text(),
-            };
-        }
-        Self { rows }
-    }
-
-    fn original(&self, row: usize) -> Option<usize> {
-        Some(usize::from(self.rows[row].original?.get()) - 1)
-    }
-
-    fn line(&self, first: usize, height: usize) -> impl Iterator<Item = usize> + '_ {
-        RecordingLine::through_end(first..height, |&row| self.rows[row].soft)
-    }
-
-    fn shift(&mut self, top: usize, bottom: usize, count: usize, down: bool) {
-        let region = &mut self.rows[top..=bottom];
-        let count = count.min(region.len());
-        let keep = region.len() - count;
-        if down {
-            region.copy_within(..keep, count);
-            region[..count].fill(PreviewRow::default());
-        } else {
-            region.copy_within(count.., 0);
-            region[keep..].fill(PreviewRow::default());
-        }
+#[cfg(windows)]
+fn apply_codec_control(bytes: SourceBytes, escape: &mut ParserState, mut parameters: Parameters<'_>) {
+    // A codec designation cancels a prior VT sequence, even outside a
+    // recording interval. SO/SI leave the sequence in progress.
+    if bytes.raw().starts_with(&[27]) {
+        *escape = ParserState::Ground;
+        parameters.clear();
     }
 }
 
 #[cfg(windows)]
-fn legacy_vt_byte(escape: u8, byte: Option<u8>, receive_only: bool) -> bool {
-    escape != 0 && (!receive_only || escape != 3 && byte.map_or(false, |b| b.is_ascii()))
+enum LegacyBatch<'a> {
+    Live(&'a mut Receiver, u32, bool),
+    Estimate(&'a Receiver),
 }
 
-// This preflight copies only decoder/parser and cursor facts into fixed stack storage.
-// It neither edits terminal rows nor emits/consumes log buffers.
+#[cfg(windows)]
+impl LegacyBatch<'_> {
+    fn decode(
+        self,
+        payload: &[u8],
+        flush: bool,
+        escape: ParserState,
+        mut apply: impl FnMut(Event, usize) -> Result<ParserState, i32>,
+    ) -> Result<(), i32> {
+        let requires_apartment = match &self {
+            Self::Live(receiver, ..) => receiver.requires_apartment(),
+            Self::Estimate(receiver) => receiver.requires_apartment(),
+        };
+        let batch = || {
+            // Clone and release the preview inside the same ICU apartment.
+            let mut preview;
+            let (receiver, interval, recording) = match self {
+                Self::Live(receiver, interval, recording) => (receiver, interval, recording),
+                Self::Estimate(receiver) => {
+                    preview = receiver.clone_state()?;
+                    (&mut preview, 0, false)
+                }
+            };
+            let mut converter = BatchConverter::default();
+            let escape = std::cell::Cell::new(escape);
+            for (offset, byte) in payload.iter().copied().map(Some).chain(flush.then_some(None)).enumerate() {
+                let input = crate::legacy_receive::DecodeInput {
+                    byte,
+                    in_vt: || legacy_vt_byte(escape.get(), byte),
+                    interval,
+                    recording,
+                };
+                receiver.decode_byte(&mut converter, input, |event, _| {
+                    escape.set(apply(event, offset)?);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        };
+        if requires_apartment { in_receive_apartment(batch) } else { batch() }
+    }
+}
+
+#[cfg(windows)]
+fn legacy_vt_byte(escape: ParserState, byte: Option<u8>) -> bool {
+    // Decode string text in the selected encoding. Let the parser consume its
+    // controls literally so SO and SI in payload cannot change the decoder.
+    byte.map_or(false, |b| match escape {
+        ParserState::Ground => false,
+        ParserState::String => b < 0x20,
+        _ => b.is_ascii() && !matches!(b, 14 | 15),
+    })
+}
+
+#[derive(Default)]
+struct FormatRun {
+    column: usize,
+    count: usize,
+    maximum: usize,
+}
+
+impl FormatRun {
+    fn push(&mut self, column: usize) {
+        self.count = if self.column == column { self.count + 1 } else { 1 };
+        self.column = column;
+        self.maximum = self.maximum.max(self.count);
+    }
+}
+
+// Simulate decoding and bounded display effects without editing rows or
+// copying retained content. REP needs only the last graphic of this source.
 struct Probe<'a> {
-    #[cfg(windows)]
-    receive_only: bool,
-    unicode: &'a Unicode,
-    columns: usize,
-    screen_rows: usize,
-    cursor_row: Option<usize>,
-    margin_rows: Option<(usize, usize)>,
-    origin: Option<bool>,
-    text_line: PreviewTextLine,
-    auto_wrap: bool,
-    line_feed_returns: bool,
-    tab_stops: Option<[u64; 16]>,
-    ambiguous: usize,
-    initial_screen: &'a VecDeque<Row>,
-    initial_history: &'a history::Scrollback,
-    archive_growth: ArchiveGrowth,
-    visible_rows: Option<VisibleRows>,
-    initial_tail_continues_on_screen: bool,
-    archived_screen_revision: bool,
-    archived_visible_line: Option<(usize, usize)>,
-    wraps_submitted_screen_line: bool,
-    initial_parked: Option<&'a Page>,
-    extra_screen: Option<&'a VecDeque<Row>>,
+    model: &'a Model,
     alternate_active: bool,
     screen_changes: usize,
-    initial_normal_page_retained: bool,
-    initial_scrollback_retained: bool,
-    processes_initial_normal_text: bool,
-    screen_revisions: Option<(usize, usize)>,
-    edited_from: Option<usize>,
-    scrollback_text: ScrollbackText,
-    may_emit_outside_line_feeds: bool,
     restores_initial_parked_page: bool,
-    return_charset: Option<Charset>,
-    return_origin: Option<bool>,
-    return_auto_wrap: Option<bool>,
-    formats_remaining: Option<usize>,
+    formats_remaining: PerScreen<Option<usize>>,
     source_graphic: [u32; 256],
     source_count: usize,
     source_was_graphic: bool,
     graphic_breaks: GraphemeState,
-    cluster_breaks: GraphemeState,
-    cluster: [u32; 256],
-    cluster_count: usize,
-    cluster_active: bool,
-    visible_cluster: Option<CellAnchor>,
     charset: Charset,
-    saved_charset: Charset,
-    saved_origin: Option<bool>,
-    saved_auto_wrap: bool,
-    saved_cursor: Option<PreviewSavedPosition>,
-    saved_position: Option<PreviewSavedPosition>,
-    cursor_location: PreviewCursorLocation,
-    revisits_rows: bool,
+    saved: PerScreen<Charset>,
     row_moves: usize,
     reply_count: usize,
     repeated_bytes: usize,
-    pending: [u8; 4],
-    pending_count: usize,
+    pending: SourceBytes,
     started: bool,
-    escape: u8,
-    osc: bool,
-    string_bytes: usize,
+    parser: ControlParser,
     parameters: [u8; 4096],
     parameter_count: usize,
 }
+
 impl<'a> Probe<'a> {
-    fn from_source(source: &Source, model: &'a Model) -> Self {
+    fn from_source(source: usize, model: &'a Model) -> Self {
         let mut result = Self {
-            #[cfg(windows)]
-            receive_only: model.receive_only,
-            unicode: &model.unicode,
-            columns: model.columns,
-            screen_rows: model.screen_rows,
-            cursor_row: Some(model.cursor_row),
-            margin_rows: Some((model.margin_top, model.margin_bottom)),
-            origin: Some(model.origin),
-            text_line: if model.parked.is_none() {
-                PreviewTextLine::Initial(model.column + usize::from(model.wrap_pending))
-            } else {
-                PreviewTextLine::Unknown
-            },
-            auto_wrap: model.auto_wrap,
-            line_feed_returns: model.line_feed_returns,
-            tab_stops: Some(model.tab_stops),
-            ambiguous: model.ambiguous,
-            initial_screen: &model.screen,
-            initial_history: &model.history,
-            archive_growth: ArchiveGrowth {
-                headroom: model.retained.saturating_sub(model.history.len() + model.screen_rows),
-                minimum: 0,
-                maximum: 0,
-            },
-            visible_rows: model.parked.is_none().then(|| VisibleRows::new(&model.screen)),
-            initial_tail_continues_on_screen: true,
-            archived_screen_revision: false,
-            archived_visible_line: None,
-            wraps_submitted_screen_line: false,
-            initial_parked: model.parked.as_ref(),
-            extra_screen: model
-                .parked
-                .as_ref()
-                .or(model.alternate.as_ref())
-                .map(|p| &p.screen),
+            model,
             alternate_active: model.parked.is_some(),
             screen_changes: 0,
-            initial_normal_page_retained: true,
-            initial_scrollback_retained: true,
-            processes_initial_normal_text: false,
-            screen_revisions: None,
-            edited_from: None,
-            scrollback_text: ScrollbackText::None,
-            may_emit_outside_line_feeds: false,
             restores_initial_parked_page: false,
-            return_charset: model.normal_return.map(|state| state.charset),
-            return_origin: model.normal_return.map(|state| state.origin),
-            return_auto_wrap: model.normal_return.map(|state| state.auto_wrap),
-            formats_remaining: None,
+            formats_remaining: PerScreen::default(),
             source_graphic: [0; 256],
-            source_count: source.last_graphic.len(),
-            source_was_graphic: source.last_was_graphic,
-            graphic_breaks: source.graphic_breaks,
-            cluster_breaks: model.cluster_breaks,
-            cluster: [0; 256],
-            cluster_count: model.cluster.len(),
-            cluster_active: model.cluster_row != 0 || model.archived_cluster.is_some(),
-            visible_cluster: model.screen.get(model.cursor_row)
-                .filter(|row| row.id == model.cluster_row && model.archived_cluster.is_none())
-                .map(|_| CellAnchor { row: model.cursor_row, column: model.cluster_column }),
-            charset: source.charset,
-            saved_charset: model.saved_cursor.charset,
-            saved_origin: Some(model.saved_cursor.origin),
-            saved_auto_wrap: model.saved_cursor.auto_wrap,
-            saved_cursor: model.saved_cursor.position
-                .map(PreviewSavedPosition::from_position),
-            saved_position: model.saved_position
-                .map(PreviewSavedPosition::from_position),
-            cursor_location: match model.offscreen_cursor {
-                Some(anchor) if anchor.row < model.history.len() => PreviewCursorLocation::Scrollback(anchor),
-                Some(anchor) => PreviewCursorLocation::ClippedScreen(CursorAnchor {
-                    row: anchor.row - model.history.len(), ..anchor
-                }),
-                _ => PreviewCursorLocation::Screen,
+            source_count: 0,
+            source_was_graphic: false,
+            graphic_breaks: GraphemeState::default(),
+            charset: Charset::default(),
+            saved: PerScreen {
+                normal: model.saved.normal.charset,
+                alternate: model.saved.alternate.charset,
             },
-            revisits_rows: false,
             row_moves: 0,
             reply_count: 0,
             repeated_bytes: 0,
-            pending: source.pending,
-            pending_count: source.pending_count,
-            started: source.started,
-            escape: source.escape,
-            osc: source.osc,
-            string_bytes: source.string_bytes,
+            pending: SourceBytes::default(),
+            started: false,
+            parser: ControlParser::default(),
             parameters: [0; 4096],
-            parameter_count: source.parameters.len(),
+            parameter_count: 0,
         };
-        result.parameters[..source.parameters.len()].copy_from_slice(&source.parameters);
-        result.source_graphic[..source.last_graphic.len()].copy_from_slice(&source.last_graphic);
-        result.cluster[..model.cluster.len()].copy_from_slice(&model.cluster);
+        result.replace_source(source);
         result
     }
-    fn replace_source(&mut self, source: &Source) {
+
+    fn replace_source(&mut self, index: usize) {
+        let source = &self.model.sources[index];
         self.pending = source.pending;
-        self.pending_count = source.pending_count;
         self.started = source.started;
-        self.escape = source.escape;
-        self.osc = source.osc;
-        self.string_bytes = source.string_bytes;
+        self.parser = source.parser;
         self.parameter_count = source.parameters.len();
         self.parameters[..self.parameter_count].copy_from_slice(&source.parameters);
         self.source_count = source.last_graphic.len();
         self.source_was_graphic = source.last_was_graphic;
         self.graphic_breaks = source.graphic_breaks;
-        self.charset = source.charset;
+        self.charset = self.model.charsets[charset_slot(index)];
         self.source_graphic[..self.source_count].copy_from_slice(&source.last_graphic);
-    }
-    fn note_normal_text_work(&mut self) {
-        self.may_emit_outside_line_feeds = true;
-        if self.initial_normal_page_retained && !self.alternate_active {
-            self.processes_initial_normal_text = true;
-            if self.initial_scrollback_retained {
-                self.scrollback_text = ScrollbackText::Revise;
-            }
-        }
-    }
-
-    fn classify_text_line(&mut self) {
-        let (column, row) = match (self.text_line, self.cursor_row) {
-            (PreviewTextLine::Initial(column), Some(row)) => (column, row),
-            _ => return,
-        };
-        let visible = match &self.visible_rows {
-            Some(visible) => visible,
-            None => { self.text_line = PreviewTextLine::Known(column); return; }
-        };
-        let start = RecordingLine::start(row, |row| visible.rows[row].soft);
-        if start == 0 && self.initial_scrollback_retained && self.initial_tail_continues_on_screen
-            && self.initial_history.back().map_or(false, |row| row.soft)
-        {
-            self.text_line = PreviewTextLine::Known(column);
-            return;
-        }
-        let (mut first, mut end) = if start == 0 {
-            self.archived_visible_line.unwrap_or((self.initial_screen.len(), 0))
-        } else {
-            (self.initial_screen.len(), 0)
-        };
-        let mut recorded = first < end && (first..end).any(|index| !self.initial_screen[index].has_no_recorded_text());
-        for index in visible.line(start, self.screen_rows).filter_map(|row| visible.original(row)) {
-            first = first.min(index);
-            end = end.max(index + 1);
-            recorded |= !self.initial_screen[index].has_no_recorded_text();
-        }
-        self.text_line = if recorded { PreviewTextLine::Screen { column, first, end } }
-            else { PreviewTextLine::Unsubmitted(column) };
-    }
-
-    fn initially_blank(&self, row: Option<usize>) -> bool {
-        row.zip(self.visible_rows.as_ref()).map_or(false, |(row, visible)| {
-            visible.rows[row].original.is_none() && !visible.rows[row].revises
-        })
-    }
-
-    fn note_screen_submission(&mut self, first: usize, end: usize) {
-        self.screen_revisions = Some(self.screen_revisions.map_or((first, end), |(start, stop)| {
-            (start.min(first), stop.max(end))
-        }));
-    }
-
-    fn note_visible_edit(&mut self, row: Option<usize>) {
-        if !self.alternate_active && self.initial_scrollback_retained {
-            let original = row.zip(self.visible_rows.as_mut()).map_or(0, |(row, visible)| {
-                visible.rows[row].revises = true;
-                self.initial_history.len() + visible.original(row).unwrap_or(self.initial_screen.len())
-            });
-            self.edited_from = Some(self.edited_from.map_or(original, |prior| prior.min(original)));
-        }
-    }
-
-    fn note_screen_erase(&mut self, range: EraseRange) {
-        let bounds = match range {
-            EraseRange::All => Some(0..self.screen_rows),
-            EraseRange::Before => self.cursor_row.map(|row| 0..row + 1),
-            EraseRange::After => self.cursor_row.map(|row| row..self.screen_rows),
-        };
-        let first = bounds.as_ref().map(|range| range.start);
-        self.note_visible_edit(first);
-        if let Some((visible, bounds)) = self.visible_rows.as_mut().zip(bounds) {
-            for row in &mut visible.rows[bounds] {
-                row.revises |= row.original.is_some();
-            }
-        }
-    }
-
-    fn note_current_row_edit(&mut self) {
-        self.classify_text_line();
-        if !matches!(self.text_line, PreviewTextLine::Unsubmitted(_)) {
-            self.note_visible_edit(self.cursor_row);
-        }
-    }
-
-    fn forget_text_position(&mut self) {
-        self.cursor_row = None;
-        self.text_line = PreviewTextLine::Unknown;
-        self.visible_rows = None;
-    }
-
-    fn note_full_screen_scroll(&mut self, rows: usize, certain: bool) {
-        if rows == 0 { return; }
-        let retired = self.archive_growth.scroll(rows, certain);
-        let revises_first_line = match &self.visible_rows {
-            Some(visible) => visible.line(0, self.screen_rows).any(|row| visible.rows[row].revises),
-            None => {
-                let normal = self.initial_parked.map_or(self.initial_screen, |page| &page.screen);
-                RecordingLine::fragments(normal.iter()).enumerate().any(|(index, row)| {
-                    row.may_revise_submitted_text()
-                        || self.edited_from.map_or(false, |first| self.initial_history.len() + index >= first)
-                })
-            }
-        };
-        let screen_revision = self.archived_screen_revision || self.initial_tail_continues_on_screen && revises_first_line;
-        if retired != 0 {
-            self.may_emit_outside_line_feeds = true;
-            if self.initial_scrollback_retained {
-                match self.scrollback_text {
-                    ScrollbackText::None => self.scrollback_text = ScrollbackText::Retire {
-                        rows: retired, edited_from: self.edited_from, screen_revision,
-                    },
-                    ScrollbackText::Retire { rows, edited_from, screen_revision: prior } => {
-                        let edited_from = edited_from.into_iter().chain(self.edited_from).min();
-                        self.scrollback_text = ScrollbackText::Retire {
-                            rows: rows.saturating_add(retired), edited_from, screen_revision: prior || screen_revision,
-                        };
-                    }
-                    ScrollbackText::Revise => {}
-                }
-            } else {
-                self.processes_initial_normal_text |= self.initial_normal_page_retained;
-            }
-        }
-        if let Some(visible) = &mut self.visible_rows {
-            // A hard boundary moved into history ends its connection to the
-            // next screen line. Remember any revised fragments already moved
-            // into the original tail for subsequent retirements in this batch.
-            for index in 0..rows.min(self.screen_rows) {
-                let row = visible.rows[index];
-                self.archived_screen_revision |= self.initial_tail_continues_on_screen && row.revises;
-                self.initial_tail_continues_on_screen &= row.soft;
-                if !row.soft {
-                    self.archived_visible_line = None;
-                } else if let Some(index) = visible.original(index) {
-                    self.archived_visible_line = Some(self.archived_visible_line.map_or((index, index + 1), |(first, end)| {
-                        (first.min(index), end.max(index + 1))
-                    }));
-                }
-            }
-            visible.shift(0, self.screen_rows - 1, rows, false);
-        } else {
-            self.archived_screen_revision |= screen_revision;
-        }
-    }
-
-    fn next_screen_rows_are_unsubmitted(&self, row: usize, through: usize) -> bool {
-        self.visible_rows.as_ref().map_or(false, |visible| {
-            (row + 1..through).filter_map(|row| visible.original(row))
-                .all(|index| self.initial_screen[index].has_no_recorded_text())
-                && visible.line(through, self.screen_rows).filter_map(|row| visible.original(row))
-                    .all(|index| self.initial_screen[index].has_no_recorded_text())
-        })
-    }
-
-    fn note_graphic(&mut self, graphic: PreviewGraphic) {
-        self.visible_cluster = None;
-        self.cursor_location = PreviewCursorLocation::Screen;
-        self.classify_text_line();
-        if let Some(column) = self.text_line.column() {
-            let width = match graphic {
-                PreviewGraphic::Cluster => self.unicode.width(&self.cluster[..self.cluster_count], self.ambiguous),
-                PreviewGraphic::AsciiRun(width) => width,
-            };
-            let last_width = match graphic { PreviewGraphic::Cluster => width, PreviewGraphic::AsciiRun(_) => 1 };
-            let end = column + width;
-            if !self.auto_wrap || end <= self.columns {
-                self.note_current_row_edit();
-                let limit = self.columns - usize::from(!self.auto_wrap);
-                self.text_line = self.text_line.at_column(end.min(limit));
-                let start = (end - last_width).min(self.columns - last_width);
-                self.visible_cluster = self.cursor_row.map(|row| CellAnchor { row, column: start });
-                return;
-            }
-            if let Some((row, (top, bottom))) = self.cursor_row.zip(self.margin_rows) {
-                // A wrap first consumes visible rows, then scrolls at the
-                // bottom margin. Only a full-screen scroll can retire history.
-                let wrapped = match graphic {
-                    PreviewGraphic::Cluster => width,
-                    PreviewGraphic::AsciiRun(_) => end - self.columns,
-                };
-                let after_first_wrap = wrapped - 1;
-                let advances = after_first_wrap / self.columns + 1;
-                let ScreenMotion { row: next_row, scrolls } = downward_motion(row, bottom, self.screen_rows, advances);
-                let unsubmitted = matches!(self.text_line, PreviewTextLine::Unsubmitted(_))
-                    && (row == next_row || self.next_screen_rows_are_unsubmitted(row, next_row));
-                if !unsubmitted {
-                    self.note_visible_edit(Some(row));
-                }
-                let next_column = after_first_wrap % self.columns + 1;
-                let line = match (self.text_line, self.visible_rows.as_ref()) {
-                    _ if unsubmitted => PreviewTextLine::Unsubmitted(next_column),
-                    (PreviewTextLine::Screen { first, end, .. }, Some(visible)) => {
-                        let end = visible.line(next_row, self.screen_rows).filter_map(|row| visible.original(row))
-                            .fold(end, |end, index| end.max(index + 1));
-                        PreviewTextLine::Screen { column: next_column, first, end }
-                    }
-                    _ => PreviewTextLine::Known(next_column),
-                };
-                self.wraps_submitted_screen_line |= matches!(line, PreviewTextLine::Screen { .. });
-                if scrolls != 0 && !self.alternate_active && !RowShift::Wrap.archives(top, bottom, self.screen_rows, false) {
-                    self.note_scroll_displacement(Some(displaced_rows(top, bottom, scrolls, false)));
-                }
-                if let Some(visible) = &mut self.visible_rows {
-                    if !unsubmitted {
-                        for row in &mut visible.rows[row..=next_row] { row.revises = true; }
-                    }
-                    let end = next_row + usize::from(scrolls != 0);
-                    for row in &mut visible.rows[row..end] { row.soft = true; }
-                }
-                if scrolls != 0 && !self.alternate_active {
-                    self.shift_visible_rows(top, bottom, scrolls, false, RowShift::Wrap);
-                }
-                if let Some(visible) = self.visible_rows.as_mut().filter(|_| scrolls != 0) {
-                    let first = (bottom + 1).saturating_sub(scrolls).max(top);
-                    for row in &mut visible.rows[first..bottom] { row.soft = true; }
-                }
-                self.cursor_row = Some(next_row);
-                self.text_line = line;
-                self.visible_cluster = self.cursor_row.map(|row| CellAnchor { row, column: next_column - last_width });
-                return;
-            }
-        }
-        self.note_normal_text_work();
-        self.forget_text_position();
-    }
-
-    fn note_line_advance(&mut self, left: bool, submits_text: bool) {
-        self.cursor_location = PreviewCursorLocation::Screen;
-        let column = if left { Some(0) } else { self.text_line.column().map(|column| column.min(self.columns - 1)) };
-        let hard_end = self.cursor_row.zip(self.visible_rows.as_ref())
-            .map_or(false, |(row, visible)| !visible.rows[row].soft);
-        if submits_text {
-            self.classify_text_line();
-            match self.text_line {
-                PreviewTextLine::Unsubmitted(_) => {}
-                PreviewTextLine::Screen { first, end, .. } => self.note_screen_submission(first, end),
-                _ => self.note_normal_text_work(),
-            }
-        } else if !hard_end {
-            // A hard advance can split a wrap and update recording provenance,
-            // but only rows that actually retire can emit Text here.
-            self.note_current_row_edit();
-        }
-        if let Some((row, visible)) = self.cursor_row.zip(self.visible_rows.as_mut()) {
-            visible.rows[row].split_wrap();
-        }
-        if let Some((row, (top, bottom))) = self.cursor_row.zip(self.margin_rows) {
-            let motion = downward_motion(row, bottom, self.screen_rows, 1);
-            if motion.scrolls == 0 {
-                self.cursor_row = Some(motion.row);
-                self.position_text_preview(column, true);
-                return;
-            }
-            if !self.alternate_active && RowShift::Scroll.archives(top, bottom, self.screen_rows, false) {
-                self.note_full_screen_scroll(1, true);
-                self.text_line = column.map_or(PreviewTextLine::Unknown, PreviewTextLine::Unsubmitted);
-                return;
-            }
-            if !self.alternate_active {
-                self.shift_visible_rows(top, bottom, 1, false, RowShift::Scroll);
-                if self.visible_rows.is_some() {
-                    self.position_text_preview(column, true);
-                    return;
-                }
-            }
-        }
-        if !self.alternate_active && self.margin_rows.map_or(true, |(_, bottom)| self.cursor_row.map_or(true, |row| row == bottom)) {
-            match self.margin_rows {
-                Some((top, bottom)) if !RowShift::Scroll.archives(top, bottom, self.screen_rows, false) =>
-                    self.note_scroll_displacement(Some(displaced_rows(top, bottom, 1, false))),
-                _ if !submits_text => self.note_full_screen_scroll(1, false),
-                _ => {}
-            }
-            if self.margin_rows.is_none() {
-                self.note_scroll_displacement(None);
-            }
-        }
-        self.forget_text_position();
-    }
-
-    fn note_reverse_index(&mut self) {
-        self.cluster_active = false;
-        self.cursor_location = PreviewCursorLocation::Screen;
-        if let Some((row, (top, bottom))) = self.cursor_row.zip(self.margin_rows) {
-            let column = self.display_column();
-            match reverse_index_row(row, top) {
-                Some(row) => self.cursor_row = Some(row),
-                None if !self.alternate_active => self.shift_visible_rows(top, bottom, 1, true, RowShift::Scroll),
-                None => {}
-            }
-            self.position_text_preview(column, true);
-        } else {
-            if !self.alternate_active {
-                self.note_scroll_displacement(None);
-            }
-            self.forget_text_position();
-        }
-    }
-
-    fn cursor_bounds(&self) -> Option<(usize, usize)> {
-        if self.origin? { self.margin_rows } else { Some((0, self.screen_rows - 1)) }
-    }
-
-    fn position_text_preview(&mut self, column: Option<usize>, changes_row: bool) {
-        self.text_line = match column {
-            Some(column) if !changes_row => self.text_line.at_column(column),
-            Some(column) if self.visible_rows.is_some() && !self.alternate_active && self.cursor_row.is_some() => {
-                PreviewTextLine::Initial(column)
-            }
-            Some(column) => PreviewTextLine::Known(column),
-            None => PreviewTextLine::Unknown,
-        };
-    }
-
-    fn display_column(&self) -> Option<usize> {
-        self.text_line.column().map(|column| column.min(self.columns - 1))
-    }
-
-    fn change_tab_stop(&mut self, set: bool) {
-        if let Some(column) = self.display_column() {
-            if let Some(stops) = &mut self.tab_stops {
-                let mask = 1 << (column % 64);
-                if set { stops[column / 64] |= mask; } else { stops[column / 64] &= !mask; }
-            }
-        } else {
-            self.tab_stops = None;
-        }
-    }
-
-    fn save_cursor(&mut self) {
-        self.saved_charset = self.charset;
-        self.saved_origin = self.origin;
-        self.saved_auto_wrap = self.auto_wrap;
-        self.saved_cursor = Some(self.capture_preview_position(true));
-    }
-
-    fn restore_cursor(&mut self) {
-        self.charset = self.saved_charset;
-        self.origin = self.saved_origin;
-        self.auto_wrap = self.saved_auto_wrap;
-        self.cluster_active = false;
-        self.restore_preview_position(self.saved_cursor.unwrap_or(PreviewSavedPosition {
-            row: Some(0), column: Some(0), ..PreviewSavedPosition::default()
-        }));
-    }
-
-    fn capture_preview_position(&self, wrap: bool) -> PreviewSavedPosition {
-        if let PreviewCursorLocation::ClippedScreen(anchor) = self.cursor_location {
-            if !self.alternate_active {
-                return PreviewSavedPosition {
-                    row: Some(anchor.row),
-                    column: Some(anchor.column),
-                    wrap_pending: wrap && anchor.wrap_pending,
-                    normal_screen: true,
-                    ..PreviewSavedPosition::default()
-                };
-            }
-        }
-        let archived = match self.cursor_location {
-            PreviewCursorLocation::Scrollback(mut anchor) if !self.alternate_active => {
-                anchor.wrap_pending &= wrap;
-                Some(anchor)
-            }
-            _ => None,
-        };
-        PreviewSavedPosition {
-            row: self.cursor_row,
-            column: self.display_column(),
-            wrap_pending: wrap && self.text_line.column() == Some(self.columns),
-            archived,
-            normal_screen: !self.alternate_active,
-            archive_lost: false,
-        }
-    }
-
-    fn restore_preview_position(&mut self, saved: PreviewSavedPosition) {
-        let use_normal_position = saved.normal_screen && !self.alternate_active;
-        let project_column = |anchor: CursorAnchor| {
-            let anchor = anchor.with_auto_wrap(self.auto_wrap || !use_normal_position);
-            let (column, pending) = anchor.visible_column(self.columns);
-            column + usize::from(pending)
-        };
-        let fallback = saved.column.map(|column| project_column(CursorAnchor {
-            row: 0, column, wrap_pending: saved.wrap_pending,
-        }));
-        let bounds = self.cursor_bounds();
-        let fallback_row = saved.row.zip(bounds).map(|(row, (top, bottom))| row.clamp(top, bottom));
-        let archived = saved.archived.filter(|_| use_normal_position && self.initial_scrollback_retained);
-        let retained = archived.and_then(|anchor| self.archive_growth.contains_original_row(anchor.row));
-        let column = if let Some(anchor) = archived.filter(|_| retained != Some(false)) {
-            let anchor = anchor.with_auto_wrap(self.auto_wrap);
-            let column = project_column(anchor);
-            let archived_row = bounds.map(|(top, _)| top);
-            self.cursor_location = PreviewCursorLocation::Scrollback(anchor);
-            if retained == Some(true) {
-                self.cursor_row = archived_row;
-                Some(column)
-            } else {
-                // A projected scroll may already have evicted this anchor.
-                // Retain coordinates that agree with the saved screen fallback.
-                self.cursor_row = fallback_row.filter(|&row| Some(row) == archived_row);
-                fallback.filter(|&fallback| fallback == column)
-            }
-        } else {
-            self.cursor_row = fallback_row;
-            self.cursor_location = PreviewCursorLocation::Screen;
-            if use_normal_position && !saved.archive_lost && saved.archived.is_none() {
-                if let Some((row, column)) = saved.row.zip(saved.column) {
-                    let anchor = CursorAnchor { row, column, wrap_pending: saved.wrap_pending }.with_auto_wrap(self.auto_wrap);
-                    if anchor.row >= self.screen_rows || anchor.column >= self.columns {
-                        self.cursor_location = PreviewCursorLocation::ClippedScreen(anchor);
-                    }
-                }
-            }
-            fallback
-        };
-        self.position_text_preview(column, true);
-    }
-
-    fn reset_saved_positions(&mut self) {
-        self.saved_charset = Charset::default();
-        self.saved_origin = Some(false);
-        self.saved_auto_wrap = true;
-        self.saved_cursor = None;
-        self.saved_position = None;
-    }
-
-    fn note_row_shift(&mut self, count: usize, shift: RowShift, down: bool) {
-        // Keep the upper bound when a preceding command leaves the position uncertain.
-        let region = if let Some((top, bottom)) = self.margin_rows {
-            let start = if shift == RowShift::LineEdit { self.cursor_row } else { Some(top) };
-            if start.map_or(false, |start| !(top..=bottom).contains(&start)) { return; }
-            start.map(|start| (start, bottom))
-        } else {
-            None
-        };
-        self.row_moves = self.row_moves.saturating_add(count);
-        if region.is_some() { self.cursor_location = PreviewCursorLocation::Screen; }
-        if self.alternate_active { return; }
-        if let Some((top, bottom)) = region {
-            self.shift_visible_rows(top, bottom, count, down, shift);
-            return;
-        }
-        self.visible_rows = None;
-        if shift == RowShift::Scroll && self.margin_rows.map_or(!down, |(top, bottom)| {
-            shift.archives(top, bottom, self.screen_rows, down)
-        }) {
-            self.note_full_screen_scroll(count.min(self.screen_rows), false);
-        }
-        if shift == RowShift::Scroll {
-            self.note_scroll_displacement(None);
-        }
-    }
-
-    fn shift_visible_rows(&mut self, top: usize, bottom: usize, count: usize, down: bool, shift: RowShift) {
-        if shift.archives(top, bottom, self.screen_rows, down) {
-            self.note_full_screen_scroll(count.min(self.screen_rows), true);
-        } else {
-            if shift == RowShift::Scroll {
-                self.note_scroll_displacement(Some(displaced_rows(top, bottom, count, down)));
-            }
-            if let Some(visible) = &mut self.visible_rows {
-                let edges = RowShiftEdges::before_shift(top, bottom, count, down, shift, |row| visible.rows[row].soft);
-                let mut recording_gap = false;
-                if edges.cut_above {
-                    if top != 0 {
-                        recording_gap = visible.rows[top - 1].split_wrap();
-                    } else {
-                        recording_gap = self.initial_tail_continues_on_screen
-                            && self.initial_history.back().map_or(false, Row::recording_continues);
-                        self.initial_tail_continues_on_screen = false;
-                        self.archived_visible_line = None;
-                    }
-                }
-                if let Some(row) = edges.cut_inside {
-                    recording_gap |= visible.rows[row].split_wrap();
-                }
-                visible.shift(top, bottom, count, down);
-                // Execution can retain a revised recording across the inserted
-                // blanks while splitting the display wrap at this edge.
-                if recording_gap {
-                    for row in &mut visible.rows[displaced_rows(top, bottom, count, !down)] {
-                        row.recording_link = true;
-                    }
-                }
-            }
-        }
-    }
-
-    fn note_scroll_displacement(&mut self, rows: Option<Range<usize>>) {
-        let may_emit = rows.zip(self.visible_rows.as_ref()).map_or(true, |(rows, visible)| {
-            let has_pending_text = |index: usize| {
-                visible.rows[index].revises || visible.original(index).map_or(false, |original| {
-                    self.initial_screen[original].pending_units() != 0
-                })
-            };
-            let mut inspected_end = 0;
-            for row in rows {
-                if row < inspected_end { continue; }
-                if has_pending_text(row) {
-                    return true;
-                }
-                if !visible.original(row).map_or(false, |index| {
-                    let original = &self.initial_screen[index];
-                    !original.excluded && original.contains_recordable_text()
-                }) { continue; }
-                // An unchanged fragment can emit if its logical line is revised.
-                // Once the line is checked, the same result covers every other
-                // displaced fragment up to its end.
-                let continues = |index: usize| visible.rows[index].may_continue_recording();
-                let first = RecordingLine::start(row, continues);
-                if first == 0 && self.initial_scrollback_retained && self.initial_tail_continues_on_screen
-                    && (self.initial_history.may_revise_submitted_text() || self.initial_history.pending_units() != 0)
-                    && self.initial_history.back().map_or(false, |row| row.soft || row.recording_continues())
-                { return true; }
-                for index in RecordingLine::through_end(first..self.screen_rows, |&index| continues(index)) {
-                    if has_pending_text(index) { return true; }
-                    inspected_end = index + 1;
-                }
-            }
-            false
-        });
-        self.revisits_rows |= may_emit;
-        self.may_emit_outside_line_feeds |= may_emit;
     }
 
     fn graphic(&mut self, c: u32) -> Result<(), i32> {
         if !self.source_was_graphic {
             self.graphic_breaks = GraphemeState::default();
         }
-        if self.graphic_breaks.push(self.unicode, c) {
+        if self.graphic_breaks.push(&self.model.unicode, c) {
             self.source_count = 0;
         }
         if self.source_count < 256 {
@@ -13494,81 +6875,27 @@ impl<'a> Probe<'a> {
         }
         self.source_was_graphic = true;
         if c == 0xfeff {
-            self.cursor_location = PreviewCursorLocation::Screen;
-            self.note_current_row_edit();
-            // Charge all marks to the busiest starting cell. Cursor movement can
-            // only spread them across more cells during this operation.
-            let remaining = self.formats_remaining.get_or_insert_with(|| {
-                let mut maximum = 0;
-                for row in self
-                    .initial_screen
-                    .iter()
-                    .chain(self.extra_screen.into_iter().flatten())
-                {
-                    let mut previous = u32::MAX;
-                    let mut run = 0;
-                    for mark in row.format_views() {
-                        run = if mark.column == previous { run + 1 } else { 1 };
-                        previous = mark.column;
-                        maximum = maximum.max(run);
-                    }
-                }
-                256usize.saturating_sub(maximum)
-            });
+            // Charge each page's marks to its busiest starting cell.
+            let remaining = self.formats_remaining.active(self.alternate_active)
+                .get_or_insert_with(|| self.model.format_capacity(self.alternate_active));
             *remaining = remaining.checked_sub(1).ok_or(RESOURCE)?;
-            self.cluster_active = false;
-            return Ok(());
         }
-        if !self.cluster_active {
-            self.cluster_breaks = GraphemeState::default();
-        }
-        let starts_cluster = self.cluster_breaks.push(self.unicode, c);
-        if starts_cluster {
-            self.cluster_count = 0;
-        }
-        if self.cluster_count < 256 {
-            self.cluster[self.cluster_count] = c;
-            self.cluster_count += 1;
-            if starts_cluster {
-                self.note_graphic(PreviewGraphic::Cluster);
-            } else if let Some(anchor) = self.visible_cluster.filter(|anchor| Some(anchor.row) == self.cursor_row) {
-                self.text_line = self.text_line.at_column(anchor.column);
-                self.note_graphic(PreviewGraphic::Cluster);
-            } else {
-                // An archived or reflowed cluster may be on a different row.
-                self.note_normal_text_work();
-                self.forget_text_position();
-            }
-        }
-        self.cluster_active = true;
         Ok(())
     }
+
     fn decode_source(&mut self, _source: &Source, payload: &[u8], flush: bool) -> Result<(), i32> {
         #[cfg(windows)]
         if let Some(legacy) = &_source.legacy {
-            let mut batch = || {
-                let mut preview = legacy.clone_state()?;
-                let mut converter = BatchConverter::default();
-                for byte in payload
-                    .iter()
-                    .copied()
-                    .map(Some)
-                    .chain(flush.then_some(None))
-                {
-                    for item in preview
-                        .decode_byte(&mut converter, byte, legacy_vt_byte(self.escape, byte, self.receive_only), 0)?
-                        .into_scalars()
-                    {
-                        self.emit(item.scalar)?;
+            return LegacyBatch::Estimate(legacy).decode(payload, flush, self.parser.escape, |event, _| {
+                match event {
+                    Event::Character(unit) => self.emit(unit.scalar())?,
+                    Event::Codec(bytes) | Event::Fragment(bytes) => {
+                        apply_codec_control(bytes, &mut self.parser.escape,
+                            Parameters::Preview(&mut self.parameters, &mut self.parameter_count));
                     }
                 }
-                Ok(())
-            };
-            return if legacy.requires_apartment() {
-                in_receive_apartment(batch)
-            } else {
-                batch()
-            };
+                Ok(self.parser.escape)
+            });
         }
         self.decode(payload, flush)
     }
@@ -13576,8 +6903,8 @@ impl<'a> Probe<'a> {
     fn decode(&mut self, payload: &[u8], flush: bool) -> Result<(), i32> {
         let mut offset = 0;
         while offset < payload.len() {
-            if self.pending_count == 0
-                && self.escape == 0
+            if self.pending.len == 0
+                && self.parser.escape == ParserState::Ground
                 && !self.charset.graphics()
                 && (0x20..=0x7e).contains(&payload[offset])
             {
@@ -13590,27 +6917,22 @@ impl<'a> Probe<'a> {
                 // of printable ASCII scalars is an unconditional boundary.
                 self.emit(payload[first] as u32)?;
                 if offset - first > 1 {
-                    self.note_graphic(PreviewGraphic::AsciiRun(offset - first - 1));
                     let last = payload[offset - 1] as u32;
                     self.source_graphic[0] = last;
                     self.source_count = 1;
                     self.source_was_graphic = true;
-                    self.cluster[0] = last;
-                    self.cluster_count = 1;
-                    self.cluster_active = true;
                 }
                 continue;
             }
             let byte = payload[offset];
             offset += 1;
-            for scalar in decode_utf8_byte(&mut self.pending, &mut self.pending_count, byte)
-                .map_err(|_| UNSUPPORTED)?
-            {
-                self.emit(scalar)?;
+            for unit in self.pending.utf8_byte(byte, false) {
+                self.emit(unit.scalar())?;
             }
         }
-        if let Some(scalar) = finish_utf8(flush, &mut self.pending_count) {
-            self.emit(scalar)?;
+        if flush && self.pending.len != 0 {
+            self.pending = SourceBytes::default();
+            self.emit(0xfffd)?;
         }
         Ok(())
     }
@@ -13623,124 +6945,37 @@ impl<'a> Probe<'a> {
         }
         let unit = interpret_scalar(
             c,
-            &mut self.escape,
-            &mut self.osc,
-            &mut self.string_bytes,
+            &mut self.parser,
             Parameters::Preview(&mut self.parameters, &mut self.parameter_count),
         )
         .map_err(|_| UNSUPPORTED)?;
         match unit {
-            Unit::Ignored | Unit::Bell | Unit::Csi(Csi::Rendition | Csi::CursorStyle(_)) => {}
-            Unit::Escape(command) => match command {
-                Escape::Designate(slot, graphics) => self.charset.designate(slot, graphics),
-                Escape::Save => self.save_cursor(),
-                Escape::Restore => self.restore_cursor(),
-                Escape::Index(left) => {
-                    self.note_line_advance(left, false);
-                    self.cluster_active = false;
-                }
-                Escape::ReverseIndex => self.note_reverse_index(),
-                Escape::Reset => {
-                    self.charset = Charset::default();
-                    self.reset_saved_positions();
-                    self.cluster_active = false;
-                    self.alternate_active = false;
-                    self.return_charset = None;
-                    self.return_origin = None;
-                    self.return_auto_wrap = None;
-                    self.origin = Some(false);
-                    self.margin_rows = Some((0, self.screen_rows - 1));
-                    self.forget_text_position();
-                    self.cursor_row = Some(0);
-                    self.cursor_location = PreviewCursorLocation::Screen;
-                    self.auto_wrap = true;
-                    self.line_feed_returns = false;
-                    self.tab_stops = Some(DEFAULT_TABS);
-                    self.initial_normal_page_retained = false;
-                    self.initial_scrollback_retained = false;
-                }
-                Escape::Tab => self.change_tab_stop(true),
-                Escape::Keypad(_) => {}
-            },
+            Unit::Escape(Escape::Designate(slot, graphics)) => self.charset.designate(slot, graphics),
+            Unit::SaveCursor => self.save_cursor(),
+            Unit::RestoreCursor => self.restore_cursor(),
+            Unit::Escape(Escape::Reset) => {
+                self.charset = Charset::default();
+                self.saved = PerScreen::default();
+                self.formats_remaining = PerScreen {
+                    normal: Some(MAX_FORMATS_PER_COLUMN),
+                    alternate: Some(MAX_FORMATS_PER_COLUMN),
+                };
+                self.alternate_active = false;
+            }
             Unit::Csi(Csi::Modes(modes, set, _)) => {
                 for mode in modes.into_iter().flatten() {
-                    match mode {
-                        Mode::Wrap => {
-                            self.auto_wrap = set;
-                            if !set {
-                                self.text_line = self.text_line.at_column(self.display_column().unwrap_or(0));
-                                if let PreviewCursorLocation::Scrollback(anchor) | PreviewCursorLocation::ClippedScreen(anchor)
-                                    = &mut self.cursor_location
-                                {
-                                    anchor.wrap_pending = false;
-                                }
-                            }
-                        }
-                        Mode::Newline => self.line_feed_returns = set,
-                        Mode::Origin => {
-                            self.cluster_active = false;
-                            self.cursor_location = PreviewCursorLocation::Screen;
-                            self.origin = Some(set);
-                            self.cursor_row = self.cursor_bounds().map(|(top, _)| top);
-                            self.position_text_preview(Some(0), true);
-                        }
-                        Mode::SaveCursor if set => self.save_cursor(),
-                        Mode::SaveCursor => self.restore_cursor(),
-                        Mode::Screen(mode) if set != self.alternate_active => {
-                            self.forget_text_position();
-                            // Entering the alternate page submits normal Text.
-                            if set {
-                                self.note_normal_text_work();
-                                self.margin_rows = None;
-                            } else if self.initial_normal_page_retained && self.screen_changes == 0 {
-                                // A later return restores the page parked during this batch.
-                                self.restores_initial_parked_page = true;
-                                if let Some(page) = self.initial_parked {
-                                    if (page.columns, page.rows) == (self.columns, self.screen_rows) {
-                                        self.cursor_row = Some(page.row);
-                                    } else {
-                                        self.margin_rows = Some((0, self.screen_rows - 1));
-                                        self.saved_cursor = self.saved_cursor.map(|_| PreviewSavedPosition::default());
-                                        self.saved_position = self.saved_position.map(|_| PreviewSavedPosition::default());
-                                    }
-                                }
-                            } else {
-                                self.margin_rows = None;
-                            }
-                            self.alternate_active = set;
-                            if mode == 1049 {
-                                if set {
-                                    self.return_charset = Some(self.charset);
-                                    self.return_origin = self.origin;
-                                    self.return_auto_wrap = Some(self.auto_wrap);
-                                } else {
-                                    self.origin = self.return_origin.take();
-                                    if let Some(saved) = self.return_auto_wrap.take() { self.auto_wrap = saved; }
-                                    if let Some(saved) = self.return_charset.take() {
-                                        self.charset = saved;
-                                    }
-                                }
-                            }
-                            self.cluster_active = false;
-                            self.revisits_rows = true;
-                            self.screen_changes += 1;
-                        }
-                        _ => {}
-                    }
+                    if let Mode::ScreenCursor(mode) = mode { self.set_cursor_mode(mode, set)?; }
                 }
             }
             Unit::Csi(Csi::Reset) => {
-                let column = self.display_column();
-                self.reset_saved_positions();
-                self.cluster_active = false;
-                self.origin = Some(false);
-                self.margin_rows = Some((0, self.screen_rows - 1));
-                self.cursor_location = PreviewCursorLocation::Screen;
-                self.position_text_preview(column, true);
-                self.auto_wrap = true;
-                self.line_feed_returns = false;
+                self.charset = Charset::default();
+                *self.saved.active(self.alternate_active) = Charset::default();
             }
             Unit::Csi(Csi::Reply(_)) => self.reply_count += 1,
+            Unit::Csi(Csi::Edit(Edit::ShiftRows { count, .. })) => {
+                // No single command can move more than the visible rows.
+                self.row_moves = self.row_moves.saturating_add(count.min(self.model.screen_rows));
+            }
             Unit::Csi(Csi::Repeat(count)) => {
                 let mut spelling = [0; 256];
                 let spelling =
@@ -13764,109 +6999,162 @@ impl<'a> Probe<'a> {
             }
             Unit::Graphic => return self.graphic(self.charset.graphic(c)),
             Unit::Control if c == 14 || c == 15 => self.charset.invoke(c == 14),
-            Unit::Control => {
-                if control_clears_archived_cursor(c) { self.cursor_location = PreviewCursorLocation::Screen; }
-                match c {
-                    8 => self.text_line = self.text_line.at_column(self.display_column().unwrap_or(0).saturating_sub(1)),
-                    9 => {
-                        let column = self.display_column();
-                        let next = column.zip(self.tab_stops.as_ref())
-                            .map(|(column, stops)| next_tab_stop(column, self.columns, stops));
-                        if next.is_none() || next != column {
-                            self.note_current_row_edit();
-                        }
-                        self.position_text_preview(next, false);
-                    }
-                    10..=12 => self.note_line_advance(self.line_feed_returns, submits_text_on_advance(c)),
-                    13 => self.text_line = self.text_line.at_column(0),
-                    _ => {}
-                }
-                self.cluster_active = false;
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PerScreen<T> {
+    normal: T,
+    alternate: T,
+}
+
+impl<T> PerScreen<T> {
+    fn active(&mut self, alternate: bool) -> &mut T {
+        if alternate { &mut self.alternate } else { &mut self.normal }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CursorMode {
+    Switch,
+    ClearOnReturn,
+    SaveRestore,
+    SaveAndSwitch,
+}
+
+// Estimate and Execute must agree on the screen owning each command, even
+// when a repeated mode changes a save without switching screens.
+trait CursorCommands {
+    fn save_cursor(&mut self);
+    fn restore_cursor(&mut self);
+    fn switch_screen(&mut self, enable: bool, clear_alternate: bool) -> Result<(), i32>;
+
+    fn set_cursor_mode(&mut self, mode: CursorMode, set: bool) -> Result<(), i32> {
+        match mode {
+            CursorMode::Switch => self.switch_screen(set, false)?,
+            CursorMode::ClearOnReturn => self.switch_screen(set, !set)?,
+            CursorMode::SaveRestore if set => self.save_cursor(),
+            CursorMode::SaveRestore => self.restore_cursor(),
+            CursorMode::SaveAndSwitch if set => {
+                self.save_cursor();
+                self.switch_screen(true, true)?;
             }
-            Unit::Csi(Csi::Edit(edit)) => {
-                match edit {
-                    Edit::ClearTab => {
-                        self.change_tab_stop(false);
-                        return Ok(());
-                    }
-                    Edit::ClearTabs => {
-                        self.tab_stops = Some([0; 16]);
-                        return Ok(());
-                    }
-                    Edit::SavePosition => {
-                        self.saved_position = Some(self.capture_preview_position(false));
-                        return Ok(());
-                    }
-                    Edit::RestorePosition if self.saved_position.is_none() => return Ok(()),
-                    Edit::Margins { top, bottom } if scroll_margin_bottom(top, bottom, self.screen_rows).is_none() => return Ok(()),
-                    _ => {}
+            CursorMode::SaveAndSwitch => {
+                self.switch_screen(false, false)?;
+                self.restore_cursor();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl CursorCommands for Model {
+    fn save_cursor(&mut self) {
+        *self.saved.active(self.parked.is_some()) = SavedCursor {
+            position: Some(self.capture_position()),
+            style: self.style,
+            origin: self.origin,
+            auto_wrap: self.auto_wrap,
+            charset: self.charsets[charset_slot(self.active_source)],
+        };
+    }
+
+    fn restore_cursor(&mut self) {
+        let saved = *self.saved.active(self.parked.is_some());
+        self.style = saved.style;
+        self.origin = saved.origin;
+        self.auto_wrap = saved.auto_wrap;
+        *self.current_charset() = saved.charset;
+        self.restore_position(saved.position.unwrap_or_default());
+    }
+
+    fn switch_screen(&mut self, enable: bool, clear_alternate: bool) -> Result<(), i32> {
+        if enable && self.observe && self.active_source < 2 {
+            self.observations.push(ReceiveObservation {
+                scalar: 0,
+                flags: 4,
+            });
+        }
+        if self.parked.is_some() == enable {
+            return Ok(());
+        }
+        if self.recording_terminal() {
+            self.capture_terminal(true);
+        }
+        self.cluster_row = 0;
+        self.archived_cluster = None;
+        if enable {
+            if clear_alternate { self.alternate = None; }
+            self.parked = Some(self.take_page());
+            if let Some(alternate) = self.alternate.take() {
+                let old_columns = alternate.columns;
+                let changed =
+                    alternate.columns != self.columns || alternate.rows != self.screen_rows;
+                self.use_page(alternate);
+                if changed {
+                    self.clip_alternate(old_columns, self.columns, self.screen_rows);
                 }
-                self.revisits_rows |= !matches!(
-                    edit,
-                    Edit::EraseScreen(_) | Edit::EraseRow(_) | Edit::EraseCells(_) | Edit::ClearScrollback
-                );
-                if !matches!(edit, Edit::RestorePosition | Edit::ClearScrollback | Edit::ShiftRows { .. }) {
-                    self.cursor_location = PreviewCursorLocation::Screen;
-                }
-                let column = self.display_column();
-                match edit {
-                    Edit::ShiftRows { count, shift, down } => {
-                        self.note_row_shift(count, shift, down);
-                        self.position_text_preview(column, true);
+            } else {
+                let row = self.new_row();
+                self.screen.push_back(row);
+                self.cursor_row = 0;
+                self.column = 0;
+                self.wrap_pending = false;
+            }
+        } else {
+            let parked = self.parked.as_ref().unwrap();
+            let height_changed = parked.rows != self.screen_rows;
+            let planned = if parked.columns != self.columns {
+                Some(reflow::normal(self, &parked.screen, None, self.columns)?)
+            } else {
+                None
+            };
+            let normal = self.parked.take().unwrap();
+            self.alternate = if clear_alternate {
+                None
+            } else {
+                Some(self.take_page())
+            };
+            self.use_page(normal);
+            if let Some(planned) = planned {
+                self.apply_reflow(planned, self.columns, self.screen_rows);
+            } else if height_changed {
+                self.resize_normal_height(self.screen_rows);
+            }
+        }
+        self.reconcile_cursor_modes();
+        self.invalidate_layout();
+        Ok(())
+    }
+}
+
+impl CursorCommands for Probe<'_> {
+    fn save_cursor(&mut self) {
+        *self.saved.active(self.alternate_active) = self.charset;
+    }
+
+    fn restore_cursor(&mut self) {
+        self.charset = *self.saved.active(self.alternate_active);
+    }
+
+    fn switch_screen(&mut self, enable: bool, clear_alternate: bool) -> Result<(), i32> {
+        if enable != self.alternate_active {
+            if clear_alternate {
+                self.formats_remaining.alternate = Some(MAX_FORMATS_PER_COLUMN);
+            }
+            if !enable && self.screen_changes == 0 {
+                self.restores_initial_parked_page = true;
+                if let Some(page) = &self.model.parked {
+                    if page.columns != self.model.columns {
+                        self.formats_remaining.normal = Some(reflow::format_capacity(self.model, &page.screen)?);
                     }
-                    Edit::Position { row, column: target } => {
-                        if let Some(row) = row {
-                            self.cursor_row = self.cursor_bounds().map(|(top, bottom)| (top + row).min(bottom));
-                        }
-                        self.position_text_preview(target.map(|column| column.min(self.columns - 1)).or(column), row.is_some());
-                    }
-                    Edit::Move { rows, columns, line_start } => {
-                        if rows != 0 {
-                            self.cursor_row = self.cursor_row.zip(self.cursor_bounds()).map(|(row, bounds)| {
-                                relative_cursor_coordinate(row, rows, bounds)
-                            });
-                        }
-                        let column = if line_start { Some(0) }
-                            else { column.map(|column| relative_cursor_coordinate(column, columns, (0, self.columns - 1))) };
-                        self.position_text_preview(column, rows != 0);
-                    }
-                    Edit::Margins { top, bottom } => {
-                        self.margin_rows = scroll_margin_bottom(top, bottom, self.screen_rows).map(|bottom| (top, bottom));
-                        self.cursor_row = self.cursor_bounds().map(|(top, _)| top);
-                        self.position_text_preview(Some(0), true);
-                    }
-                    Edit::RestorePosition => {
-                        if let Some(saved) = self.saved_position { self.restore_preview_position(saved); }
-                    }
-                    Edit::ClearScrollback if !self.alternate_active => {
-                        self.initial_scrollback_retained = false;
-                        self.initial_tail_continues_on_screen = false;
-                        self.archived_visible_line = None;
-                        if matches!(self.cursor_location, PreviewCursorLocation::Scrollback(_)) {
-                            self.cursor_location = PreviewCursorLocation::Screen;
-                        }
-                    }
-                    Edit::EraseRow(_) if !self.initially_blank(self.cursor_row) => self.note_current_row_edit(),
-                    Edit::EraseScreen(range) => {
-                        self.note_screen_erase(range);
-                        if range != EraseRange::All { self.position_text_preview(column, false); }
-                    }
-                    Edit::EraseCells(_) | Edit::ShiftCells { .. } if !self.initially_blank(self.cursor_row) => {
-                        self.note_current_row_edit();
-                        self.position_text_preview(column, false);
-                    }
-                    Edit::MoveTabs { count, forward } => {
-                        let next = column.zip(self.tab_stops.as_ref()).map(|(column, stops)| {
-                            move_tab_stops(column, count, forward, self.columns, stops)
-                        });
-                        self.position_text_preview(next, false);
-                    }
-                    _ => {}
-                }
-                if !matches!(edit, Edit::ClearScrollback) {
-                    self.cluster_active = false;
                 }
             }
+            self.alternate_active = enable;
+            self.screen_changes += 1;
         }
         Ok(())
     }
@@ -13881,10 +7169,9 @@ enum Mode {
     Origin,
     Insert,
     ApplicationCursor,
-    SaveCursor,
+    ScreenCursor(CursorMode),
     Mouse(u32),
     MouseCoordinates,
-    Screen(u32),
 }
 enum Csi {
     Rendition,
@@ -13894,12 +7181,6 @@ enum Csi {
     Reply(Reply),
     Repeat(usize),
     CursorStyle(usize),
-}
-
-impl Csi {
-    fn preserves_recorded_cells(&self) -> bool {
-        matches!(self, Self::Reply(_) | Self::Rendition | Self::CursorStyle(_))
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13932,8 +7213,6 @@ enum Edit {
     MoveTabs { count: usize, forward: bool },
     ClearTab,
     ClearTabs,
-    SavePosition,
-    RestorePosition,
 }
 
 fn scroll_margin_bottom(top: usize, bottom: Option<usize>, rows: usize) -> Option<usize> {
@@ -14028,8 +7307,6 @@ fn relative_cursor_coordinate(position: usize, offset: isize, (first, last): (us
     }
 }
 
-fn submits_text_on_advance(scalar: u32) -> bool { scalar == 10 }
-
 fn control_clears_archived_cursor(scalar: u32) -> bool { matches!(scalar, 8 | 9 | 13) }
 
 const MAX_REPLIES: usize = 128;
@@ -14099,15 +7376,15 @@ fn parse_csi(parameters: &[u8], final_byte: u8) -> Result<Unit, i32> {
                 (true, b"2004") => Some(Mode::Paste),
                 (true, b"1") => Some(Mode::ApplicationCursor),
                 (true, b"6") => Some(Mode::Origin),
-                (true, b"1048") => Some(Mode::SaveCursor),
+                (true, b"1048") => Some(Mode::ScreenCursor(CursorMode::SaveRestore)),
                 (true, b"9") => Some(Mode::Mouse(9)),
                 (true, b"1000") => Some(Mode::Mouse(1000)),
                 (true, b"1002") => Some(Mode::Mouse(1002)),
                 (true, b"1003") => Some(Mode::Mouse(1003)),
                 (true, b"1006") => Some(Mode::MouseCoordinates),
-                (true, b"47") => Some(Mode::Screen(47)),
-                (true, b"1047") => Some(Mode::Screen(1047)),
-                (true, b"1049") => Some(Mode::Screen(1049)),
+                (true, b"47") => Some(Mode::ScreenCursor(CursorMode::Switch)),
+                (true, b"1047") => Some(Mode::ScreenCursor(CursorMode::ClearOnReturn)),
+                (true, b"1049") => Some(Mode::ScreenCursor(CursorMode::SaveAndSwitch)),
                 (false, b"4") => Some(Mode::Insert),
                 (false, b"20") => Some(Mode::Newline),
                 _ => None,
@@ -14166,8 +7443,8 @@ fn parse_csi(parameters: &[u8], final_byte: u8) -> Result<Unit, i32> {
         b'I' | b'Z' => Edit::MoveTabs { count, forward: final_byte == b'I' },
         b'g' if first == 0 => Edit::ClearTab,
         b'g' if first == 3 => Edit::ClearTabs,
-        b's' if parameters.is_empty() => Edit::SavePosition,
-        b'u' if parameters.is_empty() => Edit::RestorePosition,
+        b's' if parameters.is_empty() => return Ok(Unit::SaveCursor),
+        b'u' if parameters.is_empty() => return Ok(Unit::RestoreCursor),
         b'b' => return Ok(Unit::Csi(Csi::Repeat(count))),
         _ => return Ok(Unit::Ignored),
     };
@@ -14180,51 +7457,6 @@ fn copy_graphic<'a>(source: &[u32], copy: &'a mut [u32; 256]) -> &'a [u32] {
     destination
 }
 #[inline]
-fn next_utf8_unit(bytes: &[u8]) -> Option<(Option<u32>, usize)> {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.chars().next().map(|c| (Some(c as u32), c.len_utf8())),
-        Err(error) => error.error_len().map(|used| (None, used)),
-    }
-}
-
-fn decode_utf8_byte(
-    pending: &mut [u8; 4],
-    count: &mut usize,
-    byte: u8,
-) -> Result<impl Iterator<Item = u32>, i32> {
-    let mut output = [0; 4];
-    if *count == 0 && byte.is_ascii() {
-        output[0] = byte as u32;
-        return Ok(output.into_iter().take(1));
-    }
-    if *count == pending.len() {
-        return Err(RESOURCE);
-    }
-    pending[*count] = byte;
-    *count += 1;
-    let mut emitted = 0;
-    while *count != 0 {
-        let (scalar, used) = match next_utf8_unit(&pending[..*count]) {
-            Some((scalar, used)) => (scalar.unwrap_or(0xfffd), used),
-            None => break,
-        };
-        output[emitted] = scalar;
-        emitted += 1;
-        pending.copy_within(used..*count, 0);
-        *count -= used;
-    }
-    Ok(output.into_iter().take(emitted))
-}
-
-fn finish_utf8(flush: bool, count: &mut usize) -> Option<u32> {
-    if flush && *count != 0 {
-        *count = 0;
-        Some(0xfffd)
-    } else {
-        None
-    }
-}
-
 fn suppress_initial_bom(started: &mut bool, scalar: u32) -> bool {
     !std::mem::replace(started, true) && scalar == 0xfeff
 }

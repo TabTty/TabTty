@@ -1,4 +1,5 @@
 use crate::legacy_encode::{decode_windows_unit, euc_unit, supports};
+use crate::receive::{DecodedUnit, SourceBytes};
 use crate::windows_icu::{self, Apartment, Converter};
 
 const JIS: u32 = 50220;
@@ -26,16 +27,16 @@ pub(crate) struct BatchConverter {
 }
 
 impl BatchConverter {
-    fn decode_unit(&mut self, page: u32, bytes: &[u8]) -> Result<u32, i32> {
+    fn decode_unit(&mut self, page: u32, bytes: &[u8]) -> Result<Option<u32>, i32> {
         let name = if page == EUC_JP {
-            if !euc_unit(bytes) { return Ok(REPLACEMENT); }
+            if !euc_unit(bytes) { return Ok(None); }
             Some(windows_icu::EUC_JP)
         } else {
             windows_icu::iso_name(page)
         };
         let name = match name {
             Some(name) => name,
-            None => return Ok(decode_windows_unit(page, bytes).map_or(REPLACEMENT, u32::from)),
+            None => return Ok(decode_windows_unit(page, bytes).map(u32::from)),
         };
         if self.icu.is_none() {
             let apartment = receive_apartment()?;
@@ -46,8 +47,8 @@ impl BatchConverter {
         let mut decoded = [0; 2];
         // Each input is a complete unit. ICU resets the converter for decode.
         Ok(match converter.decode(bytes, &mut decoded) {
-            Ok(1) => decoded[0].into(),
-            _ => REPLACEMENT,
+            Ok(1) => Some(decoded[0].into()),
+            _ => None,
         })
     }
 }
@@ -97,10 +98,6 @@ pub struct Decoded {
 }
 
 impl Decoded {
-    pub(crate) fn into_scalars(self) -> impl Iterator<Item = DecodedScalar> {
-        self.scalars.into_iter().take(self.length as usize)
-    }
-
     fn push(&mut self, scalar: u32, interval: u32) {
         let scalar = char::from_u32(scalar).map_or(REPLACEMENT, |valid| valid as u32);
         self.scalars[self.length as usize] = DecodedScalar { scalar, interval };
@@ -177,18 +174,40 @@ mod tests {
     }
 }
 
+pub(crate) enum Event {
+    Character(DecodedUnit),
+    Codec(SourceBytes),
+    Fragment(SourceBytes),
+}
+
+pub(crate) struct DecodeInput<F> {
+    pub byte: Option<u8>,
+    // Rejecting a pending lead can end a VT sequence before this byte is retried.
+    pub in_vt: F,
+    pub interval: u32,
+    pub recording: bool,
+}
+
+// Only the routing of ESC N and DEL depends on G2 here. ICU retains the
+// selected repertoire and the character set to restore after a single shift.
+#[derive(Clone, Copy, PartialEq)]
+enum G2 {
+    Unassigned,
+    Designated,
+    SingleShift,
+}
+
 pub struct Receiver {
     page: u32,
     shift_kana: bool,
     kana: bool,
-    unit: [u8; 3],
-    count: usize,
+    pub(crate) pending: SourceBytes,
     unit_interval: u32,
     jis: Option<Converter>,
-    designation: [u8; 4],
-    designation_length: usize,
-    designation_interval: u32,
-    jis_partial: bool,
+    g2: G2,
+    // A control can interrupt a designation more than once. Whether its
+    // current prefix has been emitted is independent of Text eligibility.
+    prefix_emitted: bool,
 }
 
 impl Receiver {
@@ -200,14 +219,11 @@ impl Receiver {
             page,
             shift_kana,
             kana: false,
-            unit: [0; 3],
-            count: 0,
+            pending: SourceBytes::default(),
             unit_interval: 0,
             jis: None,
-            designation: [0; 4],
-            designation_length: 0,
-            designation_interval: 0,
-            jis_partial: false,
+            g2: G2::Unassigned,
+            prefix_emitted: false,
         })
     }
 
@@ -218,28 +234,46 @@ impl Receiver {
             page: self.page,
             shift_kana: self.shift_kana,
             kana: self.kana,
-            unit: self.unit,
-            count: self.count,
+            pending: self.pending,
             unit_interval: self.unit_interval,
             jis,
-            designation: self.designation,
-            designation_length: self.designation_length,
-            designation_interval: self.designation_interval,
-            jis_partial: self.jis_partial,
+            g2: self.g2,
+            prefix_emitted: self.prefix_emitted,
         })
     }
 
     pub fn step(&mut self, byte: Option<u8>, in_vt: bool, interval: u32) -> Result<Decoded, i32> {
-        let mut batch = BatchConverter::default();
-        if self.requires_apartment() {
-            in_receive_apartment(|| self.decode_byte(&mut batch, byte, in_vt, interval))
-        } else {
-            self.decode_byte(&mut batch, byte, in_vt, interval)
-        }
-    }
-
-    pub(crate) fn buffered_bytes(&self) -> usize {
-        self.count + self.designation_length + usize::from(self.jis_partial)
+        // The single-byte API reports the parser state, even for a byte
+        // outside the seven-bit VT alphabet.
+        let in_vt = std::cell::Cell::new(in_vt && matches!(byte, Some(0..=0x7f)));
+        let requires_apartment = self.requires_apartment();
+        let mut step = || {
+            let mut output = Decoded::default();
+            // A file component has no VT parser to execute a control inside
+            // a designation. Preserve the interrupted spelling in input order.
+            if self.page == JIS && !in_vt.get() && self.pending.raw().first() == Some(&27)
+                && byte.map_or(false, |b| b.is_ascii_control())
+            {
+                for &literal in std::mem::take(&mut self.pending).raw() {
+                    output.push(literal.into(), self.unit_interval);
+                }
+            }
+            let input = DecodeInput { byte, in_vt: || in_vt.get(), interval, recording: false };
+            self.decode_unit(&mut BatchConverter::default(), input, |event, owner| {
+                if let Event::Character(unit) = event {
+                    // A replacement ends the pending VT spelling before this
+                    // step retries a graphic byte. Keep string controls literal.
+                    if unit.value.is_none() && matches!(byte, Some(0x20..=0x7e)) {
+                        in_vt.set(false);
+                    }
+                    output.push(unit.scalar(), owner);
+                }
+                Ok(())
+            })?;
+            output.partial = (self.pending.len != 0) as u32;
+            Ok(output)
+        };
+        if requires_apartment { in_receive_apartment(step) } else { step() }
     }
 
     pub(crate) fn requires_apartment(&self) -> bool {
@@ -249,68 +283,66 @@ impl Receiver {
     pub(crate) fn decode_byte(
         &mut self,
         batch: &mut BatchConverter,
-        byte: Option<u8>,
-        in_vt: bool,
-        interval: u32,
-    ) -> Result<Decoded, i32> {
-        let mut decoded = Decoded::default();
-        if self.page == JIS {
-            self.jis_step(byte, in_vt, interval, &mut decoded)?;
-        } else if let Some(byte) = byte {
-            self.stateless_step(batch, byte, in_vt, interval, &mut decoded)?;
-        } else if self.count != 0 {
-            self.count = 0;
-            decoded.push(REPLACEMENT, self.unit_interval);
-        }
-        decoded.partial =
-            (self.count != 0 || self.designation_length != 0 || self.jis_partial) as u32;
-        Ok(decoded)
+        input: DecodeInput<impl Fn() -> bool>,
+        mut emit: impl FnMut(Event, u32) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        // Only a terminal has a G0 set to restore. Let its parser handle
+        // the ASCII return once, keeping the codec's scalar stream clean.
+        self.decode_unit(batch, input, |event, owner| match event {
+            Event::Codec(bytes) if bytes.raw() == b"\x1b(B" => Self::emit_vt_bytes(bytes, owner, &mut emit),
+            _ => emit(event, owner),
+        })
     }
 
-    fn stateless_step(
+    fn decode_unit(
         &mut self,
         batch: &mut BatchConverter,
-        byte: u8,
-        in_vt: bool,
-        interval: u32,
-        decoded: &mut Decoded,
+        input: DecodeInput<impl Fn() -> bool>,
+        mut emit: impl FnMut(Event, u32) -> Result<(), i32>,
     ) -> Result<(), i32> {
-        if self.count != 0 {
-            if self.accepts_continuation(byte) {
-                self.unit[self.count] = byte;
-                self.count += 1;
-                if self.page != EUC_JP || self.unit[0] != 0x8f || self.count != 2 {
-                    let scalar = batch.decode_unit(self.page, &self.unit[..self.count])?;
-                    self.count = 0;
-                    decoded.push(scalar, self.unit_interval);
-                }
-                return Ok(());
+        if self.page == JIS {
+            let interval = input.interval;
+            self.jis_step(input, &mut emit)?;
+            // ICU can buffer an impossible lead in a double-byte repertoire.
+            // Resolve it in this step, before a cutoff or another source runs.
+            if matches!(self.pending.raw(), [0x20 | 0x80..=0xff]) {
+                self.convert_jis(SourceBytes::default(), interval, false, &mut emit)?;
             }
-            self.count = 0;
-            decoded.push(REPLACEMENT, self.unit_interval);
+            return Ok(());
         }
-        if in_vt {
-            decoded.push(byte.into(), interval);
+        let DecodeInput { byte, in_vt, interval, recording } = input;
+        if self.pending.len != 0 {
+            if let Some(byte) = byte.filter(|&b| self.accepts_continuation(b)) {
+                self.pending.push(byte, recording);
+                if self.pending.data[0] == 0x8f && self.page == EUC_JP && self.pending.len == 2 {
+                    return Ok(());
+                }
+                let bytes = std::mem::take(&mut self.pending);
+                let value = batch.decode_unit(self.page, bytes.raw())?;
+                return emit(Event::Character(DecodedUnit { value, bytes }), self.unit_interval);
+            }
+            let bytes = std::mem::take(&mut self.pending);
+            emit(Event::Character(DecodedUnit { value: None, bytes }), self.unit_interval)?;
+        }
+        let byte = match byte { None => return Ok(()), Some(byte) => byte };
+        let mut bytes = SourceBytes::default();
+        bytes.push(byte, recording);
+        let value = if in_vt() {
+            Some(byte.into())
         } else if self.page == 932 && self.shift_kana && matches!(byte, 0x0e | 0x0f) {
             self.kana = byte == 0x0e;
+            return emit(Event::Codec(bytes), interval);
         } else if self.starts_unit(byte) {
-            self.unit[0] = byte;
-            self.count = 1;
+            self.pending = bytes;
             self.unit_interval = interval;
+            return Ok(());
+        } else if byte < 0x20 || byte == 0x7f {
+            Some(byte.into())
         } else {
-            let byte = if self.kana && (0x21..=0x5f).contains(&byte) {
-                byte + 0x80
-            } else {
-                byte
-            };
-            let scalar = if byte < 0x20 || byte == 0x7f {
-                byte.into()
-            } else {
-                batch.decode_unit(self.page, &[byte])?
-            };
-            decoded.push(scalar, interval);
-        }
-        Ok(())
+            let mapped = if self.kana && (0x21..=0x5f).contains(&byte) { byte + 0x80 } else { byte };
+            batch.decode_unit(self.page, &[mapped])?
+        };
+        emit(Event::Character(DecodedUnit { value, bytes }), interval)
     }
 
     fn starts_unit(&self, byte: u8) -> bool {
@@ -328,91 +360,126 @@ impl Receiver {
             936 => matches!(byte, 0x40..=0x7e | 0x80..=0xfe),
             949 => matches!(byte, 0x41..=0x5a | 0x61..=0x7a | 0x81..=0xfe),
             950 => matches!(byte, 0x40..=0x7e | 0xa1..=0xfe),
-            EUC_JP if self.unit[0] == 0x8e => (0xa1..=0xdf).contains(&byte),
+            EUC_JP if self.pending.data[0] == 0x8e => (0xa1..=0xdf).contains(&byte),
             EUC_JP => (0xa1..=0xfe).contains(&byte),
             _ => false,
         }
     }
 
-    fn jis_step(
-        &mut self,
-        byte: Option<u8>,
-        in_vt: bool,
-        interval: u32,
-        decoded: &mut Decoded,
+    fn emit_vt_bytes(
+        mut bytes: SourceBytes,
+        owner: u32,
+        emit: &mut impl FnMut(Event, u32) -> Result<(), i32>,
     ) -> Result<(), i32> {
-        let byte = match byte {
-            Some(byte) => byte,
-            None => {
-                self.designation_length = 0;
-                if self.jis.is_some() {
-                    self.emit_jis(&[], true, false, interval, decoded)?;
-                }
-                return Ok(());
-            }
-        };
-        if self.designation_length == 0 {
-            if in_vt {
-                decoded.push(byte.into(), interval);
-            } else if byte == 0x1b {
-                if self.jis_partial {
-                    self.emit_jis(&[0], false, true, interval, decoded)?;
-                }
-                self.designation[0] = byte;
-                self.designation_length = 1;
-                self.designation_interval = interval;
-            } else {
-                self.emit_jis(&[byte], false, false, interval, decoded)?;
-            }
-            return Ok(());
-        }
-        if byte < 0x20 {
-            match byte {
-                0x1b => {
-                    self.designation_length = 1;
-                    self.designation_interval = interval;
-                }
-                0x18 | 0x1a => {
-                    self.designation_length = 0;
-                    decoded.push(byte.into(), interval);
-                }
-                _ => decoded.push(byte.into(), interval),
-            }
-            return Ok(());
-        }
-        self.designation[self.designation_length] = byte;
-        self.designation_length += 1;
-        let is_charset_escape = matches!(self.designation[1], b'$' | b'(' | b'&');
-        if self.designation_length == 2 && is_charset_escape
-            || self.designation_length == 3 && self.designation[1] == b'$' && byte == b'('
-        {
-            return Ok(());
-        }
-        let designation = self.designation;
-        let length = std::mem::take(&mut self.designation_length);
-        if is_charset_escape && length > 2 && !(designation[1] == b'(' && byte == b'0') {
-            self.emit_jis(
-                &designation[..length],
-                false,
-                false,
-                self.designation_interval,
-                decoded,
-            )?;
-        } else {
-            for &byte in &designation[..length] {
-                decoded.push(byte.into(), self.designation_interval);
-            }
+        while bytes.len != 0 {
+            let value = Some(u32::from(bytes.data[0]));
+            emit(Event::Character(DecodedUnit { value, bytes: bytes.take_prefix(1) }), owner)?;
         }
         Ok(())
     }
 
-    fn emit_jis(
+    fn jis_step(
         &mut self,
-        bytes: &[u8],
-        flush: bool,
-        suppress_nul: bool,
+        input: DecodeInput<impl Fn() -> bool>,
+        emit: &mut impl FnMut(Event, u32) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let DecodeInput { byte, in_vt, interval, recording } = input;
+        let designation = self.pending.raw().first() == Some(&27);
+        let byte = match byte {
+            Some(byte) => byte,
+            None => {
+                if designation {
+                    let prefix = std::mem::take(&mut self.pending);
+                    if !self.prefix_emitted {
+                        emit(Event::Fragment(prefix), self.unit_interval)?;
+                    }
+                }
+                if self.jis.is_some() {
+                    self.convert_jis(SourceBytes::default(), interval, true, emit)?;
+                    self.g2 = G2::Unassigned;
+                }
+                return Ok(());
+            }
+        };
+        let mut current = SourceBytes::default();
+        current.push(byte, recording);
+        if designation && !byte.is_ascii() {
+            // A VT spelling is seven-bit. Hand the prefix back to the parser
+            // and decode the offending byte with the current JIS repertoire.
+            Self::emit_vt_bytes(std::mem::take(&mut self.pending), self.unit_interval, emit)?;
+            return self.convert_jis(current, interval, false, emit);
+        }
+        if designation && (0x20..=0x7e).contains(&byte) {
+            self.pending.push(byte, recording);
+            let raw = self.pending.raw();
+            if matches!(raw, [27, b'$' | b'(' | b'&' | b'.'] | [27, b'$', b'(']) {
+                self.prefix_emitted = false;
+                return Ok(());
+            }
+            let bytes = std::mem::take(&mut self.pending);
+            let owner = self.unit_interval;
+            // Only the designations accepted by the two Japanese converters
+            // belong to ICU. The VT parser must see every other ESC intact.
+            // SS2 without a G2 set remains an unsupported VT escape.
+            let g2 = matches!(bytes.raw(), [27, b'.', b'A' | b'F']);
+            let ss2 = bytes.raw() == b"\x1bN" && self.g2 != G2::Unassigned;
+            if g2 || ss2 || matches!(bytes.raw(),
+                [27, b'(', b'B' | b'H' | b'I' | b'J']
+                | [27, b'$', b'@' | b'A' | b'B']
+                | [27, b'$', b'(', b'C' | b'D']
+                | [27, b'&', b'@'])
+            {
+                self.convert_jis(bytes, owner, false, emit)?;
+                if g2 && self.g2 == G2::Unassigned { self.g2 = G2::Designated; }
+                if ss2 { self.g2 = G2::SingleShift; }
+                return Ok(());
+            }
+            return Self::emit_vt_bytes(bytes, owner, emit);
+        }
+        if designation {
+            // C0 and DEL act immediately. Retain an interrupted designation for
+            // interpretation, but never submit those prefix bytes a second time.
+            if !self.prefix_emitted {
+                emit(Event::Fragment(self.pending), self.unit_interval)?;
+                self.pending.skipped = self.pending.len;
+                self.prefix_emitted = true;
+            }
+            if matches!(byte, 27 | 24 | 26) { self.pending = SourceBytes::default(); }
+            if self.shift_kana && matches!(byte, 14 | 15) {
+                let prefix = std::mem::take(&mut self.pending);
+                let result = self.convert_jis(current, interval, false, emit);
+                self.pending = prefix;
+                return result;
+            }
+        }
+        if !designation && self.pending.len != 0 && (in_vt() || !(0x21..=0x7e).contains(&byte)) {
+            // Only a JIS graphic byte can complete a double-byte character.
+            // Finish the lead alone before ICU can absorb an invalid trail.
+            self.convert_jis(SourceBytes::default(), interval, false, emit)?;
+        }
+        // ESC may start a fresh designation even when it interrupts a CSI.
+        if byte == 27 {
+            self.pending = current;
+            self.unit_interval = interval;
+            self.prefix_emitted = false;
+            return Ok(());
+        }
+        // G2 has 96 positions. After SS2, 0x7f is its final graphic (Latin
+        // small y with diaeresis in Latin-1), not a terminal DEL.
+        let g2_graphic = self.g2 == G2::SingleShift && byte == 0x7f;
+        let kana_shift = self.shift_kana && matches!(byte, 14 | 15);
+        if in_vt() || designation || byte.is_ascii_control() && !kana_shift && !g2_graphic {
+            return emit(Event::Character(DecodedUnit { value: Some(byte.into()), bytes: current }), interval);
+        }
+        self.convert_jis(current, interval, false, emit)
+    }
+
+    fn convert_jis(
+        &mut self,
+        input: SourceBytes,
         interval: u32,
-        decoded: &mut Decoded,
+        flush: bool,
+        emit: &mut impl FnMut(Event, u32) -> Result<(), i32>,
     ) -> Result<(), i32> {
         if self.jis.is_none() {
             let name = if self.shift_kana {
@@ -423,27 +490,49 @@ impl Receiver {
             self.jis = Some(open_receive_converter(name, false)?);
         }
         let mut output = [0; 16];
-        let (written, pending) = self
-            .jis
-            .as_mut()
-            .unwrap()
-            .receive(bytes, &mut output, flush)?;
-        let mut source_interval = if self.jis_partial {
-            self.unit_interval
+        let mut offsets = [0; 16];
+        let interrupt = !flush && input.len == 0;
+        let raw = if interrupt { &[0][..] } else { input.raw() };
+        let (written, pending) = self.jis.as_mut().unwrap()
+            .receive(raw, &mut output, &mut offsets, flush)?;
+        if input.len == 1 && self.g2 == G2::SingleShift {
+            self.g2 = G2::Designated;
+        }
+        let mut bytes = std::mem::take(&mut self.pending);
+        let prior = bytes.len;
+        if prior == 0 {
+            bytes = input;
         } else {
-            interval
-        };
-        for character in char::decode_utf16(output[..written].iter().copied()) {
-            let scalar = character.unwrap_or(char::REPLACEMENT_CHARACTER) as u32;
-            if scalar != 0 || !suppress_nul {
-                decoded.push(scalar, source_interval);
+            for (i, &byte) in input.raw().iter().enumerate() {
+                if bytes.len == bytes.data.len() { return Err(3); }
+                bytes.push(byte, i >= input.skipped);
             }
-            source_interval = interval;
         }
-        if pending && (!self.jis_partial || written != 0) {
-            self.unit_interval = interval;
+        // ICU offsets refer to the new slice. A buffered character can precede
+        // a rejected continuation that ICU reprocesses as its own character.
+        let consumed = bytes.len.checked_sub(pending).ok_or(3)?;
+        let mut start = 0;
+        let mut i = 0;
+        for character in char::decode_utf16(output[..written].iter().copied()) {
+            let scalar = character.unwrap_or(char::REPLACEMENT_CHARACTER);
+            i += scalar.len_utf16();
+            if interrupt && scalar == '\0' { continue; }
+            let end = if i == written { consumed } else {
+                (prior + offsets[i].max(0) as usize).min(consumed)
+            };
+            let owner = if start < prior { self.unit_interval } else { interval };
+            let value = (scalar != char::REPLACEMENT_CHARACTER).then_some(scalar as u32);
+            let unit = DecodedUnit { value, bytes: bytes.take_prefix(end.checked_sub(start).ok_or(3)?) };
+            emit(Event::Character(unit), owner)?;
+            start = end;
         }
-        self.jis_partial = pending;
+        if consumed > start {
+            emit(Event::Codec(bytes.take_prefix(consumed - start)), interval)?;
+        }
+        if pending != 0 {
+            if consumed >= prior { self.unit_interval = interval; }
+            self.pending = bytes;
+        }
         Ok(())
     }
 }

@@ -14,7 +14,10 @@
 Snapshot the [profile](../../src/TabTty.Core/ConnectionProfile.cs) settings
 at connection start. The [single terminal model](../specification/native-terminal-core.md#one-terminal-model-per-session)
 uses `tc_part_begin` and `tc_part_end` to apply one recording interval to
-all selected formats. `tc_receive_plan` associates eligible Raw bytes with
+all selected formats. Before an orderly cutoff with Text or Terminal,
+the adapter calls `tc_part_end_required` and follows the
+[recording operation results](../specification/native-terminal-core.md#recording-operation-interface).
+`tc_receive_plan` associates eligible Raw bytes with
 the part before display processing.
 
 ## 1. Produce Text from received bytes

@@ -12,6 +12,7 @@ internal sealed unsafe partial class NativeTerminalCore
 {
     private static readonly ulong firstHistoryBase = NewHistoryBase();
     private static readonly ulong secondHistoryBase = NewHistoryBase();
+    internal static ulong HistoryEndpointLookups => HistoryNative.EndpointLookups();
 
     private static ulong NewHistoryBase() =>
         BinaryPrimitives.ReadUInt64LittleEndian(RandomNumberGenerator.GetBytes(sizeof(ulong))) | 0x100000001UL;
@@ -19,30 +20,58 @@ internal sealed unsafe partial class NativeTerminalCore
     internal int PrepareHistory(bool allowBuild = true)
     {
         Check(HistoryNative.Required(handle, out ulong required), "history allowance");
-        try { memory.Resize(Math.Max(memory.Size, checked((long)required))); }
-        catch (ResourceLimitException) { throw new HistoryException("resource_limit"); }
         try
         {
+            memory.Resize(Math.Max(memory.Size, checked((long)required)));
+            handle.ReserveHistoryCache();
             Check(Native.SetLimit(handle, checked((ulong)memory.Size)), "history admission");
             CheckHistory(HistoryNative.Prepare(handle, firstHistoryBase, secondHistoryBase, allowBuild ? 1U : 0U, out int length));
             return length;
         }
+        catch (ResourceLimitException) { throw new HistoryException("resource_limit"); }
         finally { ReconcileMemoryCharge(); }
     }
 
-    internal void VerifyHistoryRanges(Span[] ranges, CancellationToken token)
+    // The staged page owns the work reservation through publication.
+    // Marshal its immutable dependencies before taking the session gate.
+    internal sealed class HistoryVerification : IDisposable
     {
-        if (ranges.Length == 0) return;
-        long started = Stopwatch.GetTimestamp();
-        PrepareHistory(allowBuild: false);
-        foreach (var range in ranges)
+        internal readonly RangeView[]? Ranges;
+        internal readonly long Started = Stopwatch.GetTimestamp();
+        internal readonly int[] Cancelled = new int[1];
+        private readonly CancellationToken token;
+        private readonly CancellationTokenRegistration registration;
+
+        internal HistoryVerification(Span[] ranges, CancellationToken token)
         {
-            token.ThrowIfCancellationRequested();
-            if (RemainingSearchMilliseconds(started) == 0) throw new HistoryException("busy");
-            var requested = new RangeView(range);
-            CheckHistory(HistoryNative.Verify(handle, &requested));
+            this.token = token;
+            ThrowIfCancellationRequested();
+            // At most 200 contexts plus coverage, scanned progress and continuation.
+            if (ranges.Length > 203) return;
+            Ranges = new RangeView[ranges.Length];
+            for (int index = 0; index < ranges.Length; index++)
+                Ranges[index] = new RangeView(ranges[index]);
+            registration = token.UnsafeRegister(static state =>
+                Volatile.Write(ref ((int[])state!)[0], 1), Cancelled);
         }
-        token.ThrowIfCancellationRequested();
+
+        internal void ThrowIfCancellationRequested() => token.ThrowIfCancellationRequested();
+        public void Dispose() => registration.Dispose();
+    }
+
+    internal void VerifyHistoryRanges(HistoryVerification verification)
+    {
+        verification.ThrowIfCancellationRequested();
+        var ranges = verification.Ranges ?? throw new HistoryException("resource_limit");
+        if (ranges.Length == 0) return;
+        fixed (RangeView* requested = ranges)
+        fixed (int* stop = verification.Cancelled)
+        {
+            int result = HistoryNative.Verify(handle, requested, (uint)ranges.Length,
+                RemainingSearchMilliseconds(verification.Started), stop);
+            verification.ThrowIfCancellationRequested();
+            CheckHistory(result);
+        }
     }
 
     internal HistoryPage ReadHistoryPage(AiTerminalState state, Span? requested, Point? position,
@@ -121,8 +150,16 @@ internal sealed unsafe partial class NativeTerminalCore
 
     private static void CheckHistory(int status)
     {
-        if (status is >= 5 and <= 8)
-            throw new HistoryException(status switch { 5 => "resource_limit", 6 => "busy", 7 => "range_evicted", _ => "range_changed" });
+        string? error = status switch
+        {
+            5 => "resource_limit",
+            6 => "busy",
+            7 => "range_evicted",
+            8 => "range_changed",
+            10 => "cursor_expired",
+            _ => null
+        };
+        if (error is not null) throw new HistoryException(error);
         Check(status, "retained history");
     }
 
@@ -147,7 +184,7 @@ internal sealed unsafe partial class NativeTerminalCore
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct RangeView(Point Start, Point End, HistoryProof Proof, uint EndBoundary)
+    internal readonly record struct RangeView(Point Start, Point End, HistoryProof Proof, uint EndBoundary)
     {
         internal RangeView(Span span) : this(span.Start, span.End, span.Proof, span.EndBoundary ? 1U : 0) { }
         internal Span AsSpan(int rows, int bytes) => new(Start, End, Proof, EndBoundary != 0, rows, bytes);
@@ -195,12 +232,18 @@ internal sealed unsafe partial class NativeTerminalCore
 
     private static class HistoryNative
     {
+        [DllImport(Library, EntryPoint = "tc_history_endpoint_lookups", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern ulong EndpointLookups();
+        [DllImport(Library, EntryPoint = "tc_history_cache_budget", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern ulong CacheBudget();
+        [DllImport(Library, EntryPoint = "tc_history_cache_bytes", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern ulong CacheBytes(CoreHandle handle);
         [DllImport(Library, EntryPoint = "tc_history_required", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int Required(CoreHandle handle, out ulong required);
         [DllImport(Library, EntryPoint = "tc_history_prepare", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int Prepare(CoreHandle handle, ulong first, ulong second, uint allowBuild, out int length);
         [DllImport(Library, EntryPoint = "tc_history_verify", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int Verify(CoreHandle handle, RangeView* range);
+        internal static extern int Verify(CoreHandle handle, RangeView* ranges, uint count, uint milliseconds, int* cancelled);
         [DllImport(Library, EntryPoint = "tc_history_read", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int Read(CoreHandle handle, RangeView* requested, Point* position,
             uint rows, uint bytes, uint outputBudget, HistoryFragmentView* fragments, out HistoryPageView output);

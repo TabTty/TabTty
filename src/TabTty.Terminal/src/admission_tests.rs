@@ -1,23 +1,55 @@
 use super::*;
 
 #[test]
+fn recording_growth_covers_the_managed_chunk_contract() {
+    let empty = RecordingBuffer::new();
+    for line in include_str!("../../../tests/fixtures/recording-chunks.txt").lines() {
+        let (bytes, chunks) = line.split_once(' ').unwrap();
+        let bytes = bytes.parse::<usize>().unwrap();
+        let chunks = chunks.parse::<usize>().unwrap();
+        let expected = if bytes == 0 { 0 } else {
+            (bytes * 2).max(8) + bytes + chunks * 48 + 64
+        };
+        assert_eq!(empty.peak_growth(bytes), expected as u64, "{bytes} bytes");
+    }
+}
+
+#[test]
+fn text_admission_adds_the_same_charge_for_equal_length_commands() {
+    let estimate = |bytes: &[u8], record_text| {
+        let mut display = Model::new(80, 5, 1000, 1);
+        if record_text { display.begin_part(2, 1).unwrap(); }
+        let mut plan = crate::ReceivePlan::default();
+        assert_eq!(unsafe {
+            crate::tc_receive_plan((&mut display as *mut Model).cast(),
+                0, bytes.as_ptr(), bytes.len() as u32, 0, std::ptr::null_mut(), 1, &mut plan)
+        }, 0);
+        plan.display_bytes
+    };
+    let scroll = b"\x1b[100S";
+    let position = b"\x1b[100G";
+    let extra = |input: &[u8]| estimate(input, true) - estimate(input, false);
+    assert!(estimate(scroll, true) > estimate(position, true));
+    assert_eq!(extra(scroll), extra(position));
+}
+
+#[test]
 fn received_edits_fit_the_preflight_allowance_when_split_or_batched() {
     let insert = b"\x1b[2;1H\x1b[L\x1b[L\x1b[1;4r";
     let insert_text = br#"!!![[CUP:2;1]]!!!![[IL]]!!!![[IL]]!!!![[CSI:"1;4r"]]!!"#;
     for split in [true, false] {
         let mut model = Model::new(3, 24, 100, 1);
-        model.set_receive_only();
-        model.begin_recording(2, 1).unwrap();
-        model.feed(0, b"AAABBB\r\n\x1b[H!", 2).unwrap();
+        model.begin_part(2, 1).unwrap();
+        model.feed(0, b"AAABBB\r\n\x1b[H!", 0).unwrap();
         assert_eq!(model.text_log.bytes, b"AAABBB\r\n!![[CUP]]!!");
         let scroll = b"\x1b[2T";
         let packets = if split { vec![insert.to_vec(), scroll.to_vec()] } else { vec![[insert.as_slice(), scroll].concat()] };
         let mut seen = Vec::new();
         for packet in packets {
-            let limit = model.preflight(0, 0, &packet, 2).unwrap();
+            let limit = model.preflight(0, 0, &packet, 0).unwrap();
             model.set_limit(limit).unwrap();
-            model.admit(0, 0, &packet, 2).unwrap();
-            model.feed(0, &packet, 2).unwrap();
+            model.admit(0, 0, &packet, 0).unwrap();
+            model.feed(0, &packet, 0).unwrap();
             assert!(model.quota_bytes() <= limit);
             seen.extend_from_slice(&model.text_log.bytes);
         }
@@ -64,7 +96,7 @@ fn prepared_payload_is_owned_and_compared_exactly() {
     payload.copy_from_slice(b"\x1b[6nXY");
     assert_eq!(model.admit(0, 0, &payload, flags), Err(4));
     assert_eq!(model.feed_bytes, 6);
-    assert_eq!(model.sources[0].escape, 0);
+    assert_eq!(model.sources[0].parser.escape, super::ParserState::Ground);
 }
 
 #[test]
@@ -80,8 +112,8 @@ fn prepared_admission_rechecks_allowance_source_and_flags() {
     model.admit(0, 0, b"n", flags).unwrap();
     assert_eq!(model.admit(0, 1, b"n", flags), Err(4));
     model.preflight(0, 0, b"n", flags).unwrap();
-    assert_eq!(model.admit(0, 0, b"n", flags | 1), Err(UNSUPPORTED));
-    assert_eq!(model.sources[1].escape, 2);
+    assert_eq!(model.admit(0, 0, b"n", flags | 1), Err(1));
+    assert_eq!(model.sources[1].parser.escape, super::ParserState::Csi);
 }
 
 #[test]
@@ -116,12 +148,12 @@ fn prepared_admission_is_bounded_and_operation_specific() {
 #[test]
 fn preparing_or_rejecting_a_resize_does_not_consume_received_data() {
     let mut model = Model::new(8, 2, 3, 1);
-    model.set_receive_only();
-    model.feed(0, b"abcdefgh", 2).unwrap();
+    model.begin_part(2, 1).unwrap();
+    model.feed(0, b"abcdefgh", 0).unwrap();
     assert_eq!(model.text_log.bytes, b"abcdefgh");
-    model.flush(2).unwrap();
+    model.flush(0).unwrap();
     assert!(model.text_log.bytes.is_empty());
-    model.feed(0, b"ijklmnopqrstuvwx\x1b[", 2).unwrap();
+    model.feed(0, b"ijklmnopqrstuvwx\x1b[", 0).unwrap();
     assert_eq!(model.text_log.bytes, b"ijklmnopqrstuvwx");
     let pending = model.prepare_resize(4, 2).unwrap();
     model.snapshot().unwrap();
@@ -129,33 +161,30 @@ fn preparing_or_rejecting_a_resize_does_not_consume_received_data() {
     assert_eq!(model.text_log.bytes, b"ijklmnopqrstuvwx");
     model.resize(4, 2).unwrap();
     assert!(model.text_log.bytes.is_empty());
-    model.feed(0, b"3G\n", 2).unwrap();
+    model.feed(0, b"3G\n", 0).unwrap();
     assert_eq!(model.text_log.bytes, b"!![[CHA:3]]!!\n");
 }
 
 #[test]
 fn reflow_preserves_the_received_format_character_without_reemission() {
     let mut model = Model::new(4, 1, 3, 1);
-    model.set_receive_only();
-    model.feed(0, "abcd\u{feff}".as_bytes(), 2).unwrap();
+    model.begin_part(2, 1).unwrap();
+    model.feed(0, "abcd\u{feff}".as_bytes(), 0).unwrap();
     assert_eq!(model.text_log.bytes, "abcd\u{feff}".as_bytes());
-    model.flush(2).unwrap();
+    model.flush(0).unwrap();
     assert!(model.text_log.bytes.is_empty());
-    model.feed(0, b"efghi", 2).unwrap();
+    model.feed(0, b"efghi", 0).unwrap();
     assert_eq!(model.text_log.bytes, b"efghi");
     model.resize(8, 1).unwrap();
     assert!(model.text_log.bytes.is_empty());
-    model.feed(0, b"\n", 2).unwrap();
+    model.feed(0, b"\n", 0).unwrap();
     assert_eq!(model.text_log.bytes, b"\n");
 }
 
 fn assert_probe_equal(left: &Probe, right: &Probe) {
-    assert_eq!(left.pending_count, right.pending_count);
     assert_eq!(left.pending, right.pending);
     assert_eq!(left.started, right.started);
-    assert_eq!(left.escape, right.escape);
-    assert_eq!(left.osc, right.osc);
-    assert_eq!(left.string_bytes, right.string_bytes);
+    assert_eq!(left.parser, right.parser);
     assert_eq!(left.parameter_count, right.parameter_count);
     assert_eq!(
         left.parameters[..left.parameter_count],
@@ -166,17 +195,16 @@ fn assert_probe_equal(left: &Probe, right: &Probe) {
         left.source_graphic[..left.source_count],
         right.source_graphic[..right.source_count]
     );
-    assert_eq!(left.cluster_active, right.cluster_active);
-    assert_eq!(
-        left.cluster[..left.cluster_count],
-        right.cluster[..right.cluster_count]
-    );
-    assert_eq!(left.revisits_rows, right.revisits_rows);
+    assert_eq!(left.reply_count, right.reply_count);
+    assert_eq!(left.row_moves, right.row_moves);
+    assert_eq!(left.screen_changes, right.screen_changes);
+    assert_eq!(left.repeated_bytes, right.repeated_bytes);
+    assert_eq!(left.restores_initial_parked_page, right.restores_initial_parked_page);
 }
 
 fn check_preview(model: &Model, payload: &[u8]) {
-    let mut bulk = Probe::from_source(&model.sources[0], model);
-    let mut scalar = Probe::from_source(&model.sources[0], model);
+    let mut bulk = Probe::from_source(0, model);
+    let mut scalar = Probe::from_source(0, model);
     let actual = bulk.decode(payload, false);
     let mut expected = Ok(());
     for byte in payload {

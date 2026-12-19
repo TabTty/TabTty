@@ -1,53 +1,41 @@
 namespace TabTty.Core;
 
-// The session orders recording parts and owns their files. The two terminal
-// models stay active across intervals so neither has to reconstruct prior output.
+// The session orders recording parts and owns their files. All selected
+// formats share the interval of the session's terminal.
 internal sealed class TerminalRecordings
 {
     private readonly TerminalOutput terminal;
-    private TerminalOutput? receiveOnly;
-    private readonly bool raw, recordTerminal;
+    private readonly bool raw, text, recordTerminal;
     private readonly Action refuse;
     private int fileInterval;
 
-    public TerminalRecordings(TerminalOutput terminal, ConnectionProfile profile, int retainedRows,
-        (int Columns, int Rows) grid, Action refuse)
+    public TerminalRecordings(TerminalOutput terminal, ConnectionProfile profile, Action refuse)
     {
         this.terminal = terminal;
         this.refuse = refuse;
         raw = profile.RecordRaw;
+        text = profile.RecordText;
         recordTerminal = profile.RecordTerminal;
         if (recordTerminal) terminal.SetRecordingThreshold(profile.TerminalUnwrittenCellThreshold);
-        if (profile.RecordText)
-        {
-            receiveOnly = new TerminalOutput(grid.Columns, retainedRows, grid.Rows,
-                profile.ReceiveEncoding, profile.ReceiveSevenBitKana, profile.AmbiguousWidth, terminal.StateQuota);
-            receiveOnly.ConfigureReceiveOnly();
-        }
     }
 
     public void Start(SessionRecording recording, int interval)
     {
         if (fileInterval != 0) throw new InvalidDataException("A recording interval is already active.");
-        try
+        var sinks = new RecordingSinks
         {
-            terminal.BeginPart(receiveOnly, interval, raw,
-                recordTerminal ? value => recording.Enqueue(RecordingFormat.Terminal, value) : null,
-                value => recording.Enqueue(RecordingFormat.Text, value), MarkRefused);
-            fileInterval = interval;
-            if (raw) terminal.RawSink = (owner, bytes) =>
-            {
-                if (owner != fileInterval) throw new InvalidOperationException("The Raw recording part is unavailable.");
-                recording.Enqueue(RecordingFormat.Raw, bytes);
-            };
-        }
-        catch
-        {
-            End(interval, abort: true);
-            throw;
-        }
+            Text = text ? value => recording.Enqueue(RecordingFormat.Text, value) : null,
+            Terminal = recordTerminal ? value => recording.Enqueue(RecordingFormat.Terminal, value) : null
+        };
+        terminal.BeginPart(interval, raw ? PublishRaw : null, sinks,
+            () => recording.MarkIncomplete(RecordingFailure.ResourceLimit));
+        fileInterval = interval;
 
-        void MarkRefused() => recording.MarkIncomplete(RecordingFailure.ResourceLimit);
+        void PublishRaw(int owner, ReadOnlySpan<byte> bytes)
+        {
+            if (owner != fileInterval) throw new InvalidOperationException("The Raw recording part is unavailable.");
+            recording.EnqueueRaw(bytes);
+        }
     }
 
     public void Receive(TerminalReceiveSource source, byte[] payload, CancellationToken token)
@@ -56,10 +44,10 @@ internal sealed class TerminalRecordings
         for (int offset = 0; offset < payload.Length; offset += TerminalOutput.ReceiveBatchBytes)
         {
             var batch = payload.AsSpan(offset, Math.Min(TerminalOutput.ReceiveBatchBytes, payload.Length - offset));
-            if (!terminal.TryReceive(source, batch, token, receiveOnly))
+            if (!terminal.TryReceive(source, batch, token))
             {
                 refuse();
-                terminal.Receive(source, batch, token, receiveOnly);
+                terminal.Receive(source, batch, token);
             }
         }
     }
@@ -71,31 +59,17 @@ internal sealed class TerminalRecordings
         terminal.EchoUtf8(payload);
     }
 
-    public void Resize(int columns, int rows)
+    public void CompleteReceive()
     {
-        using var displayResize = terminal.PrepareNativeResize(columns, rows, receiveOnly);
-        terminal.Resize(columns, rows, displayResize);
-    }
-
-    public void CompleteReceive(bool flushText)
-    {
-        if (terminal.TryCompleteReceive(receiveOnly, flushText)) return;
+        if (terminal.TryCompleteReceive()) return;
         refuse();
-        if (!terminal.TryCompleteReceive(receiveOnly)) throw new ResourceLimitException();
+        if (!terminal.TryCompleteReceive()) throw new ResourceLimitException();
     }
 
     public void End(int interval, bool abort)
     {
         if (fileInterval == 0) return;
-        terminal.EndPart(receiveOnly, fileInterval, interval, abort);
+        terminal.EndPart(fileInterval, interval, abort);
         fileInterval = 0;
-        terminal.RawSink = null;
     }
-
-    public void ReleaseReceiveOnlyState()
-    {
-        receiveOnly?.ReleaseNativeState();
-        receiveOnly = null;
-    }
-
 }

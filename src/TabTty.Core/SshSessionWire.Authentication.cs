@@ -22,7 +22,7 @@ internal sealed partial class SshSessionWire
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct AuthDriver
+    internal struct AuthDriver
     {
         internal SshAuthProgress.State Counters;
         internal int Started, Action, Offered, Skipped, Unavailable, Keys, PasswordRequests, Index, Alternative, PadCredentials;
@@ -218,15 +218,21 @@ internal sealed partial class SshSessionWire
         // Two metadata words and up to 34 (offset, length, echo) entries
         // for the name, instruction and all prompts in a single round.
         int[] info = new int[2 + 34 * 3];
-        AuthEvent kind;
+        int status;
         var method = (AuthMessage)state.Action;
         byte[]? algorithm = method == AuthMessage.PublicKey && signature is not null ? Encoding.ASCII.GetBytes(signature) : null;
         fixed (int* values = info)
         fixed (byte* data = packet)
         fixed (byte* name = algorithm)
         fixed (byte* blob = key)
-            kind = (AuthEvent)Decode(in state, data, (nuint)packet.Length,
+            status = Decode(in state, data, (nuint)packet.Length,
                 name, (nuint)(algorithm?.Length ?? 0), blob, (nuint)(key?.Length ?? 0), values);
+        var kind = status switch
+        {
+            -2 => throw SessionProtocolErrors.Invalid(SessionProtocolError.SshPartialProgression),
+            < 0 => throw SessionProtocolErrors.Invalid(SessionProtocolError.SshAuthenticationReply),
+            _ => (AuthEvent)status
+        };
         ReadOnlyMemory<byte> Field(int index) => packet.AsMemory(info[2 + index * 3], info[3 + index * 3]);
         string Prompt(int index) => InertText(VaultContainer.StrictUtf8.GetString(Field(index).Span));
         if (kind == AuthEvent.Failure) return new(kind, Partial: info[1] != 0, Value: info[0]);

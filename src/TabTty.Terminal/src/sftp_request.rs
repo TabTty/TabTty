@@ -15,7 +15,6 @@ pub struct Parameters {
 #[repr(C)]
 #[derive(Default)]
 pub struct Plan {
-    operation: i32,
     read_limit: i32,
     file_data: i32,
     mutation: i32,
@@ -38,6 +37,53 @@ const REMOVE_FILE: i32 = 13;
 const REMOVE_DIRECTORY: i32 = 14;
 const RENAME: i32 = 15;
 const REPLACE: i32 = 16;
+
+pub(super) const MAX_BODY: u32 = 262_144;
+pub(super) const MAX_HANDLE: usize = 256;
+pub(super) const MAX_BLOCK: usize = 32_768;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Response {
+    Status,
+    Handle,
+    Data,
+    Directory,
+    Path,
+    Attributes,
+}
+
+pub(super) struct Operation {
+    wire: u8,
+    pub file_data: bool,
+    mutation: bool,
+    pub response: Response,
+}
+
+// Keep the adapter command in the ledger. OPEN has two meanings on the wire.
+// Only namespace mutations require an unknown-outcome decision on a lost reply.
+pub(super) fn operation(command: i32) -> Option<Operation> {
+    use Response::*;
+    let (wire, file_data, mutation, response) = match command {
+        RESOLVE => (16, false, false, Path),
+        STAT => (7, false, false, Attributes),
+        OPEN_DIRECTORY => (11, false, false, Handle),
+        READ_DIRECTORY => (12, false, false, Directory),
+        OPEN_READ => (3, false, false, Handle),
+        CREATE_FILE => (3, false, true, Handle),
+        GET_ATTRIBUTES => (8, false, false, Attributes),
+        READ => (5, true, false, Data),
+        WRITE => (6, true, false, Status),
+        SET_TIME => (10, false, false, Status),
+        CLOSE => (4, false, false, Status),
+        CREATE_DIRECTORY => (14, false, true, Status),
+        REMOVE_FILE => (13, false, true, Status),
+        REMOVE_DIRECTORY => (15, false, true, Status),
+        RENAME => (18, false, true, Status),
+        REPLACE => (200, false, true, Status),
+        _ => return None,
+    };
+    Some(Operation { wire, file_data, mutation, response })
+}
 
 // A size pass reserves no request ID and holds no file or path bytes.
 // The second pass writes directly into the caller's bounded buffer.
@@ -77,32 +123,24 @@ fn build(
     body: &mut Body<'_>,
     plan: &mut Plan,
 ) -> Result<(), i32> {
-    let operation = match args.command {
-        INIT if target.is_empty() && id == 0 => 1,
-        RESOLVE => 16,
-        STAT => 7,
-        OPEN_DIRECTORY => 11,
-        READ_DIRECTORY => 12,
-        OPEN_READ | CREATE_FILE => 3,
-        GET_ATTRIBUTES => 8,
-        READ => 5,
-        WRITE => 6,
-        SET_TIME => 10,
-        CLOSE => 4,
-        CREATE_DIRECTORY => 14,
-        REMOVE_FILE => 13,
-        REMOVE_DIRECTORY => 15,
-        RENAME => 18,
-        REPLACE if args.can_replace == 1 => 200,
-        REPLACE => return Err(-3),
-        _ => return Err(-1),
-    };
-    plan.operation = operation;
+    if args.command == INIT {
+        if !target.is_empty() || !data.is_empty() || id != 0 {
+            return Err(-1);
+        }
+        body.bytes(&[1])?;
+        return body.number(3);
+    }
+    let op = operation(args.command).ok_or(-1)?;
+    if args.command == REPLACE && args.can_replace != 1 {
+        return Err(-3);
+    }
+    plan.mutation = op.mutation as i32;
+    plan.file_data = op.file_data as i32;
     if matches!(
         args.command,
         READ_DIRECTORY | GET_ATTRIBUTES | READ | WRITE | SET_TIME | CLOSE
     ) {
-        if target.len() > 256 {
+        if target.len() > MAX_HANDLE {
             return Err(-1);
         }
     } else if target.contains(&0) || (matches!(args.command, RENAME | REPLACE) && data.contains(&0))
@@ -112,10 +150,7 @@ fn build(
     if !matches!(args.command, WRITE | RENAME | REPLACE) && !data.is_empty() {
         return Err(-1);
     }
-    body.bytes(&[operation as u8])?;
-    if args.command == INIT {
-        return body.number(3);
-    }
+    body.bytes(&[op.wire])?;
     if id == 0 && body.output.is_some() {
         return Err(-1);
     }
@@ -125,13 +160,7 @@ fn build(
     }
     body.string(target)?;
     match args.command {
-        REMOVE_FILE | REMOVE_DIRECTORY | RENAME | REPLACE => {
-            plan.mutation = 1;
-            if matches!(args.command, RENAME | REPLACE) {
-                body.string(data)?;
-            }
-            Ok(())
-        }
+        RENAME | REPLACE => body.string(data),
         SET_TIME => {
             let accessed = if args.has_accessed != 0 {
                 args.accessed
@@ -143,13 +172,12 @@ fn build(
             body.number(u32::try_from(args.modified).map_err(|_| -6)?)
         }
         READ | WRITE => {
-            plan.file_data = 1;
             if args.offset < 0 {
                 return Err(-4);
             }
             body.bytes(&args.offset.to_be_bytes())?;
             if args.command == READ {
-                if !(1..=32768).contains(&args.count) {
+                if !(1..=MAX_BLOCK as i32).contains(&args.count) {
                     return Err(-5);
                 }
                 plan.read_limit = args.count;
@@ -166,7 +194,6 @@ fn build(
             body.number(0)
         }
         CREATE_FILE | CREATE_DIRECTORY => {
-            plan.mutation = 1;
             if args.command == CREATE_FILE {
                 body.number(2 | 8 | 32)?; // WRITE | CREAT | EXCL
             }
@@ -193,7 +220,7 @@ pub unsafe extern "C" fn tc_sftp_request(
     capacity: usize,
     plan: &mut Plan,
 ) -> i32 {
-    if data_len > 32768 {
+    if data_len > MAX_BLOCK {
         return if args.command == WRITE { -5 } else { -2 };
     }
     if target_len > 32768 {
@@ -202,7 +229,7 @@ pub unsafe extern "C" fn tc_sftp_request(
     if (target.is_null() && target_len != 0)
         || (data.is_null() && data_len != 0)
         || (output.is_null() && capacity != 0)
-        || capacity > 262144
+        || capacity > MAX_BODY as usize
     {
         return -1;
     }
@@ -274,10 +301,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-            assert_eq!(
-                (plan.operation, plan.mutation, plan.file_data),
-                (operation, 0, 0)
-            );
+            assert_eq!((plan.mutation, plan.file_data), (0, 0));
             assert_eq!(
                 out,
                 [operation as u8, 1, 2, 3, 4, 0, 0, 0, 2, raw[0], raw[1]]
@@ -468,7 +492,7 @@ mod tests {
             out,
             b"\xc8\x01\x02\x03\x04\0\0\0\x18posix-rename@openssh.com\0\0\0\x01a\0\0\0\x01b"
         );
-        assert_eq!((plan.operation, plan.mutation), (200, 1));
+        assert_eq!(plan.mutation, 1);
     }
 
     #[test]

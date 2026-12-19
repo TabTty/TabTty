@@ -41,7 +41,15 @@ The application checks the pairing at startup. All Rust imports share the
 verified handle.
 
 tc_part_begin and tc_part_end use one model and one recording interval for
-all selected formats. The end request identifies the owning part.
+all selected formats. Before an orderly cutoff with Text or Terminal,
+tc_part_end_required checks the owner and formats and estimates the peak
+capacity. Raw alone needs no cutoff reservation. Abort skips this estimate.
+tc_part_end checks the owner and formats again before applying the request.
+Both end calls return 0 for an active match, -1 for an already inactive
+interval, or a positive error code for rejection. The adapter publishes
+effects only when tc_part_end returns 0. An inactive end leaves terminal
+modes and the layout generation unchanged.
+
 tc_receive_plan copies Raw bytes with their part number before checking
 display and Text resource limits. Local echo contributes no Raw or Text
 payload. The next received character reflects the current character set.

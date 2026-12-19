@@ -58,11 +58,10 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             transport = new SessionTransport(wire, profile, grid, ConsumeTransportPayloadAsync, ApplyRemoteEchoAsync,
                 ConsumeTransportEofAsync, receiveFailed: ReceiveFailedAsync, abortSession: Disconnect);
             terminal.Replies.Bind(inputUnits, inputBytes, transport.IsTelnet);
-            recordings.Bind(profile, RetainedRows, grid);
+            recordings.Bind(profile);
         }
         catch
         {
-            recordings.ReleaseReceiveOnlyState();
             terminal.ReleaseNativeState();
             throw;
         }
@@ -1470,7 +1469,6 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             FinalizeReceive();
             terminalReleased = true;
             terminal.ReleaseNativeState();
-            recordings.ReleaseReceiveOnlyState();
             SignalAiActivity();
         }
         finally { state.Release(); }
@@ -1486,7 +1484,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         finally { state.Release(); }
     }
 
-    // The caller holds state. Finishing the terminal projection does not wait for the file writer.
+    // The caller holds state. Finishing reception does not wait for the file writer.
     private void FinalizeReceive()
     {
         if (ended)

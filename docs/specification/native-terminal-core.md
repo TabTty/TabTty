@@ -434,8 +434,23 @@ Text bit (value 2) on a direct display feed fails before mutation.
 | Operation | Native entry | Effect |
 | --- | --- | --- |
 | Begin | `tc_part_begin` | Check the selected formats and activate one interval after preparing all files. |
+| Cutoff preflight | `tc_part_end_required` | Check the active owner and formats before estimating the peak capacity for pending Text and Terminal output. |
 | Cutoff | `tc_part_end` with `abort = 0` | Deliver eligible tails once and end the interval. The writer drains, flushes and closes the files. |
 | Abort | `tc_part_end` with `abort = 1` | Discard unsubmitted recording state after a failure. Preserve terminal updates and replies. |
+
+The adapter reserves the estimated capacity before an orderly cutoff with
+Text or Terminal. Raw alone and Abort skip this reservation. `tc_part_end`
+checks the owner and formats at execution, including after preflight.
+
+| Result | `tc_part_end_required` | `tc_part_end` |
+| --- | --- | --- |
+| `0` | The active part matches. Return the required peak in bytes, or zero for Raw alone. | The end was applied. The adapter consumes the returned effects and reports `RecordingEnd.Applied`. |
+| `-1` | No part is active. Return zero required bytes. | No part is active. The adapter reports `RecordingEnd.Inactive` and skips effect delivery. |
+| Positive | Reject the estimate and return zero required bytes. | Reject the end. A stale owner or mismatched format selection leaves the active part intact. |
+
+The adapter also returns `RecordingEnd.Inactive` when preflight reports
+`-1`. It propagates rejections as exceptions. Only an applied end can update
+the adapter's cached modes or layout generation.
 
 The fixed connection snapshot selects the formats. Begin, Cutoff and Abort
 apply to all selected formats, including Raw when it is the only selection.
@@ -567,7 +582,7 @@ after scrollback retirement. Preserve ABI and preparation-invalidation tests.
 | Encoding and input | All 47 identities, chunk splits/malformed input, independent sources, Windows/ICU mappings, strict rejected sends, terminal keys/mouse, paste closure and accepted local echo |
 | Input interface | Verify that neither the DLL nor the managed imports expose `tc_encode_key` or `tc_transmit_cutoff`. Check that the `TerminalKeys` forwarding class has no remaining callers or definition. Numeric keypad Enter sends the configured newline and echoes CRLF when enabled. Application keypad Enter sends `ESC O M` without echo. Stop during an Alt-prefixed emoji and during JIS output. Check confirmed echo and closure. |
 | Model and resize | At fixed geometry and input, compare the extra charge for Text at 100 and 100,000 retained rows. It must be independent of retention. Apply, cancel and invalidate an 8-to-4-column resize with interleaved echo. Compare Text bytes, display and cursor, one reply per cursor query and one eligible tail at EOF. |
-| Recording interface | Reject display flags 2 and 3 without mutation. A late abort for part 1 leaves part 3 active. For Raw alone and all formats together, verify Raw delivery precedes display admission failure. |
+| Recording interface | Reject display flags 2 and 3 without mutation. Repeat Cutoff and Abort for all seven nonempty format selections with no spare capacity. Verify no output and unchanged screen, application cursor keys, keypad, bracketed paste, mouse mode and layout generation. An end for part 1 must leave part 3 active. For Raw alone and all formats together, verify Raw delivery precedes display admission failure. |
 | Shared interpretation | Independent expected state/replies/recording bytes; full command spelling, partial and EOF behavior, embedded controls once, parser limits and numeric overflow; no authoritative native state/effect change on admission rejection |
 | Terminal state | Contracted control/mode combinations, full-screen use, reflow/retirement, alternate parked output, reset, Unicode clusters, snapshots and retained disconnected tabs |
 | Recording lifecycle | All format selections, complete bytes of every part, partial units at pause/resume, literal-prefix and TAB boundaries, alternate transitions, EOF, failure/retry, repeated/invalid operations, cancellation before/after activation, stale writer failure, and valid non-recording effects despite recording rejection |

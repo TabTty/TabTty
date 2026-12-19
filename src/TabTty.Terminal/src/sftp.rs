@@ -1,5 +1,6 @@
 //! SFTP v3 stream and request ledger. Positions count channel DATA bytes,
 //! including the length prefix. No borrowed payload survives a call.
+use super::sftp_request::{operation, Response, MAX_BLOCK, MAX_BODY, MAX_HANDLE};
 use super::ssh_transport::field;
 use std::slice;
 
@@ -22,7 +23,7 @@ const STATUS: u8 = 101;
 struct Slot {
     floor: u64,
     id: u32,
-    operation: u16,
+    command: u16,
     read_limit: u16,
 }
 
@@ -51,23 +52,26 @@ pub struct Step {
     complete: u32,
 }
 
-fn expected(op: u16) -> Option<u8> {
-    match op {
-        3 | 11 => Some(102),
-        4 | 6 | 10 | 13 | 14 | 15 | 18 | 200 => Some(STATUS),
-        5 => Some(103),
-        7 | 8 => Some(105),
-        12 | 16 => Some(104),
-        _ => None,
-    }
-}
+const _: () = {
+    use std::mem::size_of;
+    assert!(size_of::<Session>() == 208);
+    assert!(size_of::<Step>() == 20);
+    assert!(size_of::<crate::sftp_request::Parameters>() == 40);
+    assert!(size_of::<crate::sftp_request::Plan>() == 12);
+    assert!(size_of::<crate::sftp_reply::Reply>() == 40);
+};
 
 #[no_mangle]
-pub extern "C" fn tc_sftp_begin(s: &mut Session, operation: u16, read_limit: u16) -> u32 {
-    if s.phase != 2 || expected(operation).is_none() {
-        return 0;
-    }
-    if operation == 5 && !(1..=32768).contains(&read_limit) {
+pub extern "C" fn tc_sftp_begin(s: &mut Session, command: i32, read_limit: u16) -> u32 {
+    let op = match operation(command) {
+        Some(op) if s.phase == 2 => op,
+        _ => return 0,
+    };
+    let valid_limit = match op.response {
+        Response::Data => (1..=MAX_BLOCK as u16).contains(&read_limit),
+        _ => read_limit == 0,
+    };
+    if !valid_limit {
         return 0;
     }
     // Request zero is reserved for INIT, including across wrap-around.
@@ -77,7 +81,7 @@ pub extern "C" fn tc_sftp_begin(s: &mut Session, operation: u16, read_limit: u16
             break;
         }
     }
-    let slots = if matches!(operation, 5 | 6) {
+    let slots = if op.file_data {
         &mut s.slots[..8]
     } else {
         &mut s.slots[8..]
@@ -86,7 +90,7 @@ pub extern "C" fn tc_sftp_begin(s: &mut Session, operation: u16, read_limit: u16
         *slot = Slot {
             floor: u64::MAX,
             id: s.next,
-            operation,
+            command: command as u16,
             read_limit,
         };
         s.next
@@ -121,34 +125,26 @@ pub extern "C" fn tc_sftp_retire(s: &mut Session, id: u32) {
 }
 
 fn possible_reply(request: &Slot, low: u32, high: u32, kind: Option<u8>) -> bool {
-    let operation = request.operation;
+    let op = match operation(i32::from(request.command)) {
+        Some(op) => op,
+        None => return false,
+    };
     let fits = |min, max| low <= max && high >= min;
-    let normal = expected(operation);
     // STATUS includes the status code and two length-prefixed strings.
-    let status_fits = fits(
-        17,
-        if matches!(operation, 5 | 6) {
-            4096
-        } else {
-            262144
-        },
-    );
-    let normal_fits = match normal {
-        Some(102) => fits(9, 9 + 256),
-        // READ and READDIR require nonempty results. EOF arrives as STATUS.
-        Some(103) => fits(10, 9 + u32::from(request.read_limit)),
-        Some(104) => fits(21, 262144),
+    if (kind.is_none() || kind == Some(STATUS)) && fits(17, if op.file_data { 4096 } else { MAX_BODY }) {
+        return true;
+    }
+    let (wire, valid_size) = match op.response {
+        Response::Status => return false,
+        Response::Handle => (102, fits(9, 9 + MAX_HANDLE as u32)),
+        Response::Data => (103, fits(10, 9 + u32::from(request.read_limit))),
+        // Count, one nonempty name, a long-name length and attribute flags.
+        Response::Directory | Response::Path => (104, fits(22, MAX_BODY)),
         // ATTRS has a flags word and fixed fields in multiples of four.
         // A variable-length extension needs a count and two string lengths.
-        Some(105) => fits(9, 9) || fits(13, 13) || fits(17, 17) || fits(21, 262144),
-        Some(STATUS) => status_fits,
-        _ => false,
+        Response::Attributes => (105, fits(9, 9) || fits(13, 13) || fits(17, 17) || fits(21, MAX_BODY)),
     };
-    match kind {
-        Some(STATUS) => status_fits,
-        Some(_) => kind == normal && normal_fits,
-        None => normal_fits || status_fits,
-    }
+    valid_size && (kind.is_none() || kind == Some(wire))
 }
 
 fn accepts(s: &Session, kind: u8, id: u32, size: u32) -> bool {
@@ -174,7 +170,7 @@ fn feed(s: &mut Session, input: &[u8], out: &mut Step) -> bool {
             s.size = (s.size << 8) | u32::from(*b);
         }
         out.consumed = n as u32;
-        if s.used + out.consumed == 4 && !(5..=262144).contains(&s.size) {
+        if s.used + out.consumed == 4 && !(5..=MAX_BODY).contains(&s.size) {
             return false;
         }
     } else {
@@ -256,7 +252,11 @@ fn finish(s: &mut Session, frame: &[u8]) -> i32 {
         return result;
     }
     let slot = s.slots.iter().find(|r| r.id == id).unwrap();
-    let (op, read_limit) = (slot.operation, slot.read_limit);
+    let response = match operation(i32::from(slot.command)) {
+        Some(op) => op.response,
+        None => return INVALID,
+    };
+    let read_limit = slot.read_limit;
     tc_sftp_retire(s, id);
     match frame[0] {
         STATUS if fields.len() >= 4 => {
@@ -266,8 +266,8 @@ fn finish(s: &mut Session, frame: &[u8]) -> i32 {
                 return INVALID;
             }
             match status {
-                0 if expected(op) == Some(STATUS) => OK,
-                1 if matches!(op, 5 | 12) => EOF,
+                0 if response == Response::Status => OK,
+                1 if matches!(response, Response::Data | Response::Directory) => EOF,
                 2 => MISSING,
                 3 => DENIED,
                 8 => UNSUPPORTED,
@@ -276,8 +276,8 @@ fn finish(s: &mut Session, frame: &[u8]) -> i32 {
             }
         }
         STATUS => INVALID,
-        _ if !super::sftp_reply::valid_reply(op, read_limit, fields) => INVALID,
-        102 => HANDLE,
+        _ if !super::sftp_reply::valid_reply(response, read_limit, fields) => INVALID,
+        _ if response == Response::Handle => HANDLE,
         _ => PAYLOAD,
     }
 }
@@ -296,15 +296,37 @@ pub unsafe extern "C" fn tc_sftp_feed(
 }
 #[no_mangle]
 pub unsafe extern "C" fn tc_sftp_finish(s: &mut Session, bytes: *const u8, n: usize) -> i32 {
-    if bytes.is_null() || n > 262144 {
+    if bytes.is_null() || n > MAX_BODY as usize {
         return INVALID;
     }
     finish(s, slice::from_raw_parts(bytes, n))
 }
 
 #[cfg(test)]
+pub(crate) mod test_commands {
+    // SftpCommand values at the adapter boundary, independent of the v3 wire types.
+    pub(crate) const RESOLVE: i32 = 1;
+    pub(crate) const STAT: i32 = 2;
+    pub(crate) const OPEN_DIRECTORY: i32 = 3;
+    pub(crate) const READ_DIRECTORY: i32 = 4;
+    pub(crate) const OPEN_READ: i32 = 5;
+    pub(crate) const GET_ATTRIBUTES: i32 = 7;
+    pub(crate) const READ: i32 = 8;
+    pub(crate) const CREATE_DIRECTORY: i32 = 12;
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::test_commands::*;
+
+    fn begin(session: &mut Session, command: i32) -> u32 {
+        let read_limit = if command == READ { 32_768 } else { 0 };
+        let id = tc_sftp_begin(session, command, read_limit);
+        assert_ne!(id, 0);
+        id
+    }
 
     fn ready() -> Session {
         let mut s = Session::default();
@@ -314,11 +336,92 @@ mod tests {
     }
 
     #[test]
+    fn only_reads_carry_a_limit_and_invalid_data_never_completes_readdir() {
+        let finish = |s: &mut Session, bytes: &[u8]| unsafe {
+            tc_sftp_finish(s, bytes.as_ptr(), bytes.len())
+        };
+        let mut s = ready();
+        assert_eq!(tc_sftp_begin(&mut s, 0, 0), 0);
+        assert_eq!(tc_sftp_begin(&mut s, READ_DIRECTORY, 4), 0);
+        assert_eq!(tc_sftp_begin(&mut s, READ, 0), 0);
+        assert_eq!(tc_sftp_begin(&mut s, READ, 32769), 0);
+        let directory = begin(&mut s, READ_DIRECTORY);
+        let read = tc_sftp_begin(&mut s, READ, 4);
+        assert_eq!((directory, read), (1, 2));
+        assert_eq!(tc_sftp_commit(&mut s, directory, 0), 1);
+        let data = b"g\0\0\0\x02\0\0\0\x04data";
+        assert_eq!(finish(&mut s, data), INVALID);
+        assert_eq!(tc_sftp_commit(&mut s, read, 0), 1);
+        for invalid in [
+            b"g\0\0\0\x02\0\0\0\x05data!".as_slice(),
+            b"g\0\0\0\x02\0\0\0\0",
+            b"g\0\0\0\x03\0\0\0\x04data",
+        ] {
+            assert_eq!(finish(&mut s, invalid), INVALID);
+        }
+        assert_eq!(finish(&mut s, data), PAYLOAD);
+        assert_eq!(finish(&mut s, data), INVALID);
+        let mut eof = [0; 17];
+        eof[0] = STATUS;
+        eof[4] = 1;
+        eof[8] = 1;
+        assert_eq!(finish(&mut s, &eof), EOF);
+    }
+
+    #[test]
+    fn impossible_empty_name_header_cannot_refresh_a_directory_request() {
+        let mut s = ready();
+        let id = begin(&mut s, READ_DIRECTORY);
+        assert_eq!(tc_sftp_commit(&mut s, id, 0), 1);
+        let mut step = Step::default();
+        // 21 bytes would leave no space for a single nonempty filename.
+        let size = 21_u32.to_be_bytes();
+        assert_eq!(unsafe { tc_sftp_feed(&mut s, size.as_ptr(), size.len(), &mut step) }, 1);
+        assert_eq!(step.id, id); // A STATUS is still possible.
+        assert_eq!(unsafe { tc_sftp_feed(&mut s, &104, 1, &mut step) }, 1);
+        assert_eq!(step.id, 0);
+    }
+
+    #[test]
+    fn readdir_and_read_complete_in_reverse_order_at_any_fragment_size() {
+        let frames = b"\0\0\0\x0dg\0\0\0\x02\0\0\0\x04data\0\0\0\x16h\0\0\0\x01\0\0\0\x01\0\0\0\x01z\0\0\0\0\0\0\0\0";
+        for width in 1..=frames.len() {
+            let mut session = ready();
+            for (command, limit, id) in [(READ_DIRECTORY, 0, 1), (READ, 4, 2)] {
+                assert_eq!(tc_sftp_begin(&mut session, command, limit), id);
+                assert_eq!(tc_sftp_commit(&mut session, id, 0), 1);
+            }
+            let mut results = Vec::new();
+            let mut body = Vec::new();
+            for mut bytes in frames.chunks(width) {
+                while !bytes.is_empty() {
+                    let mut step = Step::default();
+                    assert_eq!(unsafe {
+                        tc_sftp_feed(&mut session, bytes.as_ptr(), bytes.len(), &mut step)
+                    }, 1);
+                    let (part, rest) = bytes.split_at(step.consumed as usize);
+                    if step.size != 0 {
+                        assert_eq!(step.offset as usize, body.len());
+                        body.extend_from_slice(part);
+                    }
+                    if step.complete != 0 {
+                        let result = unsafe { tc_sftp_finish(&mut session, body.as_ptr(), body.len()) };
+                        results.push((step.id, result));
+                        body.clear();
+                    }
+                    bytes = rest;
+                }
+            }
+            assert_eq!(results, [(2, PAYLOAD), (1, PAYLOAD)]);
+        }
+    }
+
+    #[test]
     fn one_byte_fragments_and_coalesced_frames_preserve_ids_and_offsets() {
         let mut s = ready();
         let mut stream = Vec::new();
         for _ in 0..2 {
-            let id = tc_sftp_begin(&mut s, 5, 32768);
+            let id = begin(&mut s, READ);
             assert_eq!(tc_sftp_commit(&mut s, id, 0), 1);
             stream.extend_from_slice(&[0, 0, 0, 10, 103, 0, 0, 0, id as u8, 0, 0, 0, 1, 42]);
         }
@@ -347,8 +450,8 @@ mod tests {
     #[test]
     fn matches_reordered_replies_once_and_checks_eof_by_operation() {
         let mut s = ready();
-        let read = tc_sftp_begin(&mut s, 5, 32768);
-        let mkdir = tc_sftp_begin(&mut s, 14, 0);
+        let read = begin(&mut s, READ);
+        let mkdir = begin(&mut s, CREATE_DIRECTORY);
         assert_eq!((read, mkdir), (1, 2));
         assert_eq!(tc_sftp_commit(&mut s, read, 0), 1);
         assert_eq!(tc_sftp_commit(&mut s, mkdir, 0), 1);
@@ -365,8 +468,8 @@ mod tests {
     #[test]
     fn fragmented_header_progress_belongs_only_to_an_eligible_request() {
         let mut s = ready();
-        let first = tc_sftp_begin(&mut s, 14, 0);
-        let second = tc_sftp_begin(&mut s, 14, 0);
+        let first = begin(&mut s, CREATE_DIRECTORY);
+        let second = begin(&mut s, CREATE_DIRECTORY);
         tc_sftp_commit(&mut s, first, 0);
         let mut step = Step::default();
         for byte in [0, 0, 0, 17, STATUS, 0, 0, 0, 1] {
@@ -384,8 +487,8 @@ mod tests {
     fn reply_length_excludes_read_before_the_type_arrives() {
         for (size, unique) in [(32777_u32, false), (32778, true), (57789, true)] {
             let mut s = ready();
-            let read = tc_sftp_begin(&mut s, 5, 32768);
-            let list = tc_sftp_begin(&mut s, 12, 0);
+            let read = begin(&mut s, READ);
+            let list = begin(&mut s, READ_DIRECTORY);
             tc_sftp_commit(&mut s, read, 0);
             tc_sftp_commit(&mut s, list, 0);
             let mut step = Step::default();
@@ -404,8 +507,8 @@ mod tests {
             (&[0, 0, 0, 9][..], 0),
         ] {
             let mut s = ready();
-            for op in [5, 12] {
-                let id = tc_sftp_begin(&mut s, op, if op == 5 { 32768 } else { 0 });
+            for command in [READ, READ_DIRECTORY] {
+                let id = begin(&mut s, command);
                 tc_sftp_commit(&mut s, id, 0);
             }
             let mut step = Step::default();
@@ -418,8 +521,8 @@ mod tests {
     fn directory_progress_excludes_data_larger_than_the_requested_read() {
         for (size, expected_id) in [(4096_u32, 0), (4097, 2), (8489, 2)] {
             let mut s = ready();
-            let read = tc_sftp_begin(&mut s, 5, 4);
-            let list = tc_sftp_begin(&mut s, 12, 0);
+            let read = tc_sftp_begin(&mut s, READ, 4);
+            let list = begin(&mut s, READ_DIRECTORY);
             tc_sftp_commit(&mut s, read, 0);
             tc_sftp_commit(&mut s, list, 0);
             let mut step = Step::default();
@@ -432,8 +535,8 @@ mod tests {
     fn read_progress_excludes_impossible_attribute_lengths() {
         for size in 10u32..=21 {
             let mut s = ready();
-            for op in [5, 7] {
-                let id = tc_sftp_begin(&mut s, op, if op == 5 { 32768 } else { 0 });
+            for command in [READ, STAT] {
+                let id = begin(&mut s, command);
                 tc_sftp_commit(&mut s, id, 0);
             }
             let mut step = Step::default();
@@ -445,23 +548,23 @@ mod tests {
 
     #[test]
     fn minimal_attrs_length_excludes_empty_data_and_name() {
-        for op in [5, 12] {
+        for command in [READ, READ_DIRECTORY] {
             let mut s = ready();
-            let other = tc_sftp_begin(&mut s, op, if op == 5 { 32768 } else { 0 });
-            let stat = tc_sftp_begin(&mut s, 7, 0);
+            let other = begin(&mut s, command);
+            let stat = begin(&mut s, STAT);
             tc_sftp_commit(&mut s, other, 0);
             tc_sftp_commit(&mut s, stat, 0);
             let mut step = Step::default();
             assert!(feed(&mut s, &9u32.to_be_bytes(), &mut step));
-            assert_eq!(step.id, stat, "op {op}");
+            assert_eq!(step.id, stat, "command {command}");
         }
     }
 
     #[test]
     fn response_kind_distinguishes_read_from_stat_before_the_id_arrives() {
         let mut s = ready();
-        let read = tc_sftp_begin(&mut s, 5, 32768);
-        let stat = tc_sftp_begin(&mut s, 7, 0);
+        let read = begin(&mut s, READ);
+        let stat = begin(&mut s, STAT);
         tc_sftp_commit(&mut s, read, 0);
         tc_sftp_commit(&mut s, stat, 0);
         let mut step = Step::default();
@@ -483,7 +586,7 @@ mod tests {
     #[test]
     fn first_prefix_byte_precedes_commit_even_if_reply_header_arrives_later() {
         let mut s = ready();
-        let id = tc_sftp_begin(&mut s, 5, 32768);
+        let id = begin(&mut s, READ);
         let mut step = Step::default();
         assert!(feed(&mut s, &[0], &mut step));
         assert_eq!(tc_sftp_commit(&mut s, id, 1), 1);

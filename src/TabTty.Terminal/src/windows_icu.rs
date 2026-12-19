@@ -202,8 +202,10 @@ impl Converter {
         &mut self,
         bytes: &[u8],
         output: &mut [u16],
+        offsets: &mut [i32],
         flush: bool,
-    ) -> Result<(usize, bool), i32> {
+    ) -> Result<(usize, usize), i32> {
+        if offsets.len() < output.len() { return Err(3); }
         let mut error = 0;
         let mut source = bytes.as_ptr();
         let mut target = output.as_mut_ptr();
@@ -214,7 +216,7 @@ impl Converter {
                 output.as_ptr().add(output.len()),
                 &mut source,
                 bytes.as_ptr().add(bytes.len()),
-                null_mut(),
+                offsets.as_mut_ptr(),
                 flush as i8,
                 &mut error,
             );
@@ -225,7 +227,7 @@ impl Converter {
             if error > 0 {
                 return Err(3);
             }
-            Ok((target.offset_from(output.as_ptr()) as usize, pending != 0))
+            Ok((target.offset_from(output.as_ptr()) as usize, pending as usize))
         }
     }
 

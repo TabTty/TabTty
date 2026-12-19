@@ -8,9 +8,11 @@ using TabTty.Core;
 
 try
 {
+    if (args is ["--macro-receive"]) { await MacroReceiveContracts.RunAsync(); return 0; }
     if (args is ["--ssh-transport"])
     {
         CheckSshChannelLayout();
+        CheckSshAuthenticationLayout();
         await SshIdentificationBeforeKeyExchange();
         Console.WriteLine("PASS SSH identification before KEXINIT");
         await InvalidHostSignatureEndsBeforeApproval(omitSignature: true);
@@ -21,6 +23,9 @@ try
         await MaximumPacketsDuringRekey();
         await SshCredentialPacketsUseCoarseLengthBuckets();
         Console.WriteLine("PASS SSH packet protection and credential padding");
+        SftpReplyTests.Run();
+        await SshChannelRoutingTests.RunAsync();
+        Console.WriteLine("PASS Fragmented SFTP replies and SSH channel isolation after reopen");
         return 0;
     }
     if (args is ["--ssh-signing-failure", var signPort])
@@ -174,6 +179,11 @@ try
         await ArchitectureOwnershipContracts.PartialOpenCloseTimeoutAsync(protectClose: true);
         await ArchitectureOwnershipContracts.OrdersSessionEventsAsync();
         await ArchitectureOwnershipContracts.RejectDuplicateRecordingAsync();
+        await ArchitectureOwnershipContracts.RawAdmissionPrecedesDisplayRetryAsync();
+        await ArchitectureOwnershipContracts.CancelledRecordingPreparationRetainsItsWholeGroupAsync(failSecondOpen: false);
+        await ArchitectureOwnershipContracts.CancelledRecordingPreparationRetainsItsWholeGroupAsync(failSecondOpen: true);
+        await ArchitectureOwnershipContracts.RepeatedEofAndPauseShareOneRecordingDrainAsync();
+        await ArchitectureOwnershipContracts.RepeatedEofAndPauseShareOneRecordingDrainAsync(failRawFlush: true);
         await ArchitectureOwnershipContracts.FailedRetryKeepsMacroOnHoldAsync();
         await TelnetSessionContracts.RecordingIntervalsDuringReception();
         await ArchitectureOwnershipContracts.MalformedTelnetTailPreservesCrAsync(peerEof: true);
@@ -188,6 +198,7 @@ try
     }
     if (args is ["--session-input-order"])
     {
+        await MacroContracts.SessionCharacterSetsAsync();
         await ArchitectureOwnershipContracts.OrdinaryTextEchoKeepsOnlyDefiniteCompleteUnitsAsync();
         await DirectKeypadEnterUsesSessionMappingAsync();
         await FailedUtf8InputDoesNotEchoOrReplay();
@@ -294,6 +305,20 @@ try
         await RecordingCollisionContracts.RunAsync();
         await MacroContracts.RecordingStartAsync();
         Console.WriteLine("PASS MacroRecordingStartsBeforeTransport");
+        return 0;
+    }
+    if (args is ["--terminal-contracts"])
+    {
+        NativeTerminalContracts.Run();
+        TextRecordingAllocationContracts.Run();
+        await TextRecordingAllocationContracts.TextChargesAreIndependentOfRetentionAsync();
+        Console.WriteLine("PASS native terminal and recording contracts");
+        return 0;
+    }
+    if (args is ["--history-proofs"])
+    {
+        HistoryProofs.Run();
+        Console.WriteLine("PASS RetainedHistoryRevisionProofs");
         return 0;
     }
     if (args is ["--native-bundle"])
@@ -467,9 +492,11 @@ try
     Console.WriteLine("PASS RawResumeStartsANewPartWithoutBackfilling");
     await RecordingFormatsProjectTheSameSessionIndependently();
     Console.WriteLine("PASS RecordingFormatsProjectTheSameSessionIndependently");
+    await MacroContracts.SessionCharacterSetsAsync();
     await RecordingPreservesUnicodeAcrossLargeLogBuffers();
     Console.WriteLine("PASS RecordingPreservesUnicodeAcrossLargeLogBuffers");
     TextRecordingAllocationContracts.Run();
+    await TextRecordingAllocationContracts.TextChargesAreIndependentOfRetentionAsync();
     Console.WriteLine("PASS TextRecordingAllocationContracts");
     await RecordingResumeDoesNotBackfillSplitUnits();
     Console.WriteLine("PASS RecordingResumeDoesNotBackfillSplitUnits");
@@ -570,6 +597,11 @@ catch (InvalidOperationException exception)
     Console.Error.WriteLine(exception.Message);
     return 1;
 }
+catch (Exception exception)
+{
+    Console.Error.WriteLine(exception);
+    return 1;
+}
 
 static void BroadcastMouseRespectsGridAndGeneration()
 {
@@ -611,6 +643,7 @@ static void SplitUtf8AppearsOnlyAfterItsFinalByte()
 
 static async Task SftpUsesTheSameSshConnectionWithoutRecordingFileData(int port)
 {
+    await SftpNameTests.RunAsync(port);
     using var folder = new TemporaryDirectory();
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
     CancellationToken token = deadline.Token;
@@ -1112,6 +1145,25 @@ static async Task EndStartupDecision(int port, bool channelClosed, bool duringOp
         return;
     }
     throw new InvalidOperationException("The startup trust decision did not end correctly.");
+}
+
+static void CheckSshAuthenticationLayout()
+{
+    static void CheckFields<T>(int start, params string[] names) where T : struct
+    {
+        for (int i = 0; i < names.Length; i++)
+            if (Marshal.OffsetOf<T>(names[i]) != start + 4 * i)
+                throw new InvalidOperationException($"Wrong SSH {typeof(T).Name} offset for {names[i]}.");
+    }
+
+    if (Marshal.SizeOf<SshAuthProgress.State>() != 36 || Marshal.SizeOf<SshSessionWire.AuthDriver>() != 76)
+        throw new InvalidOperationException("SSH authentication ABI requires a 36-byte state and a 76-byte driver.");
+    CheckFields<SshAuthProgress.State>(0, "Passwords", "Probes", "StageProbe", "Conversations", "Rounds",
+        "Stages", "PasswordUsed", "KeyUsed", "ChangeRequired");
+    CheckFields<SshSessionWire.AuthDriver>(0, "Counters");
+    CheckFields<SshSessionWire.AuthDriver>(36, "Started", "Action", "Offered", "Skipped", "Unavailable",
+        "Keys", "PasswordRequests", "Index", "Alternative", "PadCredentials");
+    Console.WriteLine("PASS SSH authentication state and driver sizes and offsets");
 }
 
 static void CheckSshChannelLayout()
@@ -3403,7 +3455,7 @@ static async Task RecordingPreservesUnicodeAcrossLargeLogBuffers()
     var terminal = new TerminalOutput(1024, 5000, 4);
     var order = new SessionOrderGate();
     var lifecycle = new RecordingLifecycle(terminal, order, () => true, () => { }, _ => { }, null, recording, 1);
-    lifecycle.Bind(profile, 5000, (1024, 4));
+    lifecycle.Bind(profile);
     // The first surrogate pair straddles the builder's original 16-character chunk.
     // The combined line is wider than the stack scratch buffer in UTF-16, but fits the grid.
     string cluster = "\U0001F642" + new string('\u0301', 10);

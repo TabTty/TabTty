@@ -14,13 +14,16 @@ const SGA: u8 = 3;
 const TTYPE: u8 = 24;
 const NAWS: u8 = 31;
 const CONTROL_LIMIT: usize = 64 * 1024;
+const MAX_ECHO_CHANGES: usize = 256;
+const MAX_EVENTS: usize = MAX_ECHO_CHANGES * 2 + 1;
 
-// tc_negotiation_parse status values shared with NativeTelnetNegotiation.
+// tc_telnet_receive status values shared with NativeTelnetNegotiation.
 const MALFORMED_COMMAND: i32 = -1;
 const METADATA_LIMIT: i32 = -2;
 const MALFORMED_SUBNEGOTIATION: i32 = -3;
 const SUBNEGOTIATION_LIMIT: i32 = -4;
 const REPLY_LIMIT: i32 = -5;
+const INCOMPLETE: i32 = -6;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -54,7 +57,7 @@ pub struct Protocol {
 #[repr(C)]
 pub struct ResultInfo {
     body: i32,
-    echoes: i32,
+    event_count: i32,
     reply_len: i32,
     reply: *const u8,
 }
@@ -314,11 +317,34 @@ pub unsafe extern "C" fn tc_telnet_frame(
 struct Body<'a> {
     buffer: &'a mut [u8],
     length: usize,
+    events: &'a mut [i32],
+    event_count: usize,
+    changes: usize,
+    run_start: usize,
 }
 impl Body<'_> {
     fn push(&mut self, byte: u8) {
         self.buffer[self.length] = byte;
         self.length += 1;
+    }
+
+    fn finish_run(&mut self) {
+        if !self.events.is_empty() {
+            self.events[self.event_count] = (self.length - self.run_start) as i32;
+            self.event_count += 1;
+            self.run_start = self.length;
+        }
+    }
+
+    fn remote_echo(&mut self, enabled: bool) -> Result<(), i32> {
+        // A public decode requests only the negotiated state and replies.
+        if self.events.is_empty() { return Ok(()); }
+        if self.changes == MAX_ECHO_CHANGES { return Err(METADATA_LIMIT); }
+        if self.length != self.run_start { self.finish_run(); }
+        self.events[self.event_count] = if enabled { -1 } else { -2 };
+        self.event_count += 1;
+        self.changes += 1;
+        Ok(())
     }
 }
 
@@ -387,13 +413,7 @@ impl Protocol {
         self.sub.push(value);
         Ok(())
     }
-    fn parse(
-        &mut self,
-        input: &[u8],
-        body: &mut Body,
-        echoes: &mut [i32],
-        count: &mut usize,
-    ) -> Result<(), i32> {
+    fn parse(&mut self, input: &[u8], body: &mut Body) -> Result<(), i32> {
         self.reply.clear();
         for &byte in input {
             self.state = match self.state {
@@ -419,14 +439,7 @@ impl Protocol {
                     let before = self.remote[ECHO as usize] == Enabled;
                     self.option(verb, byte, body);
                     let echo = self.remote[ECHO as usize] == Enabled;
-                    if before != echo && !echoes.is_empty() {
-                        if *count == echoes.len() {
-                            return Err(METADATA_LIMIT);
-                        }
-                        let position = body.length as i32 + 1;
-                        echoes[*count] = if echo { position } else { -position };
-                        *count += 1;
-                    }
+                    if before != echo { body.remote_echo(echo)?; }
                     if self.reply.len() > CONTROL_LIMIT {
                         return Err(REPLY_LIMIT);
                     }
@@ -462,85 +475,44 @@ impl Protocol {
 
 // Input is at most one 8192-byte socket read. One deferred CR can precede it.
 // The reply pointer is copied by the caller before releasing its protocol lock.
+// Each change can have a preceding payload run. The final run, even if empty,
+// lets the adapter seal a failed receive at the same recording boundary.
 #[no_mangle]
-pub unsafe extern "C" fn tc_negotiation_parse(
-    p: &mut Protocol,
-    input: *const u8,
-    length: i32,
-    output: *mut u8,
-    echoes: *mut i32,
-    result: &mut ResultInfo,
+pub unsafe extern "C" fn tc_telnet_receive(
+    p: &mut Protocol, input: *const u8, length: i32, output: *mut u8,
+    events: *mut i32, result: &mut ResultInfo,
 ) -> i32 {
-    if !(1..=8192).contains(&length) {
+    if output.is_null() || !(0..=8192).contains(&length) || (length != 0 && input.is_null()) {
         return MALFORMED_COMMAND;
     }
     let mut body = Body {
         buffer: slice::from_raw_parts_mut(output, length as usize + 1),
         length: 0,
+        events: if events.is_null() { &mut [] } else { slice::from_raw_parts_mut(events, MAX_EVENTS) },
+        event_count: 0,
+        changes: 0,
+        run_start: 0,
     };
-    let mut count = 0;
-    let status = p.parse(
-        slice::from_raw_parts(input, length as usize),
-        &mut body,
-        if echoes.is_null() { &mut [] } else { slice::from_raw_parts_mut(echoes, 256) },
-        &mut count,
-    );
-    if status.is_err() {
-        if std::mem::take(&mut p.pending_cr) {
-            body.push(13);
+    let status = if length == 0 {
+        if p.state == State::Data { 0 } else { INCOMPLETE }
+    } else {
+        let parsed = p.parse(slice::from_raw_parts(input, length as usize), &mut body);
+        if parsed.is_err() {
+            p.state = State::Data;
+            p.reply.clear();
         }
-        p.state = State::Data;
-        p.reply.clear();
+        parsed.err().unwrap_or(0)
+    };
+    if (length == 0 || status != 0) && std::mem::take(&mut p.pending_cr) {
+        body.push(13);
     }
+    body.finish_run();
     *result = ResultInfo {
         body: body.length as i32,
-        echoes: count as i32,
-        reply_len: p.reply.len() as i32,
-        reply: p.reply.as_ptr(),
+        event_count: body.event_count as i32,
+        reply_len: if length == 0 { 0 } else { p.reply.len() as i32 },
+        reply: if length == 0 { std::ptr::null() } else { p.reply.as_ptr() },
     };
-    status.err().unwrap_or(0)
-}
-
-// The adapter consumes this stream in order. Nonnegative entries take that
-// many body bytes, -1 enables remote echo, -2 disables it. The last run can
-// be empty so a failed receive can seal its recording at the same boundary.
-#[no_mangle]
-pub unsafe extern "C" fn tc_telnet_receive(
-    p: &mut Protocol, input: *const u8, length: i32, body: *mut u8,
-    events: *mut i32, result: &mut ResultInfo,
-) -> i32 {
-    if body.is_null() || !(0..=8192).contains(&length) {
-        return MALFORMED_COMMAND;
-    }
-    if length == 0 {
-        let tail = std::mem::take(&mut p.pending_cr);
-        if tail { body.write(13); }
-        if !events.is_null() { events.write(tail as i32); }
-        *result = ResultInfo { body: tail as i32, echoes: 1, reply_len: 0, reply: std::ptr::null() };
-        return if p.state == State::Data { 0 } else { -6 };
-    }
-    if input.is_null() { return MALFORMED_COMMAND; }
-    // Public decoding needs the final negotiated state and wire reply only.
-    // Ordered session delivery still has a bounded event stream.
-    if events.is_null() {
-        return tc_negotiation_parse(p, input, length, body, std::ptr::null_mut(), result);
-    }
-    let mut boundaries = [0; 256];
-    let status = tc_negotiation_parse(p, input, length, body, boundaries.as_mut_ptr(), result);
-    let mut start = 0;
-    let mut count = 0;
-    for &boundary in &boundaries[..result.echoes as usize] {
-        let end = boundary.abs() - 1;
-        if end > start {
-            events.add(count).write(end - start);
-            count += 1;
-        }
-        events.add(count).write(if boundary > 0 { -1 } else { -2 });
-        count += 1;
-        start = end;
-    }
-    events.add(count).write(result.body - start);
-    result.echoes = count as i32 + 1;
     status
 }
 
@@ -555,19 +527,71 @@ mod send_tests {
             let bytes = b"A\xff\xfb\x01B\xff\xff\xff\xfc\x01C\r\xff";
             let mut body = [0; 16];
             let mut events = [0i32; 513];
-            let mut result = ResultInfo { body: 0, echoes: 0, reply_len: 0, reply: std::ptr::null() };
+            let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
             assert_eq!(tc_telnet_receive(&mut *p, bytes.as_ptr(), bytes.len() as i32,
                 body.as_mut_ptr(), events.as_mut_ptr(), &mut result), 0);
-            assert_eq!(&events[..result.echoes as usize], &[1, -1, 2, -2, 1]);
+            assert_eq!(&events[..result.event_count as usize], &[1, -1, 2, -2, 1]);
             assert_eq!(&body[..result.body as usize], b"AB\xffC");
+            // Negotiation has finished, but delivery reaches each run separately.
+            assert_eq!(tc_telnet_remote_echo(&*p), 0);
+            use crate::session_order::{tc_session_event, Session};
+            let mut session = Session::default();
+            let mut local_echo = Vec::new();
+            for &event in &events[..result.event_count as usize] {
+                if event < 0 {
+                    tc_session_event(&mut session, 8, i64::from(event == -1));
+                } else {
+                    local_echo.push(tc_session_event(&mut session, 9, 2));
+                }
+            }
+            assert_eq!(local_echo, [1, 0, 1]);
             assert_eq!(tc_telnet_receive(&mut *p, std::ptr::null(), 0,
                 body.as_mut_ptr(), events.as_mut_ptr(), &mut result), -6);
-            assert_eq!(&events[..result.echoes as usize], &[1]);
+            assert_eq!(&events[..result.event_count as usize], &[1]);
             assert_eq!(&body[..result.body as usize], b"\r");
             assert_eq!(tc_telnet_receive(&mut *p, std::ptr::null(), 0,
                 body.as_mut_ptr(), events.as_mut_ptr(), &mut result), -6);
             assert_eq!(result.body, 0);
             tc_negotiation_drop(p);
+        }
+    }
+
+    #[test]
+    fn ordered_receive_counts_changes_independently_of_payload_runs() {
+        unsafe {
+            for interleaved in [false, true] {
+                for overflow in [false, true] {
+                    let p = tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0);
+                    let mut input = Vec::new();
+                    let mut expected = Vec::new();
+                    for _ in 0..128 {
+                        for (verb, event) in [(WILL, -1), (WONT, -2)] {
+                            if interleaved {
+                                input.push(b'A');
+                                expected.push(1);
+                            }
+                            input.extend([IAC, verb, ECHO]);
+                            expected.push(event);
+                        }
+                    }
+                    if overflow { input.extend([13, IAC, WILL, ECHO]); }
+                    expected.push(if overflow { 1 } else { 0 });
+                    let mut body = vec![0; input.len() + 1];
+                    let mut events = [0; 513];
+                    let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
+                    let status = tc_telnet_receive(&mut *p, input.as_ptr(), input.len() as i32,
+                        body.as_mut_ptr(), events.as_mut_ptr(), &mut result);
+                    assert_eq!(status, if overflow { -2 } else { 0 });
+                    assert_eq!(&events[..result.event_count as usize], expected);
+                    assert_eq!(result.reply_len, if overflow { 0 } else { 768 });
+                    assert_eq!(result.body, 256 * interleaved as i32 + overflow as i32);
+                    if overflow { assert_eq!(body[result.body as usize - 1], 13); }
+                    assert_eq!(tc_telnet_receive(&mut *p, std::ptr::null(), 0,
+                        body.as_mut_ptr(), std::ptr::null_mut(), &mut result), 0);
+                    assert_eq!((result.body, result.event_count, result.reply_len), (0, 0, 0));
+                    tc_negotiation_drop(p);
+                }
+            }
         }
     }
 
@@ -586,11 +610,10 @@ mod send_tests {
             };
             assert_eq!(admit(p, 0, 4), (1, 0));
             let mut body = [0; 4];
-            let mut echoes = [0; 256];
-            let mut result = ResultInfo { body: 0, echoes: 0, reply_len: 0, reply: std::ptr::null() };
+            let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
             for (command, mode) in [(253, 1), (254, 0)] {
-                assert_eq!(tc_negotiation_parse(&mut *p, [255, command, 0].as_ptr(), 3,
-                    body.as_mut_ptr(), echoes.as_mut_ptr(), &mut result), 0);
+                assert_eq!(tc_telnet_receive(&mut *p, [255, command, 0].as_ptr(), 3,
+                    body.as_mut_ptr(), std::ptr::null_mut(), &mut result), 0);
                 assert_eq!(admit(p, 0, 4).0, -3);
                 assert_eq!(admit(p, 1, 0).0, -1);
                 assert_eq!(admit(p, 0, 4).0, -3);

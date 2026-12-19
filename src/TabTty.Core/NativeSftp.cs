@@ -7,7 +7,7 @@ namespace TabTty.Core;
 internal sealed unsafe class NativeSftp
 {
     [StructLayout(LayoutKind.Sequential)]
-    private struct Session
+    internal struct Session
     {
         internal fixed ulong Slots[10 * 2];
         internal ulong VersionFloor, Position, Start;
@@ -38,11 +38,11 @@ internal sealed unsafe class NativeSftp
     private Session state;
     private readonly object gate = new();
 
-    internal uint Register(byte operation, int readLimit)
+    internal uint Register(SftpCommand command, int readLimit)
     {
         lock (gate)
         {
-            uint id = Begin(ref state, operation, checked((ushort)readLimit));
+            uint id = Begin(ref state, command, checked((ushort)readLimit));
             if (id == 0) throw new SftpException(SftpFailure.InvalidReply);
             return id;
         }
@@ -83,7 +83,7 @@ internal sealed unsafe class NativeSftp
     }
 
     [DllImport("tabtty_terminal", EntryPoint = "tc_sftp_begin")]
-    private static extern uint Begin(ref Session session, ushort operation, ushort readLimit);
+    private static extern uint Begin(ref Session session, SftpCommand command, ushort readLimit);
     [DllImport("tabtty_terminal", EntryPoint = "tc_sftp_commit")]
     private static extern int Commit(ref Session session, uint id, long position);
     [DllImport("tabtty_terminal", EntryPoint = "tc_sftp_retire")]

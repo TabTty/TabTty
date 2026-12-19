@@ -1,7 +1,17 @@
 // Input variants for the recording regression ledger. Each step gives the Text
 // body as UTF-8 and the Terminal body as a string to encode as UTF-16 LE.
-use std::{ffi::c_void, mem::MaybeUninit, ptr, slice};
+use std::{mem::MaybeUninit, slice};
 use tabtty_terminal::*;
+
+#[path = "support/handle.rs"]
+mod handle;
+use handle::Handle;
+
+#[path = "support/display.rs"]
+mod display;
+
+#[path = "support/flush.rs"]
+mod flush;
 
 #[path = "recording_cases/edits.rs"] mod edits;
 #[path = "recording_cases/receiving.rs"] mod receiving;
@@ -37,23 +47,8 @@ fn both_record(input: &str) -> Step<'_> {
     verbatim(input, input)
 }
 
-struct Handle(*mut c_void);
-
-impl Handle {
-    fn new(columns: i32, rows: i32, retained: i32) -> Self {
-        let mut raw = ptr::null_mut();
-        assert_eq!(unsafe { tc_create(columns, rows, retained, 1, 0, 0, u64::MAX, &mut raw) }, 0);
-        Self(raw)
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) { unsafe { tc_destroy(self.0) }; }
-}
-
 struct Recording {
     display: Handle,
-    text: Handle,
     active: bool,
     interval: u32,
 }
@@ -66,11 +61,10 @@ struct Bodies {
 
 impl Bodies {
     // Consume each borrowed result before the next mutation of its handle.
-    fn collect(&mut self, display: Effects, text: Effects) {
+    fn collect(&mut self, display: Effects) {
         assert_eq!(display.recording_refused, 0);
-        assert_eq!(text.recording_refused, 0);
         unsafe {
-            self.text.extend_from_slice(slice::from_raw_parts(text.text, text.text_length as usize));
+            self.text.extend_from_slice(slice::from_raw_parts(display.text, display.text_length as usize));
             self.terminal.extend_from_slice(slice::from_raw_parts(display.terminal, display.terminal_length as usize));
         }
     }
@@ -84,13 +78,11 @@ impl Bodies {
 
 impl Recording {
     fn new(columns: i32, rows: i32, retained: i32) -> Self {
-        let display = Handle::new(columns, rows, retained);
-        let text = Handle::new(columns, rows, retained);
+        let display = Handle::create(columns, rows, retained, 0, false);
         unsafe {
             assert_eq!(tc_set_terminal_threshold(display.0, 0), 0);
-            assert_eq!(tc_receive_only(text.0), 0);
         }
-        let mut recording = Self { display, text, active: false, interval: 0 };
+        let mut recording = Self { display, active: false, interval: 0 };
         recording.begin();
         recording
     }
@@ -99,7 +91,7 @@ impl Recording {
         assert!(!self.active);
         self.interval += 1;
         unsafe {
-            assert_eq!(tc_part_begin(self.display.0, self.text.0, 1, self.interval), 0);
+            assert_eq!(tc_part_begin(self.display.0, 3, self.interval), 0);
         }
         self.active = true;
     }
@@ -110,12 +102,11 @@ impl Recording {
         self.interval += 1;
         self.active = false;
         let mut display = MaybeUninit::uninit();
-        let mut text = MaybeUninit::uninit();
         let mut bodies = Bodies::default();
         unsafe {
-            assert_eq!(tc_part_end(self.display.0, self.text.0, 1, owner, self.interval, 0,
-                display.as_mut_ptr(), text.as_mut_ptr()), 0);
-            bodies.collect(display.assume_init(), text.assume_init());
+            assert_eq!(tc_part_end(self.display.0, 3, owner, self.interval, 0,
+                display.as_mut_ptr()), 0);
+            bodies.collect(display.assume_init());
         }
         bodies
     }
@@ -123,12 +114,11 @@ impl Recording {
     fn feed(&self, source: u32, input: &[u8]) -> Bodies {
         let mut bodies = Bodies::default();
         let mut display = MaybeUninit::uninit();
-        let mut text = MaybeUninit::uninit();
         let flag = u32::from(self.active);
         unsafe {
-            assert_eq!(tc_feed(self.display.0, self.text.0, 2 * flag, source, input.as_ptr(), input.len() as u32,
-                flag, display.as_mut_ptr(), text.as_mut_ptr()), 0);
-            bodies.collect(display.assume_init(), text.assume_init());
+            assert_eq!(tc_feed(self.display.0, source, input.as_ptr(), input.len() as u32,
+                flag, display.as_mut_ptr()), 0);
+            bodies.collect(display.assume_init());
         }
         bodies
     }
@@ -141,42 +131,21 @@ impl Recording {
     }
 
     fn flush(&self, context: &str) {
-        let mut display = MaybeUninit::uninit();
-        let mut text = MaybeUninit::uninit();
-        let flag = u32::from(self.active);
-        let mut bodies = Bodies::default();
-        unsafe {
-            assert_eq!(tc_flush_text(self.display.0, flag, display.as_mut_ptr()), 0);
-            assert_eq!(tc_flush_text(self.text.0, 2 * flag, text.as_mut_ptr()), 0);
-            bodies.collect(display.assume_init(), text.assume_init());
-        }
-        bodies.check("", "", context);
+        self.display.check_flush(u32::from(self.active), context);
     }
 
     fn resize(&self, columns: i32, rows: i32, expected: Option<&str>, context: &str) {
-        let mut plan = ptr::null_mut();
-        unsafe {
-            assert_eq!(tc_resize_prepare(self.display.0, self.text.0, columns, rows, &mut plan), 0);
-            if let Some(terminal) = expected {
-                let mut display = MaybeUninit::uninit();
-                let mut text = MaybeUninit::uninit();
-                let status = tc_resize_apply(self.display.0, self.text.0, plan, display.as_mut_ptr(), text.as_mut_ptr());
-                tc_resize_drop(plan);
-                assert_eq!(status, 0);
-                let mut bodies = Bodies::default();
-                bodies.collect(display.assume_init(), text.assume_init());
+        let plan = self.display.prepare_resize(columns, rows);
+        if let Some(terminal) = expected {
+            let display = plan.apply(0);
+            unsafe {
+                assert_eq!((display.recording_refused, display.text_length), (0, 0));
+                let bodies = Bodies {
+                    terminal: slice::from_raw_parts(display.terminal, display.terminal_length as usize).to_vec(),
+                    ..Bodies::default()
+                };
                 bodies.check("", terminal, context);
-            } else {
-                tc_resize_drop(plan);
             }
-        }
-    }
-
-    fn snapshot(&self) -> SnapshotView {
-        let mut view = MaybeUninit::uninit();
-        unsafe {
-            assert_eq!(tc_snapshot(self.display.0, view.as_mut_ptr()), 0);
-            view.assume_init()
         }
     }
 }
@@ -194,7 +163,7 @@ fn run(steps: &[Step<'_>], variants: &[(i32, i32, i32, &[usize])]) {
             let mut rec = Recording::new(columns, rows, retained);
             for (position, &index) in path.iter().enumerate() {
                 let context = format!("variant {variant} ({columns}x{rows}), operation {position}, step {index}, split and snapshot {split_and_view}");
-                if split_and_view { rec.snapshot(); }
+                if split_and_view { rec.display.snapshot(); }
                 match steps[index] {
                     Feed(source, input, text, terminal) => {
                         if split_and_view && input.len() > 1 {
@@ -226,7 +195,7 @@ fn run(steps: &[Step<'_>], variants: &[(i32, i32, i32, &[usize])]) {
                     Cancel(w, h) => rec.resize(w, h, None, &context),
                     Resize(w, h, terminal) => rec.resize(w, h, Some(terminal), &context),
                     VisibleX => {
-                        let view = rec.snapshot();
+                        let view = rec.display.snapshot();
                         unsafe {
                             let rows = slice::from_raw_parts(view.rows, view.row_count as usize);
                             assert!(rows.iter().any(|row| row.text_length > 0 &&
@@ -236,8 +205,7 @@ fn run(steps: &[Step<'_>], variants: &[(i32, i32, i32, &[usize])]) {
                 }
             }
             assert!(!rec.active);
-            rec.flush("first flush after stop");
-            rec.flush("second flush after stop");
+            rec.display.check_repeated_flush(0, "after stop");
         }
     }
 }

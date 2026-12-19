@@ -17,6 +17,6 @@ internal static class SshAuthProgress
     [StructLayout(LayoutKind.Sequential)]
     internal struct State
     {
-        public int Passwords, Probes, StageProbe, Conversations, Rounds, Stages, Signed, PasswordUsed, KeyUsed, ChangeRequired;
+        public int Passwords, Probes, StageProbe, Conversations, Rounds, Stages, PasswordUsed, KeyUsed, ChangeRequired;
     }
 }

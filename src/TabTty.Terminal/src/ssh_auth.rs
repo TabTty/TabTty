@@ -16,117 +16,52 @@ const MAX_PASSWORD: usize = 16_384;
 const MAX_ANSWER: usize = 8_192;
 const MAX_ANSWERS: usize = 65_536;
 
-const NEXT: i32 = 0;
-const COMPLETE: i32 = 1;
-const SIGN: i32 = 2;
-const ANSWER: i32 = 3;
-const CHANGE: i32 = 4;
-
 #[repr(C)]
 #[derive(Default)]
-pub struct Auth {
+struct Auth {
     passwords: i32,
     probes: i32,
     stage_probe: i32,
     conversations: i32,
     rounds: i32,
     stages: i32,
-    signed: i32,
     password_used: i32,
     key_used: i32,
     change_required: i32,
 }
 
-#[no_mangle]
-pub extern "C" fn tc_ssh_auth_eligible(s: &Auth, method: i32, key_algorithms: i32) -> i32 {
-    let allowed = match method {
-        PASSWORD => s.change_required == 0 && s.password_used == 0 && s.passwords < 3,
-        PUBLIC_KEY => s.key_used == 0 && s.probes < 8 && s.stage_probe < key_algorithms,
-        INTERACTIVE => s.conversations < 3,
-        _ => false,
-    };
-    allowed as i32
-}
-
-#[no_mangle]
-pub extern "C" fn tc_ssh_auth_transition(s: &mut Auth, step: i32, method: i32) -> i32 {
-    match step {
-        0 => {
-            s.passwords += 1;
-            return s.passwords;
+impl Auth {
+    fn eligible(&self, method: i32, key_algorithms: i32) -> bool {
+        match method {
+            PASSWORD => self.change_required == 0 && self.password_used == 0 && self.passwords < 3,
+            PUBLIC_KEY => self.key_used == 0 && self.probes < 8 && self.stage_probe < key_algorithms,
+            INTERACTIVE => self.conversations < 3,
+            _ => false,
         }
-        1 => {
-            s.signed = 0;
-            s.probes += 1;
-            s.stage_probe += 1;
-            return s.stage_probe - 1;
-        }
-        2 => s.signed = 1,
-        3 => {
-            s.conversations += 1;
-            s.rounds = 0;
-        }
-        4 => {
-            s.rounds += 1;
-            if s.rounds > 32 {
-                return -1;
-            }
-        }
-        5 => {
-            s.change_required = 1;
-            s.passwords = 3;
-        }
-        6 => {
-            if !matches!(method, PASSWORD | PUBLIC_KEY | INTERACTIVE) || s.stages >= 7 {
-                return -1;
-            }
-            s.stages += 1;
-            if method == PASSWORD {
-                s.password_used = 1;
-            }
-            if method == PUBLIC_KEY {
-                s.key_used = 1;
-            }
-            s.stage_probe = 0;
-            s.passwords = 0;
-            s.conversations = 0;
-        }
-        _ => return -1,
     }
-    0
+
+    fn accept_factor(&mut self, action: i32) -> bool {
+        if self.stages >= 7 { return false; }
+        match action {
+            PASSWORD => self.password_used = 1,
+            SIGNED_KEY => self.key_used = 1,
+            INTERACTIVE | ANSWERS => (),
+            _ => return false,
+        }
+        self.stages += 1;
+        self.stage_probe = 0;
+        self.passwords = 0;
+        self.conversations = 0;
+        true
+    }
 }
 
 fn select(s: &Auth, order: &[i32], allowed: i32, keys: i32) -> i32 {
     order.iter().position(|&method| {
         matches!(method, PASSWORD | PUBLIC_KEY | INTERACTIVE)
             && allowed & (1 << (method - 1)) != 0
-            && tc_ssh_auth_eligible(s, method, keys) != 0
+            && s.eligible(method, keys)
     }).map_or(-1, |index| index as i32)
-}
-
-// Only validated replies reach this reducer. No prompt or secret crosses
-// the boundary until its corresponding action has been selected.
-#[no_mangle]
-pub extern "C" fn tc_ssh_auth_result(s: &mut Auth, method: i32, reply: i32, partial: i32) -> i32 {
-    match (method, reply) {
-        // RFC 4252 section 7 permits rejection or PK_OK for a probe.
-        (PUBLIC_KEY, 52) => -1,
-        (PUBLIC_KEY, 51) if partial != 0 => -2,
-        (_, 52) => COMPLETE,
-        (_, 51) => {
-            let factor = if method == SIGNED_KEY { PUBLIC_KEY } else { method };
-            if partial != 0 && tc_ssh_auth_transition(s, 6, factor) < 0 { -2 } else { NEXT }
-        }
-        (PUBLIC_KEY, 60) => SIGN,
-        (PASSWORD, 60) => {
-            tc_ssh_auth_transition(s, 5, PASSWORD);
-            CHANGE
-        }
-        (INTERACTIVE, 60) => {
-            if tc_ssh_auth_transition(s, 4, INTERACTIVE) < 0 { -3 } else { ANSWER }
-        }
-        _ => -1,
-    }
 }
 
 // The wire adapter supplies only validated replies, local availability
@@ -157,12 +92,12 @@ pub struct Driver {
     pad_credentials: i32,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<Auth>() == 36);
+    assert!(std::mem::size_of::<Driver>() == 76);
+};
+
 fn advance(s: &mut Driver, event: i32, value: i32, order: &[i32]) -> i32 {
-    let method = match s.action {
-        ANSWERS => INTERACTIVE,
-        LOAD_KEY => PUBLIC_KEY,
-        other => other,
-    };
     if s.started == 0 {
         if event != START { return -1; }
         s.started = 1;
@@ -174,32 +109,33 @@ fn advance(s: &mut Driver, event: i32, value: i32, order: &[i32]) -> i32 {
         (SERVICE, 6) => { s.action = NONE; return NONE; }
         (LOAD_KEY, KEY_READY) if (0..=2).contains(&value) => s.keys = value,
         (LOAD_KEY | PASSWORD | INTERACTIVE, SKIP | UNAVAILABLE) => {
+            let method = if s.action == LOAD_KEY { PUBLIC_KEY } else { s.action };
             let bit = 1 << (method - 1);
             if event == UNAVAILABLE { s.unavailable |= bit; } else { s.skipped |= bit; }
         }
-        (NONE | PUBLIC_KEY | SIGNED_KEY | PASSWORD | INTERACTIVE | ANSWERS, 51 | 52 | 60 | PARTIAL) => {
-            let partial = event == PARTIAL;
-            let reply = if partial { 51 } else { event };
-            match tc_ssh_auth_result(&mut s.auth, method, reply, partial as i32) {
-                COMPLETE => { s.action = SUCCESS; return SUCCESS; }
-                SIGN => {
-                    tc_ssh_auth_transition(&mut s.auth, 2, PUBLIC_KEY);
-                    s.action = SIGNED_KEY;
-                    return SIGNED_KEY;
-                }
-                ANSWER if (0..=32).contains(&value) => {
-                    s.index = value;
-                    s.action = ANSWERS;
-                    return ANSWERS;
-                }
-                ANSWER => return -1,
-                NEXT => {
-                    s.offered = value;
-                    if partial { s.skipped = 0; }
-                }
-                CHANGE => (),
-                err => return err,
+        // A probe accepts only rejection or a validated PK_OK (RFC 4252 §7).
+        (PUBLIC_KEY, 60) => {
+            s.action = SIGNED_KEY;
+            return SIGNED_KEY;
+        }
+        (PASSWORD, 60) => s.auth.change_required = 1,
+        (INTERACTIVE | ANSWERS, 60) if (0..=32).contains(&value) => {
+            if s.auth.rounds >= 32 { return -3; }
+            s.auth.rounds += 1;
+            s.index = value;
+            s.action = ANSWERS;
+            return ANSWERS;
+        }
+        (NONE | SIGNED_KEY | PASSWORD | INTERACTIVE | ANSWERS, 52) => {
+            s.action = SUCCESS;
+            return SUCCESS;
+        }
+        (NONE | PUBLIC_KEY | SIGNED_KEY | PASSWORD | INTERACTIVE | ANSWERS, 51 | PARTIAL) => {
+            if event == PARTIAL {
+                if !s.auth.accept_factor(s.action) { return -2; }
+                s.skipped = 0;
             }
+            s.offered = value;
         }
         _ => return -1,
     }
@@ -210,7 +146,7 @@ fn advance(s: &mut Driver, event: i32, value: i32, order: &[i32]) -> i32 {
     let chosen = order[index as usize];
     s.action = match chosen {
         PASSWORD => {
-            tc_ssh_auth_transition(&mut s.auth, 0, PASSWORD);
+            s.auth.passwords += 1;
             s.password_requests += 1;
             s.index = s.password_requests;
             PASSWORD
@@ -220,11 +156,14 @@ fn advance(s: &mut Driver, event: i32, value: i32, order: &[i32]) -> i32 {
             LOAD_KEY
         }
         PUBLIC_KEY => {
-            s.index = tc_ssh_auth_transition(&mut s.auth, 1, PUBLIC_KEY);
+            s.index = s.auth.stage_probe;
+            s.auth.stage_probe += 1;
+            s.auth.probes += 1;
             PUBLIC_KEY
         }
         INTERACTIVE => {
-            tc_ssh_auth_transition(&mut s.auth, 3, INTERACTIVE);
+            s.auth.conversations += 1;
+            s.auth.rounds = 0;
             INTERACTIVE
         }
         _ => return -1,
@@ -274,6 +213,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn authentication_layout_matches_the_managed_driver() {
+        let s = Driver::default();
+        let base = &s as *const Driver as usize;
+        let a = &s.auth;
+        assert_eq!(std::mem::size_of::<Auth>(), 36);
+        assert_eq!(std::mem::size_of::<Driver>(), 76);
+        let fields = [
+            &a.passwords, &a.probes, &a.stage_probe, &a.conversations, &a.rounds,
+            &a.stages, &a.password_used, &a.key_used, &a.change_required,
+            &s.started, &s.action, &s.offered, &s.skipped, &s.unavailable, &s.keys,
+            &s.password_requests, &s.index, &s.alternative, &s.pad_credentials,
+        ];
+        assert_eq!(fields.map(|p| p as *const i32 as usize - base),
+            [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72]);
+    }
+
+    #[test]
     fn driver_preserves_prompt_history_and_requires_final_success() {
         let mut s = Driver::default();
         let order = [PUBLIC_KEY, PASSWORD, INTERACTIVE];
@@ -309,17 +265,26 @@ mod tests {
     }
 
     #[test]
-    fn stage_changes_keep_password_history_and_restore_key_candidates() {
-        let mut state = Auth::default();
-        let order = [PUBLIC_KEY, PASSWORD, INTERACTIVE];
-        assert_eq!(select(&state, &order, 7, 1), 0);
-        tc_ssh_auth_transition(&mut state, 1, PUBLIC_KEY);
-        assert_eq!(select(&state, &order, 7, 1), 1);
-        assert_eq!(tc_ssh_auth_result(&mut state, PASSWORD, 51, 1), NEXT);
-        assert_eq!(select(&state, &order, 7, 1), 0);
-        assert_eq!(select(&state, &order, 1, 1), -1);
-        assert_eq!(tc_ssh_auth_result(&mut state, PUBLIC_KEY, 60, 0), SIGN);
-        assert_eq!(tc_ssh_auth_result(&mut state, SIGNED_KEY, 60, 0), -1);
+    fn stage_changes_reset_password_limit_but_keep_attempt_history() {
+        let mut state = Driver::default();
+        let order = [PASSWORD, PUBLIC_KEY];
+        let step = |s: &mut Driver, event, value| unsafe {
+            tc_ssh_auth_step(s, event, value, order.as_ptr(), order.len())
+        };
+        assert_eq!(step(&mut state, START, 0), SERVICE);
+        assert_eq!(step(&mut state, 6, 0), NONE);
+        assert_eq!(step(&mut state, 51, 3), PASSWORD);
+        assert_eq!(state.index, 1);
+        assert_eq!(step(&mut state, 51, 2), LOAD_KEY);
+        assert_eq!(step(&mut state, KEY_READY, 1), PUBLIC_KEY);
+        assert_eq!(step(&mut state, 60, 0), SIGNED_KEY);
+        assert_eq!(step(&mut state, PARTIAL, 3), PASSWORD);
+        assert_eq!(state.index, 2);
+        assert_eq!(step(&mut state, 51, 3), PASSWORD);
+        assert_eq!(state.index, 3);
+        assert_eq!(step(&mut state, 51, 3), PASSWORD);
+        assert_eq!(state.index, 4);
+        assert_eq!(step(&mut state, 51, 3), EXHAUSTED);
     }
 
     #[test]
@@ -558,7 +523,11 @@ pub unsafe extern "C" fn tc_ssh_auth_decode_reply(
     } else {
         None
     };
-    decode(method, slice::from_raw_parts(input, n), probe, info).unwrap_or(-1)
+    match decode(method, slice::from_raw_parts(input, n), probe, info) {
+        Some(52) if method == PUBLIC_KEY => -1,
+        Some(51) if method == PUBLIC_KEY && info[1] != 0 => -2,
+        reply => reply.unwrap_or(-1),
+    }
 }
 
 #[cfg(test)]
@@ -670,21 +639,36 @@ mod reply_tests {
 
     #[test]
     fn pk_ok_requires_the_exact_unsigned_probe() {
-        let reply = b"\x3c\0\0\0\x03alg\0\0\0\x03k\0y";
-        let probe = Some((&b"alg"[..], &b"k\0y"[..]));
-        let mut info = [0; 104];
-        assert_eq!(decode(PUBLIC_KEY, reply, probe, &mut info), Some(60));
-        assert_eq!(decode(SIGNED_KEY, reply, probe, &mut info), None);
-        assert_eq!(decode(PUBLIC_KEY, reply, None, &mut info), None);
-        for i in 0..reply.len() {
-            let mut altered = *reply;
-            altered[i] ^= 1;
-            assert_eq!(decode(PUBLIC_KEY, &altered, probe, &mut info), None);
+        let order = [PUBLIC_KEY, PASSWORD];
+        let packet = b"\x3c\0\0\0\x03alg\0\0\0\x03k\0y";
+        let decode_reply = |state: &Driver, input: &[u8]| unsafe {
+            tc_ssh_auth_decode_reply(
+                state, input.as_ptr(), input.len(), b"alg".as_ptr(), 3,
+                b"k\0y".as_ptr(), 3, &mut [0; 104],
+            )
+        };
+        for (event, expected) in [(52, SUCCESS), (51, PASSWORD), (PARTIAL, PASSWORD)] {
+            let mut state = Driver::default();
+            assert_eq!(step(&mut state, START, 0, &order), SERVICE);
+            assert_eq!(step(&mut state, 6, 0, &order), NONE);
+            assert_eq!(step(&mut state, 51, 3, &order), LOAD_KEY);
+            assert_eq!(step(&mut state, KEY_READY, 1, &order), PUBLIC_KEY);
+            assert_eq!(decode_reply(&state, &[52]), -1);
+            assert_eq!(decode_reply(&state, &[51, 0, 0, 0, 0, 1]), -2);
+            assert_eq!(decode_reply(&state, &[51, 0, 0, 0, 0, 0]), 51);
+            assert_eq!(reply(&state, packet), -1);
+            for i in 0..packet.len() {
+                let mut altered = *packet;
+                altered[i] ^= 1;
+                assert_eq!(decode_reply(&state, &altered), -1);
+            }
+            assert_eq!(decode_reply(&state, &[&packet[..], &[0]].concat()), -1);
+            assert_eq!(decode_reply(&state, packet), 60);
+            assert_eq!(step(&mut state, 60, 0, &order), SIGNED_KEY);
+            assert_eq!(decode_reply(&state, packet), -1);
+            assert_eq!(reply(&state, &[52]), 52);
+            assert_eq!(step(&mut state, event, 3, &order), expected);
         }
-        assert_eq!(
-            decode(PUBLIC_KEY, &[&reply[..], &[0]].concat(), probe, &mut info),
-            None
-        );
     }
 
     #[test]

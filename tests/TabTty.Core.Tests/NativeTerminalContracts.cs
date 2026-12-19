@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -9,12 +11,18 @@ internal static class NativeTerminalContracts
     internal static void Run()
     {
         CheckBundle();
+        VerifyRecordingChunkContract();
         RejectedOperationPublishesNothingAndOwnedSnapshotSurvives();
         RefusedCreationDoesNotStartAManagedTerminal();
         RefusedSnapshotKeepsTheNativeTerminal();
-        FailedPairedResizeLeavesBothModelsUntouched();
+        DisplayResizeHoldsOnlyItsOwnPeakUntilConsumed();
+        ReflowKeepsReceiveOrderAndEchoSeparate();
+        RecordingTextPreservesDisplayRepliesAndTerminal();
+        RecordingDeliversRawTextAndTerminalInOrder();
+        RepeatedRecordingEndsLeaveTerminalModesIntact();
         HeightOnlyResizeKeepsRetainedRowIdentities();
         HeightResizeAdmitsDeferredRecordingOutput();
+        ReflowCoversTheWriterHandoff();
         LegacyNativeAdmissionDoesNotConsumeTheLiveDecoder();
         FragmentedReceiveSurvivesResizeAndEof();
         CommonShellControlsKeepTheNativePath();
@@ -29,6 +37,7 @@ internal static class NativeTerminalContracts
 
     internal static void CheckBundle()
     {
+        CheckTerminalImports();
         using var folder = new TemporaryDirectory();
         string host = Environment.ProcessPath!;
         bool useDotnet = Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase);
@@ -76,6 +85,36 @@ internal static class NativeTerminalContracts
                 stdout.Result.Trim() != (error is null ? "PASS NativeBundleProbe" : ""))
                 throw new InvalidOperationException($"Expected {error ?? "success"} from terminal startup. Got {process.ExitCode}: {stderr.Result}{stdout.Result}");
         }
+    }
+
+    private static void CheckTerminalImports()
+    {
+        if (Marshal.SizeOf<NativeSftpRequest.Plan>() != 12 ||
+            Marshal.OffsetOf<NativeSftpRequest.Plan>(nameof(NativeSftpRequest.Plan.ReadLimit)) != 0 ||
+            Marshal.OffsetOf<NativeSftpRequest.Plan>(nameof(NativeSftpRequest.Plan.FileData)) != 4 ||
+            Marshal.OffsetOf<NativeSftpRequest.Plan>(nameof(NativeSftpRequest.Plan.Mutation)) != 8)
+            throw new InvalidOperationException("Unexpected native SFTP plan layout.");
+        if (Marshal.SizeOf<NativeTerminalCore.ReceivePlan>() != 16 ||
+            Marshal.OffsetOf<NativeTerminalCore.ReceivePlan>(nameof(NativeTerminalCore.ReceivePlan.DisplayBytes)) != 0 ||
+            Marshal.OffsetOf<NativeTerminalCore.ReceivePlan>(nameof(NativeTerminalCore.ReceivePlan.RawInterval)) != 8)
+            throw new InvalidOperationException("Unexpected terminal receive plan layout.");
+        NativeDependencies.EnsureTerminalLoaded();
+        using var process = Process.GetCurrentProcess();
+        nint library = process.Modules.Cast<ProcessModule>().Single(module =>
+            module.ModuleName.Equals("tabtty_terminal.dll", StringComparison.OrdinalIgnoreCase)).BaseAddress;
+        var imports = typeof(TerminalSession).Assembly.GetTypes()
+            .SelectMany(type => type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+            .Select(method => method.GetCustomAttribute<DllImportAttribute>())
+            .Where(import => import?.Value == "tabtty_terminal")
+            .Select(import => import!.EntryPoint).ToHashSet(StringComparer.Ordinal);
+        foreach (string entry in new[] { "tc_input_key", "tc_input_progress", "tc_transmit_boundaries", "tc_telnet_receive",
+            "tc_receive_plan", "tc_feed", "tc_complete", "tc_part_begin", "tc_part_end_required", "tc_part_end" })
+            if (!imports.Contains(entry) || !NativeLibrary.TryGetExport(library, entry, out _))
+                throw new InvalidOperationException($"Missing terminal import or export {entry}.");
+        foreach (string entry in new[] { "tc_receive_only", "tc_encode_key", "tc_transmit_cutoff", "tc_negotiation_parse",
+            "tc_ssh_route_received", "tc_ssh_auth_eligible", "tc_ssh_auth_transition", "tc_ssh_auth_result" })
+            if (imports.Contains(entry) || NativeLibrary.TryGetExport(library, entry, out _))
+                throw new InvalidOperationException($"Unexpected terminal import or export {entry}.");
     }
 
     private static void SnapshotPositionsPreserveZeroWidthText()
@@ -207,22 +246,78 @@ internal static class NativeTerminalContracts
         finally { terminal.ReleaseNativeState(); }
     }
 
+    private static void ReflowCoversTheWriterHandoff()
+    {
+        const long limit = 64L * 1024 * 1024;
+        foreach (bool reject in new[] { false, true })
+        {
+            var quota = new ResourceQuota(limit, collectOnPressure: false);
+            using (var display = new NativeTerminalCore(8, 4, 600, 1, quota))
+            {
+                display.SetRecordingThreshold(0);
+                display.BeginPart(1, 1);
+                // A UTF-16 low byte in the UTF-8 continuation range must not split a code unit.
+                byte[] block = Encoding.UTF8.GetBytes(new string('£', 800));
+                for (int i = 0; i < 6; i++)
+                    if (!display.TryFeed(0, block, 1,
+                        new() { Terminal = _ => throw new InvalidOperationException("Premature retirement.") }))
+                        throw new InvalidOperationException("The display refused the initial text.");
+
+                long peak;
+                using (display.PrepareResize(4, 4)) peak = quota.Used;
+                using var pressure = quota.Reserve(limit - peak + 1);
+                try
+                {
+                    using var refused = display.PrepareResize(4, 4);
+                    throw new InvalidOperationException("The plan bypassed its required peak.");
+                }
+                catch (ResourceLimitException) { }
+                pressure.Resize(limit - peak);
+
+                var body = new List<byte>();
+                long leastAtDelivery = long.MaxValue;
+                using var plan = display.PrepareResize(4, 4);
+                try
+                {
+                    plan.Apply(bytes =>
+                    {
+                        if (!plan.IsClosed)
+                            throw new InvalidOperationException("The native resize plan remained live during writer admission.");
+                        leastAtDelivery = Math.Min(leastAtDelivery, quota.Used);
+                        if ((bytes.Length & 1) != 0)
+                            throw new InvalidOperationException("Terminal writer received a partial UTF-16 code unit.");
+                        body.AddRange(bytes);
+                        if (reject) throw new ResourceLimitException();
+                    });
+                    if (reject) throw new InvalidOperationException("Writer refusal did not reach the caller.");
+                }
+                catch (ResourceLimitException) when (reject) { }
+                // The new four-by-four viewport keeps 16 unwritten cells.
+                const int retiredBytes = (4800 - 16) * 2;
+                if (body.Count != (reject ? 4096 : retiredBytes) || display.ReadScreenState().Columns != 4 ||
+                    leastAtDelivery != limit || leastAtDelivery - quota.Used < retiredBytes)
+                    throw new InvalidOperationException($"Resize copy charge at delivery {leastAtDelivery}, after {quota.Used}, bytes {body.Count}.");
+            }
+            if (quota.Used != 0) throw new InvalidOperationException("Resize retained a charge after disposal.");
+        }
+    }
+
     private static void HeightResizeAdmitsDeferredRecordingOutput()
     {
         var quota = new ResourceQuota(32 * 1024 * 1024, collectOnPressure: false);
         using var display = new NativeTerminalCore(80, 24, 1000, 1, quota);
         display.SetRecordingThreshold(511);
-        display.BeginPart(null, 1, 1);
+        display.BeginPart(1, 1);
         var output = new List<byte>();
         string letters = new string('A', 511) + "B";
         string setup = "\r\uFEFF" + string.Concat(Enumerable.Repeat("\u001bE", 24)) + letters;
-        if (!display.TryFeed(0, Encoding.UTF8.GetBytes(setup), 1, null, output.AddRange)
+        if (!display.TryFeed(0, Encoding.UTF8.GetBytes(setup), 1, new() { Terminal = output.AddRange })
             || !output.SequenceEqual(Encoding.Unicode.GetBytes("\uFEFF")))
             throw new InvalidOperationException("Expected only the history mark before resizing.");
 
         output.Clear();
         using (var resize = display.PrepareResize(80, 25))
-            resize.Apply(null, output.AddRange);
+            resize.Apply(output.AddRange);
         if (!output.SequenceEqual(Encoding.Unicode.GetBytes("\r\n" + letters)))
             throw new InvalidOperationException("The admitted resize lost the deferred Terminal body.");
     }
@@ -231,17 +326,18 @@ internal static class NativeTerminalContracts
     {
         var quota = new ResourceQuota(128 * 1024 * 1024, collectOnPressure: false);
         using var native = new NativeTerminalCore(80, 24, 100, 1, quota, 50220, receiveSevenBitKana: true);
+        native.BeginPart(1, 1);
         var terminal = new List<byte>();
         var replies = new List<byte>();
         void Feed(uint source, ReadOnlySpan<byte> bytes)
         {
-            if (!native.TryFeed(source, bytes, 1, null, terminal.AddRange, replySink: replies.AddRange))
+            if (!native.TryFeed(source, bytes, 1, new() { Terminal = terminal.AddRange }, replySink: replies.AddRange))
                 throw new InvalidOperationException("The native model rejected a supported JIS receive unit.");
         }
         Feed(0, "\u001b$B$"u8);
         Feed(1, "stderr "u8);
         byte[] invalid = Encoding.ASCII.GetBytes("\u001b[" + new string('1', 4097) + "m");
-        if (native.TryFeed(0, invalid, 1, null, terminal.AddRange, replySink: replies.AddRange) ||
+        if (native.TryFeed(0, invalid, 1, new() { Terminal = terminal.AddRange }, replySink: replies.AddRange) ||
             terminal.Count != 0)
             throw new InvalidOperationException("JIS admission published effects for a rejected batch.");
         Feed(0, "\"\u001b(B\u001b[6n"u8);
@@ -254,29 +350,253 @@ internal static class NativeTerminalContracts
             throw new InvalidOperationException("The first LF did not capture the completed JIS character.");
     }
 
-    private static void FailedPairedResizeLeavesBothModelsUntouched()
+    private static void ReflowKeepsReceiveOrderAndEchoSeparate()
     {
-        var quota = new ResourceQuota(4 * 1024 * 1024, collectOnPressure: false);
-        using var display = new NativeTerminalCore(80, 24, 100, 1, quota);
-        using var text = new NativeTerminalCore(80, 24, 100, 1, quota);
-        if (!display.TryFeed(0, "display"u8, 0, null, null) || !text.TryFeed(0, "receive"u8, 0, null, null))
-            throw new InvalidOperationException("Could not prepare both resize projections.");
+        foreach (bool resize in new[] { false, true })
+        {
+            var display = new TerminalOutput(8, 100, 4);
+            try
+            {
+                var text = new List<byte>();
+                var terminal = new List<byte>();
+                display.BeginPart(1, null, new() { Text = text.AddRange, Terminal = terminal.AddRange },
+                    () => throw new InvalidOperationException("Recording was refused."));
+                display.Receive(TerminalReceiveSource.Data, "A\tB界C"u8);
+                display.EchoUtf8("x"u8);
+                if (resize) display.Resize(4, 4);
+                display.Receive(TerminalReceiveSource.Data, "\u001b[6n"u8);
+                display.FlushText();
+                display.FlushText();
+                display.EndPart(1, 2, abort: false);
+                string[] expected = resize ? ["A   ", "   B", "界Cx"] : ["A      B", "界Cx"];
+                if (!display.GetRows().SequenceEqual(expected) || display.TakeReplies().Length != 1 ||
+                    !text.SequenceEqual("A\tB界C!![[DSR:6]]!!"u8.ToArray()) ||
+                    !terminal.SequenceEqual(Encoding.Unicode.GetBytes("A\tB界Cx")))
+                    throw new InvalidOperationException($"Reflow changed the display, reply count, or recordings (resize={resize}).");
+            }
+            finally { display.ReleaseNativeState(); }
+        }
+    }
+
+    private static void RepeatedRecordingEndsLeaveTerminalModesIntact()
+    {
+        const int limit = 32 * 1024 * 1024;
+        const uint rawFormat = NativeTerminalCore.RawRecording;
+        const uint textFormat = NativeTerminalCore.TextRecording;
+        const uint terminalFormat = NativeTerminalCore.TerminalRecording;
+        foreach (uint mask in new[] { terminalFormat, textFormat, terminalFormat | textFormat, rawFormat,
+            rawFormat | terminalFormat, rawFormat | textFormat, rawFormat | terminalFormat | textFormat })
+        foreach (bool abort in new[] { false, true })
+        {
+            var quota = new ResourceQuota(limit, collectOnPressure: false);
+            using var model = new NativeTerminalCore(8, 4, 100, 1, quota);
+            string scenario = $"mask={mask}, abort={abort}";
+            var unexpected = new RecordingSinks { Text = UnexpectedOutput, Terminal = UnexpectedOutput };
+            var modes = "\u001b[?1h\u001b=\u001b[?1000h\u001b[?2004h"u8;
+            if (!model.TryFeed(0, modes, 0, default) || !model.ApplicationCursorKeys ||
+                !model.ApplicationKeypad || !model.BracketedPaste || model.MouseMode.Tracking == 0)
+                throw new InvalidOperationException($"Could not establish terminal modes for {scenario}.");
+            var initial = Modes();
+            model.BeginPart(mask, 1);
+            if (model.EndPart(mask, 1, 2, abort, default) != RecordingEnd.Applied || Modes() != initial)
+                throw new InvalidOperationException($"The first recording end changed modes for {scenario}.");
+            RepeatEnd(1);
+            if (!model.TryFeed(0, "X"u8, 0, default) || Modes() != initial)
+                throw new InvalidOperationException($"Reception after a duplicate end changed modes for {scenario}.");
+
+            // The next interval has a nonzero layout generation and must reject the old owner.
+            using (var resize = model.PrepareResize(9, 4)) resize.Apply(null);
+            model.BeginPart(mask, 3);
+            var active = Modes();
+            try
+            {
+                model.EndPart(mask, 1, 2, abort, unexpected);
+                throw new InvalidOperationException($"A stale owner ended a later interval for {scenario}.");
+            }
+            catch (InvalidDataException) { }
+            var raw = new List<byte>();
+            var text = new List<byte>();
+            var terminal = new List<byte>();
+            if ((mask & rawFormat) != 0) model.RawSink = (owner, bytes) =>
+            {
+                if (owner != 3) throw new InvalidOperationException($"Raw changed owners for {scenario}.");
+                raw.AddRange(bytes);
+            };
+            var sinks = new RecordingSinks { Text = text.AddRange, Terminal = terminal.AddRange };
+            if (Modes() != active || !model.TryFeed(0, "Y"u8, mask & terminalFormat, sinks) ||
+                model.EndPart(mask, 3, 4, false, sinks) != RecordingEnd.Applied ||
+                !raw.SequenceEqual((mask & rawFormat) != 0 ? "Y"u8.ToArray() : Array.Empty<byte>()) ||
+                !text.SequenceEqual((mask & textFormat) != 0 ? "Y"u8.ToArray() : Array.Empty<byte>()) ||
+                !terminal.SequenceEqual((mask & terminalFormat) != 0 ? Encoding.Unicode.GetBytes("Y") : Array.Empty<byte>()) ||
+                Modes() != active)
+                throw new InvalidOperationException($"A rejected end disturbed the new interval for {scenario}.");
+            RepeatEnd(3);
+
+            (bool, bool, bool, TerminalMouseMode, long) Modes() =>
+                (model.ApplicationCursorKeys, model.ApplicationKeypad, model.BracketedPaste, model.MouseMode, model.LayoutEpoch);
+            void UnexpectedOutput(byte[] _) => throw new InvalidOperationException($"Repeated output for {scenario}.");
+            void RepeatEnd(int owner)
+            {
+                var before = Modes();
+                var screen = model.ReadScreenState();
+                using (quota.Reserve(limit - quota.Used))
+                    if (model.EndPart(mask, owner, owner + 1, abort, unexpected) != RecordingEnd.Inactive)
+                        throw new InvalidOperationException($"A duplicate end was applied for {scenario}.");
+                if (Modes() != before || model.ReadScreenState() != screen)
+                    throw new InvalidOperationException($"A duplicate end changed terminal state for {scenario}.");
+            }
+        }
+    }
+
+    private static void VerifyRecordingChunkContract()
+    {
+        foreach (var (length, expected) in TerminalContractCases.ReadPairs("recording-chunks.txt"))
+        {
+            var chunks = NativeTerminalCore.CopyChunks(new byte[length], RecordingFormat.Text);
+            TerminalContractCases.Check(length, expected, chunks?.Capacity ?? 0, "Recording capacity");
+        }
+        foreach (var (format, encoding, prefix) in new[] {
+            (RecordingFormat.Text, Encoding.UTF8, 4093),
+            (RecordingFormat.Terminal, Encoding.Unicode, 2047)
+        })
+        {
+            byte[] bytes = encoding.GetBytes(new string('x', prefix) + "\U0001F642");
+            var chunks = NativeTerminalCore.CopyChunks(bytes, format);
+            if (chunks is not [var first, var last] || last.Length != 4 ||
+                !first.AsSpan().SequenceEqual(bytes.AsSpan(0, bytes.Length - 4)) ||
+                !last.AsSpan().SequenceEqual(bytes.AsSpan(bytes.Length - 4)))
+                throw new InvalidOperationException($"Recording split a scalar in {format}.");
+        }
+    }
+
+    private static void RecordingDeliversRawTextAndTerminalInOrder()
+    {
+        var display = new TerminalOutput(80, 100, 5);
+        try
+        {
+            var events = new List<RecordingFormat>();
+            display.BeginPart(1, (_, _) => events.Add(RecordingFormat.Raw),
+                new() { Text = _ => events.Add(RecordingFormat.Text), Terminal = _ => events.Add(RecordingFormat.Terminal) },
+                () => throw new InvalidOperationException("Combined recording was refused."));
+            display.Receive(TerminalReceiveSource.Data, "one line\r\n"u8);
+            if (events is not [RecordingFormat.Raw, RecordingFormat.Text, RecordingFormat.Terminal])
+                throw new InvalidOperationException("Received bytes reached the recording writers out of order.");
+            display.EndPart(1, 2, abort: false);
+            if (events.Count != 3) throw new InvalidOperationException("Cutoff replayed a delivered recording effect.");
+        }
+        finally { display.ReleaseNativeState(); }
+    }
+
+    private static void RecordingTextPreservesDisplayRepliesAndTerminal()
+    {
+        byte[] graphics = "\u001b(0q\u001bcq"u8.ToArray();
+        byte[] tail = [.. "\u001b(0q\u001b(B\u001b[6n\u001b[?1049hALT\u001b[?1049l"u8, 0xe3];
+        for (int width = 1; width <= graphics.Length; width++)
+        {
+            var baseline = Capture(width, false);
+            var recorded = Capture(width, true);
+            if (!baseline.Rows.SequenceEqual(recorded.Rows) || baseline.Cursor != recorded.Cursor ||
+                !baseline.Terminal.SequenceEqual(recorded.Terminal) ||
+                !recorded.Terminal.SequenceEqual(Encoding.Unicode.GetBytes("qX─\r\nALT\r\n\uFFFD")))
+                throw new InvalidOperationException($"Text recording changed terminal effects at fragment width {width}.");
+        }
+
+        (string[] Rows, (int Row, int Column) Cursor, byte[] Terminal) Capture(int width, bool recordText)
+        {
+            var display = new TerminalOutput(80, 100, 5);
+            var raw = new List<byte>();
+            var text = new List<byte>();
+            var terminal = new List<byte>();
+            var observed = new StringBuilder();
+            try
+            {
+                display.ReceiveObserver = unit =>
+                {
+                    if (unit.Kind == TerminalReceiveEventKind.Character && unit.Literal && unit.Character.Value == 'q')
+                        observed.Append('q');
+                };
+                display.BeginPart(7, (owner, bytes) =>
+                {
+                    if (owner != 7) throw new InvalidOperationException("Raw bytes reached another recording part.");
+                    raw.AddRange(bytes);
+                }, new() { Text = recordText ? text.AddRange : null, Terminal = terminal.AddRange },
+                    () => throw new InvalidOperationException("Combined recording was refused."));
+                foreach (byte[] chunk in graphics.Chunk(width)) display.Receive(TerminalReceiveSource.Data, chunk);
+                display.EchoUtf8("X"u8);
+                foreach (byte[] chunk in tail.Chunk(width)) display.Receive(TerminalReceiveSource.Data, chunk);
+                display.CompleteReceive();
+                display.CompleteReceive();
+                display.EndPart(7, 8, abort: false);
+                const string expected = "!![[ESC:\"(0\"]]!!─!![[ESC:\"c\"]]!!q!![[ESC:\"(0\"]]!!─!![[ESC:\"(B\"]]!!" +
+                    "!![[DSR:6]]!!!![[SM:?1049]]!!ALT!![[RM:?1049]]!!!![[FRG:hex=E3]]!!";
+                if (!raw.SequenceEqual(graphics.Concat(tail)))
+                    throw new InvalidOperationException($"Raw bytes changed at fragment width {width}.");
+                if (observed.ToString() != "qqq")
+                    throw new InvalidOperationException($"Expected three observed q characters, got {observed.Length}.");
+                if (!text.SequenceEqual(Encoding.UTF8.GetBytes(recordText ? expected : "")))
+                    throw new InvalidOperationException($"Unexpected Text at fragment width {width}.");
+                if (display.TakeReplies() is not [var reply] || !reply.AsSpan().SequenceEqual("\u001b[1;4R"u8))
+                    throw new InvalidOperationException("Expected one cursor reply after the echoed and received text.");
+                var snapshot = display.GetRows();
+                return (snapshot.ToArray(), (snapshot.CursorRow, snapshot.CursorColumn), terminal.ToArray());
+            }
+            finally { display.ReleaseNativeState(); }
+        }
+    }
+
+    private static void DisplayResizeHoldsOnlyItsOwnPeakUntilConsumed()
+    {
+        const int limit = 8 * 1024 * 1024;
+        var quota = new ResourceQuota(limit, collectOnPressure: false);
+        using var display = new NativeTerminalCore(8, 4, 100, 1, quota);
+        if (!display.TryFeed(0, "display"u8, 0, default))
+            throw new InvalidOperationException("Could not prepare the display.");
         long before = quota.Used;
-        using (display.PrepareResize(40, 12))
+        using (quota.Reserve(limit - before))
         {
             try
             {
-                using var second = text.PrepareResize(40, 12);
-                throw new InvalidOperationException("The second projection exceeded the shared resize allowance.");
+                using var rejected = display.PrepareResize(4, 4);
+                throw new InvalidOperationException("Resize bypassed peak admission.");
             }
             catch (ResourceLimitException) { }
         }
-        if (quota.Used != before || display.ReadScreenState().Columns != 80 || text.ReadScreenState().Columns != 80)
-            throw new InvalidOperationException("Rejected paired resize changed geometry or retained temporary memory.");
-        using var retry = text.PrepareResize(40, 12);
+        long peak;
+        using (display.PrepareResize(4, 4))
+        {
+            peak = quota.Used;
+            if (peak <= before || display.ReadScreenState().Columns != 8)
+                throw new InvalidOperationException("Preparing a resize must reserve its peak before mutation.");
+        }
+        if (quota.Used != before || display.ReadScreenState().Columns != 8)
+            throw new InvalidOperationException("Cancelling the plan changed geometry or retained temporary memory.");
+
+        using var stale = display.PrepareResize(4, 4);
+        if (!display.TryFeed(0, "!"u8, 0, default) || quota.Used < peak)
+            throw new InvalidOperationException("An intervening edit released a live resize plan's reservation.");
+        long edited = quota.Used - (peak - before);
+        try
+        {
+            stale.Apply(null);
+            throw new InvalidOperationException("A stale display plan committed.");
+        }
+        catch (InvalidDataException) { }
+        if (!stale.IsClosed || quota.Used != edited || display.ReadScreenState().Columns != 8)
+            throw new InvalidOperationException("Rejecting the stale plan did not release its reservation.");
+
+        using var retry = display.PrepareResize(4, 4);
+        long retryPeak = quota.Used;
+        using (display.PrepareResize(8, 4))
+        {
+            if (quota.Used <= retryPeak)
+                throw new InvalidOperationException("The second resize plan reused an outstanding reservation.");
+        }
+        if (quota.Used != retryPeak)
+            throw new InvalidOperationException("Cancelling a second plan changed the first reservation.");
         retry.Apply(null);
-        if (text.ReadScreenState().Columns != 40)
-            throw new InvalidOperationException("Releasing the prepared resize did not enable a retry.");
+        if (quota.Used >= retryPeak || display.ReadScreenState().Columns != 4 ||
+            !display.TrySnapshot(out var snapshot) || snapshot![0] != "disp" || snapshot[1] != "lay!")
+            throw new InvalidOperationException("The resize lost an edit or kept its peak after application.");
     }
 
     private static void NormalScreenEditingPreservesSourceAndCursorState()
@@ -308,13 +628,12 @@ internal static class NativeTerminalContracts
         var budget = new ResourceQuota(128L * 1024 * 1024, collectOnPressure: false);
         using var native = new NativeTerminalCore(80, 24, 100, 1, budget);
         var text = new List<byte>();
-        using var received = new NativeTerminalCore(80, 24, 100, 1, budget);
-        received.ConfigureReceiveOnly();
-        var projection = new NativeTerminalCore.ReceiveProjection(received, 2, text.AddRange);
+        native.BeginPart(3, 1);
         var display = new List<byte>();
+        var sinks = new RecordingSinks { Text = text.AddRange, Terminal = display.AddRange };
         var replies = new List<byte>();
-        if (!native.TryFeed(0, "saved 界\r\n\u001b[?6n"u8, 1, null, display.AddRange,
-            replySink: replies.AddRange, projection: projection) ||
+        if (!native.TryFeed(0, "saved 界\r\n\u001b[?6n"u8, 1, sinks,
+            replySink: replies.AddRange) ||
             !native.TrySnapshot(out TerminalSnapshot? before))
             throw new InvalidOperationException("The native test operation did not reach its admitted effect boundary.");
         byte[] expectedText = "saved 界\r\n!![[DSR:?6]]!!"u8.ToArray();
@@ -324,24 +643,23 @@ internal static class NativeTerminalContracts
         long beforeRejection = budget.Used;
         try
         {
-            native.TryFeed(0, "cancelled\r\n"u8, 1, null, display.AddRange, new CancellationToken(true), projection: projection);
+            native.TryFeed(0, "cancelled\r\n"u8, 1, sinks, new CancellationToken(true));
             throw new InvalidOperationException("Cancelled native execution reached the terminal.");
         }
         catch (OperationCanceledException) { }
         try
         {
-            native.TryFeed(0, "rejected\r\n\u001b[5n"u8, 1, null, display.AddRange,
-                replySink: replies.AddRange, pendingReplies: 128, projection: projection);
+            native.TryFeed(0, "rejected\r\n\u001b[5n"u8, 1, sinks,
+                replySink: replies.AddRange, pendingReplies: 128);
             throw new InvalidOperationException("A full reply queue admitted a responding operation.");
         }
         catch (ResourceLimitException) { }
         byte[] rejected = Encoding.ASCII.GetBytes(new string('x', 2048) + "\u001b[" + new string('1', 4097) + "m");
-        if (native.TryFeed(0, rejected, 1, null, display.AddRange, projection: projection) ||
+        if (native.TryFeed(0, rejected, 1, sinks) ||
             !text.SequenceEqual(expectedText) || !display.SequenceEqual(expectedDisplay) || budget.Used != beforeRejection)
             throw new InvalidOperationException("Rejected operation changed an effect or retained its preparation charge.");
         if (!native.TrySnapshot(out TerminalSnapshot? after) || !before!.SequenceEqual(after!))
             throw new InvalidOperationException("Rejected operation changed the original screen.");
-        received.Dispose();
         native.Dispose();
         if (budget.Used == 0 || before is null || !before.Contains("saved 界") || before.GetCells(0).IsEmpty)
             throw new InvalidOperationException("The owned snapshot lost its data or charge when native state was released.");

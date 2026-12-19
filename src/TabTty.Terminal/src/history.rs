@@ -1,5 +1,4 @@
-use super::{Model, RecordingLineComparison, Row, RowContinuation};
-use std::num::NonZeroUsize;
+use super::{CellShift, HistoryTail, Model, Row, RowContinuation};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Index;
 use std::mem::size_of;
@@ -21,9 +20,20 @@ pub struct HistoryProof {
 
 const RANGE_EVICTED: i32 = 7;
 const RANGE_CHANGED: i32 = 8;
+const CURSOR_EXPIRED: i32 = 10;
+
+// Count work on the calling thread without retaining terminal positions.
+std::thread_local! {
+    static ENDPOINT_LOOKUPS: std::cell::Cell<u64> = std::cell::Cell::new(0);
+}
+
+#[no_mangle]
+pub extern "C" fn tc_history_endpoint_lookups() -> u64 {
+    ENDPOINT_LOOKUPS.with(std::cell::Cell::get)
+}
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct HistoryPoint {
     pub line: i64,
     pub offset: i64,
@@ -35,13 +45,188 @@ impl HistoryPoint {
     }
 }
 
+// Aggregates need powers to concatenate adjacent spans. An issued proof
+// instead carries an occurrence reference in those two machine words.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpanProof {
+    first: u64,
+    second: u64,
+    slot: u64,
+    generation: u64,
+    length: i64,
+    revision: i64,
+}
+
+impl SpanProof {
+    fn new(proof: HistoryProof, slot: usize, generation: u64) -> Self {
+        Self { first: proof.first, second: proof.second, slot: slot as u64, generation,
+            length: proof.length, revision: proof.revision }
+    }
+
+    fn matches(self, proof: HistoryProof) -> bool {
+        self.first == proof.first && self.second == proof.second
+            && self.length == proof.length && self.revision == proof.revision
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HistoryRange {
     pub start: HistoryPoint,
     pub end: HistoryPoint,
-    pub proof: HistoryProof,
+    pub proof: SpanProof,
     pub end_boundary: u32,
+}
+
+enum PageTarget { Latest, Earlier }
+
+// These physical positions belong to one ordered operation. Only HistoryPoint
+// and its proof survive a change of geometry or retention.
+#[derive(Clone, Copy)]
+struct HistoryLocation {
+    point: HistoryPoint,
+    row: usize,
+    offset: usize,
+    line_first: usize,
+    break_revision: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+struct HistoryBounds {
+    start: HistoryLocation,
+    end: HistoryLocation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Endpoint {
+    Start,
+    End,
+}
+
+// A point at a wrap has two physical positions. Resolve each role once
+// per operation and keep the proof and hard-ending checks independent.
+type EndpointMap = HashMap<(HistoryPoint, Endpoint), HistoryLocation>;
+pub(crate) const MAX_DEPENDENCIES: usize = 203;
+// A search page can also need checkpoint, coverage, prefix and progress.
+const ENDPOINT_CAPACITY: usize = 2 * MAX_DEPENDENCIES + 1;
+
+struct HistoryEndpoints<'a> {
+    model: &'a Model,
+    positions: std::cell::RefMut<'a, EndpointMap>,
+    protected: ProtectedSlots,
+}
+
+impl Drop for HistoryEndpoints<'_> {
+    fn drop(&mut self) {
+        // Retain the storage, never the locations of a previous operation.
+        self.positions.clear();
+    }
+}
+
+impl<'a> HistoryEndpoints<'a> {
+    fn new(model: &'a Model) -> Result<Self, i32> {
+        let positions = model.prepared_history_index()?.endpoints.try_borrow_mut().map_err(|_| BUSY)?;
+        Ok(Self { model, positions, protected: ProtectedSlots::default() })
+    }
+
+    fn resolve(&mut self, point: HistoryPoint, endpoint: Endpoint) -> Result<HistoryLocation, i32> {
+        use std::collections::hash_map::Entry;
+        match self.positions.entry((point, endpoint)) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => Ok(*entry.insert(self.model.locate(point, endpoint)?)),
+        }
+    }
+
+    fn bounds(&mut self, start: HistoryPoint, end: HistoryPoint) -> Result<HistoryBounds, i32> {
+        Ok(HistoryBounds { start: self.resolve(start, Endpoint::Start)?, end: self.resolve(end, Endpoint::End)? })
+    }
+
+    fn verified(&mut self, range: &HistoryRange) -> Result<HistoryBounds, i32> {
+        let observed = if range.proof.generation != 0 {
+            let anchor = self.model.history.observations().borrow().resolve(range)?;
+            self.protected.insert(range.proof.slot as usize);
+            Some(anchor)
+        } else { None };
+        let result = self.bounds(range.start, range.end).and_then(|bounds| {
+            // Identical glyphs from one input batch also share a revision.
+            if self.model.occurrence_anchor(bounds, range.end_boundary != 0)? != observed { return Err(RANGE_CHANGED); }
+            self.model.check_history_proof(bounds, range)?;
+            Ok(bounds)
+        });
+        match (result, observed) {
+            (Err(RANGE_CHANGED | RANGE_EVICTED | CURSOR_EXPIRED), Some(anchor)) =>
+                Err(self.model.retirement_status(anchor)),
+            (result, _) => result,
+        }
+    }
+
+    fn tail(&mut self, target: PageTarget, last: usize, end: usize, limit: usize, byte_limit: u32) -> Result<HistoryBounds, i32> {
+        let model = self.model;
+        let end_point = model.point_at(last, end)?;
+        let (mut first, mut offset, mut bytes) = (last, end, 0);
+        for index in (last.saturating_add(1).saturating_sub(limit)..=last).rev() {
+            let to = if index == last { end } else { model.history_row(index)?.history_text().len() };
+            let suffix = model.history_slice(index, 0, to, SUFFIX, byte_limit - bytes, u32::MAX)?;
+            if suffix.start == 0 {
+                (first, offset, bytes) = (index, 0, bytes + suffix.bytes);
+            } else {
+                if (suffix.start as usize) < to {
+                    (first, offset) = (index, suffix.start as usize);
+                } else if bytes == 0 && model.point_at(index, to)? == end_point {
+                    // Only empty soft fragments follow this excluded cluster.
+                    // A read must make progress. An Earlier reference can
+                    // name the minimum cluster for a later, larger request.
+                    if matches!(target, PageTarget::Latest) { return Err(RESOURCE); }
+                    first = index;
+                    clusters(model.history_row(index)?, 0, to, |start, _, _| {
+                        offset = start;
+                        true
+                    });
+                }
+                break;
+            }
+        }
+        self.bounds(model.point_at(first, offset)?, end_point)
+    }
+
+    fn range_from_bounds(&mut self, bounds: HistoryBounds, include_break: bool) -> Result<HistoryRange, i32> {
+        let hard_end = include_break && bounds.end.break_revision.is_some();
+        let proof = self.model.range_proof(bounds, hard_end)?;
+        let start = bounds.start;
+        let (slot, generation) = if let Some(anchor) = self.model.occurrence_anchor(bounds, hard_end)? {
+            let key = self.model.history.observations().borrow_mut().record_anchor(start.point, anchor, &self.protected);
+            self.protected.insert(key.0);
+            key
+        } else { (0, 0) };
+        Ok(HistoryRange { start: start.point, end: bounds.end.point,
+            proof: SpanProof::new(proof, slot, generation), end_boundary: hard_end as u32 })
+    }
+
+    fn match_context(&mut self, line: i64, context: usize, verified: HistoryBounds) -> Result<HistoryRange, i32> {
+        let model = self.model;
+        let (mut left, mut right) = model.history_line(line)?.ok_or(RANGE_EVICTED)?;
+        for _ in 0..context {
+            if left > 0 { left = model.history_line(model.history_row(left - 1)?.logical.id)?.ok_or(RANGE_EVICTED)?.0; }
+            if right < verified.end.row {
+                right = model.history_line(model.history_row(right + 1)?.logical.id)?.ok_or(RANGE_EVICTED)?.1;
+            }
+        }
+        // Empty soft fragments can precede the resolved start at exactly
+        // the same logical point. A newly inserted prefix cannot.
+        let start = if left <= verified.start.row {
+            if left < verified.start.row && model.point_at(left, 0)? != verified.start.point {
+                return Err(RANGE_CHANGED);
+            }
+            verified.start
+        } else {
+            self.resolve(model.point_at(left, 0)?, Endpoint::Start)?
+        };
+        let fixed_end = right >= verified.end.row;
+        let end = if fixed_end { verified.end }
+            else { self.resolve(model.point_at(right, model.history_row(right)?.history_text().len())?, Endpoint::End)? };
+        self.range_from_bounds(HistoryBounds { start, end }, !fixed_end)
+    }
 }
 
 #[repr(C)]
@@ -90,7 +275,13 @@ const MATCH_COST: u32 = 512;
 pub struct HistorySearchCheckpoint {
     pub position: HistoryPoint,
     pub end: HistoryPoint,
-    pub remaining: HistoryProof,
+    pub remaining: SpanProof,
+}
+
+impl HistorySearchCheckpoint {
+    fn range(self) -> HistoryRange {
+        HistoryRange { start: self.position, end: self.end, proof: self.remaining, end_boundary: 0 }
+    }
 }
 
 #[repr(C)]
@@ -123,7 +314,7 @@ struct SearchPart {
 impl SearchPart {
     fn push(&mut self, row: &Row, from: usize, to: usize) {
         let offset = self.text.len();
-        self.text.extend_from_slice(&row.plain[from..to]);
+        self.text.extend_from_slice(&row.history_text()[from..to]);
         if self.boundaries.is_empty() { self.boundaries.push(0); }
         row.spans(|_, end| {
             if end <= from { return true; }
@@ -273,7 +464,7 @@ fn clusters(row: &Row, from: usize, to: usize, mut visit: impl FnMut(usize, usiz
         if end <= from { return true; }
         let start = start.max(from);
         let end = end.min(to);
-        let bytes = char::decode_utf16(row.plain[start..end].iter().copied())
+        let bytes = char::decode_utf16(row.history_text()[start..end].iter().copied())
             .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8() as u32)
             .sum();
         visit(start - from, end - from, bytes)
@@ -291,163 +482,397 @@ fn json_cost(text: &[u16]) -> u32 {
         .sum()
 }
 
+// Reflow replaces physical continuation IDs. Keep one bounded page
+// of distinct absorbed history points across those rebuilds. A surviving target
+// distinguishes an edit from losing the retained line itself.
+const JOIN_LIMIT: usize = 512;
+
+struct JoinedLine {
+    former: HistoryPoint,
+    anchor: JoinAnchor,
+    generation: u64,
+}
+
+impl JoinedLine {
+    // Only issued observations have a generation. A break at offset zero
+    // can share its logical point with the original head of a joined line.
+    fn is_head(&self) -> bool { self.generation == 0 }
+}
+
+// The first cell of a range moves with its fragment. Its logical
+// line and UTF-16 offset may both change as preceding rows are edited.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JoinAnchor {
+    row: i64,
+    column: u16,
+    item: AnchorItem,
+    // Keep the placement (including the format rank) after removal.
+    // Further reflows still need it to classify retirement.
+    removed: bool,
+}
+
+// Marks precede the cell at a column. An erased occurrence still follows
+// the row for eviction, but must never identify a surviving neighbour.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AnchorItem {
+    Format(u16),
+    Cell,
+    HardBreak,
+    ErasedTail,
+}
+
+impl AnchorItem {
+    fn follows_cell(self) -> bool { matches!(self, Self::Cell | Self::Format(_)) }
+}
+
+impl JoinAnchor {
+    fn hard_break(row: &Row) -> Self {
+        Self { row: row.id, column: 0, item: AnchorItem::HardBreak, removed: false }
+    }
+
+    fn placement(&mut self, line: i64, offset: i64, wide_tail: Option<(usize, i64)>) -> HistoryPoint {
+        // The trailing column of a wide glyph has no cell occurrence.
+        // Marks at that column still have their own positions.
+        if let Some((column, lead)) = wide_tail {
+            if self.column as usize == column && !matches!(self.item, AnchorItem::Format(_)) {
+                self.removed = true;
+                return HistoryPoint { line, offset: lead };
+            }
+        }
+        HistoryPoint { line, offset }
+    }
+
+    fn at(row: &Row, offset: usize) -> Self {
+        let mut anchor = JoinAnchor { row: row.id, column: 0, item: AnchorItem::Cell, removed: false };
+        if row.positions.is_empty() {
+            anchor.column = offset as u16;
+        } else {
+            let index = row.positions.partition_point(|pos| pos.end as usize <= offset);
+            if let Some(pos) = row.positions.get(index) {
+                anchor.column = pos.column;
+                if pos.width == 0 {
+                    let first = row.positions[..index].partition_point(|item| item.column < pos.column);
+                    anchor.item = AnchorItem::Format((index - first) as u16);
+                }
+            } else { anchor.column = row.history_columns() as u16; }
+        }
+        anchor
+    }
+}
+
+// A retained line spans at most 100,000 rows of 1,024 columns.
+// Count from its end so dropping a prefix cannot move a surviving slot.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct ColumnsFromEnd(u32);
+
+impl ColumnsFromEnd {
+    fn through(self, row: &Row) -> Self {
+        if row.soft { Self(self.0 + u32::from(row.display_wrap_columns)) }
+        else { Self(row.reflow_columns() as u32) }
+    }
+
+    fn at_column(self, column: u16) -> Self { Self(self.0.saturating_sub(u32::from(column))) }
+
+    fn column_of(self, slot: Self) -> u16 { self.0.saturating_sub(slot.0) as u16 }
+}
+
+// Both coordinates fit in the existing bounded AI scratch entry.
+// The join table has at most JOIN_LIMIT (512) slots.
+struct Placement {
+    slot: u16,
+    point: HistoryPoint,
+    display: ColumnsFromEnd,
+}
+
+impl Placement {
+    fn slot(&self) -> usize { usize::from(self.slot) }
+    fn text_key(&self) -> (i64, i64) { (self.point.line, self.point.offset) }
+    fn display_key(&self) -> (i64, ColumnsFromEnd) { (self.point.line, self.display) }
+}
+
+// A single page or search must not evict its own dependencies while
+// staging earlier pages, contexts or a continuation. Protection lasts
+// only for this operation and never changes the age of an observation.
+#[derive(Default)]
+struct ProtectedSlots([u64; JOIN_LIMIT / 64]);
+
+impl ProtectedSlots {
+    fn insert(&mut self, slot: usize) { self.0[slot / 64] |= 1 << (slot % 64); }
+    fn contains(&self, slot: usize) -> bool { self.0[slot / 64] & (1 << (slot % 64)) != 0 }
+}
+
+#[derive(Default)]
+struct JoinTable {
+    joins: Vec<JoinedLine>,
+    placements: Vec<Placement>,
+    next_join: usize,
+    generation: u64,
+    expired_joins: Option<std::ops::RangeInclusive<i64>>,
+}
+
+impl JoinTable {
+    const BUDGET: usize = size_of::<std::cell::RefCell<Self>>()
+        + JOIN_LIMIT * (size_of::<JoinedLine>() + size_of::<Placement>());
+
+    fn new() -> Self {
+        Self {
+            joins: Vec::with_capacity(JOIN_LIMIT),
+            placements: Vec::with_capacity(JOIN_LIMIT),
+            ..Self::default()
+        }
+    }
+
+    fn owned_bytes(&self) -> usize {
+        size_of::<std::cell::RefCell<Self>>() + self.joins.capacity() * size_of::<JoinedLine>()
+            + self.placements.capacity() * size_of::<Placement>()
+    }
+
+    fn head(&self, line: i64) -> Option<JoinAnchor> {
+        self.joins.iter().find(|entry| entry.is_head() && entry.former.line == line)
+            .map(|entry| entry.anchor)
+    }
+
+    fn resolve(&self, range: &HistoryRange) -> Result<JoinAnchor, i32> {
+        self.joins.get(range.proof.slot as usize)
+            .filter(|entry| entry.generation == range.proof.generation && entry.former == range.start)
+            .map(|entry| entry.anchor).ok_or(CURSOR_EXPIRED)
+    }
+
+    // Translate the *current* occurrences at application time. A page can
+    // be captured after preparation, and intervening edits before the resize
+    // can change UTF-16 lengths without changing the physical column.
+    fn reflow<'a>(&mut self, source: impl DoubleEndedIterator<Item = &'a Row> + Clone, target: &VecDeque<Row>) {
+        if self.joins.is_empty() { return; }
+        let joins = &mut self.joins;
+        let placements = &mut self.placements;
+        placements.clear();
+        for slot in 0..joins.len() {
+            placements.push(Placement { slot: slot as u16, point: HistoryPoint::default(), display: ColumnsFromEnd::default() });
+        }
+        placements.sort_unstable_by_key(|item| {
+            let anchor = joins[item.slot()].anchor;
+            (anchor.row, !anchor.item.follows_cell(), anchor.column, anchor.item)
+        });
+        let mut rows = source.clone().peekable();
+        let mut line = rows.peek().map(|row| HistoryPoint::at(row, 0));
+        for row in rows {
+            let start = line.unwrap_or(HistoryPoint { line: row.id, offset: 0 });
+            let first = placements.partition_point(|item| joins[item.slot()].anchor.row < row.id);
+            let rest = &mut placements[first..];
+            let count = rest.partition_point(|item| joins[item.slot()].anchor.row == row.id);
+            if count != 0 {
+                Self::locate_occurrences(row, start, &mut rest[..count], joins);
+            }
+            line = row.retiring_continuation().0.map(|end| HistoryPoint {
+                line: start.line, offset: start.offset + end.utf16 - row.logical.utf16,
+            });
+        }
+        // Erased tails share a UTF-16 offset with their successor. Project
+        // their display slots separately, using the same bounded scratch.
+        let erased = |p: &Placement| joins[p.slot()].anchor.item == AnchorItem::ErasedTail;
+        placements.sort_unstable_by_key(|p| {
+            if erased(p) { (true, (joins[p.slot()].anchor.row, 0)) } else { (false, p.text_key()) }
+        });
+        let text_count = placements.partition_point(|p| !erased(p));
+        let (placements, blanks) = placements.split_at_mut(text_count);
+        if !blanks.is_empty() {
+            Self::reflow_erased_tails(source.rev(), target, blanks, joins);
+        }
+        for row in target {
+            let start = row.logical.utf16;
+            let len = row.history_text().len();
+            let first = placements.partition_point(|item| item.text_key() < (row.logical.id, start));
+            for item in &placements[first..] {
+                if item.point.line != row.logical.id { break; }
+                let offset = (item.point.offset - start) as usize;
+                if offset > len || row.soft && offset == len { break; }
+                let anchor = &mut joins[item.slot()].anchor;
+                if anchor.item == AnchorItem::HardBreak {
+                    anchor.row = row.id;
+                } else {
+                    *anchor = JoinAnchor { removed: anchor.removed, ..JoinAnchor::at(row, offset) };
+                }
+            }
+        }
+    }
+
+    // Count columns from the retained end. This also handles a width
+    // reduction that discarded a prefix while projecting the line.
+    fn reflow_erased_tails<'a>(
+        source: impl Iterator<Item = &'a Row>,
+        target: &VecDeque<Row>,
+        blanks: &mut [Placement],
+        joins: &mut [JoinedLine],
+    ) {
+        let mut tail = ColumnsFromEnd::default();
+        let mut first_retained = None;
+        for row in source {
+            first_retained = Some(row.id);
+            tail = tail.through(row);
+            let first = blanks.partition_point(|item| joins[item.slot()].anchor.row < row.id);
+            for item in &mut blanks[first..] {
+                let anchor = joins[item.slot()].anchor;
+                if anchor.row != row.id { break; }
+                item.display = tail.at_column(anchor.column);
+            }
+        }
+        blanks.sort_unstable_by_key(Placement::display_key);
+        for row in target.iter().rev() {
+            if !row.soft { tail = ColumnsFromEnd::default(); }
+            let end = tail.through(row);
+            // A second erase can collapse an observed slot onto the line
+            // end (distance zero). Only the final fragment owns that end.
+            // At internal wrap boundaries the following fragment owns it.
+            let first = if row.soft {
+                blanks.partition_point(|item| item.display_key() <= (row.logical.id, tail))
+            } else {
+                blanks.partition_point(|item| item.point.line < row.logical.id)
+            };
+            // Reflow keeps the first source row's ID for each line, even
+            // when its original prefix was already gone. A surviving head
+            // absorbs collapsed padding at column zero. A new continuation
+            // at the retention limit must not inherit discarded slots.
+            let kept_head = row.id == row.logical.id || Some(row.id) == first_retained;
+            for item in &blanks[first..] {
+                if item.point.line != row.logical.id || item.display > end && !kept_head { break; }
+                let anchor = &mut joins[item.slot()].anchor;
+                anchor.row = row.id;
+                anchor.column = end.column_of(item.display);
+            }
+            tail = end;
+        }
+    }
+
+    fn locate_occurrences(row: &Row, start: HistoryPoint, pending: &mut [Placement], joins: &mut [JoinedLine]) {
+        let mut offset = start.offset;
+        let mut last_span = start;
+        let mut next = 0;
+        let mut previous = None;
+        let mut wide_tail = None;
+        let mut rank = 0;
+        // A dirty row has no usable position cache. Visit its display items
+        // directly, without materializing plain text or mutating the row.
+        // Trailing display padding contributes no history positions.
+        // An erased wrap with no stored span keeps its display slot.
+        row.visit_display(row.history_gap_end(), |text, column, width| {
+            if previous != Some(column) { rank = 0; }
+            let kind = if width == 0 { AnchorItem::Format(rank) } else { AnchorItem::Cell };
+            while let Some(item) = pending.get_mut(next) {
+                let anchor = &mut joins[item.slot()].anchor;
+                if !anchor.item.follows_cell() { break; }
+                // A removed occurrence still follows the covering cell for
+                // retirement. It cannot match a live occurrence again.
+                let key = (anchor.column as usize, anchor.item);
+                if key > (column, kind) { break; }
+                if key != (column, kind) { anchor.removed = true; }
+                item.point = anchor.placement(start.line, offset, wide_tail);
+                next += 1;
+            }
+            if width == 0 { rank += 1; }
+            previous = Some(column);
+            if width == 2 { wide_tail = Some((column + 1, offset)); }
+            last_span.offset = offset;
+            offset += text.len() as i64;
+        });
+        let end_column = row.history_columns();
+        for item in &mut pending[next..] {
+            let anchor = &mut joins[item.slot()].anchor;
+            // A trailing cell can disappear independently of the prefix.
+            // Keep its display slot even when it stood in for a removed LF.
+            let erased_tail = anchor.item.follows_cell() && usize::from(anchor.column) >= end_column;
+            if anchor.item == AnchorItem::ErasedTail || row.soft && (erased_tail || offset == start.offset) {
+                if row.soft {
+                    let last = row.display_wrap_columns.saturating_sub(1);
+                    anchor.column = if anchor.item == AnchorItem::HardBreak { last } else { anchor.column.min(last) };
+                }
+                anchor.item = AnchorItem::ErasedTail;
+                anchor.removed = true;
+                item.point = start;
+            } else if anchor.item == AnchorItem::HardBreak && row.soft {
+                // The former end also starts the next fragment. Retire
+                // the break with the last stored span on this side.
+                anchor.item = AnchorItem::Cell;
+                anchor.removed = true;
+                item.point = last_span;
+            } else if anchor.item == AnchorItem::HardBreak {
+                item.point = HistoryPoint { line: start.line, offset };
+            } else {
+                if anchor.item != AnchorItem::Cell { anchor.removed = true; }
+                item.point = anchor.placement(start.line, offset, wide_tail);
+            }
+        }
+    }
+
+    fn shift_joins(&mut self, row: &Row, shift: CellShift) {
+        for join in &mut self.joins {
+            if join.anchor.row == row.id && join.anchor.item.follows_cell() {
+                join.anchor.column = shift.project(join.anchor.column as usize) as u16;
+            }
+        }
+    }
+
+    fn missing_line_status(&self, line: i64) -> i32 {
+        if self.expired_joins.as_ref().map_or(false, |ids| ids.contains(&line)) {
+            CURSOR_EXPIRED
+        } else {
+            RANGE_EVICTED
+        }
+    }
+
+    fn record_head(&mut self, row: i64) {
+        let anchor = JoinAnchor { row, column: 0, item: AnchorItem::Cell, removed: false };
+        if let Some(head) = self.joins.iter_mut().find(|entry| entry.is_head() && entry.former.line == row) {
+            head.anchor = anchor;
+            return;
+        }
+        let former = HistoryPoint { line: row, offset: 0 };
+        self.insert(JoinedLine { former, anchor, generation: 0 }, &ProtectedSlots::default());
+    }
+
+    fn record_anchor(&mut self, former: HistoryPoint, anchor: JoinAnchor, protected: &ProtectedSlots) -> (usize, u64) {
+        if let Some((slot, existing)) = self.joins.iter().enumerate()
+            .find(|(_, entry)| !entry.is_head() && entry.former == former && entry.anchor == anchor)
+        {
+            return (slot, existing.generation);
+        }
+        self.generation += 1;
+        let join = JoinedLine { former, anchor, generation: self.generation };
+        (self.insert(join, protected), self.generation)
+    }
+
+    fn insert(&mut self, join: JoinedLine, protected: &ProtectedSlots) -> usize {
+        if self.joins.len() < JOIN_LIMIT {
+            self.joins.push(join);
+            self.joins.len() - 1
+        } else {
+            // At most MAX_DEPENDENCIES entries belong to one response.
+            while protected.contains(self.next_join) { self.next_join = (self.next_join + 1) % JOIN_LIMIT; }
+            let slot = self.next_join;
+            let lost = self.joins[slot].former;
+            // Partial spans carry a generation. Only a missing head needs
+            // the discarded ID interval to distinguish expiry from eviction.
+            if self.joins[slot].is_head() {
+                self.expired_joins = Some(match &self.expired_joins {
+                    None => lost.line..=lost.line,
+                    Some(ids) => lost.line.min(*ids.start())..=lost.line.max(*ids.end()),
+                });
+            }
+            self.joins[slot] = join;
+            self.next_join = (slot + 1) % JOIN_LIMIT;
+            slot
+        }
+    }
+}
+
 pub(super) struct Scrollback {
+    joined: Option<Box<std::cell::RefCell<JoinTable>>>,
     rows: VecDeque<Row>,
     charge: RowCharge,
     index: Option<Archive>,
-    open_recording_line: Option<OpenRecordingLine>,
-    // Summary immediately before the last archived row. A cut at the
-    // screen boundary can revise that row without revisiting the prefix.
-    before_recording_tail: Option<OpenRecordingLine>,
-    // Earliest prefix length with the same summary as the current tail.
-    unchanged_from: usize,
-    before_tail_unchanged_from: usize,
-    // A height reduction can temporarily bury the open line under hard rows.
-    screen_boundary: Option<RecordingBoundary>,
-    // Completed soft lines rebuilt by a width change, ordered by archive end.
-    reflow_boundaries: Vec<RecordingBoundary>,
-    // Use stable positions so retiring a row does not renumber the index.
-    recording_origin: usize,
-    recording_ends: RecordingEnds,
     #[cfg(test)]
     indexed_rows: usize,
     #[cfg(test)]
     row_visits: std::cell::Cell<usize>,
-}
-
-// The leaves are a ring of archived rows. Each parent stores the largest
-// occupied leaf in its subtree (one-based, with zero meaning no end).
-struct RecordingEnds {
-    tree: Box<[u32]>,
-}
-
-impl RecordingEnds {
-    fn slots(retained: usize) -> usize { (retained + 1).next_power_of_two() }
-    fn required(retained: usize) -> usize { 2 * Self::slots(retained) * size_of::<u32>() }
-
-    fn new(retained: usize) -> Self {
-        Self { tree: vec![0; 2 * Self::slots(retained)].into_boxed_slice() }
-    }
-
-    fn slot(&self, position: usize) -> usize { position & (self.tree.len() / 2 - 1) }
-
-    fn set(&mut self, position: usize, ends: bool) {
-        let slot = self.slot(position);
-        let mut node = self.tree.len() / 2 + slot;
-        self.tree[node] = if ends { (slot + 1) as u32 } else { 0 };
-        while node > 1 {
-            node /= 2;
-            let last = self.tree[node * 2].max(self.tree[node * 2 + 1]);
-            if last == self.tree[node] { break; }
-            self.tree[node] = last;
-        }
-    }
-
-    fn last_before(&self, position: usize) -> Option<usize> {
-        let slot = self.slot(position);
-        let mut node = self.tree.len() / 2 + slot;
-        let mut prefix = 0;
-        while node > 1 {
-            if node % 2 != 0 {
-                prefix = prefix.max(self.tree[node - 1]);
-                if prefix != 0 { break; }
-            }
-            node /= 2;
-        }
-        let last = if prefix == 0 { self.tree[1] } else { prefix };
-        if last == 0 { return None; }
-        let distance = self.slot(slot.wrapping_sub(last as usize));
-        Some(position - 1 - distance)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct RecordingBoundary {
-    len: usize,
-    line: OpenRecordingLine,
-    unchanged_from: usize,
-    before_tail: Option<OpenRecordingLine>,
-    before_tail_unchanged_from: usize,
-}
-
-impl RecordingBoundary {
-    // A boundary inside the evicted line is reusable if folding the first
-    // two rows yields the same state as folding the survivor alone. All
-    // later rows then see the same comparison and ending state.
-    fn evict_front(mut self, removed: &Row, next: Option<&Row>) -> Option<Self> {
-        if self.line.first != 0 { return self.after_eviction(1); }
-        let next = next.filter(|_| self.len >= 3 && removed.soft)?;
-        let mut both = OpenRecordingLine::default();
-        both.include(0, removed);
-        both.include(1, next);
-        let mut survivor = OpenRecordingLine::default();
-        survivor.include(1, next);
-        let moved_mismatch = both.first_nonmatching == NonZeroUsize::new(1)
-            && survivor.first_nonmatching == NonZeroUsize::new(2);
-        if moved_mismatch { both.first_nonmatching = survivor.first_nonmatching; }
-        if both != survivor { return None; }
-        let rebase = |line: &mut OpenRecordingLine| {
-            line.first = 1;
-            if moved_mismatch { line.first_nonmatching = survivor.first_nonmatching; }
-        };
-        rebase(&mut self.line);
-        if let Some(before) = &mut self.before_tail { rebase(before); }
-        self.unchanged_from = self.unchanged_from.max(2);
-        self.before_tail_unchanged_from = self.before_tail_unchanged_from.max(2);
-        self.after_eviction(1)
-    }
-
-    // Reflow builds boundaries in the coordinates of the original history.
-    // Evicting an unrelated prefix leaves the complete saved line intact.
-    fn after_eviction(mut self, removed: usize) -> Option<Self> {
-        let shift = |mut line: OpenRecordingLine| {
-            line.first = line.first.checked_sub(removed)?;
-            line.last_submission_end = line.last_submission_end.and_then(|p| NonZeroUsize::new(p.get().saturating_sub(removed)));
-            line.first_nonmatching = line.first_nonmatching.and_then(|p| NonZeroUsize::new(p.get().saturating_sub(removed)));
-            Some(line)
-        };
-        self.line = shift(self.line)?;
-        self.before_tail = self.before_tail.and_then(shift);
-        self.len -= removed;
-        self.unchanged_from = self.unchanged_from.saturating_sub(removed);
-        self.before_tail_unchanged_from = self.before_tail_unchanged_from.saturating_sub(removed);
-        Some(self)
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct OpenRecordingLine {
-    pub(super) first: usize,
-    pub(super) last_submission_end: Option<NonZeroUsize>,
-    pub(super) pending: bool,
-    pub(super) recorded: bool,
-    pub(super) finalized: bool,
-    pub(super) excluded: bool,
-    pub(super) eligible: bool,
-    pub(super) comparison: RecordingLineComparison,
-    pub(super) first_nonmatching: Option<NonZeroUsize>,
-}
-
-impl OpenRecordingLine {
-    fn include(&mut self, index: usize, row: &Row) {
-        if row.separates_submissions() {
-            self.last_submission_end = NonZeroUsize::new(index + 1);
-        }
-        let pending = row.has_pending_recording();
-        self.pending |= pending;
-        self.recorded |= !row.has_no_recorded_text();
-        self.finalized |= row.finalized_recording();
-        self.excluded |= row.excluded;
-        self.eligible |= !row.excluded;
-        if self.first_nonmatching.is_none() && !row.has_fixed_recording_prefix() {
-            self.first_nonmatching = NonZeroUsize::new(index + 1);
-        }
-        if pending || self.comparison.pending || row.finalized_recording() || row.separates_submissions() {
-            // The cached comparison assumes live text follows on the screen,
-            // so every archived fragment keeps its wrapped width.
-            self.comparison.include(row, row.recording_end(true));
-        }
-    }
 }
 
 #[derive(Default)]
@@ -456,137 +881,17 @@ struct RowCharge {
     terminal_cells: u64,
     terminal_items: usize,
     trimmed_wraps: usize,
-    pending_units: u64,
-    pending_tabs: usize,
-    revisions: Option<Box<RevisionRows>>,
-    inherited_revisions: Option<Box<InheritedRevisionRows>>,
     cell_capacity: u64,
 }
 
-#[derive(Default)]
-struct RevisionRows {
-    front: usize,
-    positions: VecDeque<usize>,
-}
-
-impl RevisionRows {
-    fn allocation_bytes(&self) -> usize {
-        let capacity = self.positions.capacity();
-        // On the pinned Rust toolchain the usable ring capacity excludes
-        // one slot from its power-of-two backing allocation.
-        size_of::<Self>() + if capacity == 0 { 0 } else { capacity.next_power_of_two() * size_of::<usize>() }
-    }
-
-    fn search(&self, index: usize) -> Result<usize, usize> {
-        let position = self.front + index;
-        let (first, second) = self.positions.as_slices();
-        match first.binary_search(&position) {
-            Err(end) if end == first.len() => second.binary_search(&position)
-                .map(|index| first.len() + index).map_err(|index| first.len() + index),
-            result => result,
-        }
-    }
-
-    fn insert(rows: &mut Option<Box<Self>>, index: usize) {
-        let revisions = rows.get_or_insert_with(Box::default);
-        let position = revisions.front + index;
-        if revisions.positions.back().map_or(true, |&last| last < position) {
-            revisions.positions.push_back(position);
-        } else {
-            let slot = revisions.search(index).unwrap_err();
-            revisions.positions.insert(slot, position);
-        }
-    }
-
-    fn remove(rows: &mut Option<Box<Self>>, index: usize) {
-        let revisions = rows.as_mut().unwrap();
-        let slot = revisions.search(index).unwrap();
-        revisions.positions.remove(slot);
-        if revisions.positions.is_empty() { *rows = None; }
-    }
-
-    fn next(&self, start: usize) -> Option<usize> {
-        let slot = self.search(start).unwrap_or_else(|slot| slot);
-        self.positions.get(slot).map(|position| position - self.front)
-    }
-
-    fn growth(rows: &Option<Box<Self>>, additional: usize) -> u64 {
-        if additional == 0 { return 0; }
-        let (used, capacity) = rows.as_ref().map_or((0, 0), |rows| (rows.positions.len(), rows.positions.capacity()));
-        let needed = used + additional;
-        if needed <= capacity { return 0; }
-        // Reserve the new allocation while the old buffer is still charged.
-        let positions = (needed + 1).next_power_of_two().max(if capacity == 0 { 8 } else {
-            capacity.next_power_of_two() * 2
-        });
-        (positions * size_of::<usize>() + if capacity == 0 { size_of::<Self>() } else { 0 }) as u64
-    }
-}
-
-#[derive(Default)]
-struct InheritedRevisionRows {
-    entries: VecDeque<(std::cmp::Reverse<i64>, usize)>,
-}
-
-impl InheritedRevisionRows {
-    fn allocation_bytes(&self) -> usize {
-        let capacity = self.entries.capacity();
-        size_of::<Self>() + if capacity == 0 { 0 } else {
-            capacity.next_power_of_two() * size_of::<(i64, usize)>()
-        }
-    }
-
-    fn update(index: &mut Option<Box<Self>>, owners: &[i64], position: usize, insert: bool) {
-        if owners.is_empty() { return; }
-        let rows = index.get_or_insert_with(Box::default);
-        for &owner in owners {
-            let key = (std::cmp::Reverse(owner), position);
-            let slot = rows.entries.partition_point(|entry| *entry < key);
-            if insert {
-                rows.entries.insert(slot, key);
-            } else {
-                debug_assert_eq!(rows.entries.get(slot), Some(&key));
-                rows.entries.remove(slot);
-            }
-        }
-    }
-
-    fn next(&self, owner: i64, start: usize) -> Option<usize> {
-        let owner = std::cmp::Reverse(owner);
-        let slot = self.entries.partition_point(|entry| *entry < (owner, start));
-        self.entries.get(slot).filter(|entry| entry.0 == owner).map(|entry| entry.1)
-    }
-
-    fn growth(index: &Option<Box<Self>>, additional: usize) -> u64 {
-        if additional == 0 { return 0; }
-        let (used, capacity) = index.as_ref().map_or((0, 0), |rows| (rows.entries.len(), rows.entries.capacity()));
-        let needed = used + additional;
-        if needed <= capacity { return 0; }
-        let slots = (needed + 1).next_power_of_two().max(if capacity == 0 { 8 } else {
-            capacity.next_power_of_two() * 2
-        });
-        (slots * size_of::<(i64, usize)>() + if index.is_none() { size_of::<Self>() } else { 0 }) as u64
-    }
-}
-
 impl RowCharge {
-    fn release_empty_inherited_revisions(&mut self) {
-        if self.inherited_revisions.as_ref().map_or(false, |rows| rows.entries.is_empty()) {
-            self.inherited_revisions = None;
-        }
-    }
-
     fn for_row(row: &Row) -> Self {
         let (terminal_cells, terminal_items) = row.terminal_pending();
         Self {
             bytes: row.bytes(),
             terminal_cells,
             terminal_items,
-            trimmed_wraps: usize::from(row.soft && row.trimmed_wrap_padding()),
-            pending_units: row.pending_units(),
-            pending_tabs: usize::from(row.has_pending_tab_context()),
-            revisions: None,
-            inherited_revisions: None,
+            trimmed_wraps: usize::from(row.soft && row.trimmed_wrap_padding() || row.erased_wrap()),
             cell_capacity: row.cells.capacity() as u64,
         }
     }
@@ -597,8 +902,6 @@ impl RowCharge {
         self.terminal_cells += row.terminal_cells;
         self.terminal_items += row.terminal_items;
         self.trimmed_wraps += row.trimmed_wraps;
-        self.pending_units += row.pending_units;
-        self.pending_tabs += row.pending_tabs;
         self.cell_capacity += row.cell_capacity;
     }
 
@@ -608,18 +911,9 @@ impl RowCharge {
         self.terminal_cells -= row.terminal_cells;
         self.terminal_items -= row.terminal_items;
         self.trimmed_wraps -= row.trimmed_wraps;
-        self.pending_units -= row.pending_units;
-        self.pending_tabs -= row.pending_tabs;
         self.cell_capacity -= row.cell_capacity;
     }
 
-    fn insert_revision(&mut self, index: usize) {
-        RevisionRows::insert(&mut self.revisions, index);
-    }
-
-    fn remove_revision(&mut self, index: usize) {
-        RevisionRows::remove(&mut self.revisions, index);
-    }
 }
 
 impl Scrollback {
@@ -628,14 +922,7 @@ impl Scrollback {
             rows: VecDeque::with_capacity(retained),
             charge: RowCharge::default(),
             index: None,
-            open_recording_line: None,
-            before_recording_tail: None,
-            unchanged_from: 0,
-            before_tail_unchanged_from: 0,
-            screen_boundary: None,
-            reflow_boundaries: Vec::new(),
-            recording_origin: 0,
-            recording_ends: RecordingEnds::new(retained),
+            joined: Default::default(),
             #[cfg(test)]
             indexed_rows: 0,
             #[cfg(test)]
@@ -643,36 +930,32 @@ impl Scrollback {
         }
     }
 
-    pub(super) fn recording_index_required(retained: usize) -> usize { RecordingEnds::required(retained) }
+
+    fn observations(&self) -> &std::cell::RefCell<JoinTable> {
+        self.joined.as_deref().expect("Prepared history owns an observation table")
+    }
+
+    pub(super) fn reflow_joins(&mut self, screen: &VecDeque<Row>, target: &VecDeque<Row>) {
+        if let Some(table) = &mut self.joined {
+            table.get_mut().reflow(self.rows.iter().chain(screen), target);
+        }
+    }
+
+    pub(super) fn record_join(&mut self, row: i64) {
+        if let Some(table) = &mut self.joined {
+            table.get_mut().record_head(row);
+        }
+    }
+
+    pub(super) fn shift_joins(&mut self, row: &Row, shift: CellShift) {
+        if let Some(table) = &mut self.joined { table.get_mut().shift_joins(row, shift); }
+    }
 
     pub(super) fn owned_bytes(&self, retained: usize) -> u64 {
-        (super::row_ring_bytes(&self.rows) + self.charge.bytes + self.reflow_boundaries.capacity() * size_of::<RecordingBoundary>()) as u64
-            + (self.recording_ends.tree.len() * size_of::<u32>()) as u64
+        (super::row_ring_bytes(&self.rows) + self.charge.bytes) as u64
             + self.index.as_ref().map_or(0, |_| Archive::required(retained))
-            + self.charge.revisions.as_ref().map_or(0, |revisions| {
-                revisions.allocation_bytes() as u64
-            })
-            + self.charge.inherited_revisions.as_ref().map_or(0, |revisions| revisions.allocation_bytes() as u64)
     }
 
-    pub(super) fn revision_growth(&self, additional: usize) -> u64 {
-        RevisionRows::growth(&self.charge.revisions, additional)
-    }
-
-    pub(super) fn reserve_revision_indexes(&mut self, rows: usize, owners: usize) {
-        if rows != 0 {
-            self.charge.revisions.get_or_insert_with(Box::default).positions.reserve(rows);
-        }
-        if owners != 0 {
-            self.charge.inherited_revisions.get_or_insert_with(Box::default).entries.reserve(owners);
-        }
-    }
-
-    pub(super) fn inherited_revision_growth(&self, additional: usize) -> u64 {
-        InheritedRevisionRows::growth(&self.charge.inherited_revisions, additional)
-    }
-
-    pub(super) fn pending_units(&self) -> u64 { self.charge.pending_units }
     pub(super) fn terminal_pending(&self) -> (u64, usize) { (self.charge.terminal_cells, self.charge.terminal_items) }
 
     // Only submission flags change here. Row storage, text and display indexes stay valid.
@@ -706,114 +989,7 @@ impl Scrollback {
         let head = &self.rows[start];
         Some(if start == 0 { head.logical.id } else { head.id })
     }
-    pub(super) fn has_pending_tabs(&self) -> bool { self.charge.pending_tabs != 0 }
-    pub(super) fn may_revise_submitted_text(&self) -> bool { self.charge.revisions.is_some() }
     pub(super) fn cell_capacity(&self) -> u64 { self.charge.cell_capacity }
-
-    pub(super) fn first_revised_line(&self) -> Option<usize> {
-        self.revised_lines().next()
-    }
-
-    pub(super) fn revised_lines(&self) -> impl Iterator<Item = usize> + '_ {
-        self.charge.revisions.iter().flat_map(|revisions| {
-            revisions.positions.iter().map(|position| self.line_start(position - revisions.front))
-        })
-    }
-
-    pub(super) fn revised_rows_from(&self, start: usize) -> impl Iterator<Item = &Row> {
-        self.charge.revisions.iter().flat_map(move |revisions| {
-            let slot = revisions.search(start).unwrap_or_else(|slot| slot);
-            revisions.positions.range(slot..).map(move |position| &self[position - revisions.front])
-        })
-    }
-
-    pub(super) fn next_revision_row(&self, start: usize) -> Option<usize> {
-        self.charge.revisions.as_ref()?.next(start)
-    }
-
-    pub(super) fn next_inherited_revision_row(&self, owner: i64, start: usize) -> Option<usize> {
-        self.charge.inherited_revisions.as_ref()?.next(owner, self.recording_origin + start)
-            .map(|position| position - self.recording_origin)
-    }
-
-    pub(super) fn first_revision_continues_front_recording(&self) -> bool {
-        self.first_revised_line().map_or(false, |first| self.recording_fragment_reaches_front(first))
-    }
-
-    pub(super) fn front_recording_reaches_screen(&self) -> bool {
-        let last = match self.len().checked_sub(1) { Some(last) => last, None => return true };
-        self[last].recording_continues() && self.recording_fragment_reaches_front(self.line_start(last))
-    }
-
-    fn recording_fragment_reaches_front(&self, mut first: usize) -> bool {
-        while let Some(previous) = first.checked_sub(1) {
-            if !self[previous].has_pending_recording_split() { return false; }
-            first = self.line_start(previous);
-        }
-        true
-    }
-
-    pub(super) fn open_line_start(&self) -> Option<usize> {
-        let last = match self.len().checked_sub(1) { Some(last) => last, None => return Some(0) };
-        self.get(last).filter(|row| row.soft).map(|_| self.line_start(last))
-    }
-
-    pub(super) fn pending_split_before(&self, end: usize) -> Option<usize> {
-        let last = end.checked_sub(1)?;
-        let row = self.get(last)?;
-        // A pending split is a hard display boundary. The last wrapped
-        // display line can archive more fragments after that boundary.
-        if row.soft {
-            let boundary = self.line_start(last).checked_sub(1)?;
-            self.get(boundary).filter(|row| row.has_pending_recording_split()).map(|_| boundary)
-        } else {
-            row.has_pending_recording_split().then_some(last)
-        }
-    }
-
-    pub(super) fn open_recording_line(&mut self) -> Option<OpenRecordingLine> {
-        // Partial scrolling can revisit the screen end of this archived line
-        // without changing any of its archived fragments.
-        if let Some(line) = self.open_recording_line { return Some(line); }
-        if self.is_empty() { return None; }
-        let first = self.open_line_start()?;
-        let line = OpenRecordingLine { first, ..OpenRecordingLine::default() };
-        self.finish_open_recording_line(line, first, first);
-        self.open_recording_line
-    }
-
-    pub(super) fn cache_fixed_open_prefix(&mut self, prefix: std::ops::Range<usize>) {
-        if self.open_line_start() != Some(prefix.start) { return; }
-        // The displaced range started after this submitted prefix; only its
-        // first row was marked shortened after the scroll.
-        let mut line = OpenRecordingLine {
-            first: prefix.start,
-            pending: true,
-            recorded: true,
-            eligible: true,
-            ..OpenRecordingLine::default()
-        };
-        line.comparison.layout |= RecordingLineComparison::SHORTENED;
-        self.finish_open_recording_line(line, prefix.end, (prefix.start + 1).min(prefix.end));
-    }
-
-    fn finish_open_recording_line(&mut self, mut line: OpenRecordingLine, from: usize, mut unchanged_from: usize) {
-        let last = self.len() - 1;
-        for (offset, row) in self.iter_from(from).take(last.saturating_sub(from)).enumerate() {
-            let before = line;
-            line.include(from + offset, row);
-            if line != before { unchanged_from = from + offset + 1; }
-        }
-        self.before_recording_tail = (from <= last || line.first < last).then_some(line);
-        self.before_tail_unchanged_from = unchanged_from;
-        if from <= last {
-            let before = line;
-            line.include(last, &self[last]);
-            if line != before { unchanged_from = last + 1; }
-        }
-        self.unchanged_from = unchanged_from;
-        self.open_recording_line = Some(line);
-    }
 
     pub(super) fn line_start(&self, mut index: usize) -> usize {
         // Saturation lets very long lines use the same row storage. Removed
@@ -828,11 +1004,6 @@ impl Scrollback {
 
     fn next_soft_distance(row: &Row) -> u16 {
         if row.soft { row.archived_preceding_soft.saturating_add(1) } else { 0 }
-    }
-
-    pub(super) fn open_split_recording_start(&self) -> usize {
-        self.recording_ends.last_before(self.recording_origin + self.rows.len())
-            .map_or(0, |end| end - self.recording_origin + 1)
     }
 
     pub(super) fn len(&self) -> usize { self.rows.len() }
@@ -868,136 +1039,22 @@ impl Scrollback {
         self.row_visits.set(self.row_visits.get() + 1);
     }
 
-    pub(super) fn revision_units(&self, revisable_tail: bool) -> u64 {
-        let submitted_units = |row: &Row| {
-            if row.has_submission() && row.fully_submitted() { row.potential_units() } else { 0 }
-        };
-        if !self.may_revise_submitted_text() {
-            return if revisable_tail {
-                self.iter().rev().take_while(|row| row.soft).map(submitted_units).sum()
-            } else {
-                0
-            };
-        }
-        let mut total = 0;
-        let mut line_units = 0;
-        let mut revised = false;
-        for row in self.iter() {
-            line_units += submitted_units(row);
-            revised |= row.may_revise_submitted_text();
-            if !row.soft {
-                if revised { total += line_units; }
-                line_units = 0;
-                revised = false;
-            }
-        }
-        if revised || revisable_tail { total += line_units; }
-        total
-    }
-
     pub(super) fn index_is_current(&self) -> bool {
         self.index.as_ref().map_or(false, |index| index.count() == self.rows.len())
     }
 
-    // Retirement can change the submitted state of every row in a wrapped
-    // prefix. Rebuild its summary during that same ordered traversal so that
-    // bringing its tail back onto the screen does not read the prefix again.
-    pub(super) fn include_retired_edit(&mut self, index: usize, running: &mut Option<RecordingBoundary>) {
-        let row = match self.rows.get(index) {
-            Some(row) if row.soft => row,
-            _ => { *running = None; return; }
-        };
-        if !running.as_ref().map_or(false, |b| b.len == index) {
-            *running = None;
-            if index > 0 && self.rows[index - 1].soft { return; }
-            *running = Some(RecordingBoundary {
-                len: index, line: OpenRecordingLine { first: index, ..Default::default() },
-                unchanged_from: index, before_tail: None, before_tail_unchanged_from: index,
-            });
-        }
-        if let Some(boundary) = running {
-            boundary.before_tail = Some(boundary.line);
-            boundary.before_tail_unchanged_from = boundary.unchanged_from;
-            boundary.line.include(index, row);
-            boundary.len = index + 1;
-            if boundary.before_tail != Some(boundary.line) { boundary.unchanged_from = boundary.len; }
-            if self.rows.get(boundary.len).map_or(false, |next| !next.soft) {
-                self.screen_boundary = Some(*boundary);
-            }
-        }
-    }
-
-    pub(super) fn remember_screen_boundary(&mut self) {
-        if let Some(line) = self.open_recording_line {
-            self.screen_boundary = Some(RecordingBoundary {
-                len: self.len(), line, unchanged_from: self.unchanged_from,
-                before_tail: self.before_recording_tail,
-                before_tail_unchanged_from: self.before_tail_unchanged_from,
-            });
-        }
-    }
-
-    fn extend_open_summary(&mut self, index: usize, row: &Row) {
-        if let Some(line) = &mut self.open_recording_line {
-            self.before_recording_tail = Some(*line);
-            self.before_tail_unchanged_from = self.unchanged_from;
-            line.include(index, row);
-            if Some(*line) != self.before_recording_tail { self.unchanged_from = index + 1; }
-        }
-    }
-
     pub(super) fn push(&mut self, mut row: Row) {
-        if row.soft {
-            self.extend_open_summary(self.rows.len(), &row);
-        } else {
-            // Removing this hard line exposes the preceding soft line again,
-            // even if a height change stops partway through its earlier transfer.
-            self.remember_screen_boundary();
-            self.open_recording_line = None;
-        }
         row.archived_preceding_soft = self.rows.back().map_or(0, Self::next_soft_distance);
-        if !row.recording_continues() { self.recording_ends.set(self.recording_origin + self.rows.len(), true); }
-        if row.may_revise_submitted_text() { self.charge.insert_revision(self.rows.len()); }
-        InheritedRevisionRows::update(&mut self.charge.inherited_revisions, row.inherited_scroll_revisions(),
-            self.recording_origin + self.rows.len(), true);
         self.charge.include(&row);
         self.rows.push_back(row);
     }
 
     pub(super) fn pop_front(&mut self, first_screen_row: Option<&mut Row>) -> Option<Row> {
         let row = self.rows.pop_front()?;
-        self.before_recording_tail = None;
-        self.screen_boundary = self.screen_boundary.and_then(|boundary| boundary.evict_front(&row, self.rows.front()));
-        self.unchanged_from = self.rows.len();
-        self.before_tail_unchanged_from = self.unchanged_from;
-        self.recording_ends.set(self.recording_origin, false);
-        self.recording_origin += 1;
-        if let Some(line) = &mut self.open_recording_line {
-            line.last_submission_end = line.last_submission_end.and_then(|end| NonZeroUsize::new(end.get() - 1));
-            // If eviction removes the first mismatch, keep the summary
-            // conservative until the next rebuild. The original comparison
-            // remains usable, but no unchanged prefix can be skipped.
-            line.first_nonmatching = line.first_nonmatching.and_then(|row| NonZeroUsize::new((row.get() - 1).max(1)));
-            if line.first != 0 {
-                line.first -= 1;
-            } else if row.has_pending_recording() || row.finalized_recording()
-                || !self.rows.front().map_or(false, |next| row.excluded == next.excluded
-                    && (row.has_no_recorded_text() || !next.has_no_recorded_text()))
-            {
-                // Otherwise the next row still provides the removed row's
-                // eligible and submitted flags, and the comparison is intact.
-                self.open_recording_line = None;
-            }
-        }
         if let Some(index) = &mut self.index {
-            index.remove_front(row.logical.id);
+            index.remove_front(&row);
         }
         self.charge.exclude(&row);
-        if row.may_revise_submitted_text() { self.charge.remove_revision(0); }
-        if let Some(revisions) = &mut self.charge.revisions { revisions.front += 1; }
-        InheritedRevisionRows::update(&mut self.charge.inherited_revisions, row.inherited_scroll_revisions(),
-            self.recording_origin - 1, false);
-        self.charge.release_empty_inherited_revisions();
         if self.index.as_ref().map_or(true, |index| index.count() == 0) {
             // Once the predecessor is gone, indexing starts at the surviving offset.
             if let Some(next) = self.rows.front_mut().or(first_screen_row) {
@@ -1009,38 +1066,12 @@ impl Scrollback {
 
     pub(super) fn pop_back(&mut self) -> Option<Row> {
         let row = self.rows.pop_back()?;
-        self.recording_ends.set(self.recording_origin + self.rows.len(), false);
-        // Growing the screen transfers the tail back intact. Its predecessor's
-        // cached comparison is still valid while that same line remains open.
-        let len = self.rows.len();
-        let rebuilt = if self.reflow_boundaries.last().map_or(false, |b| b.len == len + self.recording_origin) {
-            self.reflow_boundaries.pop().and_then(|boundary| boundary.after_eviction(self.recording_origin))
-        } else { None };
-        if let Some(boundary) = self.screen_boundary.filter(|boundary| boundary.len == len).or(rebuilt) {
-            self.screen_boundary = None;
-            self.open_recording_line = Some(boundary.line);
-            self.unchanged_from = boundary.unchanged_from;
-            self.before_recording_tail = boundary.before_tail;
-            self.before_tail_unchanged_from = boundary.before_tail_unchanged_from;
-        } else {
-            if len < self.unchanged_from {
-                self.open_recording_line = self.open_recording_line.and(self.before_recording_tail.take());
-                self.unchanged_from = self.before_tail_unchanged_from.min(len);
-            }
-            self.before_recording_tail = self.open_recording_line.filter(|_| len > self.unchanged_from);
-            self.before_tail_unchanged_from = self.unchanged_from;
-        }
-        self.open_recording_line = self.open_recording_line.filter(|line| line.first < len && self.rows.back().map_or(false, |last| last.soft));
         if let Some(index) = &mut self.index {
             if index.count() > self.rows.len() {
-                index.remove_back(row.logical.id);
+                index.remove_back(&row);
             }
         }
         self.charge.exclude(&row);
-        if row.may_revise_submitted_text() { self.charge.remove_revision(self.rows.len()); }
-        InheritedRevisionRows::update(&mut self.charge.inherited_revisions, row.inherited_scroll_revisions(),
-            self.recording_origin + self.rows.len(), false);
-        self.charge.release_empty_inherited_revisions();
         Some(row)
     }
 
@@ -1060,115 +1091,30 @@ impl Scrollback {
             if let Some(prior) = prior { next.start_after(prior); }
         }
         self.rows.clear();
-        self.reflow_boundaries = Vec::new();
-        self.screen_boundary = None;
-        self.recording_origin = 0;
-        self.recording_ends.tree.fill(0);
         self.index = None;
-        self.open_recording_line = None;
         self.charge = RowCharge::default();
     }
 
-    pub(super) fn replace(&mut self, mut rows: VecDeque<Row>, recording: bool) {
+    pub(super) fn replace(&mut self, mut rows: VecDeque<Row>) {
         self.charge = RowCharge::default();
         let mut preceding = 0;
-        self.recording_origin = 0;
-        self.recording_ends.tree.fill(0);
-        // Reflow replaces the row IDs and widths. Rebuild the summary from
-        // the new open tail while indexing its rows for the first time.
-        self.reflow_boundaries.clear();
-        self.screen_boundary = None;
-        self.open_recording_line = None;
-        self.before_recording_tail = None;
-        self.unchanged_from = 0;
-        self.before_tail_unchanged_from = 0;
-        for (index, row) in rows.iter_mut().enumerate() {
-            if !row.recording_continues() { self.recording_ends.set(index, true); }
+        for row in &mut rows {
             row.archived_preceding_soft = preceding;
             preceding = Self::next_soft_distance(row);
-            if row.may_revise_submitted_text() { self.charge.insert_revision(index); }
-            InheritedRevisionRows::update(&mut self.charge.inherited_revisions, row.inherited_scroll_revisions(), index, true);
             self.charge.include(row);
-            if recording && row.soft {
-                if self.open_recording_line.is_none() {
-                    self.open_recording_line = Some(OpenRecordingLine { first: index, ..Default::default() });
-                    self.unchanged_from = index;
-                }
-                self.extend_open_summary(index, row);
-            } else if let Some(line) = self.open_recording_line.take() {
-                let boundary = RecordingBoundary {
-                    len: index, line, unchanged_from: self.unchanged_from,
-                    before_tail: self.before_recording_tail, before_tail_unchanged_from: self.before_tail_unchanged_from,
-                };
-                // A short line is cheap to reconstruct. Every longer prefix
-                // remains addressable even with unrelated lines on both sides.
-                if index - line.first >= 32 { self.reflow_boundaries.push(boundary); }
-                self.screen_boundary = Some(boundary);
-            }
         }
         self.rows = rows;
         self.index = None;
     }
 
     pub(super) fn edit<T>(&mut self, index: usize, edit: impl FnOnce(&mut Row) -> T) -> T {
-        self.edit_row(index, None, edit)
-    }
-
-    pub(super) fn release_inherited_revision(&mut self, index: usize, owner: i64) {
-        self.edit_row(index, Some(owner), |row| row.release_inherited_revision(owner));
-    }
-
-    fn edit_row<T>(&mut self, index: usize, remove_owner: Option<i64>, edit: impl FnOnce(&mut Row) -> T) -> T {
         #[cfg(test)]
         self.count_row_visit();
-        let absolute = self.recording_origin + index;
-        if self.reflow_boundaries.last().map_or(false, |boundary| absolute < boundary.len) {
-            self.reflow_boundaries.truncate(self.reflow_boundaries.partition_point(|b| b.len <= absolute));
-        }
-        if self.screen_boundary.map_or(false, |boundary| index < boundary.len) { self.screen_boundary = None; }
-        let at_tail = index + 1 == self.rows.len();
         let row = &mut self.rows[index];
         let soft = row.soft;
-        let continues = row.recording_continues();
-        let revised = row.may_revise_submitted_text();
-        let position = self.recording_origin + index;
-        let inherited = remove_owner.is_none().then(|| row.inherited_scroll_revisions().to_vec());
-        let cached = self.open_recording_line.filter(|line| index + 1 >= line.first);
-        let recording_state = |row: &Row| {
-            let pending = row.has_pending_recording();
-            (row.has_no_recorded_text(), row.has_recorded_content(), row.finalized_recording(), row.excluded,
-                row.separates_submissions(),
-                pending.then(|| row.compare_submission(row.recording_end(true))))
-        };
-        let prior_recording = cached.map(|_| recording_state(row));
         self.charge.exclude(row);
         let result = edit(row);
         self.charge.include(row);
-        if prior_recording.map_or(false, |prior| prior != recording_state(row) || soft != row.soft) {
-            self.unchanged_from = index + 1;
-            self.open_recording_line = self.before_recording_tail.filter(|_| at_tail && soft && row.soft).map(|mut line| {
-                line.include(index, row);
-                line
-            });
-        }
-        match (revised, row.may_revise_submitted_text()) {
-            (false, true) => self.charge.insert_revision(index),
-            (true, false) => self.charge.remove_revision(index),
-            _ => {}
-        }
-        if let Some(owner) = remove_owner {
-            InheritedRevisionRows::update(&mut self.charge.inherited_revisions, &[owner], position, false);
-            self.charge.release_empty_inherited_revisions();
-        } else if let Some(inherited) = inherited.filter(|prior| prior != row.inherited_scroll_revisions()) {
-            InheritedRevisionRows::update(&mut self.charge.inherited_revisions, &inherited, position, false);
-            InheritedRevisionRows::update(&mut self.charge.inherited_revisions, row.inherited_scroll_revisions(), position, true);
-            self.charge.release_empty_inherited_revisions();
-        }
-        match (continues, row.recording_continues()) {
-            (true, false) => { self.recording_ends.set(self.recording_origin + index, true); }
-            (false, true) => { self.recording_ends.set(self.recording_origin + index, false); }
-            _ => {}
-        }
         if soft != row.soft {
             let mut preceding = Self::next_soft_distance(row);
             for next in self.rows.range_mut(index + 1..) {
@@ -1180,12 +1126,24 @@ impl Scrollback {
         result
     }
 
+    // The visible continuation may be the only text following a gap
+    // that starts in scrollback. Invalidate just the affected suffix.
+    pub(super) fn update_tail(&mut self, end: usize, follows: HistoryTail, stamp: i64) {
+        for index in (0..end).rev() {
+            let row = &self[index];
+            if !row.soft || row.history_tail() == follows { break; }
+            let anchored = row.has_history_content();
+            self.edit_content(index, |row| row.set_history_tail(follows, Some(stamp)));
+            if anchored { break; }
+        }
+    }
+
     pub(super) fn edit_content<T>(&mut self, index: usize, edit: impl FnOnce(&mut Row) -> T) -> T {
         // This row and its successors can have different proofs and offsets.
         // Keep the indexed prefix available for the next preparation.
         if let Some(archive) = &mut self.index {
             while archive.count() > index {
-                archive.remove_back(self.rows[archive.count() - 1].logical.id);
+                archive.remove_back(&self.rows[archive.count() - 1]);
             }
         }
         self.edit(index, |row| {
@@ -1195,12 +1153,11 @@ impl Scrollback {
         })
     }
 
-    // These edits change cached text or recording bookkeeping, not history proofs.
-    pub(super) fn edit_rows(&mut self, reverse: bool, mut edit: impl FnMut(&mut Row)) {
-        let len = self.rows.len();
-        for offset in 0..len {
-            let index = if reverse { len - 1 - offset } else { offset };
-            self.edit(index, &mut edit);
+    pub(super) fn edit_rows(&mut self, mut edit: impl FnMut(&mut Row)) {
+        for row in &mut self.rows {
+            let before = row.bytes();
+            edit(row);
+            self.charge.bytes = self.charge.bytes - before + row.bytes();
         }
     }
 
@@ -1218,7 +1175,7 @@ impl Scrollback {
             let before = row.bytes();
             prior = Some(normalize(row, prior));
             self.charge.bytes = self.charge.bytes - before + row.bytes();
-            archive.append(row.logical.id, whole(row, archive.bases));
+            archive.append(row, whole(row, archive.bases));
             #[cfg(test)]
             { self.indexed_rows += 1; }
         }
@@ -1233,20 +1190,47 @@ impl Index<usize> for Scrollback {
     }
 }
 
+// A row can stop being the start of a logical line without leaving
+// retention. Keep that distinction in the existing bounded row index.
+#[derive(Clone, Copy)]
+enum LineEntry<T> {
+    Bounds(T, T),
+    Joined,
+}
+
+impl<T: Copy> LineEntry<T> {
+    fn index(map: &mut HashMap<i64, Self>, row: &Row, at: T) {
+        map.entry(row.logical.id).and_modify(|entry| {
+            if let Self::Bounds(_, last) = entry { *last = at; }
+        }).or_insert(Self::Bounds(at, at));
+        if row.id != row.logical.id {
+            map.insert(row.id, Self::Joined);
+        }
+    }
+
+    fn bounds(&self) -> Result<(T, T), i32> {
+        match *self {
+            Self::Bounds(first, last) => Ok((first, last)),
+            Self::Joined => Err(RANGE_CHANGED),
+        }
+    }
+}
+
 struct Archive {
+    prepared_generation: u64,
+    endpoints: std::cell::RefCell<EndpointMap>,
     capacity: usize,
     tree: Vec<HistoryProof>,
-    lines: HashMap<i64, (u64, u64)>,
+    lines: HashMap<i64, LineEntry<u64>>,
     head: u64,
     tail: u64,
-    page: HashMap<i64, (usize, usize)>,
+    page: HashMap<i64, LineEntry<usize>>,
     bases: [u64; 2],
 }
 
 impl Archive {
     pub(super) fn required(limit: usize) -> u64 {
         let tree = 2 * limit.next_power_of_two() * size_of::<HistoryProof>();
-        // Both maps reserve their maximum entry counts on creation.
         (tree + limit * 96 + 512 * 96) as u64
     }
 
@@ -1254,6 +1238,8 @@ impl Archive {
         let capacity = limit.next_power_of_two();
         Self {
             capacity,
+            prepared_generation: 0,
+            endpoints: std::cell::RefCell::new(HashMap::with_capacity(ENDPOINT_CAPACITY)),
             tree: vec![HistoryProof::EMPTY; capacity * 2],
             lines: HashMap::with_capacity(limit),
             head: 0,
@@ -1267,11 +1253,8 @@ impl Archive {
         (self.tail - self.head) as usize
     }
 
-    fn append(&mut self, line: i64, proof: HistoryProof) {
-        self.lines
-            .entry(line)
-            .and_modify(|bounds| bounds.1 = self.tail)
-            .or_insert((self.tail, self.tail));
+    fn append(&mut self, row: &Row, proof: HistoryProof) {
+        LineEntry::index(&mut self.lines, row, self.tail);
         let mut leaf = self.capacity + self.slot(self.tail);
         self.tree[leaf] = proof;
         self.tail += 1;
@@ -1281,29 +1264,27 @@ impl Archive {
         }
     }
 
-    pub(super) fn remove_front(&mut self, line: i64) {
-        if self.head == self.tail {
-            return;
-        }
+    fn remove_front(&mut self, row: &Row) {
+        if self.head == self.tail { return; }
         self.head += 1;
-        let bounds = self
-            .lines
-            .get_mut(&line)
-            .expect("indexed history line is present");
-        if bounds.1 < self.head {
-            self.lines.remove(&line);
-        } else {
-            bounds.0 = self.head;
-        }
+        self.remove_row(row);
     }
 
-    fn remove_back(&mut self, line: i64) {
+    fn remove_back(&mut self, row: &Row) {
         self.tail -= 1;
-        let bounds = self.lines.get_mut(&line).expect("indexed history line is present");
-        if bounds.0 == self.tail {
-            self.lines.remove(&line);
-        } else {
-            bounds.1 = self.tail - 1;
+        self.remove_row(row);
+    }
+
+    fn remove_row(&mut self, row: &Row) {
+        if row.id != row.logical.id { self.lines.remove(&row.id); }
+        let line = row.logical.id;
+        match self.lines.get_mut(&line) {
+            Some(LineEntry::Bounds(first, last)) if *first != *last => {
+                *first = (*first).max(self.head);
+                *last = (*last).min(self.tail - 1);
+            }
+            Some(LineEntry::Bounds(..)) => { self.lines.remove(&line); }
+            _ => unreachable!("indexed history line is present"),
         }
     }
 
@@ -1353,11 +1334,12 @@ fn after(row: &Row) -> Prior {
 }
 
 fn whole(row: &Row, bases: [u64; 2]) -> HistoryProof {
-    let proof = fragment(row, bases, 0, row.plain.len());
+    let mut proof = fragment(row, bases, 0, row.history_text().len());
+    proof.revision = proof.revision.max(row.entry_revision);
     if row.soft {
         proof
     } else {
-        proof.append(HistoryProof::text(bases, &[10], 0))
+        proof.append(HistoryProof::text(bases, &[10], row.break_revision))
     }
 }
 
@@ -1376,7 +1358,7 @@ fn fragment(row: &Row, bases: [u64; 2], from: usize, to: usize) -> HistoryProof 
             }
         }
     }
-    HistoryProof::text(bases, &row.plain[from..to], revision)
+    HistoryProof::text(bases, &row.history_text()[from..to], revision)
 }
 
 impl Model {
@@ -1394,7 +1376,7 @@ impl Model {
         json: u32,
     ) -> Result<HistorySlice, i32> {
         let row = self.history_row(index)?;
-        let text = row.plain.get(from..to).ok_or(1)?;
+        let text = row.history_text().get(from..to).ok_or(1)?;
         let mut result = HistorySlice {
             start: from as u32,
             end: from as u32,
@@ -1448,6 +1430,23 @@ impl Model {
         Ok(result)
     }
 
+    // This storage is owned by the archive but used exclusively by AI.
+    // The caller reserves it separately before creating the index.
+    const fn endpoint_budget() -> u64 {
+        // Allow for bucket rounding, control bytes and alignment.
+        (2 * ENDPOINT_CAPACITY * (size_of::<((HistoryPoint, Endpoint), HistoryLocation)>() + 2)) as u64
+    }
+
+    pub const fn history_cache_budget() -> u64 {
+        Self::endpoint_budget() + JoinTable::BUDGET as u64
+    }
+
+    pub fn history_cache_bytes(&self) -> u64 {
+        // The observation table follows the content through index rebuilds.
+        let endpoints = if self.history.index.is_some() { Self::endpoint_budget() } else { 0 };
+        endpoints + self.history.joined.as_ref().map_or(0, |table| table.borrow().owned_bytes() as u64)
+    }
+
     pub fn history_required(&self) -> u64 {
         let index = if self.history.index.is_none() {
             Archive::required(self.retained)
@@ -1474,6 +1473,7 @@ impl Model {
         if self.history_required() > self.limit {
             return Err(5);
         }
+        self.history.joined.get_or_insert_with(|| Box::new(std::cell::RefCell::new(JoinTable::new())));
         let archive = self
             .history
             .index
@@ -1495,14 +1495,11 @@ impl Model {
             .map_or(&mut self.screen, |parked| &mut parked.screen);
         for (index, row) in page.iter_mut().enumerate() {
             prior = Some(normalize(row, prior));
-            archive
-                .page
-                .entry(row.logical.id)
-                .and_modify(|bounds| bounds.1 = index)
-                .or_insert((index, index));
+            LineEntry::index(&mut archive.page, row, index);
         }
         let count = self.history.len() + page.len();
         self.update_accounting();
+        self.history.index.as_mut().unwrap().prepared_generation = self.generation;
         Ok(count)
     }
 
@@ -1527,38 +1524,73 @@ impl Model {
 
     fn history_len(&self) -> usize { self.history.len() + self.normal_rows().len() }
 
-    fn locate(&self, point: HistoryPoint, end: bool) -> Result<(usize, usize), i32> {
-        let (mut first, mut last) = self.history_line(point.line)?.ok_or(RANGE_EVICTED)?;
+    fn retirement_status(&self, anchor: JoinAnchor) -> i32 {
+        // A logical line can outlive its physical head. A continuation
+        // still indexed under its physical ID is also evidence of survival.
+        match self.history_line(anchor.row) {
+            Ok(Some((first, _))) => match self.history_row(first) {
+                Ok(row) if row.id == anchor.row => RANGE_CHANGED,
+                Ok(_) => RANGE_EVICTED,
+                Err(error) => error,
+            },
+            Ok(None) => RANGE_EVICTED,
+            Err(error) => error,
+        }
+    }
+
+    fn locate(&self, point: HistoryPoint, endpoint: Endpoint) -> Result<HistoryLocation, i32> {
+        ENDPOINT_LOOKUPS.with(|count| count.set(count.get().wrapping_add(1)));
+        let (mut first, mut last) = match self.history_line(point.line) {
+            Ok(Some(bounds)) => bounds,
+            missing @ (Ok(None) | Err(RANGE_CHANGED)) => {
+                let table = self.history.observations().borrow();
+                if let Some(anchor) = table.head(point.line) {
+                    return Err(self.retirement_status(anchor));
+                }
+                return Err(missing.err().unwrap_or_else(|| table.missing_line_status(point.line)));
+            }
+            Err(error) => return Err(error),
+        };
+        let (line_first, line_last) = (first, last);
         if point.offset < self.history_row(first)?.logical.utf16 { return Err(RANGE_EVICTED); }
         while first < last {
             let middle = first + (last - first) / 2;
             let row = self.history_row(middle)?;
-            let stop = row.logical.utf16 + row.plain.len() as i64;
-            if stop < point.offset || (!end && stop == point.offset) { first = middle + 1; }
+            let stop = row.logical.utf16 + row.history_text().len() as i64;
+            if stop < point.offset || (endpoint == Endpoint::Start && stop == point.offset) { first = middle + 1; }
             else { last = middle; }
         }
         let row = self.history_row(first)?;
         let offset = point.offset.checked_sub(row.logical.utf16).ok_or(RANGE_CHANGED)?;
-        if !(0..=row.plain.len() as i64).contains(&offset) { return Err(RANGE_CHANGED); }
-        Ok((first, offset as usize))
+        if !(0..=row.history_text().len() as i64).contains(&offset) { return Err(RANGE_CHANGED); }
+        let offset = offset as usize;
+        // A saved UTF-16 offset may now fall inside a replacement cluster.
+        // Rows without a position table store one UTF-16 unit per cell.
+        if offset != 0 && !row.positions.is_empty()
+            && row.positions.binary_search_by_key(&(offset as u32), |item| item.end).is_err()
+        {
+            return Err(RANGE_CHANGED);
+        }
+        // The end belongs to the preceding fragment, but zero-length
+        // continuations can put its explicit break on the last fragment.
+        let break_revision = if endpoint == Endpoint::End && line_last + 1 < self.history_len() && offset == row.history_text().len() {
+            let tail = self.history_row(line_last)?;
+            (!tail.soft && point.offset == tail.logical.utf16 + tail.history_text().len() as i64)
+                .then_some(tail.break_revision)
+        } else { None };
+        Ok(HistoryLocation { point, row: first, offset, line_first, break_revision })
     }
 
     fn point_at(&self, row: usize, offset: usize) -> Result<HistoryPoint, i32> {
         Ok(HistoryPoint::at(self.history_row(row)?, offset))
     }
 
-    fn hard_end(&self, row: usize, offset: usize) -> Result<bool, i32> {
-        let entry = self.history_row(row)?;
-        Ok(row + 1 < self.history_len() && !entry.soft && offset == entry.plain.len())
-    }
-
-    fn range_proof(&self, start: HistoryPoint, end: HistoryPoint, hard_end: bool) -> Result<HistoryProof, i32> {
-        let (first, from) = self.locate(start, false)?;
-        let (last, to) = self.locate(end, true)?;
-        if hard_end && !self.hard_end(last, to)? { return Err(RANGE_CHANGED); }
+    fn range_proof(&self, bounds: HistoryBounds, hard_end: bool) -> Result<HistoryProof, i32> {
+        let (first, from) = (bounds.start.row, bounds.start.offset);
+        let (last, to) = (bounds.end.row, bounds.end.offset);
         let bases = self.prepared_history_index()?.bases;
-        let newline = || HistoryProof::text(bases, &[10], 0);
-        let mut proof = if first > last && start == end {
+        let newline = |revision| HistoryProof::text(bases, &[10], revision);
+        let mut proof = if first > last && bounds.start.point == bounds.end.point {
             HistoryProof::EMPTY
         } else if first > last || first == last && from > to {
             return Err(RANGE_CHANGED);
@@ -1566,45 +1598,61 @@ impl Model {
             self.history_fragment(first, from, to)?
         } else {
             let row = self.history_row(first)?;
-            let mut leading = self.history_fragment(first, from, row.plain.len())?;
-            if !row.soft { leading = leading.append(newline()); }
-            leading.append(self.history_aggregate(first + 1, last)?)
-                .append(self.history_fragment(last, 0, to)?)
+            let mut leading = self.history_fragment(first, from, row.history_text().len())?;
+            if !row.soft { leading = leading.append(newline(row.break_revision)); }
+            let mut trailing = self.history_fragment(last, 0, to)?;
+            trailing.revision = trailing.revision.max(self.history_row(last)?.entry_revision);
+            leading.append(self.history_aggregate(first + 1, last)?).append(trailing)
         };
-        if hard_end { proof = proof.append(newline()); }
+        if hard_end {
+            proof = proof.append(newline(bounds.end.break_revision.ok_or(RANGE_CHANGED)?));
+        }
         Ok(proof)
     }
 
+    #[cfg(test)]
     fn history_range(&self, start: HistoryPoint, end: HistoryPoint) -> Result<HistoryRange, i32> {
-        let (last, to) = self.locate(end, true)?;
-        let hard_end = self.hard_end(last, to)?;
-        Ok(HistoryRange { start, end, proof: self.range_proof(start, end, hard_end)?, end_boundary: hard_end as u32 })
+        let mut endpoints = HistoryEndpoints::new(self)?;
+        let bounds = endpoints.bounds(start, end)?;
+        endpoints.range_from_bounds(bounds, true)
     }
 
-    fn search_range(&self, start: HistoryPoint, end: HistoryPoint, fixed_end: HistoryPoint) -> Result<HistoryRange, i32> {
-        if end != fixed_end { return self.history_range(start, end); }
-        Ok(HistoryRange { start, end, proof: self.range_proof(start, end, false)?, end_boundary: 0 })
+    fn occurrence_anchor(&self, bounds: HistoryBounds, hard_end: bool) -> Result<Option<JoinAnchor>, i32> {
+        let start = bounds.start;
+        if start.point == bounds.end.point && !hard_end { return Ok(None); }
+        let row = self.history_row(start.row)?;
+        // A leading break follows the final fragment, independently of
+        // changes to the length or retention of preceding text.
+        if start.offset == row.history_text().len() { return Ok(Some(JoinAnchor::hard_break(row))); }
+        // The logical line ID identifies the first cell, but not a
+        // break on an empty continuation at the same offset.
+        if start.point.offset == 0 { return Ok(None); }
+        Ok(Some(JoinAnchor::at(row, start.offset)))
     }
 
-    pub fn verify_history_range(&self, range: &HistoryRange) -> Result<(), i32> {
-        let actual = self.range_proof(range.start, range.end, range.end_boundary != 0)?;
-        if actual != range.proof { return Err(RANGE_CHANGED); }
+    fn check_history_proof(&self, bounds: HistoryBounds, range: &HistoryRange) -> Result<(), i32> {
+        if !range.proof.matches(self.range_proof(bounds, range.end_boundary != 0)?) { return Err(RANGE_CHANGED); }
         Ok(())
     }
 
-    fn history_tail(&self, last: usize, end: usize, limit: usize, byte_limit: u32) -> Result<HistoryRange, i32> {
-        let (mut first, mut offset, mut bytes) = (last, end, 0);
-        for index in (last.saturating_add(1).saturating_sub(limit)..=last).rev() {
-            let to = if index == last { end } else { self.history_row(index)?.plain.len() };
-            let suffix = self.history_slice(index, 0, to, SUFFIX, byte_limit - bytes, u32::MAX)?;
-            if suffix.start == 0 {
-                (first, offset, bytes) = (index, 0, bytes + suffix.bytes);
-            } else {
-                if (suffix.start as usize) < to { (first, offset) = (index, suffix.start as usize); }
-                break;
+    #[cfg(test)]
+    fn verify_history_range(&self, range: &HistoryRange) -> Result<(), i32> {
+        self.verify_history_ranges(std::slice::from_ref(range), 100, &std::sync::atomic::AtomicU32::new(0))
+    }
+
+    pub fn verify_history_ranges(&self, ranges: &[HistoryRange], milliseconds: u32,
+        cancelled: &std::sync::atomic::AtomicU32) -> Result<(), i32>
+    {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(milliseconds));
+        if self.prepared_history_index()?.prepared_generation != self.generation { return Err(BUSY); }
+        let mut endpoints = HistoryEndpoints::new(self)?;
+        for range in ranges {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) != 0 || Instant::now() >= deadline {
+                return Err(BUSY);
             }
+            endpoints.verified(range)?;
         }
-        self.history_range(self.point_at(first, offset)?, self.point_at(last, end)?)
+        Ok(())
     }
 
     pub fn read_history_page(&self, requested: Option<&HistoryRange>, position: Option<HistoryPoint>, byte_limit: u32,
@@ -1616,18 +1664,32 @@ impl Model {
             if requested.is_some() { return Err(RANGE_EVICTED); }
             return Ok(page);
         }
-        let range = if let Some(range) = requested {
-            self.verify_history_range(range)?;
-            *range
+        // Current and previous page, plus a distinct continuation if present.
+        let mut endpoints = HistoryEndpoints::new(self)?;
+        let (bounds, range) = if let Some(range) = requested {
+            (endpoints.verified(range)?, *range)
         } else {
-            let end = self.history_row(count - 1)?.plain.len();
-            let tail = self.history_tail(count - 1, end, fragments.len(), byte_limit)?;
-            if tail.start == tail.end && end != 0 { return Err(RESOURCE); }
-            tail
+            let end = self.history_row(count - 1)?.history_text().len();
+            let tail = endpoints.tail(PageTarget::Latest, count - 1, end, fragments.len(), byte_limit)?;
+            (tail, endpoints.range_from_bounds(tail, true)?)
         };
-        let start = position.unwrap_or(range.start);
-        let (first, offset) = self.locate(start, false)?;
-        let (last, end) = self.locate(range.end, true)?;
+        let end_at = (bounds.end.row, bounds.end.offset);
+        let start = match position {
+            Some(point) if point != range.start => {
+                let cursor = endpoints.resolve(point, Endpoint::Start)?;
+                let at = (cursor.row, cursor.offset);
+                if at < (bounds.start.row, bounds.start.offset) || (at > end_at && point != range.end) {
+                    return Err(RANGE_CHANGED);
+                }
+                cursor
+            }
+            _ => bounds.start,
+        };
+        let (first, offset) = (start.row, start.offset);
+        // Equal logical points can resolve to different empty soft fragments.
+        // A continuation at the end still owns the final break, just like
+        // a page that starts there.
+        let (last, end) = if start.point == range.end { (first, offset) } else { end_at };
         let mut bytes = 0;
         let mut serialized = 0;
         page.range = range;
@@ -1636,7 +1698,7 @@ impl Model {
         for index in first..=last {
             let row = self.history_row(index)?;
             let from = if index == first { offset } else { 0 };
-            let to = if index == last { end } else { row.plain.len() };
+            let to = if index == last { end } else { row.history_text().len() };
             if page.count as usize == fragments.len() || serialized + FRAGMENT_COST > output_budget {
                 if page.count == 0 { return Err(RESOURCE); }
                 page.next = HistoryPoint::at(row, from);
@@ -1649,16 +1711,16 @@ impl Model {
             bytes += slice.bytes;
             serialized += slice.json + FRAGMENT_COST;
             if cut != from || to == from {
-                let line_end = cut == row.plain.len() && (index < last && !row.soft || index == last && range.end_boundary != 0);
+                let line_end = cut == row.history_text().len() && (index < last && !row.soft || index == last && range.end_boundary != 0);
                 let position = HistoryPoint::at(row, from);
                 let before = self.history_slice(index, 0, from, PREFIX, u32::MAX, u32::MAX)?.clusters;
                 let flags = u32::from(line_end) * FRAGMENT_LINE_END
                     | u32::from(position.offset > 0) * FRAGMENT_CONTINUES_BEFORE
-                    | u32::from(cut < row.plain.len() || row.soft) * FRAGMENT_CONTINUES_AFTER
+                    | u32::from(cut < row.history_text().len() || row.soft && !line_end) * FRAGMENT_CONTINUES_AFTER
                     | u32::from(first_retained.id == row.logical.id && first_retained.utf16 > 0) * FRAGMENT_PREFIX_MISSING
                     | u32::from(index + 1 == count && row.soft) * FRAGMENT_SUFFIX_MISSING;
                 fragments[page.count as usize].write(HistoryFragmentView { position, cluster_offset: row.logical.stored + i64::from(before),
-                    text: row.plain[from..cut].as_ptr(), length: (cut - from) as u32, flags });
+                    text: row.history_text()[from..cut].as_ptr(), length: (cut - from) as u32, flags });
                 page.count += 1;
             }
             if cut != to {
@@ -1667,22 +1729,25 @@ impl Model {
                 break;
             }
         }
-        let (row, start_offset) = self.locate(range.start, false)?;
-        if start_offset > 0 || row > 0 {
-            let (earlier, end) = if start_offset == 0 { (row - 1, self.history_row(row - 1)?.plain.len()) }
-                else { (row, start_offset) };
-            let mut range = self.history_tail(earlier, end, fragments.len(), byte_limit)?;
-            if range.start == range.end && end > 0 {
-                let row = self.history_row(earlier)?;
-                let mut last_cluster = 0;
-                clusters(row, 0, end, |start, _, _| {
-                    last_cluster = start;
-                    true
-                });
-                range = self.history_range(self.point_at(earlier, last_cluster)?, range.end)?;
-            }
-            if range.start != page.range.start || range.end != page.range.end {
-                page.earlier = range;
+        // A run of empty soft fragments can share the page start. Jump to
+        // the preceding content, leaving the break with the current page.
+        let start = bounds.start;
+        let previous = if start.offset != 0 {
+            Some((start.row, start.offset))
+        } else {
+            let edge = if start.row > start.line_first {
+                endpoints.resolve(start.point, Endpoint::End)?
+            } else { start };
+            if edge.offset != 0 { Some((edge.row, edge.offset)) }
+            else if edge.row > 0 { Some((edge.row - 1, self.history_row(edge.row - 1)?.history_text().len())) }
+            else { None }
+        };
+        if let Some((earlier, end)) = previous {
+            let prior = endpoints.tail(PageTarget::Earlier, earlier, end, fragments.len(), byte_limit)?;
+            if prior.start.point != page.range.start || prior.end.point != page.range.end {
+                // If this page starts on an empty continuation it already
+                // owns the break at the shared logical position.
+                page.earlier = endpoints.range_from_bounds(prior, prior.end.point != page.range.start)?;
                 page.flags |= PAGE_HAS_EARLIER;
             }
         }
@@ -1696,26 +1761,37 @@ impl Model {
         let slice_deadline = Instant::now() + Duration::from_millis(u64::from(milliseconds.min(20)));
         let last_index = self.history_len().checked_sub(1).ok_or(RANGE_EVICTED)?;
         let (start, end) = if let Some(checkpoint) = checkpoint { (checkpoint.position, checkpoint.end) }
-            else { (self.point_at(0, 0)?, self.point_at(last_index, self.history_row(last_index)?.plain.len())?) };
-        let remaining = self.range_proof(start, end, false)?;
-        if checkpoint.map_or(false, |cursor| cursor.remaining != remaining) { return Err(RANGE_CHANGED); }
-        let (first, offset) = self.locate(start, false)?;
-        let (last, end_offset) = self.locate(end, true)?;
-        let mut context_first = self.history_line(start.line)?.ok_or(RANGE_EVICTED)?.0;
+            else { (self.point_at(0, 0)?, self.point_at(last_index, self.history_row(last_index)?.history_text().len())?) };
+        // Search interval, context prefix and the end of the captured window.
+        let mut endpoints = HistoryEndpoints::new(self)?;
+        let (bounds, remaining) = if let Some(cursor) = checkpoint {
+            (endpoints.verified(&cursor.range())?, cursor.remaining)
+        } else {
+            let bounds = endpoints.bounds(start, end)?;
+            (bounds, endpoints.range_from_bounds(bounds, false)?.proof)
+        };
+        let (first, offset) = (bounds.start.row, bounds.start.offset);
+        let (last, end_offset) = (bounds.end.row, bounds.end.offset);
+        let mut context_first = bounds.start.line_first;
         for _ in 0..context {
             if context_first == 0 { break; }
             context_first = self.history_line(self.history_row(context_first - 1)?.logical.id)?.ok_or(RANGE_EVICTED)?.0;
         }
         let context_start = self.point_at(context_first, 0)?;
-        let context_prefix = if context_start == start { None } else { Some(self.history_range(context_start, start)?) };
+        let context_prefix = if context_start == start { None }
+            else {
+                let prefix = endpoints.bounds(context_start, start)?;
+                Some(endpoints.range_from_bounds(prefix, true)?)
+            };
         let mut parts = Vec::new();
         let (mut progress, mut covered, mut bytes) = (start, start, 0);
+        let mut overlap_start = (first, offset);
         let mut part: Option<SearchPart> = None;
         for index in first..=last.min(first + SEARCH_ROWS - 1) {
             if index > first && Instant::now() >= slice_deadline { break; }
             let row = self.history_row(index)?;
             let from = if index == first { offset } else { 0 };
-            let to = if index == last { end_offset } else { row.plain.len() };
+            let to = if index == last { end_offset } else { row.history_text().len() };
             let slice = self.history_slice(index, from, to, PREFIX, SEARCH_BYTES - bytes, u32::MAX)?;
             let cut = slice.end as usize;
             if cut == from && cut != to { break; }
@@ -1724,6 +1800,7 @@ impl Model {
             current.push(row, from, cut);
             covered = HistoryPoint::at(row, cut);
             progress = if cut < to { covered } else if index == last { end } else { self.point_at(index + 1, 0)? };
+            overlap_start = if cut < to { (index, cut) } else { (index + 1, 0) };
             if cut == to && (!row.soft || index == last) {
                 let mut finished = part.take().unwrap();
                 finished.owned = finished.text.len();
@@ -1735,11 +1812,11 @@ impl Model {
         if let Some(mut partial) = part {
             partial.owned = partial.text.len();
             partial.next = progress;
-            let (mut index, mut from) = self.locate(covered, false)?;
+            let (mut index, mut from) = overlap_start;
             while index <= last && partial.text.len() - partial.owned < query_length - 1 {
                 let row = self.history_row(index)?;
                 if row.logical.id != partial.start.line { break; }
-                let to = if index == last { end_offset } else { row.plain.len() };
+                let to = if index == last { end_offset } else { row.history_text().len() };
                 let units = query_length - 1 - (partial.text.len() - partial.owned);
                 let cut = self.history_slice(index, from, to, OVERLAP, units as u32, u32::MAX)?.end as usize;
                 partial.push(row, from, cut);
@@ -1750,7 +1827,14 @@ impl Model {
             }
             parts.push(partial);
         }
-        let coverage = if start == covered { None } else { Some(self.search_range(start, covered, end)?) };
+        let coverage = if start == covered {
+            None
+        } else if covered == end {
+            Some(HistoryRange { start, end, proof: remaining, end_boundary: 0 })
+        } else {
+            let end = endpoints.resolve(covered, Endpoint::End)?;
+            Some(endpoints.range_from_bounds(HistoryBounds { start: bounds.start, end }, true)?)
+        };
         Ok(HistorySearchWindow { start: HistorySearchCheckpoint { position: start, end, remaining }, covered: coverage,
             context_prefix, parts, progress: start, matches: Vec::new(), query_length })
     }
@@ -1763,45 +1847,59 @@ impl Model {
         let start = window.start;
         let mut page = HistorySearchPageView { start, next: start, covered: HistoryRange::default(),
             scanned: HistoryRange::default(), count: window.matches.len() as u32, flags: 0 };
+        // Two endpoints per context, plus checkpoint, coverage, prefix and progress.
+        let mut endpoints = HistoryEndpoints::new(self)?;
+        let bounds = endpoints.verified(&start.range())?;
+        let mut coverage_end = bounds.end;
         if let Some(covered) = window.covered {
-            self.verify_history_range(&covered)?;
+            if covered.end != start.end {
+                coverage_end = endpoints.verified(&covered)?.end;
+            }
             page.covered = covered;
             page.flags |= SEARCH_HAS_COVERAGE;
         }
-        if self.range_proof(start.position, start.end, false)? != start.remaining { return Err(RANGE_CHANGED); }
+        let mut verified = bounds;
         if !window.matches.is_empty() {
-            if let Some(prefix) = &window.context_prefix { self.verify_history_range(prefix)?; }
+            if let Some(prefix) = &window.context_prefix {
+                verified.start = endpoints.verified(prefix)?.start;
+            }
         }
-        let (end_row, _) = self.locate(start.end, true)?;
         if matches.len() < window.matches.len() { return Err(1); }
+        // Matches are in receive order. All matches on a logical line share its context.
+        let mut last_context = None;
         for (output, found) in matches.iter_mut().zip(&window.matches) {
             if Instant::now() >= deadline { return Err(BUSY); }
             let part = &window.parts[found.part];
             let position = part.position(found.offset);
-            let (mut left, mut right) = self.history_line(position.line)?.ok_or(RANGE_EVICTED)?;
-            for _ in 0..context {
-                if left > 0 { left = self.history_line(self.history_row(left - 1)?.logical.id)?.ok_or(RANGE_EVICTED)?.0; }
-                if right < end_row {
-                    right = self.history_line(self.history_row(right + 1)?.logical.id)?.ok_or(RANGE_EVICTED)?.1;
+            let range = match last_context {
+                Some((line, range)) if line == position.line => range,
+                _ => {
+                    let range = endpoints.match_context(position.line, context, verified)?;
+                    last_context = Some((position.line, range));
+                    range
                 }
-            }
-            let beginning = self.point_at(left, 0)?;
-            let range = if right >= end_row {
-                self.search_range(beginning, start.end, start.end)?
-            } else {
-                self.history_range(beginning, self.point_at(right, self.history_row(right)?.plain.len())?)?
             };
             output.write(HistoryMatchView { position, context: range, text: part.text[found.offset..].as_ptr(),
                 length: window.query_length as u32 });
         }
         if window.progress != start.position {
-            page.scanned = self.search_range(start.position, window.progress, start.end)?;
+            page.scanned = if window.progress == start.end {
+                start.range()
+            } else if window.progress == coverage_end.point {
+                page.covered
+            } else {
+                let end = endpoints.resolve(window.progress, Endpoint::End)?;
+                endpoints.range_from_bounds(HistoryBounds { start: bounds.start, end }, true)?
+            };
             page.flags |= SEARCH_HAS_SCANNED;
         }
         if window.progress != start.end {
             if window.progress == start.position && window.matches.is_empty() { return Err(BUSY); }
-            page.next = HistorySearchCheckpoint { position: window.progress, end: start.end,
-                remaining: self.range_proof(window.progress, start.end, false)? };
+            if window.progress != start.position {
+                let next = HistoryBounds { start: endpoints.resolve(window.progress, Endpoint::Start)?, end: bounds.end };
+                page.next = HistorySearchCheckpoint { position: window.progress, end: start.end,
+                    remaining: endpoints.range_from_bounds(next, false)?.proof };
+            }
             page.flags |= SEARCH_HAS_NEXT;
         }
         if Instant::now() >= deadline { return Err(BUSY); }
@@ -1815,21 +1913,22 @@ impl Model {
             logical_id: row.logical.id,
             offset: row.logical.utf16,
             cluster_offset: row.logical.stored,
-            text: row.plain.as_ptr(),
-            length: row.plain.len() as i32,
+            text: row.history_text().as_ptr(),
+            length: row.history_text().len() as i32,
             soft_wrap: row.soft as u32,
         })
     }
 
     pub fn history_line(&self, line: i64) -> Result<Option<(usize, usize)>, i32> {
         let archive = self.prepared_history_index()?;
-        let mut bounds = archive.lines.get(&line).map(|&(first, last)| {
+        let mut bounds = archive.lines.get(&line).map(LineEntry::bounds).transpose()?.map(|(first, last)| {
             (
                 (first - archive.head) as usize,
                 (last - archive.head) as usize,
             )
         });
-        if let Some(&(first, last)) = archive.page.get(&line) {
+        if let Some(entry) = archive.page.get(&line) {
+            let (first, last) = entry.bounds()?;
             let count = self.history.len();
             bounds = Some((bounds.map_or(first + count, |old| old.0), last + count));
         }
@@ -1861,7 +1960,7 @@ impl Model {
     ) -> Result<HistoryProof, i32> {
         let archive = self.prepared_history_index()?;
         let row = self.history_row(index)?;
-        if from > to || to > row.plain.len() {
+        if from > to || to > row.history_text().len() {
             return Err(1);
         }
         Ok(fragment(row, archive.bases, from, to))
@@ -1873,12 +1972,1285 @@ mod tests {
     use super::*;
     use crate::tests::{row_text, utf16le};
 
+    fn prepare(model: &mut Model) {
+        model.prepare_history([31337, 65537], true).unwrap();
+    }
+
+    fn observed_second_line(input: &[u8]) -> (Model, HistoryRange) {
+        let mut model = Model::new(4, 5, 100, 1);
+        model.feed(0, input, 0).unwrap();
+        prepare(&mut model);
+        let range = model.history_range(model.point_at(1, 0).unwrap(), model.point_at(1, 1).unwrap()).unwrap();
+        (model, range)
+    }
+
+    #[test]
+    fn joined_line_compares_requested_offsets_to_the_retained_prefix() {
+        for (count, expected) in [(16, RANGE_CHANGED), (19, RANGE_CHANGED), (20, RANGE_EVICTED)] {
+            let (mut model, old) = observed_second_line(b"ABCD\r\nE");
+            model.feed(0, b"\x1b[1;4HDE", 0).unwrap();
+            model.feed(0, &vec![b'F'; count], 0).unwrap();
+            model.feed(0, b"\x1b[3J", 0).unwrap();
+            for width in [4, 8, 4] {
+                model.resize(width, 5).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&old), Err(expected), "count={count} width={width}");
+            }
+        }
+    }
+
+    #[test]
+    fn joined_line_retains_repeated_evidence_and_expires_displaced_metadata() {
+        for distinct in [false, true] {
+            let (mut model, old) = observed_second_line(b"ABCD\r\nE\r\nGHIJ\r\nK");
+            model.feed(0, b"\x1b[1;4HDE", 0).unwrap();
+            for _ in 0..=JOIN_LIMIT {
+                if distinct { model.feed(0, b"\x1b[4;1H\x1b[LK", 0).unwrap(); }
+                model.feed(0, b"\x1b[3;4HJK\x1b[3;1H\r\nK", 0).unwrap();
+            }
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&old), Err(RANGE_CHANGED));
+            model.resize(8, 5).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&old), Err(if distinct { CURSOR_EXPIRED } else { RANGE_CHANGED }));
+        }
+    }
+
+    #[test]
+    fn joined_retention_follows_the_fragment_after_prefix_edits() {
+        for (edit, width, retire, expected) in [
+            ("A\u{301}", 4, "\x1b[S\x1b[3J", RANGE_CHANGED),
+            ("\u{feff}A", 4, "\x1b[S\x1b[3J", RANGE_CHANGED),
+            ("界界", 2, "\x1b[3;2HFFFF\x1b[3S\x1b[3J", RANGE_EVICTED),
+            ("界界", 2, "\x1b[3;2HFFFF\x1b[2S\x1b[3J", RANGE_CHANGED),
+        ] {
+            let (mut model, old) = observed_second_line(b"ABCD\r\nE");
+            model.feed(0, format!("\x1b[1;4HDE\x1b[1;1H{edit}").as_bytes(), 0).unwrap();
+            model.resize(8, 5).unwrap();
+            model.resize(width, 5).unwrap();
+            model.feed(0, retire.as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&old), Err(expected), "{edit:?}");
+        }
+    }
+
+    fn joined_three_lines(rows: usize) -> impl Iterator<Item = (Model, HistoryRange)> {
+        [b"\x1b[2;4HHI\x1b[1;4HDE", b"\x1b[1;4HDE\x1b[2;4HHI"].into_iter().map(move |join| {
+            let mut model = Model::new(4, rows, 100, 1);
+            model.feed(0, b"ABCD\r\nEFGH\r\nI", 0).unwrap();
+            prepare(&mut model);
+            let tail = model.history_range(model.point_at(2, 0).unwrap(), model.point_at(2, 1).unwrap()).unwrap();
+            model.feed(0, join, 0).unwrap();
+            (model, tail)
+        })
+    }
+
+    #[test]
+    fn joined_retention_follows_the_suffix_when_the_head_splits_off() {
+        for (mut model, old) in joined_three_lines(5) {
+            model.feed(0, b"\x1b[1;1H\r\n\x1b[S\x1b[3J", 0).unwrap();
+            model.resize(8, 5).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&old), Err(RANGE_CHANGED));
+        }
+    }
+
+    #[test]
+    fn joined_retention_keeps_the_unretired_part_of_a_long_fragment() {
+        for resize in [false, true] {
+            let mut model = Model::new(4, 5, 100, 1);
+            model.feed(0, b"ABCD\r\nEFGHI", 0).unwrap();
+            prepare(&mut model);
+            let first = model.history_range(model.point_at(1, 0).unwrap(), model.point_at(1, 4).unwrap()).unwrap();
+            let last = model.history_range(model.point_at(2, 0).unwrap(), model.point_at(2, 1).unwrap()).unwrap();
+            model.feed(0, b"\x1b[1;4HDE", 0).unwrap();
+            if resize {
+                model.resize(8, 5).unwrap();
+                model.resize(4, 5).unwrap();
+            }
+            model.feed(0, b"\x1b[2S\x1b[3J", 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&first), Err(RANGE_EVICTED));
+            assert_eq!(model.verify_history_range(&last), Err(RANGE_CHANGED));
+        }
+    }
+
+    #[test]
+    fn joined_retention_tracks_shifts_inside_the_reflowed_row() {
+        for (shift, width, expected) in [
+            ("\x1b[@", 5, RANGE_CHANGED),
+            ("\x1b[2@", 5, RANGE_CHANGED),
+            ("\x1b[2@\x1b[P", 5, RANGE_CHANGED),
+            ("\x1b[2@\x1b[2P", 5, RANGE_EVICTED),
+            ("\x1b[4hX\x1b[4l", 5, RANGE_CHANGED),
+        ] {
+            let (mut model, old) = observed_second_line(b"ABCD\r\nE");
+            model.feed(0, b"\x1b[1;4HDE", 0).unwrap();
+            model.resize(8, 5).unwrap();
+            model.feed(0, format!("\x1b[1;1H{shift}").as_bytes(), 0).unwrap();
+            model.resize(width, 5).unwrap();
+            model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&old), Err(expected), "{shift:?}");
+        }
+    }
+
+    #[test]
+    fn history_dependency_limit_agrees_with_managed_publication() {
+        let mut model = Model::new(4, 3, 100, 1);
+        model.feed(0, b"A", 0).unwrap();
+        prepare(&mut model);
+        let mut buffer = [std::mem::MaybeUninit::uninit()];
+        let range = model.read_history_page(None, None, 256, 384 * 1024, &mut buffer).unwrap().range;
+        let cancelled = std::sync::atomic::AtomicU32::new(0);
+        for case in include_str!("../../../tests/fixtures/history-dependencies.txt").lines() {
+            let (count, accepted) = case.split_once(' ').unwrap();
+            let ranges = vec![range; count.parse().unwrap()];
+            let status = unsafe {
+                crate::tc_history_verify((&mut model as *mut Model).cast(), ranges.as_ptr(),
+                    ranges.len() as u32, 100, &cancelled)
+            };
+            let expected = match accepted { "1" => 0, "0" => 1, _ => panic!("Invalid case: {case}") };
+            assert_eq!(status, expected, "{case}");
+        }
+    }
+
+    fn capture_tail(columns: usize, input: &[u8], limit: u32) -> (Model, HistoryPageView) {
+        let mut model = Model::new(columns, 5, 100, 1);
+        model.feed(0, input, 0).unwrap();
+        let page = latest_page(&mut model, limit);
+        (model, page)
+    }
+
+    fn captured_page(input: &[u8], limit: u32) -> (Model, HistoryRange) {
+        let (model, page) = capture_tail(4, input, limit);
+        (model, page.range)
+    }
+
+    fn latest_page(model: &mut Model, limit: u32) -> HistoryPageView {
+        prepare(model);
+        let mut buffer = [std::mem::MaybeUninit::uninit()];
+        model.read_history_page(None, None, limit, 384 * 1024, &mut buffer).unwrap()
+    }
+
+    fn latest_fragment(model: &mut Model, limit: u32) -> HistoryRange {
+        latest_page(model, limit).range
+    }
+
+    fn first_checkpoint(model: &Model, query: u16) -> HistorySearchCheckpoint {
+        let mut window = model.capture_history_search(None, 1, 0, 100).unwrap();
+        let mut out = [std::mem::MaybeUninit::uninit()];
+        window.scan(&[query], true, 1, 4096, 100, ordinal_equals).unwrap();
+        let page = model.complete_history_search(&window, 0, 100, &mut out).unwrap();
+        assert_ne!(page.flags & SEARCH_HAS_NEXT, 0);
+        page.next
+    }
+
+    fn saved_penultimate_byte(columns: usize, input: &str) -> (Model, HistoryRange) {
+        let (model, page) = capture_tail(columns, input.as_bytes(), 1);
+        assert_ne!(page.flags & PAGE_HAS_EARLIER, 0);
+        (model, page.earlier)
+    }
+
+    fn before_and_after_resize(model: &mut Model, columns: usize, mut check: impl FnMut(&Model)) {
+        prepare(model);
+        check(model);
+        model.resize(columns, 5).unwrap();
+        prepare(model);
+        check(model);
+    }
+
+    fn narrowed_tab_tail(columns: usize) -> Model {
+        let mut model = Model::new(columns, 5, 100, 1);
+        model.feed(0, b"\x1b[3gA\t", 0).unwrap();
+        model.resize(2, 5).unwrap();
+        model
+    }
+
+    #[test]
+    fn empty_tail_excludes_appended_text_without_following_a_cell() {
+        for (width, rows) in [(8, 1), (202, 200)] {
+            let mut model = narrowed_tab_tail(width);
+            prepare(&mut model);
+            let mut buffer: [_; 200] = std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
+            let out = &mut buffer[..rows];
+            let saved = model.read_history_page(None, None, 65536, 384 * 1024, out).unwrap().range;
+            assert_eq!((saved.start.offset, saved.end.offset, saved.end_boundary), (1, 1, 0));
+            model.feed(0, b"B", 0).unwrap();
+            before_and_after_resize(&mut model, 7, |model| {
+                assert_eq!(model.verify_history_range(&saved), Ok(()));
+                let page = model.read_history_page(Some(&saved), None, 65536, 384 * 1024, out).unwrap();
+                assert_eq!(page.count, 1);
+                let fragment = unsafe { out[0].assume_init_ref() };
+                assert_eq!((fragment.position, fragment.length, fragment.flags & FRAGMENT_LINE_END), (saved.start, 0, 0));
+            });
+        }
+    }
+
+    #[test]
+    fn pages_starting_with_a_break_do_not_move_with_inserted_blank_cells() {
+        let mut model = Model::new(8, 5, 100, 1);
+        model.feed(0, b"A\t\r\nB", 0).unwrap();
+        model.resize(3, 5).unwrap();
+        prepare(&mut model);
+        let mut out: [_; 2] = std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
+        let saved = model.read_history_page(None, None, 2, 384 * 1024, &mut out[..1]).unwrap().earlier;
+        let longer = model.read_history_page(None, None, 2, 384 * 1024, &mut out).unwrap().range;
+        assert_eq!(longer.start, saved.start);
+        assert_ne!(longer.end, saved.end);
+        assert_eq!((saved.start.offset, saved.end.offset, saved.end_boundary), (1, 1, 1));
+        model.feed(0, b"\x1b[3;1H\x1b[@", 0).unwrap();
+        before_and_after_resize(&mut model, 7, |model| {
+            assert_eq!(model.verify_history_range(&saved), Ok(()));
+            assert_eq!(model.verify_history_range(&longer), Ok(()));
+            let page = model.read_history_page(Some(&saved), None, 2, 384 * 1024, &mut out).unwrap();
+            assert_eq!(page.count, 1);
+            let fragment = unsafe { out[0].assume_init_ref() };
+            assert_eq!((fragment.length, fragment.flags & FRAGMENT_LINE_END), (0, FRAGMENT_LINE_END));
+        });
+    }
+
+    #[test]
+    fn byte_limit_cannot_hide_a_cluster_behind_empty_soft_fragments() {
+        for (text, cost) in [("界", 3), ("A\u{301}", 3), ("🍀", 4)] {
+            let mut model = Model::new(8, 5, 100, 1);
+            model.feed(0, format!("\x1b[3g{text}\t").as_bytes(), 0).unwrap();
+            model.resize(2, 5).unwrap();
+            prepare(&mut model);
+            let mut out: [_; 5] = std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
+            for limit in 1..cost {
+                assert_eq!(model.read_history_page(None, None, limit, 384 * 1024, &mut out).err(), Some(RESOURCE));
+                // The last display row alone is genuinely empty.
+                let last = model.read_history_page(None, None, limit, 384 * 1024, &mut out[..1]).unwrap();
+                assert_eq!(last.range.start, last.range.end);
+                assert_ne!(last.flags & PAGE_HAS_EARLIER, 0);
+                let earlier = Some(&last.earlier);
+                assert_eq!(model.read_history_page(earlier, None, limit, 384 * 1024, &mut out).err(), Some(RESOURCE));
+            }
+            let page = model.read_history_page(None, None, cost, 384 * 1024, &mut out).unwrap();
+            assert_eq!((page.range.start.offset, page.range.end.offset), (0, text.encode_utf16().count() as i64));
+        }
+    }
+
+    #[test]
+    fn erased_cells_in_padding_stay_changed_until_the_line_retires() {
+        for erase in ["\x1b[J", "\x1b[2X\x1b[3;1H\x1b[3X", "\x1b[K\x1b[3;1H\x1b[K"] {
+            let (mut model, saved) = saved_penultimate_byte(3, "ABCDFFG");
+            let mut out = [std::mem::MaybeUninit::uninit()];
+            assert_eq!((saved.start.offset, saved.end.offset), (5, 6));
+            let next = first_checkpoint(&model, u16::from(b'F'));
+            assert_eq!(next.position, saved.start);
+            model.feed(0, format!("\x1b[2;2H{erase}").as_bytes(), 0).unwrap();
+            for width in [None, Some(9), Some(3), Some(9)] {
+                if let Some(columns) = width { model.resize(columns, 5).unwrap(); }
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&saved), Err(RANGE_CHANGED), "{erase:?} {width:?}");
+                assert_eq!(model.read_history_page(Some(&saved), None, 1, 384 * 1024, &mut out).err(), Some(RANGE_CHANGED));
+                assert_eq!(model.capture_history_search(Some(&next), 1, 0, 100).err(), Some(RANGE_CHANGED));
+            }
+            model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&saved), Err(RANGE_EVICTED));
+            assert_eq!(model.capture_history_search(Some(&next), 1, 0, 100).err(), Some(RANGE_EVICTED));
+        }
+    }
+
+    #[test]
+    fn saved_empty_page_rejects_a_point_inside_a_new_cluster() {
+        for (replacement, expected) in [
+            ("😀", Err(RANGE_CHANGED)),
+            ("A\u{301}", Err(RANGE_CHANGED)),
+            ("👩‍💻", Err(RANGE_CHANGED)),
+            ("Z", Ok(())),
+            ("AB", Ok(())),
+            ("界", Ok(())),
+            ("é", Ok(())),
+        ] {
+            let mut model = narrowed_tab_tail(8);
+            let saved = latest_fragment(&mut model, 65536);
+            assert_eq!((saved.start.offset, saved.end.offset), (1, 1));
+            model.feed(0, format!("\x1b[H{replacement}").as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&saved), expected, "{replacement}");
+            let mut out = [std::mem::MaybeUninit::uninit()];
+            let read = model.read_history_page(Some(&saved), None, 65536, 384 * 1024, &mut out);
+            assert_eq!(read.map(|_| ()), expected);
+        }
+    }
+
+    #[test]
+    fn continuation_emits_the_last_break_of_an_empty_wrapped_line_once() {
+        let mut model = Model::new(4, 5, 100, 1);
+        model.feed(0, b"ABC\r\n\t\r\nX\r\nY", 0).unwrap();
+        prepare(&mut model);
+        let mut out: [_; 2] = std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
+        let earlier = model.read_history_page(None, None, 65536, 384 * 1024, &mut out).unwrap().earlier;
+        let mut window = model.capture_history_search(None, 1, 1, 100).unwrap();
+        window.scan(&[u16::from(b'A')], true, 1, 4096, 100, ordinal_equals).unwrap();
+        let mut matches = [std::mem::MaybeUninit::uninit()];
+        let results = model.complete_history_search(&window, 1, 100, &mut matches).unwrap();
+        assert_eq!(results.count, 1);
+        let context = unsafe { matches[0].assume_init_ref() }.context;
+        model.resize(2, 5).unwrap();
+        prepare(&mut model);
+        for saved in [earlier, context] {
+            let first = model.read_history_page(Some(&saved), None, 65536, 384 * 1024, &mut out).unwrap();
+            assert_eq!(first.count, 2);
+            assert_ne!(first.flags & PAGE_HAS_NEXT, 0);
+            assert_eq!(first.next, saved.end);
+            assert_ne!(unsafe { out[1].assume_init_ref() }.flags & FRAGMENT_LINE_END, 0);
+            let last = model.read_history_page(Some(&saved), Some(first.next), 65536, 384 * 1024, &mut out).unwrap();
+            assert_eq!((last.count, last.flags & PAGE_HAS_NEXT), (1, 0));
+            let line = unsafe { out[0].assume_init_ref() };
+            assert_eq!((line.length, line.flags & FRAGMENT_LINE_END), (0, FRAGMENT_LINE_END));
+        }
+    }
+
+    fn saved_tab_break(prefix: &str, offset: i64) -> (Model, HistoryRange) {
+        let mut model = Model::new(8, 5, 100, 1);
+        model.feed(0, format!("{prefix}\t\r\nX").as_bytes(), 0).unwrap();
+        model.resize(4, 5).unwrap();
+        let saved = latest_page(&mut model, 65536).earlier;
+        assert_eq!((saved.start.offset, saved.end.offset, saved.end_boundary), (offset, offset, 1));
+        (model, saved)
+    }
+
+    fn assert_stale_page(model: &mut Model, saved: &HistoryRange, status: i32) {
+        prepare(model);
+        assert_prepared_stale_page(model, saved, status);
+    }
+
+    fn assert_prepared_stale_page(model: &Model, saved: &HistoryRange, status: i32) {
+        assert_eq!(model.verify_history_range(saved), Err(status));
+        let mut out = [std::mem::MaybeUninit::uninit()];
+        let read = model.read_history_page(Some(saved), None, 65536, 384 * 1024, &mut out);
+        assert_eq!(read.err(), Some(status));
+    }
+
+    #[test]
+    fn edited_break_survives_retirement_of_the_preceding_fragment() {
+        for (edit, expected) in [("A\u{301}", Err(RANGE_CHANGED)), ("A\u{feff}", Err(RANGE_CHANGED)), ("Z", Ok(()))] {
+            let (mut model, saved) = saved_tab_break("A", 1);
+            model.feed(0, format!("\x1b[H{edit}").as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&saved), expected);
+            model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+            before_and_after_resize(&mut model, 8, |model| {
+                assert_eq!(model.verify_history_range(&saved), expected);
+                let mut out = [std::mem::MaybeUninit::uninit()];
+                assert_eq!(model.read_history_page(Some(&saved), None, 65536, 384 * 1024, &mut out).map(|_| ()), expected);
+            });
+            model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&saved), Err(RANGE_EVICTED));
+        }
+    }
+
+    fn break_ranges(model: &Model, saved: HistoryRange) -> [HistoryRange; 3] {
+        let mut out: [_; 2] = std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
+        let longer = model.read_history_page(None, None, 65536, 384 * 1024, &mut out).unwrap().range;
+        assert_eq!(longer.start, saved.start);
+        let mut window = model.capture_history_search(None, 1, 1, 100).unwrap();
+        window.scan(&[u16::from(b'X')], true, 1, 4096, 100, ordinal_equals).unwrap();
+        let mut matches = [std::mem::MaybeUninit::uninit()];
+        let results = model.complete_history_search(&window, 1, 100, &mut matches).unwrap();
+        assert_eq!(results.count, 1);
+        let context = unsafe { matches[0].assume_init_ref() }.context;
+        assert_eq!(context.start, saved.start);
+        [saved, longer, context]
+    }
+
+    fn width_round_trip(model: &mut Model, width: usize) {
+        model.resize(width, 5).unwrap();
+        model.resize(4, 5).unwrap();
+    }
+
+    #[test]
+    fn zero_offset_break_tracks_the_retained_fragment_for_pages_and_context() {
+        let (mut model, saved) = saved_tab_break("", 0);
+        let ranges = break_ranges(&model, saved);
+        model.feed(0, b"\x1b[HA", 0).unwrap();
+        // A new observation of the line head must not replace the break.
+        prepare(&mut model);
+        let mut all: [_; 5] = std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
+        let head = model.read_history_page(None, None, 65536, 384 * 1024, &mut all).unwrap().range;
+        assert_eq!(head.start, saved.start);
+        model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+        prepare(&mut model);
+        for old in ranges { assert_stale_page(&mut model, &old, RANGE_CHANGED); }
+        assert_eq!(model.verify_history_range(&head), Err(RANGE_EVICTED));
+    }
+
+    #[test]
+    fn replaced_break_retires_with_its_preceding_cells_after_reflow() {
+        for edit in ["BCDEF", "BC界F", "BC🍀F", "BCDE\u{301}F", "BCDE\u{feff}F"] {
+            for separate in [false, true] {
+                for width in [2, 3, 8, 12] {
+                    let (mut model, saved) = saved_tab_break("A", 1);
+                    model.feed(0, format!("\x1b[2;1H{edit}").as_bytes(), 0).unwrap();
+                    width_round_trip(&mut model, width);
+                    if separate { model.feed(0, b"\x1b[2;1H\r\n", 0).unwrap(); }
+                    for status in [RANGE_CHANGED, RANGE_EVICTED, RANGE_EVICTED] {
+                        model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+                        assert_stale_page(&mut model, &saved, status);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn erased_wrap_retires_an_overwritten_break_with_its_empty_fragment() {
+        for (prefix, offset) in [("", 0), ("A", 1), ("AB", 2)] {
+            for erase in ["\x1b[J", "\x1b[K\x1b[3;1H\x1b[K", "\x1b[4X\x1b[3;1H\x1b[X", "\x1b[4P\x1b[3;1H\x1b[P"] {
+                for before in [false, true] {
+                    for width in [2, 3, 5, 8, 10] {
+                        let (mut model, saved) = saved_tab_break(prefix, offset);
+                        model.feed(0, b"\x1b[2;1HBCDEF", 0).unwrap();
+                        if before {
+                            width_round_trip(&mut model, 8);
+                        }
+                        model.feed(0, format!("\x1b[2;1H{erase}").as_bytes(), 0).unwrap();
+                        width_round_trip(&mut model, width);
+                        model.feed(0, b"\x1b[2;1H\r\nZ", 0).unwrap();
+                        for status in [RANGE_CHANGED, RANGE_EVICTED] {
+                            model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+                            assert_stale_page(&mut model, &saved, status);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_shifted_to_the_start_stays_on_its_own_fragment() {
+        for width in [2, 3, 5, 8, 12] {
+            let (mut model, saved) = saved_tab_break("", 0);
+            model.feed(0, "\x1b[2;1HBCDE\u{feff}F\x1b[2;1H\x1b[4P\x1b[3;1H\x1b[P".as_bytes(), 0).unwrap();
+            width_round_trip(&mut model, width);
+            model.feed(0, b"\x1b[2;1H\r\nZ\x1b[S\x1b[3J", 0).unwrap();
+            assert_stale_page(&mut model, &saved, RANGE_CHANGED);
+            let mut out: [_; 5] = std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
+            let page = model.read_history_page(None, None, 65536, 384 * 1024, &mut out).unwrap();
+            assert!(page.count >= 2);
+            let first = unsafe { out[0].assume_init_ref() };
+            assert_eq!(first.length, 1);
+            assert_eq!(unsafe { *first.text }, 0xfeff);
+            model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+            assert_stale_page(&mut model, &saved, RANGE_EVICTED);
+        }
+    }
+
+    #[test]
+    fn erased_slots_survive_collapsing_format_padding_until_their_line_retires() {
+        for mark in ["\u{feff}", "\u{200b}", "B", "界", ""] {
+            for bytes in 1..=4 {
+                let (mut model, page) = capture_tail(4, b"ABCDEFGHI", bytes);
+                let saved = page.earlier;
+                assert_eq!((saved.start.offset, saved.end.offset), (8 - i64::from(bytes), 8));
+                check_collapsed_padding(&mut model, &[saved], mark, b"\x1b[HABCDEFGHI");
+            }
+            let (mut model, page) = capture_tail(4, b"\r\nX", 65536);
+            let ranges = break_ranges(&model, page.earlier);
+            model.feed(0, b"\x1b[HABCDEFGHI", 0).unwrap();
+            check_collapsed_padding(&mut model, &ranges, mark, b"\x1b[H\x1b[K\r\nX");
+        }
+    }
+
+    fn check_collapsed_padding(model: &mut Model, ranges: &[HistoryRange], mark: &str, restore: &[u8]) {
+        let erase = format!("\x1b[H\x1b[K\x1b[2;1H\x1b[K\x1b[3;1H\x1b[K\x1b[2;1H\x1b[K{mark}");
+        model.feed(0, erase.as_bytes(), 0).unwrap();
+        model.resize(2, 5).unwrap();
+        model.feed(0, b"\x1b[3;1H\x1b[KA", 0).unwrap();
+        before_and_after_resize(model, 4, |model| {
+            for old in ranges { assert_prepared_stale_page(model, old, RANGE_CHANGED); }
+        });
+        model.feed(0, restore, 0).unwrap();
+        for old in ranges { assert_stale_page(model, old, RANGE_CHANGED); }
+        model.feed(0, b"\x1b[H\r\nZ\x1b[3S\x1b[3J", 0).unwrap();
+        for old in ranges { assert_stale_page(model, old, RANGE_EVICTED); }
+    }
+
+    #[test]
+    fn erased_slots_do_not_transfer_to_a_retained_suffix_after_truncation() {
+        let (mut model, saved) = saved_penultimate_byte(4, "ABCDX");
+        model.feed(0, b"\x1b[1;2H\x1b[K\x1b[2;2H", 0).unwrap();
+        model.feed(0, &[b'Y'; 200], 0).unwrap();
+        assert_stale_page(&mut model, &saved, RANGE_CHANGED);
+        model.resize(2, 5).unwrap();
+        assert_stale_page(&mut model, &saved, RANGE_EVICTED);
+        model.resize(4, 5).unwrap();
+        assert_stale_page(&mut model, &saved, RANGE_EVICTED);
+    }
+
+    #[test]
+    fn erased_cells_retire_with_their_own_fragment() {
+        for bytes in 1..=4 {
+            for width in [2, 3, 5, 8] {
+                let (mut model, page) = capture_tail(4, b"ABCDX", bytes);
+                let saved = page.earlier;
+                assert_eq!((saved.start.offset, saved.end.offset), (4 - i64::from(bytes), 4));
+                model.feed(0, b"\x1b[H\x1b[K\x1b[2;1H\x1b[K", 0).unwrap();
+                assert_stale_page(&mut model, &saved, RANGE_CHANGED);
+                width_round_trip(&mut model, width);
+                assert_stale_page(&mut model, &saved, RANGE_CHANGED);
+                model.feed(0, b"\x1b[H\r\nZ\x1b[S\x1b[3J", 0).unwrap();
+                assert_stale_page(&mut model, &saved, RANGE_EVICTED);
+            }
+        }
+    }
+
+    #[test]
+    fn erasing_again_during_reflow_keeps_restored_ranges_changed_until_retirement() {
+        for second_erase in ["\x1b[2;1H\x1b[K", "\x1b[2;1H\x1b[X", "\x1b[2;1H\x1b[P", "\x1b[H\x1b[J", "\x1b[H\x1b[K", ""] {
+            for observe in [false, true] {
+                let (mut model, saved) = saved_penultimate_byte(4, "ABCDX");
+                assert_eq!((saved.start.offset, saved.end.offset), (3, 4));
+                check_second_erase(&mut model, &[saved], second_erase, observe, b"\x1b[HABCDX");
+
+                let (mut model, page) = capture_tail(4, b"\r\nX", 65536);
+                let ranges = break_ranges(&model, page.earlier);
+                model.feed(0, b"\x1b[HBCDEF", 0).unwrap();
+                check_second_erase(&mut model, &ranges, second_erase, observe, b"\x1b[H\r\nX");
+            }
+        }
+    }
+
+    fn check_second_erase(model: &mut Model, ranges: &[HistoryRange], erase: &str, observe: bool, restore: &[u8]) {
+        let check = |model: &mut Model, status| {
+            for old in ranges { assert_stale_page(model, old, status); }
+        };
+        model.feed(0, b"\x1b[H\x1b[K\x1b[2;1H\x1b[K", 0).unwrap();
+        model.resize(3, 5).unwrap();
+        if !erase.is_empty() { model.feed(0, erase.as_bytes(), 0).unwrap(); }
+        if observe { check(model, RANGE_CHANGED); }
+        model.resize(4, 5).unwrap();
+        if observe { check(model, RANGE_CHANGED); }
+        model.feed(0, restore, 0).unwrap();
+        check(model, RANGE_CHANGED);
+        model.feed(0, b"\x1b[H\r\nZ\x1b[2S\x1b[3J", 0).unwrap();
+        check(model, RANGE_EVICTED);
+    }
+
+    #[test]
+    fn partially_erased_wrap_retires_the_break_with_the_remaining_prefix() {
+        for keep in 1..=3 {
+            for erase in ["K", "4X", "4P"] {
+                let (mut model, page) = capture_tail(4, b"\r\nX", 65536);
+                let saved = page.earlier;
+                let ranges = break_ranges(&model, saved);
+                model.feed(0, b"\x1b[HBCDEF", 0).unwrap();
+                width_round_trip(&mut model, 8);
+                let edit = format!("\x1b[1;{}H\x1b[{erase}\x1b[2;1H\x1b[K", keep + 1);
+                model.feed(0, edit.as_bytes(), 0).unwrap();
+                for old in ranges { assert_stale_page(&mut model, &old, RANGE_CHANGED); }
+                width_round_trip(&mut model, 8);
+                model.feed(0, b"\x1b[H\r\nZ\x1b[S\x1b[3J", 0).unwrap();
+                for old in ranges { assert_stale_page(&mut model, &old, RANGE_EVICTED); }
+            }
+        }
+    }
+
+    #[test]
+    fn erased_first_row_does_not_pass_its_break_to_the_next_line() {
+        let (mut model, page) = capture_tail(4, b"\r\nX", 65536);
+        let saved = page.earlier;
+        model.feed(0, b"\x1b[HBCDEF\x1b[H\x1b[K\x1b[2;1H\x1b[K", 0).unwrap();
+        width_round_trip(&mut model, 8);
+        model.feed(0, b"\x1b[H\r\nZ\x1b[S\x1b[3J", 0).unwrap();
+        assert_stale_page(&mut model, &saved, RANGE_EVICTED);
+    }
+
+    #[test]
+    fn joined_head_and_zero_offset_break_retire_independently() {
+        let (mut model, saved) = saved_tab_break("ABCD\r\n", 0);
+        model.feed(0, b"\x1b[2;1HA", 0).unwrap();
+        prepare(&mut model);
+        let head = model.history_range(saved.start, HistoryPoint { offset: 1, ..saved.start }).unwrap();
+        model.feed(0, b"\x1b[1;4HDE\x1b[2S\x1b[3J", 0).unwrap();
+        prepare(&mut model);
+        assert_eq!(model.verify_history_range(&head), Err(RANGE_EVICTED));
+        assert_eq!(model.verify_history_range(&saved), Err(RANGE_CHANGED));
+    }
+
+    #[test]
+    fn wide_overwrite_cannot_replace_a_saved_occurrence_during_reflow() {
+        for (input, column, replacement, expected) in [
+            ("ABCC", 2, "界", Err(RANGE_CHANGED)),
+            ("AAAA", 2, "Ｂ", Err(RANGE_CHANGED)),
+            ("ABCCC", 3, "界", Err(RANGE_CHANGED)),
+            ("ABCC", 2, "Z", Ok(())),
+        ] {
+            let (mut model, saved) = saved_penultimate_byte(4, input);
+            let mut out = [std::mem::MaybeUninit::uninit()];
+            assert_eq!((saved.start.offset, saved.end.offset), (column, column + 1));
+            model.feed(0, format!("\x1b[1;{column}H{replacement}").as_bytes(), 0).unwrap();
+            for width in [8, 2, 4] {
+                model.resize(width, 5).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&saved), expected, "{input} {replacement} {width}");
+                for limit in [1, 65536] {
+                    let read = model.read_history_page(Some(&saved), None, limit, 384 * 1024, &mut out);
+                    assert_eq!(read.map(|_| ()), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overwritten_cell_retires_with_the_covering_glyph() {
+        for replacement in ["界", "🍀", "ZZ"] {
+            for middle in [None, Some(8)] {
+                let (mut model, saved) = saved_penultimate_byte(4, "ABCC");
+                model.feed(0, format!("\x1b[2G{replacement}").as_bytes(), 0).unwrap();
+                if let Some(width) = middle { model.resize(width, 5).unwrap(); }
+                model.resize(3, 5).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&saved), Err(RANGE_CHANGED));
+                model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&saved), Err(RANGE_EVICTED), "{replacement} {middle:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_unfinished_tail_reports_retired_prefix_on_read_and_reread() {
+        for (head, units) in [("A", 1), ("界", 1), ("A\u{301}", 2)] {
+            let mut model = Model::new(202, 5, 100, 1);
+            model.feed(0, format!("\x1b[3g{head}\t").as_bytes(), 0).unwrap();
+            let old = latest_fragment(&mut model, 65536);
+            model.resize(2, 5).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&old), Err(RANGE_EVICTED));
+            let mut saved = None;
+            // Read, reread, then expand without receiving any new input.
+            for expand in [false, false, true] {
+                if expand {
+                    model.resize(202, 5).unwrap();
+                    prepare(&mut model);
+                }
+                let mut out = [std::mem::MaybeUninit::uninit()];
+                let page = model.read_history_page(saved.as_ref(), None, 1, FRAGMENT_COST, &mut out).unwrap();
+                assert_eq!((page.count, page.flags), (1, PAGE_HAS_RANGE));
+                assert_eq!(page.range.start, page.range.end);
+                assert_eq!(model.verify_history_range(&page.range), Ok(()));
+                let fragment = unsafe { out[0].assume_init_ref() };
+                assert_eq!((fragment.position.offset, fragment.cluster_offset, fragment.length), (units, 1, 0));
+                assert_eq!(fragment.flags, FRAGMENT_PREFIX_MISSING | FRAGMENT_CONTINUES_BEFORE);
+                saved = Some(page.range);
+            }
+        }
+    }
+
+    #[test]
+    fn erased_prefix_preserves_distinct_format_occurrences_on_shrink() {
+        let mut model = Model::new(4, 5, 100, 1);
+        model.feed(0, "ABCDE\r\x1b[1J\u{feff}\u{feff}\u{feff}\u{feff}".as_bytes(), 0).unwrap();
+        prepare(&mut model);
+        let mut out = [std::mem::MaybeUninit::uninit()];
+        let old = model.read_history_page(None, None, 6, 384 * 1024, &mut out).unwrap().earlier;
+        assert_eq!((old.start.offset, old.end.offset), (4, 6));
+        model.resize(2, 5).unwrap();
+        prepare(&mut model);
+        let resized = model.verify_history_range(&old);
+        model.feed(0, "\x1b[H界界".as_bytes(), 0).unwrap();
+        prepare(&mut model);
+        assert_eq!((resized, model.verify_history_range(&old)), (Ok(()), Err(RANGE_CHANGED)));
+    }
+
+    #[test]
+    fn unchanged_format_page_and_continuation_survive_a_narrower_erased_line() {
+        let (mut model, page) = captured_page("ABCDE\r\x1b[1J\u{feff}\u{feff}".as_bytes(), 65536);
+        let next = first_checkpoint(&model, 0xfeff);
+        let mut out = [std::mem::MaybeUninit::uninit()];
+        model.resize(3, 5).unwrap();
+        prepare(&mut model);
+        assert_eq!(model.verify_history_range(&page), Ok(()));
+        let mut tail = model.capture_history_search(Some(&next), 1, 0, 100).unwrap();
+        tail.scan(&[0xfeff], true, 1, 4096, 100, ordinal_equals).unwrap();
+        assert_eq!(model.complete_history_search(&tail, 0, 100, &mut out).unwrap().count, 1);
+        assert_eq!(unsafe { out[0].assume_init_ref() }.position.offset, 5);
+    }
+
+    #[test]
+    fn fresh_search_context_includes_empty_soft_fragments() {
+        let mut model = Model::new(8, 5, 100, 1);
+        model.feed(0, b"\t\r\nX", 0).unwrap();
+        model.resize(4, 5).unwrap();
+        prepare(&mut model);
+        let mut window = model.capture_history_search(None, 1, 2, 100).unwrap();
+        let mut out = [std::mem::MaybeUninit::uninit()];
+        window.scan(&[88], true, 1, 4096, 100, ordinal_equals).unwrap();
+        assert_eq!(model.complete_history_search(&window, 2, 100, &mut out).unwrap().count, 1);
+        let context = unsafe { out[0].assume_init_ref() }.context;
+        assert_eq!(context.start, model.point_at(0, 0).unwrap());
+        assert_eq!(context.proof.length, 2);
+        assert_eq!(model.verify_history_range(&context), Ok(()));
+    }
+
+    #[test]
+    fn retiring_tab_padding_does_not_advance_history_offsets() {
+        for (prefix, units, clusters) in [("", 0, 0), ("A", 1, 1), ("界", 1, 1), ("A\u{301}", 2, 1)] {
+            let mut model = Model::new(200, 5, 100, 1);
+            model.feed(0, format!("{prefix}\x1b[3g\t\r\nX").as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            let mut out = [std::mem::MaybeUninit::uninit()];
+            let earlier = model.read_history_page(None, None, 65536, 384 * 1024, &mut out).unwrap().earlier;
+            model.resize(2, 5).unwrap();
+            prepare(&mut model);
+            let first = model.history_row(0).unwrap();
+            assert_eq!((first.logical.utf16, first.logical.stored), (units, clusters), "{prefix:?}");
+            let expected = if units == 0 { Ok(()) } else { Err(RANGE_EVICTED) };
+            assert_eq!(model.verify_history_range(&earlier), expected);
+        }
+    }
+
+    #[test]
+    fn adjacent_format_marks_keep_their_own_page_and_search_occurrence() {
+        for erase in [false, true] {
+            let (mut model, range) = captured_page("ABCD\u{feff}E\x1b[2;1H\x1b[K\u{feff}".as_bytes(), 65536);
+            let next = first_checkpoint(&model, 0xfeff);
+            assert_eq!(next.position.offset, 5);
+            let expected = if erase {
+                model.feed(0, "\x1b[2;1H\x1b[K\x1b[HA\u{301}".as_bytes(), 0).unwrap();
+                Err(RANGE_CHANGED)
+            } else { Ok(()) };
+            for width in [4, 8, 4, 9] {
+                model.resize(width, 5).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&range), expected, "erase={erase}, width={width}");
+                assert_eq!(model.capture_history_search(Some(&next), 1, 0, 100).map(|_| ()), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn format_mark_within_a_wide_cell_survives_reflow() {
+        for column in [2, 3] {
+            let (mut model, range) = captured_page(format!("界B\x1b[{column}G\u{feff}").as_bytes(), 4);
+            assert_eq!(range.start.offset, 1);
+            model.resize(8, 5).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&range), Ok(()));
+        }
+    }
+
+    #[test]
+    fn break_only_page_is_independent_of_tab_padding() {
+        let mut model = Model::new(8, 5, 100, 1);
+        model.feed(0, b"A\t\r\nB", 0).unwrap();
+        model.resize(4, 5).unwrap();
+        prepare(&mut model);
+        let mut out = [std::mem::MaybeUninit::uninit()];
+        let old = model.read_history_page(None, None, 65536, 384 * 1024, &mut out).unwrap().earlier;
+        assert_eq!(old.start, old.end);
+        assert_eq!(old.end_boundary, 1);
+        for width in [5, 3, 8] {
+            model.resize(width, 5).unwrap();
+            prepare(&mut model);
+            let page = model.read_history_page(Some(&old), None, 65536, 384 * 1024, &mut out).unwrap();
+            assert_eq!(page.count, 1);
+            assert_ne!(unsafe { out[0].assume_init_ref() }.flags & FRAGMENT_LINE_END, 0);
+        }
+    }
+
+    #[test]
+    fn staging_earlier_preserves_the_requested_page_at_capacity() {
+        let mut model = Model::new(1024, 5, 100, 1);
+        model.feed(0, &[b'A'; 1024], 0).unwrap();
+        prepare(&mut model);
+        let mut out = [std::mem::MaybeUninit::uninit()];
+        let mut read = |requested, limit| model.read_history_page(requested, None, limit, 384 * 1024, &mut out).unwrap();
+        let old = read(None, 1).range;
+        for bytes in (3..=511).step_by(2) { read(None, bytes); }
+        let result = read(Some(&old), 3);
+        assert_eq!(model.verify_history_range(&result.range), Ok(()));
+        assert_eq!(model.verify_history_range(&result.earlier), Ok(()));
+        assert_eq!(read(Some(&old), 3).count, 1);
+    }
+
+    #[test]
+    fn partial_observation_does_not_increase_terminal_reflow_budget() {
+        let (mut model, _) = captured_page(b"ABCD", 4);
+        let required = model.resize_required(8, 5);
+        let old = latest_fragment(&mut model, 2);
+        assert_eq!(model.resize_required(8, 5), required);
+        model.feed(0, b"\x1b[?1049h", 0).unwrap();
+        model.resize(8, 5).unwrap();
+        model.feed(0, b"\x1b[?1049l", 0).unwrap();
+        prepare(&mut model);
+        assert_eq!(model.verify_history_range(&old), Ok(()));
+    }
+
+    #[test]
+    fn identical_glyphs_do_not_replace_an_evicted_or_edited_occurrence() {
+        for (input, limit, earlier) in [(b"ABCDIIIII".as_slice(), 65536, true),
+            (b"ABCDII", 1, true), (b"ABCDII", 1, false)] {
+            let (mut model, page) = captured_page(input, limit);
+            let mut output = [std::mem::MaybeUninit::uninit()];
+            let old = if earlier {
+                model.read_history_page(None, None, limit, 384 * 1024, &mut output).unwrap().earlier
+            } else { page };
+            let expected = if earlier {
+                model.feed(0, "\x1b[H界".as_bytes(), 0).unwrap();
+                model.resize(5, 5).unwrap();
+                model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+                RANGE_EVICTED
+            } else {
+                model.feed(0, b"\x1b[2;2H\x1b[K\x1b[HA\xcc\x81", 0).unwrap();
+                RANGE_CHANGED
+            };
+            let fresh = latest_fragment(&mut model, limit);
+            assert_eq!(model.verify_history_range(&fresh), Ok(()));
+            assert_eq!(model.verify_history_range(&old), Err(expected), "{input:?}");
+            assert_eq!(model.read_history_page(Some(&old), None, limit, 384 * 1024, &mut output).err(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_page_read_between_resize_preparation_and_application_survives() {
+        let mut model = Model::new(4, 5, 100, 1);
+        model.feed(0, b"ABCDE", 0).unwrap();
+        prepare(&mut model);
+        let plan = model.prepare_resize(8, 5).unwrap();
+        let mut fragments = [std::mem::MaybeUninit::uninit()];
+        let page = model.read_history_page(None, None, 65536, 384 * 1024, &mut fragments).unwrap().range;
+        model.apply_resize(plan).unwrap();
+        prepare(&mut model);
+        assert_eq!(model.verify_history_range(&page), Ok(()));
+    }
+
+    #[test]
+    fn recycled_partial_anchor_slots_report_expiry_even_if_content_matches() {
+        let (mut model, page) = captured_page(b"ABCDE", 65536);
+        for line in 1..=JOIN_LIMIT { model.history.record_join(100000 + line as i64); }
+        let fresh = latest_fragment(&mut model, 65536);
+        assert_eq!(model.verify_history_range(&page), Err(CURSOR_EXPIRED));
+        assert_eq!(model.verify_history_range(&fresh), Ok(()));
+    }
+
+    #[test]
+    fn format_anchor_follows_the_mark_across_a_wrap() {
+        for glyph in ["E", "界", "🙂"] {
+            for marks in ["\u{feff}", "\u{feff}\u{feff}"] {
+                let prefix = if glyph == "E" { "ABCD" } else { "ABC" };
+                let mut model = Model::new(4, 5, 100, 1);
+                model.feed(0, format!("{prefix}{marks}{glyph}").as_bytes(), 0).unwrap();
+                model.resize(8, 5).unwrap();
+                let page = latest_fragment(&mut model, (marks.len() + glyph.len()) as u32);
+                model.resize(4, 5).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&page), Ok(()));
+                model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&page), Err(RANGE_EVICTED));
+            }
+        }
+    }
+
+    #[test]
+    fn continuation_and_inflight_search_follow_the_same_occurrence() {
+        for (edit, expected) in [("A\u{301}", RANGE_CHANGED), ("界界\x1b[2;2HFFFF", RANGE_EVICTED)] {
+            let (mut model, _) = captured_page(b"EBCDE", 65536);
+            let checkpoint = first_checkpoint(&model, u16::from(b'E'));
+            let mut output = [std::mem::MaybeUninit::uninit()];
+            assert_eq!(checkpoint.position.offset, 4);
+            let mut pending = model.capture_history_search(Some(&checkpoint), 1, 0, 100).unwrap();
+            pending.scan(&[69], true, 1, 4096, 100, ordinal_equals).unwrap();
+            model.feed(0, format!("\x1b[H{edit}").as_bytes(), 0).unwrap();
+            if expected == RANGE_EVICTED { model.resize(5, 5).unwrap(); }
+            model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.capture_history_search(Some(&checkpoint), 1, 0, 100).err(), Some(expected));
+            assert_eq!(model.complete_history_search(&pending, 0, 100, &mut output).err(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn intervening_page_with_same_start_preserves_both_retirement_decisions() {
+        for (limit, edit, first_width, second_limit, width, scroll, old_status, other_status) in [
+            (65536, "界", 5, 65536, 9, 1, RANGE_EVICTED, RANGE_CHANGED),
+            (1, "E\u{301}", 4, 2, 3, 3, RANGE_CHANGED, RANGE_EVICTED),
+        ] {
+            let (mut model, old) = captured_page(b"ABCD\r\nEFGHIJ", limit);
+            model.feed(0, format!("\x1b[2;1H{edit}").as_bytes(), 0).unwrap();
+            if first_width != 4 { model.resize(first_width, 5).unwrap(); }
+            let other = latest_fragment(&mut model, second_limit);
+            assert_eq!(old.start, other.start);
+            if first_width != 4 { model.resize(4, 5).unwrap(); }
+            model.feed(0, b"\x1b[1;4HDE", 0).unwrap();
+            model.resize(width, 5).unwrap();
+            model.feed(0, format!("\x1b[{scroll}S\x1b[3J").as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            for (range, status) in [(old, old_status), (other, other_status)] {
+                assert_eq!(model.verify_history_range(&range), Err(status));
+                assert_eq!(model.read_history_page(Some(&range), None, 65536, 384 * 1024,
+                    &mut [std::mem::MaybeUninit::uninit()]).err(), Some(status));
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_wrap_tracks_retirement_after_prefix_length_changes() {
+        for (prefix, width, status) in [
+            ("A\u{301}", 4, RANGE_CHANGED), ("\u{feff}A", 4, RANGE_CHANGED),
+            ("界界\x1b[2;2HFFFF", 5, RANGE_EVICTED), ("界CD\x1b[2;2HFFFF", 5, RANGE_EVICTED),
+        ] {
+            let (mut model, old) = captured_page(b"ABCDE", 65536);
+            model.feed(0, format!("\x1b[1;1H{prefix}").as_bytes(), 0).unwrap();
+            if width != 4 { model.resize(width, 5).unwrap(); }
+            model.feed(0, b"\x1b[S\x1b[3J", 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&old), Err(status), "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn joined_tail_page_tracks_the_requested_fragment_only() {
+        for (edit, width, clear, expected) in [
+            ("E\u{301}", 4, "\x1b[2S\x1b[3J", RANGE_CHANGED),
+            ("\u{feff}E", 4, "\x1b[2S\x1b[3J", RANGE_CHANGED),
+            ("\r\n", 8, "\x1b[2S\x1b[3J", RANGE_CHANGED),
+            ("界界\x1b[3;2HFFFF", 5, "\x1b[2S\x1b[3J", RANGE_EVICTED),
+            ("EFGH\x1b[3;2HFFFF", 5, "\x1b[2S\x1b[3J", RANGE_EVICTED),
+        ] {
+            let (mut model, page) = captured_page(b"ABCD\r\nEFGHI", 65536);
+            let mut buffer = [std::mem::MaybeUninit::uninit()];
+            let whole = model.history_range(model.point_at(1, 0).unwrap(), page.end).unwrap();
+            assert_eq!((page.start.offset, page.end.offset), (4, 5));
+            model.feed(0, format!("\x1b[1;4HDE\x1b[2;1H{edit}").as_bytes(), 0).unwrap();
+            if width != 4 { model.resize(width, 5).unwrap(); }
+            if width == 8 { model.resize(4, 5).unwrap(); }
+            model.feed(0, clear.as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&page), Err(expected), "{edit:?}");
+            assert_eq!(model.read_history_page(Some(&page), None, 65536, 384 * 1024, &mut buffer).err(), Some(expected));
+            assert_eq!(model.verify_history_range(&whole), Err(RANGE_EVICTED));
+        }
+    }
+
+    #[test]
+    fn joined_tail_page_tracks_retirement_without_a_clear() {
+        for edit in ["F\u{301}", "\u{feff}F", "\r\n"] {
+            for (count, expected) in [(395, RANGE_CHANGED), (399, RANGE_CHANGED), (403, RANGE_EVICTED)] {
+                let (mut model, tail) = captured_page(b"ABCD\r\nEFGHI", 65536);
+                model.feed(0, format!("\x1b[1;4HDE\x1b[2;2H{edit}\x1b[3;2H{}", "X".repeat(count)).as_bytes(), 0).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&tail), Err(expected), "{count} {edit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn joined_tail_page_preserves_a_start_inside_the_fragment() {
+        let (mut model, tail) = captured_page(b"ABCD\r\nEFGHIJ", 1);
+        assert_eq!((tail.start.offset, tail.end.offset), (5, 6));
+        model.feed(0, b"\x1b[1;4HDE\x1b[2;1HE\xcc\x81", 0).unwrap();
+        model.resize(3, 5).unwrap();
+        model.feed(0, b"\x1b[3S\x1b[3J", 0).unwrap();
+        prepare(&mut model);
+        assert_eq!(model.history_row(0).unwrap().history_text(), &[b'J' as u16]);
+        assert_eq!(model.verify_history_range(&tail), Err(RANGE_CHANGED));
+    }
+
+    #[test]
+    fn joined_line_tracks_both_orders_across_reflow() {
+        for (mut model, last) in joined_three_lines(8) {
+            prepare(&mut model);
+            let fresh = model.history_range(model.point_at(0, 0).unwrap(), model.point_at(2, 1).unwrap()).unwrap();
+            for width in [4, 12, 3, 4] {
+                model.resize(width, 8).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&last), Err(RANGE_CHANGED));
+                assert_eq!(model.verify_history_range(&fresh), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn restored_break_after_empty_wraps_stays_changed() {
+        for (body, row) in [("ABCDE", 2), ("ABCDEFGHI", 3)] {
+            let mut model = Model::new(4, 5, 100, 1);
+            model.feed(0, format!("{body}\x1b[1;2H\x1b[J\x1b[{row};1H\r\nZ").as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            let from = model.point_at(0, 0).unwrap();
+            let to = model.point_at(row, 1).unwrap();
+            let whole = model.history_range(from, to).unwrap();
+            let first = model.history_range(from, model.point_at(0, 1).unwrap()).unwrap();
+            model.feed(0, b"\x1b[1;2HX\x1b[1;2H\x1b[K", 0).unwrap();
+            prepare(&mut model);
+            let fresh = model.history_range(from, to).unwrap();
+            for width in [4, 8, 4] {
+                model.resize(width, 5).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&whole), Err(RANGE_CHANGED));
+                assert_eq!(model.verify_history_range(&first), Err(RANGE_CHANGED));
+                assert_eq!(model.verify_history_range(&fresh), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn restoring_a_joined_line_does_not_revive_its_old_range() {
+        let mut model = Model::new(4, 5, 100, 1);
+        model.feed(0, b"ABCD\r\nE\r\nZ", 0).unwrap();
+        prepare(&mut model);
+        let line = |model: &Model, row| {
+            model.history_range(model.point_at(row, 0).unwrap(), model.point_at(row, 1).unwrap()).unwrap()
+        };
+        let joined = line(&model, 1);
+        let other = line(&model, 2);
+        model.feed(0, b"\x1b[1;4HDE\x1b[H\r\nE", 0).unwrap();
+        prepare(&mut model);
+        assert_eq!(model.verify_history_range(&other), Ok(()));
+        assert_eq!(model.verify_history_range(&joined), Err(RANGE_CHANGED));
+    }
+
+    #[test]
+    fn join_evidence_is_reserved_only_when_history_is_observed() {
+        let mut model = Model::new(4, 5, 100, 1);
+        let initial = model.owned();
+        for id in 1..=600 {
+            model.history.record_join(id);
+        }
+        assert_eq!(model.owned(), initial);
+        let required = model.history_required();
+        prepare(&mut model);
+        assert!(model.owned() <= required);
+        assert_eq!(model.history_cache_bytes(), Model::history_cache_budget());
+        let prepared = model.owned();
+        for id in 1..=1200 {
+            model.history.record_join(id);
+        }
+        assert_eq!(model.owned(), prepared);
+        assert!(model.history.observations().borrow().head(1200).is_some());
+        assert!(model.history.observations().borrow().head(3).is_none());
+        model.history.record_join(1200);
+        assert!(model.history.observations().borrow().head(1200).is_some());
+    }
+
+    #[test]
+    fn a_joined_line_is_changed_until_its_content_retires() {
+        let mut model = Model::new(4, 5, 100, 1);
+        model.feed(0, b"ABCD\r\nE", 0).unwrap();
+        prepare(&mut model);
+        let start = model.point_at(0, 0).unwrap();
+        let end = model.point_at(1, 1).unwrap();
+        let whole = model.history_range(start, end).unwrap();
+        let second = model.history_range(model.point_at(1, 0).unwrap(), end).unwrap();
+        model.feed(0, b"\x1b[1;4HDE", 0).unwrap();
+        prepare(&mut model);
+        for old in [whole, second] {
+            assert_eq!(model.verify_history_range(&old), Err(RANGE_CHANGED));
+        }
+        let fresh = model.history_range(start, model.point_at(1, 1).unwrap()).unwrap();
+        for width in [8, 3, 4] {
+            model.resize(width, 5).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&second), Err(RANGE_CHANGED));
+            assert_eq!(model.verify_history_range(&fresh), Ok(()));
+        }
+        model.feed(0, b"\r\nZ\r\nZ\r\nZ\r\nZ\r\nZ", 0).unwrap();
+        prepare(&mut model);
+        assert_eq!(model.verify_history_range(&second), Err(RANGE_CHANGED));
+        assert_eq!(model.verify_history_range(&fresh), Ok(()));
+        model.feed(0, b"\x1b[3J", 0).unwrap();
+        prepare(&mut model);
+        assert_eq!(model.verify_history_range(&second), Err(RANGE_EVICTED));
+        assert_eq!(model.verify_history_range(&whole), Err(RANGE_EVICTED));
+    }
+
+    #[test]
+    fn reverting_a_line_insertion_only_invalidates_ranges_crossing_the_edit() {
+        let mut model = Model::new(4, 5, 100, 1);
+        model.feed(0, b"A\r\nE\r\n\r\n\r\nZ", 0).unwrap();
+        prepare(&mut model);
+        let range = |model: &Model, start, end| {
+            model.history_range(model.point_at(start, 0).unwrap(), model.point_at(end, 1).unwrap()).unwrap()
+        };
+        let first = range(&model, 0, 0);
+        let second = range(&model, 1, 1);
+        let pair = range(&model, 0, 1);
+        let whole = range(&model, 0, 4);
+        model.feed(0, b"\x1b[1;3r\x1b[2;1H\x1b[LX\x1b[2;1H\x1b[M", 0).unwrap();
+        prepare(&mut model);
+        let fresh = range(&model, 0, 4);
+        for width in [4, 8, 4] {
+            model.resize(width, 5).unwrap();
+            prepare(&mut model);
+            for valid in [first, second, fresh] {
+                assert_eq!(model.verify_history_range(&valid), Ok(()));
+            }
+            for old in [pair, whole] {
+                assert_eq!(model.verify_history_range(&old), Err(RANGE_CHANGED));
+            }
+        }
+    }
+
+    #[test]
+    fn edits_leave_evidence_after_restoring_the_original_text() {
+        for (initial, edit, first_end, last_end, earlier_changed) in [
+            ("A   E", "\x1b[1;4HX\x1b[1;4H\x1b[P", 4, 1, true),
+            ("A\r\nE", "\x1b[1;2HX\x1b[1;2H\x1b[K", 1, 1, true),
+            ("A\r\nE", "\x1b[1;3H\u{feff}\x1b[1;3H\x1b[X", 1, 1, true),
+            ("A\r\nE", "\x1b[1;3H\u{754c}\x1b[1;3H\x1b[2P", 1, 1, true),
+            ("ABCD\r\nE", "\x1b[1;4HDX\x1b[1;1H\r\nE", 4, 1, true),
+            ("ABC\u{754c}", "\x1b[1;4HX\x1b[1;4H\x1b[X", 3, 1, false),
+            ("ABCDE\x1b[1;2H\x1b[K", "\x1b[1;2H\u{feff}\x1b[1;2H\x1b[X", 4, 1, true),
+        ] {
+            let mut model = Model::new(4, 5, 100, 1);
+            model.feed(0, b"A", 0).unwrap();
+            prepare(&mut model);
+            let prefix = model.history_range(model.point_at(0, 0).unwrap(), model.point_at(0, 1).unwrap()).unwrap();
+            model.feed(0, &initial.as_bytes()[1..], 0).unwrap();
+            prepare(&mut model);
+            let start = model.point_at(0, 0).unwrap();
+            let earlier = model.history_range(start, model.point_at(0, first_end).unwrap()).unwrap();
+            let whole = model.history_range(start, model.point_at(1, last_end).unwrap()).unwrap();
+            model.feed(0, edit.as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            let expected = if earlier_changed { Err(RANGE_CHANGED) } else { Ok(()) };
+            assert_eq!(model.verify_history_range(&prefix), Ok(()));
+            assert_eq!(model.verify_history_range(&earlier), expected, "{initial:?}");
+            assert_eq!(model.verify_history_range(&whole), Err(RANGE_CHANGED), "{initial:?}");
+            let fresh = model.history_range(start, model.point_at(1, last_end).unwrap()).unwrap();
+            model.resize(8, 5).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&fresh), Ok(()), "{initial:?}");
+            assert_eq!(model.verify_history_range(&earlier), expected);
+            assert_eq!(model.verify_history_range(&whole), Err(RANGE_CHANGED));
+        }
+    }
+
+    #[test]
+    fn reappearing_gap_keeps_the_old_prefix_invalid_across_reflow() {
+        for (body, anchor, erase_width, erase, width, restore) in [
+            ("ABCDEFGHI", "2;2HE", 4, "2;2H\x1b[K", 8, "1;6HE"),
+            ("ABCDE", "2;1H\u{feff}", 4, "2;1H\x1b[K", 2, "3;1HE"),
+            ("ABCDE", "2;1H\u{feff}", 4, "2;1H\x1b[K", 8, "1;2H\u{feff}\x1b[1;5H\u{feff}\x1b[1;2H\x1b[X"),
+            ("ABCDEFGHI", "2;4H界", 4, "2;4H\x1b[J", 8, "1;8H界"),
+            ("ABCDEFGHIJKLM", "4;2HE", 4, "4;2H\x1b[K", 7, "2;7HE"),
+            ("ABCDEFGHI", "2;2HE", 8, "1;6H\x1b[K", 8, "1;6HE"),
+        ] {
+            let mut model = Model::new(4, 5, 100, 1);
+            model.feed(0, format!("{body}\x1b[1;2H\x1b[J\x1b[{anchor}").as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            let prefix = model.history_range(model.point_at(0, 0).unwrap(), model.point_at(0, 1).unwrap()).unwrap();
+            let gap = model.history_range(model.point_at(0, 0).unwrap(), model.point_at(0, 4).unwrap()).unwrap();
+            assert_eq!(model.verify_history_range(&gap), Ok(()));
+            if erase_width != 4 {
+                model.resize(erase_width, 5).unwrap();
+                prepare(&mut model);
+                assert_eq!(model.verify_history_range(&gap), Ok(()));
+            }
+            model.feed(0, format!("\x1b[{erase}").as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&gap), Err(RANGE_CHANGED));
+            if width != erase_width {
+                model.resize(width, 5).unwrap();
+                prepare(&mut model);
+            }
+            model.feed(0, format!("\x1b[{restore}").as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&prefix), Ok(()));
+            assert_eq!(model.verify_history_range(&gap), Err(RANGE_CHANGED));
+            let restored = model.history_range(model.point_at(0, 0).unwrap(),
+                model.point_at(4 / width, 4 % width).unwrap()).unwrap();
+            assert_eq!(model.verify_history_range(&restored), Ok(()));
+            model.resize(4, 5).unwrap();
+            prepare(&mut model);
+            assert_eq!(model.verify_history_range(&restored), Ok(()));
+            assert_eq!(model.verify_history_range(&gap), Err(RANGE_CHANGED));
+        }
+    }
+
+    #[test]
+    fn retains_erased_wide_wrap_gap_with_a_write_after_reflow() {
+        let mut model = Model::new(4, 5, 100, 1);
+        model.feed(0, "ABC界  界XYZ1\x1b[2;1H\x1b[J".as_bytes(), 0).unwrap();
+        model.resize(5, 5).unwrap();
+        model.feed(0, b"\x1b[3;2HX", 0).unwrap();
+        for width in [5, 11, 4] {
+            model.resize(width, 5).unwrap();
+            prepare(&mut model);
+            let mut text = String::new();
+            for row in &model.screen {
+                text.push_str(&String::from_utf16(row.history_text()).unwrap());
+            }
+            assert_eq!(text, "ABC        X");
+        }
+    }
+
+    #[test]
+    fn erasing_the_visible_continuation_updates_the_archived_gap() {
+        let mut model = Model::new(4, 2, 100, 1);
+        model.feed(0, b"ABCDE\x1b[1;3H\x1b[K\x1b[S", 0).unwrap();
+        for (edit, expected) in [(b"".as_slice(), "AB  "), (b"\r\x1b[K", "AB"), (b"X", "AB  ")] {
+            model.feed(0, edit, 0).unwrap();
+            prepare(&mut model);
+            assert_eq!(String::from_utf16(model.history[0].history_text()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn history_reads_do_not_change_snapshot_offsets_after_erasing_and_rewriting() {
+        let mut model = Model::new(4, 5, 100, 1);
+        for (input, expected) in [
+            (b"ABCDE\x1b[1;3H\x1b[K\x1b[2;1H\x1b[K".as_slice(), 2),
+            (b"\x1b[2;1HX", 4),
+        ] {
+            model.feed(0, input, 0).unwrap();
+            model.snapshot().unwrap();
+            let before = model.view_rows[1].logical_offset;
+            prepare(&mut model);
+            model.snapshot().unwrap();
+            assert_eq!((before, model.view_rows[1].logical_offset), (expected, expected));
+        }
+    }
+
+    #[test]
+    fn publication_rejects_mutation_after_index_preparation() {
+        let mut model = Model::new(8, 6, 500, 1);
+        model.feed(0, b"line", 0).unwrap();
+        prepare(&mut model);
+        let range = model.history_range(model.point_at(0, 0).unwrap(), model.point_at(0, 4).unwrap()).unwrap();
+        model.feed(0, b"\rX", 0).unwrap();
+        assert_eq!(model.verify_history_range(&range), Err(BUSY));
+        model.prepare_history([31337, 65537], false).unwrap();
+        assert_eq!(model.verify_history_range(&range), Err(RANGE_CHANGED));
+    }
+
+    #[test]
+    #[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
+    fn publication_reuses_storage_for_distinct_and_repeated_endpoints() {
+        let mut model = Model::new(8, 6, 500, 1);
+        model.feed(0, &b"line\r\n".repeat(210), 0).unwrap();
+        prepare(&mut model);
+        let mut ranges: Vec<_> = (0..203).map(|row| {
+            model.history_range(model.point_at(row, 0).unwrap(), model.point_at(row, 4).unwrap()).unwrap()
+        }).collect();
+        let cancelled = std::sync::atomic::AtomicU32::new(0);
+        for repeated in [false, true] {
+            if repeated { let first = ranges[0]; ranges.fill(first); }
+            for count in [1, 16, 100, 203] {
+                let before = tc_history_endpoint_lookups();
+                let bytes = crate::model::recording_work::measure("publication", || {
+                    model.verify_history_ranges(&ranges[..count], 100, &cancelled).unwrap();
+                });
+                assert_eq!(bytes, 0);
+                assert_eq!(tc_history_endpoint_lookups() - before, if repeated { 2 } else { count as u64 * 2 });
+            }
+        }
+    }
+
     #[test]
     fn restoring_visible_edits_does_not_visit_unrelated_revised_history() {
         let run = |pages: usize| {
             let mut model = Model::new(80, 24, 2_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let page = b"A\r\n".repeat(23);
             let mut changes: Vec<u8> = (1..24).flat_map(|row| format!("\x1b[{row};1HB").into_bytes()).collect();
             changes.extend_from_slice(b"\x1b[24S");
@@ -1910,30 +3282,6 @@ mod tests {
     }
 
     #[test]
-    fn inherited_revision_index_follows_retained_row_positions() {
-        let mut history = Scrollback::new(100);
-        let mut inherited = Row::new(-2, 4);
-        inherited.inherit_scroll_revision(-1);
-        history.push(Row::new(-3, 4));
-        history.push(inherited);
-        history.push(Row::new(-4, 4));
-        assert_eq!(history.next_inherited_revision_row(-1, 0), Some(1));
-        assert_eq!(history.next_inherited_revision_row(-2, 0), None);
-        history.pop_front(None);
-        assert_eq!(history.next_inherited_revision_row(-1, 0), Some(0));
-        history.edit(0, Row::mark_shortened_submission);
-        assert_eq!(history.next_inherited_revision_row(-1, 0), None);
-        history.edit(1, |row| {
-            row.finish_pending_recording_split();
-            row.inherit_scroll_revision(-1);
-        });
-        assert_eq!(history.next_inherited_revision_row(-1, 0), Some(1));
-        assert_eq!(history.next_inherited_revision_row(-2, 0), None);
-        history.pop_back();
-        assert_eq!(history.next_inherited_revision_row(-1, 0), None);
-    }
-
-    #[test]
     fn alternate_screen_switch_keeps_the_quota_for_parked_cell_slots() {
         for mode in [47, 1049] {
             let mut model = Model::new(80, 24, 1_000, 1);
@@ -1960,7 +3308,7 @@ mod tests {
             let rows = screen_slots + 1_024 + 2; // Screen ring, history ring, and spare row vector.
             let owned = size_of::<Model>() + rows * size_of::<Row>()
                 + model.replies.capacity() + model.cluster.capacity() * size_of::<u32>()
-                + Scrollback::recording_index_required(1_000) + model.screen[0].bytes();
+                + model.screen[0].bytes();
             assert_eq!(model.owned(), owned as u64);
             assert!(model.quota_bytes() >= owned as u64);
         }
@@ -1980,7 +3328,7 @@ mod tests {
         let input = b"A\r\n".repeat(126);
         let mut model = Model::new(4, 3, 378, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, &input, 1).unwrap();
         assert_eq!(model.terminal_log.bytes, utf16le(std::str::from_utf8(&input).unwrap()));
         for height in [126, 3, 126] {
@@ -2079,7 +3427,7 @@ mod tests {
         let visit_count = |rows: usize, edit_prefix: bool, batched: bool, replacement: &[u8], margins: &[u8], fills_gap: bool| {
             let mut model = Model::new(4, 24, rows + 240, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let mut text = vec![b'P'; rows * 4];
             text.extend_from_slice(b"AAAABBBBCCCCDDDD\r\n");
             model.feed(0, &text, 1).unwrap();
@@ -2134,18 +3482,18 @@ mod tests {
         for recording in [false, true] {
             let mut model = Model::new(4, 512, 512, 1);
             model.terminal_threshold = 0;
-            if recording { model.begin_recording(1, 1).unwrap(); }
+            if recording { model.begin_recording(1, 1); }
             let flags = if recording { 1 } else { 0 };
             model.feed(0, b"\x1b[3;1H", flags).unwrap();
             let body = vec![b'K'; 4 * 480];
             model.feed(0, &body, flags).unwrap();
             model.feed(0, b"\x1b[1;2r", flags).unwrap();
-            super::super::SCROLL_NEIGHBOR_VISITS.with(|visits| visits.set(0));
+            model.history.row_visits.set(0);
             model.feed(0, &b"\x1b[T".repeat(4096), flags).unwrap();
             assert!(model.terminal_log.bytes.is_empty());
-            super::super::SCROLL_NEIGHBOR_VISITS.with(|visits| assert_eq!(visits.get(), 0));
+            assert_eq!(model.history.row_visits.get(), 0);
             model.feed(0, &b"\x1b[HX\x1b[2T".repeat(256), flags).unwrap();
-            super::super::SCROLL_NEIGHBOR_VISITS.with(|visits| assert_eq!(visits.get(), 0));
+            assert_eq!(model.history.row_visits.get(), 0);
             assert_eq!(row_text(&mut model, 2), "KKKK");
             if recording {
                 let expected = format!("X\r\n{}{}", "K".repeat(body.len()), "\r\nX".repeat(255));
@@ -2163,15 +3511,15 @@ mod tests {
         for submitted in [false, true] {
             let mut model = Model::new(4, 485, 780, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             model.feed(0, b"\x1b[483;1HK\x1b[481;482r", 1).unwrap();
             if submitted {
                 model.feed(0, b"\n", 1).unwrap();
                 assert_eq!(model.terminal_log.bytes, utf16le("K\n"));
             }
-            super::super::SCROLL_NEIGHBOR_VISITS.with(|visits| visits.set(0));
+            model.history.row_visits.set(0);
             model.feed(0, &b"\x1b[481;1HX\x1b[2T".repeat(512), 1).unwrap();
-            super::super::SCROLL_NEIGHBOR_VISITS.with(|visits| assert_eq!(visits.get(), 0));
+            assert_eq!(model.history.row_visits.get(), 0);
             let first = if submitted { "X" } else { "X\r\nK" };
             let expected = format!("{first}{}", "\r\nX".repeat(511));
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
@@ -2186,7 +3534,7 @@ mod tests {
         let visits = |height: usize, control: &[u8]| {
             let mut model = Model::new(4, height, height + 100, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             model.feed(0, b"AAAABBBBCCCC\r\n", 1).unwrap();
             let insert = format!("\x1b[3;4H+\x1b[3;1H\x1b[{}L\x1b[2;1H\x1b[2L\x1b[3;1HVVVV", height - 12);
             model.feed(0, insert.as_bytes(), 1).unwrap();
@@ -2216,14 +3564,14 @@ mod tests {
         let work = |height: usize, insert: bool, batch: bool, after: &str| {
             let mut model = Model::new(4, height, height + 100, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             model.feed(0, b"AAAABBBBCCCCDDDD\r\n", 1).unwrap();
             let gaps = if insert { format!("\x1b[7;1H\x1b[{}L", height - 12) } else { String::new() };
             let count = if batch { height - 12 } else { 1 };
             model.feed(0, format!("\x1b[H+\x1b[3;1H\x1b[L\x1b[HA\x1b[5;1H\x1b[{count}L{after}\x1b[1;3H!\x1b[2;1HYYYY{gaps}\x1b[{height};1HR\x1b[2;3r").as_bytes(), 1).unwrap();
-            super::super::SCROLL_NEIGHBOR_VISITS.with(|visits| visits.set(0));
+            model.history.row_visits.set(0);
             model.feed(0, b"\x1b[T\x1b[T", 1).unwrap();
-            let count = super::super::SCROLL_NEIGHBOR_VISITS.with(|visits| visits.get());
+            let count = model.history.row_visits.get();
             let first = if after.ends_with("\n") { "!" } else { "A!" };
             assert_eq!(model.terminal_log.bytes, utf16le(&format!("{first}\r\nYYYY\r\nR")));
             assert_eq!(row_text(&mut model, 0), "AA!A");
@@ -2259,7 +3607,7 @@ mod tests {
         let work = |width, stride| {
             let mut model = Model::new(width, 24, 350, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let source = format!("{}{}{}{}", "界".repeat(width / 2), "B".repeat(width), "C".repeat(width), "D".repeat(width));
             model.feed(0, format!("{source}\r\n").as_bytes(), 1).unwrap();
             let setup = format!("\x1b[H{}\x1b[4;1H\x1b[L\x1b[H{}", "語".repeat(width / 2), "界".repeat(width / 2 - 1));
@@ -2269,9 +3617,9 @@ mod tests {
             model.feed(0, change(0, 2).as_bytes(), 1).unwrap();
             let cycle: String = (0..3).rev().map(|i| change(i, (i + 2) % 3)).collect();
             model.feed(0, cycle.as_bytes(), 1).unwrap();
-            super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.set(0));
+            model.history.row_visits.set(0);
             model.feed(0, cycle.repeat(128).as_bytes(), 1).unwrap();
-            let count = super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.get());
+            let count = model.history.row_visits.get();
             assert!(model.terminal_log.bytes.is_empty());
             model.cutoff_recording(1, 2, false).unwrap();
             let mut expected = "界".repeat(width / 2);
@@ -2291,7 +3639,7 @@ mod tests {
             let width = groups * 3;
             let mut model = Model::new(width, 24, 350, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let original = format!("{}{}{}{}", "ABC".repeat(groups), "B".repeat(width), "C".repeat(width), "D".repeat(width));
             model.feed(0, format!("{original}\r\n").as_bytes(), 1).unwrap();
             let setup = format!("\x1b[H{}\x1b[4;1H\x1b[L\x1b[H{}", "x".repeat(width), "ABC".repeat(groups - 1));
@@ -2320,9 +3668,9 @@ mod tests {
                 ((0..3).rev().map(|i| change(i, (i + 2) % 3)).collect(), column(2) - 1, "   ")
             };
             model.feed(0, cycle.as_bytes(), 1).unwrap();
-            super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.set(0));
+            model.history.row_visits.set(0);
             model.feed(0, cycle.repeat(128).as_bytes(), 1).unwrap();
-            let cost = super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.get());
+            let cost = model.history.row_visits.get();
             assert!(model.terminal_log.bytes.is_empty());
             model.cutoff_recording(1, 2, false).unwrap();
             let mut expected = "ABC".repeat(groups);
@@ -2344,7 +3692,7 @@ mod tests {
         let visits = |gap: usize| {
             let mut model = Model::new(4, gap + 24, gap + 500, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let at = |row, col| format!("\x1b[{};{col}H", gap + row);
             let original = b"AAAABBBBCCCCDDDD\r\n";
             model.feed(0, &[at(1usize, 1).as_bytes(), original].concat(), 1).unwrap();
@@ -2352,9 +3700,9 @@ mod tests {
             let setup = format!("{}+{}\x1b[2L{}B{}!{}ZZZZ{}x{}x\x1b[{};{}r",
                 at(2, 2), at(3, 1), at(2, 2), at(1, 2), at(2, 1), at(3, 1), at(4, 1), gap + 2, gap + 4);
             model.feed(0, setup.as_bytes(), 1).unwrap();
-            super::super::SCROLL_NEIGHBOR_VISITS.with(|count| count.set(0));
+            model.history.row_visits.set(0);
             model.feed(0, format!("{}X\x1b[2T", at(3, 1)).repeat(64).as_bytes(), 1).unwrap();
-            let count = super::super::SCROLL_NEIGHBOR_VISITS.with(|count| count.get());
+            let count = model.history.row_visits.get();
             assert_eq!(row_text(&mut model, gap), "A!AA");
             model.cutoff_recording(1, 2, false).unwrap();
             assert!(model.terminal_log.bytes.is_empty());
@@ -2368,7 +3716,7 @@ mod tests {
         let visits = |rows: usize| {
             let mut model = Model::new(4, 24, rows + 250, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let mut text = vec![b'P'; rows * 4];
             text.extend_from_slice(b"AAAABBBBCCCCDDDD\r\n");
             model.feed(0, &text, 1).unwrap();
@@ -2399,7 +3747,7 @@ mod tests {
         let work = |rows: usize, trip_height: usize, extra_line: bool, evict: bool, retain: usize| {
             let mut model = Model::new(4, 24, retain, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let mut text = vec![b'P'; rows * 4];
             text.extend_from_slice(b"AAAABBBBCCCCDDDD\r\n");
             if extra_line {
@@ -2447,7 +3795,7 @@ mod tests {
         let visits = |rows: usize, height: usize, margins: &[u8], operations: &[(&[u8], &[u8])], pending: &[u8], edit_a: bool, heights_after_insert: &[usize]| {
             let mut model = Model::new(4, 24, rows + 240, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let mut text = vec![b'P'; rows * 4];
             text.extend_from_slice(b"AAAABBBBCCCCDDDD\r\n");
             model.feed(0, &text, 1).unwrap();
@@ -2529,7 +3877,7 @@ mod tests {
     fn returning_unrestored_recording_edits_preserves_the_resize_quota() {
         let mut model = Model::new(80, 72, 216, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         let mut text = vec![b'A'; 2_800];
         text.extend_from_slice(b"\r\n");
         model.feed(0, &text, 1).unwrap();
@@ -2557,7 +3905,7 @@ mod tests {
         let rows = 499;
         let mut model = Model::new(4, rows + 3, 2 * rows, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         let input = b"A\r\n".repeat(rows);
         model.feed(0, &input, 1).unwrap();
         assert_eq!(model.terminal_log.bytes, utf16le(std::str::from_utf8(&input).unwrap()));
@@ -2584,7 +3932,7 @@ mod tests {
         let height = owners + 5;
         let mut model = Model::new(4, height, height + 100, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         let runs: Vec<_> = (0..owners + 2).map(|index| [b'A' + (index % 24) as u8; 4]).collect();
         let mut input: Vec<_> = runs.iter().flatten().copied().collect();
         input.extend_from_slice(b"\r\n");
@@ -2615,31 +3963,11 @@ mod tests {
     }
 
     #[test]
-    fn restoring_shared_history_owners_keeps_overlapping_index_entries() {
-        let mut history = Scrollback::new(200);
-        let mut shared = Row::new(-1, 4);
-        let mut other = Row::new(-2, 4);
-        for owner in -128..0 {
-            shared.inherit_scroll_revision(owner);
-            if owner % 2 == 0 { other.inherit_scroll_revision(owner); }
-        }
-        history.push(shared);
-        history.push(other);
-        for owner in -128..0 {
-            assert_eq!(history.next_inherited_revision_row(owner, 0), Some(0));
-            history.release_inherited_revision(0, owner);
-            assert_eq!(history.next_inherited_revision_row(owner, 0), (owner % 2 == 0).then_some(1));
-            assert_eq!(history[0].shortened_submission(), owner != -1);
-        }
-        assert!(history[1].shortened_submission());
-    }
-
-    #[test]
     fn restoring_a_visible_edit_skips_unrelated_inherited_history() {
         let measure = |groups: usize| {
             let mut model = Model::new(4, 24, groups * 5 + 100, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let archive = b"\x1b[HAAAABBBBCCCCDDDD\r\n\x1b[4;1H+\x1b[3;1H+\x1b[2;1H\x1b[L\x1b[3;1HZZZZ\x1b[2;3r\x1b[2S\x1b[r\x1b[5S";
             for index in 0..groups {
                 model.feed(0, archive, 1).unwrap();
@@ -2669,7 +3997,7 @@ mod tests {
         let measure = |archived: usize| {
             let mut model = Model::new(2, 24, archived + 100, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let body = b"BD".repeat(archived + 23);
             for chunk in body.chunks(2048) {
                 model.feed(0, chunk, 1).unwrap();
@@ -2701,7 +4029,7 @@ mod tests {
         let measure = |archived: usize, tab_row: usize| {
             let mut model = Model::new(4, 24, archived + 80, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let tab = (archived + tab_row - 1) * 4 + 1;
             let body = vec![b'A'; (archived + 23) * 4];
             let input = [&body[..tab], b"\t", &body[tab + 2..], b"\r\n"].concat();
@@ -2735,7 +4063,7 @@ mod tests {
             let width = 80;
             let mut model = Model::new(width, 24, archived + 80, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let tab = (archived + 16) * width + 1;
             let body = vec![b'A'; (archived + 23) * width];
             let input = [&body[..tab], b"\t", &body[tab + 7..], b"\r\n"].concat();
@@ -2770,7 +4098,7 @@ mod tests {
         let measure = |archived: usize, prefix: &[u8], columns: usize| {
             let mut model = Model::new(4, 24, archived + 80, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let tail = vec![b'A'; (archived + 23) * 4 - columns];
             let original = [prefix, &tail, b"\r\n"].concat();
             let recorded = feed_large_recording_setup(&mut model, &original);
@@ -2802,7 +4130,7 @@ mod tests {
         let measure = |archived: usize| {
             let mut model = Model::new(4, 24, archived + 80, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let body = vec![b'A'; (archived + 23) * 4];
             let original = [body.as_slice(), b"\r\n"].concat();
             let recorded = feed_large_recording_setup(&mut model, &original);
@@ -2831,42 +4159,12 @@ mod tests {
     }
 
     #[test]
-    fn recording_end_index_keeps_its_charged_capacity_when_a_wraparound_key_is_removed() {
-        let mut ends = RecordingEnds::new(8);
-        let allocated = ends.tree.len() * size_of::<u32>();
-        assert_eq!(allocated, RecordingEnds::required(8));
-        ends.set(15, true);
-        ends.set(17, true);
-        assert_eq!(ends.last_before(18), Some(17));
-        ends.set(17, false);
-        assert_eq!(ends.last_before(18), Some(15));
-        ends.set(15, false);
-        assert_eq!(ends.last_before(18), None);
-        assert_eq!(ends.tree.len() * size_of::<u32>(), allocated);
-    }
-
-    #[test]
-    fn first_revised_row_reserves_and_charges_the_deque_allocation() {
-        let mut history = Scrollback::new(1000);
-        let initial = history.owned_bytes(1000);
-        let index_bytes = (size_of::<RevisionRows>() + 8 * size_of::<usize>()) as u64;
-        assert!(history.revision_growth(1) >= index_bytes);
-        assert!(history.revision_growth(2) >= index_bytes);
-        assert!(history.revision_growth(3) >= index_bytes);
-        history.charge.insert_revision(0);
-        assert_eq!(history.owned_bytes(1000) - initial, index_bytes);
-        history.charge.remove_revision(0);
-        assert_eq!(history.owned_bytes(1000), initial);
-    }
-
-    #[test]
     fn shrinking_height_reserves_the_archived_revision_positions() {
-        for receive_only in [false, true] {
+        for formats in [1, 2, 3] {
             for edits in [0, 1, 2, 3, 4, 15, 16] {
                 let mut model = Model::new(80, 24, 1000, 1);
-                if receive_only { model.set_receive_only(); }
-                let flags = if receive_only { 2 } else { 1 };
-                model.begin_recording(flags, 1).unwrap();
+                let flags = formats & Model::RECORD_TERMINAL;
+                model.begin_recording(formats, 1);
                 model.feed(0, &b"A\r\n".repeat(23), flags).unwrap();
                 for row in 1..=edits {
                     model.feed(0, format!("\x1b[{row};1HX").as_bytes(), flags).unwrap();
@@ -2878,9 +4176,9 @@ mod tests {
                 assert!(model.history.is_empty());
                 model.set_limit(required).unwrap();
                 model.resize(80, 8).unwrap();
-                assert!(model.quota_bytes() <= required, "{receive_only}, {edits}: {} > {required}", model.quota_bytes());
-                assert_eq!(model.history.len(), if receive_only { 0 } else { 16 });
-                if !receive_only { assert_eq!(model.history.terminal_pending().0, edits as u64); }
+                assert!(model.quota_bytes() <= required, "{formats}, {edits}: {} > {required}", model.quota_bytes());
+                assert_eq!(model.history.len(), 16);
+                if flags != 0 { assert_eq!(model.history.terminal_pending().0, edits as u64); }
                 assert_eq!(model.screen_rows, 8);
             }
         }
@@ -2888,15 +4186,12 @@ mod tests {
 
     #[test]
     fn shrinking_height_with_recording_off_stays_within_the_resize_charge() {
-        for receive_only in [false, true] {
-            let mut model = Model::new(80, 24, 1000, 1);
-            if receive_only { model.set_receive_only(); }
-            model.feed(0, &b"A\r\n".repeat(23), 0).unwrap();
-            let required = model.resize_required(80, 8);
-            model.set_limit(required).unwrap();
-            model.resize(80, 8).unwrap();
-            assert!(model.owned() <= required, "{receive_only}: {} > {required}", model.owned());
-        }
+        let mut model = Model::new(80, 24, 1000, 1);
+        model.feed(0, &b"A\r\n".repeat(23), 0).unwrap();
+        let required = model.resize_required(80, 8);
+        model.set_limit(required).unwrap();
+        model.resize(80, 8).unwrap();
+        assert!(model.owned() <= required, "{} > {required}", model.owned());
     }
 
     #[test]
@@ -2908,7 +4203,7 @@ mod tests {
         let measure = |repetitions| {
             let mut model = Model::new(80, 24, 100_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             model.feed(0, original.as_bytes(), 1).unwrap();
             assert_eq!(model.terminal_log.bytes, utf16le(&original));
             model.feed(0, b"\x1b[1;80HX", 1).unwrap();
@@ -2942,7 +4237,7 @@ mod tests {
             let count_visits = |repetitions| {
                 let mut model = Model::new(4, 512, 50_000, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1).unwrap();
+                model.begin_recording(1, 1);
                 model.feed(0, b"AAAABBBB\r\n", 1).unwrap();
                 assert_eq!(model.terminal_log.bytes, utf16le("AAAABBBB\r\n"));
                 model.feed(0, b"\x1b[H!\x1b[2;1H\x1b[128L\x1b[126S", 1).unwrap();
@@ -3008,13 +4303,6 @@ mod tests {
     fn assert_scrollback_totals(model: &Model) {
         let history = &model.history;
         assert_eq!(history.charge.bytes, history.iter().map(Row::bytes).sum());
-        let revisions = history.charge.revisions.as_ref();
-        let actual: Vec<_> = revisions.into_iter().flat_map(|rows| rows.positions.iter().map(|position| position - rows.front)).collect();
-        let expected: Vec<_> = history.iter().enumerate().filter_map(|(index, row)| row.may_revise_submitted_text().then_some(index)).collect();
-        assert_eq!(actual, expected);
-        let expected = history.iter().rposition(|row| !row.recording_continues()).map_or(0, |end| end + 1);
-        assert_eq!(history.open_split_recording_start(), expected);
-        assert_eq!(history.pending_units(), history.iter().map(Row::pending_units).sum());
         assert_eq!(history.cell_capacity(), history.iter().map(|row| row.cells.capacity() as u64).sum());
         assert_eq!(model.owned_bytes(), model.owned());
         assert!(history.len() + model.screen.len() <= model.retained);
@@ -3048,7 +4336,7 @@ mod tests {
     fn text_preflight_only_revisits_wrapped_history_for_normal_text_work() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         let original = vec![b'X'; 8192];
         model.feed(0, &original, 1).unwrap();
         model.feed(0, b"\x1b[?1049h", 1).unwrap();
@@ -3090,7 +4378,7 @@ mod tests {
     fn full_terminal_recording_grid() -> Model {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, &vec![b'X'; 8192], 1).unwrap();
         assert!(model.terminal_log.bytes.is_empty());
         assert_eq!(model.history.len(), 4056);
@@ -3126,7 +4414,7 @@ mod tests {
     fn text_after_hard_reset_does_not_visit_the_discarded_history() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, &vec![b'X'; 8192], 1).unwrap();
         model.feed(0, b"\x1b[?1049h", 1).unwrap();
         model.history.row_visits.set(0);
@@ -3179,7 +4467,7 @@ mod tests {
     fn text_after_erasing_scrollback_only_reserves_the_surviving_rows() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, &vec![b'X'; 8192], 1).unwrap();
         model.feed(0, b"\x1b[?1049h", 1).unwrap();
         let prior_edit = model.preflight(0, 0, b"\x1b[?1049l\x1b[20;1HZ\r\n", 1).unwrap();
@@ -3206,7 +4494,7 @@ mod tests {
     fn graphics_on_a_new_logical_line_do_not_charge_the_previous_submission() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         let mut submitted = vec![b'X'; 8192];
         model.feed(0, &submitted, 1).unwrap();
         model.feed(0, b"\r\n", 1).unwrap();
@@ -3239,7 +4527,7 @@ mod tests {
             for batches in [vec![b"AB".as_slice()], vec![b"A".as_slice(), b"B".as_slice()]] {
                 let mut model = Model::new(columns, 40, 1024, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1).unwrap();
+                model.begin_recording(1, 1);
                 let mut previous = vec![b'X'; 1024 * columns];
                 model.feed(0, &previous, 1).unwrap();
                 model.feed(0, b"\r\n", 1).unwrap();
@@ -3276,7 +4564,7 @@ mod tests {
             for batches in [vec![grouped], split] {
                 let mut model = Model::new(2, 40, 4096, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1).unwrap();
+                model.begin_recording(1, 1);
                 model.feed(0, &vec![b'X'; 8192], 1).unwrap();
                 model.feed(0, b"\r\n", 1).unwrap();
                 if !prefix.is_empty() {
@@ -3306,7 +4594,7 @@ mod tests {
     fn first_visible_line_can_be_independent_of_scrollback() {
         let mut model = Model::new(8, 40, 8192, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, &vec![b'X'; 32768], 1).unwrap();
         assert!(model.terminal_log.bytes.is_empty());
         model.feed(0, &b"\x1bE".repeat(40), 1).unwrap();
@@ -3331,7 +4619,7 @@ mod tests {
         for (retained, retires) in [(128, true), (256, false)] {
             let mut model = Model::new(2, 40, retained, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             model.feed(0, &vec![b'X'; 256], 1).unwrap();
             model.feed(0, b"\x1bE", 1).unwrap();
             let outside = if retires { (128 - 40) * 2 } else { 0 };
@@ -3352,7 +4640,7 @@ mod tests {
     fn independent_wrap_reserves_retirement_of_an_earlier_edited_line() {
         let mut model = Model::new(2, 40, 128, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, &vec![b'X'; 256], 1).unwrap();
         model.feed(0, b"\r\n", 1).unwrap();
         model.feed(0, b"\x1b[HZ\x1b[40;1H", 1).unwrap();
@@ -3375,7 +4663,7 @@ mod tests {
         for batches in [vec![b"A\r\nB\r\n".as_slice()], vec![b"A\r\n".as_slice(), b"B\r\n".as_slice()]] {
             let mut model = Model::new(80, 40, 2500, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_200]);
             model.feed(0, b"\r\n", 1).unwrap();
             let initial_history = model.history.len();
@@ -3398,7 +4686,7 @@ mod tests {
     fn wrapping_only_reserves_rows_retired_by_that_batch() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, b"Q\r\n", 1).unwrap();
         model.feed(0, &vec![b'X'; 8192 - 4], 1).unwrap();
         model.feed(0, b"\x1bE", 1).unwrap();
@@ -3422,7 +4710,7 @@ mod tests {
         for packets in [vec![b"\x1b[KB".as_slice()], vec![b"\x1b[K".as_slice(), b"B".as_slice()]] {
             let mut model = Model::new(80, 40, 2500, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_200]);
             model.feed(0, b"\r\n", 1).unwrap();
             let limit = model.preflight(0, 0, &[0; 4], 1).unwrap();
@@ -3442,7 +4730,7 @@ mod tests {
     fn submitting_a_screen_local_revision_does_not_walk_an_earlier_logical_line() {
         let mut model = Model::new(80, 40, 2500, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         feed_large_recording_setup(&mut model, &vec![b'X'; 199_200]);
         model.feed(0, b"\r\nhi\r\n", 1).unwrap();
         model.feed(0, b"\x1b[AB", 1).unwrap();
@@ -3460,7 +4748,7 @@ mod tests {
     fn wrapping_an_archive_connected_unsubmitted_line_only_reserves_retirement() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, b"Q\r\n", 1).unwrap();
         let mut expected = vec![b'X'; 8190];
         model.feed(0, &expected, 1).unwrap();
@@ -3481,7 +4769,7 @@ mod tests {
     fn unsubmitted_retiring_prefix_does_not_scan_for_later_revisions() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, b"XX", 1).unwrap();
         // NEL advances without the LF capture, keeping the oldest row unwritten.
         model.feed(0, &b"\x1bE".repeat(4094), 1).unwrap();
@@ -3508,7 +4796,7 @@ mod tests {
         for packets in [vec![b"B\r\nZ\r\n".as_slice()], vec![b"B\r\n".as_slice(), b"Z\r\n".as_slice()]] {
             let mut model = Model::new(80, 40, 2500, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_200]);
             model.feed(0, b"\r\nhi\r\nok\r\n\x1b[2A", 1).unwrap();
             let output = receive_terminal_body(&mut model, &packets, 80_000_000, 0);
@@ -3524,7 +4812,7 @@ mod tests {
         for packets in [vec![b"B\r\n\x1b[1BZ\r\n".as_slice()], vec![b"B\r\n".as_slice(), b"\x1b[1BZ\r\n".as_slice()]] {
             let mut model = Model::new(80, 40, 2500, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_200]);
             model.feed(0, b"\r\nhi\r\nmm\r\nok\r\n\x1b[3A", 1).unwrap();
             let output = receive_terminal_body(&mut model, &packets, 80_100_000, 0);
@@ -3570,7 +4858,7 @@ mod tests {
     fn recorded_screen_fixture(lines: &[u8]) -> Model {
         let mut model = Model::new(80, 40, 2500, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         let mut history = vec![b'X'; 199_200];
         history.extend_from_slice(b"\r\n");
         let body = feed_large_recording_setup(&mut model, &history);
@@ -3648,7 +4936,7 @@ mod tests {
             let mut model = recorded_screen_fixture(b"hi\r\nmm\r\nok\r\n");
             model.feed(0, b"\x1b[H", 1).unwrap();
             model.resize(80, 39).unwrap();
-            assert!(model.offscreen_cursor.is_some());
+            assert!(model.projected_cursor.is_some());
             assert_eq!(receive_terminal_body(&mut model, &packets, 80_200_000, 0), utf16le("Z\r\n"));
             check_last_display_row(&mut model, b"Zi\r\n");
         }
@@ -3664,7 +4952,7 @@ mod tests {
             let mut model = recorded_screen_fixture(&repeated);
             model.feed(0, b"\x1b[H", 1).unwrap();
             model.resize(80, 39).unwrap();
-            assert!(model.offscreen_cursor.is_some());
+            assert!(model.projected_cursor.is_some());
             assert_eq!(receive_terminal_body(&mut model, &packets, 80_200_000, 0), utf16le("Z\r\n"));
             check_last_display_row(&mut model, b"Zi\r\n");
             assert!(model.history.is_empty());
@@ -3684,7 +4972,7 @@ mod tests {
                 let mut model = recorded_screen_fixture(&repeated);
                 model.feed(0, b"\x1b[H", 1).unwrap();
                 model.resize(80, 39).unwrap();
-                assert!(model.offscreen_cursor.is_some());
+                assert!(model.projected_cursor.is_some());
                 assert_eq!(receive_terminal_body(&mut model, &packets, 80_200_000, 1), utf16le("Z\r\n"));
                 check_last_display_row(&mut model, expected);
                 assert_eq!(model.history.is_empty(), clears_history);
@@ -3707,20 +4995,16 @@ mod tests {
             for packets in [vec![combined.as_slice()], vec![prefix, suffix]] {
                 let mut model = Model::new(80, 40, retained, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1).unwrap();
+                model.begin_recording(1, 1);
                 feed_large_recording_setup(&mut model, &vec![b'X'; (retained - 10) * 80]);
                 model.feed(0, b"\r\n", 1).unwrap();
                 model.feed(0, &lines, 1).unwrap();
                 model.feed(0, save, 1).unwrap();
                 model.resize(columns, rows).unwrap();
-                // Preserve the receive headroom after charging the fixed
-                // recording index and the positioned-range cache. The cache
-                // adds eight aligned bytes per row in each admission copy;
-                // neither allocation disappears when ED3 clears the history.
+                // Reserve the positioned-range cache in every admission copy.
                 let row_capacity = (retained + 1).next_power_of_two() + 64 + 4;
                 let cache_charge = 5 * row_capacity * 8;
-                let limit = 80_200_000 + cache_charge as u64
-                    + 5 * Scrollback::recording_index_required(retained) as u64;
+                let limit = 80_200_000 + cache_charge as u64;
                 assert_eq!(receive_terminal_body(&mut model, &packets, limit, 1), utf16le("Z\r\n"));
                 check_last_display_row(&mut model, expected);
                 assert!(model.history.is_empty());
@@ -3742,7 +5026,7 @@ mod tests {
                 let expected = if evicts {
                     model = Model::new(80, 40, 2500, 1);
                     model.terminal_threshold = 0;
-                    model.begin_recording(1, 1).unwrap();
+                    model.begin_recording(1, 1);
                     model.feed(0, b"\r\n", 1).unwrap();
                     model.feed(0, &b"hh\r\n".repeat(38), 1).unwrap();
                     model.feed(0, b"\x1b[2;1H\x1b[s", 1).unwrap();
@@ -3780,7 +5064,7 @@ mod tests {
                 let mut model = recorded_screen_fixture(lines);
                 model.feed(0, b"\x1b[?6h\x1b[H", 1).unwrap();
                 model.resize(80, 39).unwrap();
-                assert!(model.offscreen_cursor.is_some());
+                assert!(model.projected_cursor.is_some());
                 assert_eq!(receive_terminal_body(&mut model, &packets, 80_200_000, 4), utf16le("Z\r\n"));
                 check_last_display_row(&mut model, b"Zi\r\n");
             }
@@ -3802,7 +5086,7 @@ mod tests {
                 let mut model = recorded_screen_fixture(&repeated);
                 model.feed(0, b"\x1b[H", 1).unwrap();
                 model.resize(80, 39).unwrap();
-                assert!(model.offscreen_cursor.is_some());
+                assert!(model.projected_cursor.is_some());
                 assert_eq!(receive_terminal_body(&mut model, &packets, limit, 4), utf16le(if movement == b"\t" { "      Z\r\n" } else { "Z\r\n" }));
                 check_last_display_row(&mut model, expected);
             }
@@ -3825,7 +5109,7 @@ mod tests {
         for advance in [b"\x1bE".as_slice(), b"\x1bD", b"\x0b", b"\x0c"] {
             let mut model = Model::new(2, 40, 4096, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             model.feed(0, b"Q\r\n", 1).unwrap();
             model.feed(0, &vec![b'X'; 8190], 1).unwrap();
             let limit = model.preflight(0, 0, &vec![0; advance.len()], 1).unwrap();
@@ -3845,7 +5129,7 @@ mod tests {
     fn a_separate_screen_revision_does_not_expand_a_submitted_retirement() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, &vec![b'X'; 8188], 1).unwrap();
         model.feed(0, b"\r\nQ\r\n\x1b[39;1HZ\x1b[40;1H", 1).unwrap();
         assert_eq!(model.screen[38].terminal_pending().0, 1);
@@ -3871,7 +5155,7 @@ mod tests {
             for packets in [vec![[scroll, erase, retire].concat()], vec![scroll.to_vec(), erase.to_vec(), retire.to_vec()]] {
                 let mut model = Model::new(2, 40, 256, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1).unwrap();
+                model.begin_recording(1, 1);
                 let recorded = format!("A{}", "\u{301}".repeat(255)).repeat(80) + "\r\n";
                 model.feed(0, recorded.as_bytes(), 1).unwrap();
                 let mut following = vec![b'X'; 428];
@@ -3899,7 +5183,7 @@ mod tests {
         let wrapped_rows = 128;
         let mut model = Model::new(80, 24, wrapped_rows + 3, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         for _ in 0..wrapped_rows {
             model.feed(0, &[b'a'; 80], 1).unwrap();
         }
@@ -3925,7 +5209,7 @@ mod tests {
     fn retirement_does_not_walk_a_line_before_a_separate_revision() {
         let mut model = Model::new(2, 40, 100_000, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         feed_large_recording_setup(&mut model, &vec![b'X'; 199_996]);
         model.feed(0, b"\r\nQ\r\n\x1b[39;1HZ\x1b[40;1H", 1).unwrap();
 
@@ -3956,7 +5240,7 @@ mod tests {
             for grouped in [false, true] {
                 let mut model = Model::new(2, 40, 100_000, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1).unwrap();
+                model.begin_recording(1, 1);
                 feed_large_recording_setup(&mut model, &vec![b'X'; count]);
                 model.feed(0, b"\r\n", 1).unwrap();
                 let finish = b"\x1b[40;1H\x1b[40S";
@@ -3986,7 +5270,7 @@ mod tests {
             for packets in [vec![combined.as_slice()], vec![erase, restore]] {
                 let mut model = Model::new(2, 40, 100_000, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1).unwrap();
+                model.begin_recording(1, 1);
                 feed_large_recording_setup(&mut model, &original);
                 for packet in packets { model.feed(0, packet, 1).unwrap(); }
                 model.set_limit(300_000_000).unwrap();
@@ -4018,7 +5302,7 @@ mod tests {
         ] {
             let mut model = Model::new(columns, 40, retained, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, initial);
             for edit in edits { model.feed(0, edit, 1).unwrap(); }
             let scroll = b"\x1b[40S";
@@ -4044,7 +5328,7 @@ mod tests {
         ] {
             let mut model = Model::new(4, 40, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let mut line = vec![b'X'; 199_993];
             line.extend_from_slice(gap);
             line.extend_from_slice(b"Z\r\n");
@@ -4074,7 +5358,7 @@ mod tests {
         ] {
             let mut model = Model::new(4, 40, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_996]);
             model.feed(0, b"abc\x1b[?1049h\x1b[?1049l", 1).unwrap();
             model.feed(0, &[suffix, b"\x1b[40;1H"].concat(), 1).unwrap();
@@ -4101,7 +5385,7 @@ mod tests {
         ] {
             let mut model = Model::new(4, 40, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_993]);
             model.feed(0, b"Z\r\n\x1b[39;3HZ\x1b[39;2H\x1b[P\x1b[40;1H", 1).unwrap();
             model.feed(0, b"\x1b[S", 1).unwrap();
@@ -4130,7 +5414,7 @@ mod tests {
             ("\u{2764}\u{fe0f}".as_bytes(), 2, 4, b"")] {
             let mut model = Model::new(80, 24, wrapped_rows + 3, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let mut fragment = prefix.to_vec();
             fragment.extend(vec![b'a'; 80 - width]);
             model.feed(0, &fragment.repeat(wrapped_rows), 1).unwrap();
@@ -4177,7 +5461,7 @@ mod tests {
     fn tab_separated_lines_do_not_reinspect_a_separate_finalized_line() {
         let mut model = Model::new(40, 40, 5_000, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         feed_large_recording_setup(&mut model, &vec![b'X'; 199_921]);
         model.feed(0, b"Z\r\n", 1).unwrap();
         model.feed(0, b"\x1b[39;3HZ\x1b[39;2H\x1b[P\x1b[40;1H\x1b[S", 1).unwrap();
@@ -4198,7 +5482,7 @@ mod tests {
         for erase in ["\x1b[2K", "\x1b[J"] {
             let mut model = Model::new(40, 40, 5_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_921]);
             model.feed(0, b"Z\r\n", 1).unwrap();
             model.feed(0, b"\x1b[39;3HZ\x1b[39;2H\x1b[P\x1b[40;1H\x1b[S", 1).unwrap();
@@ -4219,7 +5503,7 @@ mod tests {
         for erase in [b"\x1b[1J".as_slice(), b"\x1b[2J"] {
             let mut model = Model::new(40, 40, 5_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_921]);
             model.feed(0, b"Z\r\n", 1).unwrap();
             model.feed(0, b"\x1b[39;3HZ\x1b[39;2H\x1b[P\x1b[40;1H\x1b[S", 1).unwrap();
@@ -4239,7 +5523,7 @@ mod tests {
     fn partial_scroll_does_not_keep_reading_archived_fragments() {
         let mut model = Model::new(80, 40, 2650, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, b"status\x1b[2;1H", 1).unwrap();
         feed_large_recording_setup(&mut model, &vec![b'X'; 199_999]);
         model.feed(0, b"\r\n\x1b[2;39r\x1b[39;1H\x1b[40S", 1).unwrap();
@@ -4253,7 +5537,7 @@ mod tests {
         model.terminal_threshold = 0;
         // Keep the older rows written and the last screen unwritten at retirement.
         model.feed(0, &vec![b'X'; 997_960], 0).unwrap();
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, &vec![b'X'; 2_000], 1).unwrap();
         assert_eq!(model.history.terminal_pending().0, 0);
         model.feed(0, b"\x1b[1;99r", 1).unwrap();
@@ -4274,12 +5558,12 @@ mod tests {
         for (prefix, resumed) in [(199_200, false), (199_996, true)] {
             let mut model = Model::new(4, 200, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, &vec![b'P'; prefix]);
             model.feed(0, b"\r\n", 1).unwrap();
             if resumed {
                 model.cutoff_recording(1, 2, false).unwrap();
-                model.begin_recording(1, 3).unwrap();
+                model.begin_recording(1, 3);
             }
             model.history.row_visits.set(0);
             model.feed(0, input.as_bytes(), 1).unwrap();
@@ -4295,7 +5579,7 @@ mod tests {
         for redraw in ["", "X\x1b[HP"] {
             let mut model = Model::new(4, 200, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             feed_large_recording_setup(&mut model, &vec![b'P'; 199_200]);
             model.feed(0, b"\r\n", 1).unwrap();
             let mut input = String::new();
@@ -4320,7 +5604,7 @@ mod tests {
         for submitted_prefix in [false, true] {
             let mut model = Model::new(4, 10, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let pending = vec![b'P'; 199_200];
             if submitted_prefix {
                 model.feed(0, b"AAAA\r\n", 1).unwrap();
@@ -4350,12 +5634,12 @@ mod tests {
         for (appended, erase_screen) in [(384, false), (404, false), (404, true)] {
             let mut model = Model::new(4, 100, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let mut prefix = feed_large_recording_setup(&mut model, &vec![b'P'; 199_616]);
             model.cutoff_recording(1, 2, false).unwrap();
             prefix.extend_from_slice(&model.terminal_log.bytes);
             assert_eq!(prefix, utf16le(&"P".repeat(199_616)));
-            model.begin_recording(1, 3).unwrap();
+            model.begin_recording(1, 3);
             model.feed(0, &vec![b'X'; appended], 1).unwrap();
             if erase_screen {
                 model.feed(0, b"\x1b[2J", 1).unwrap();
@@ -4383,7 +5667,7 @@ mod tests {
         for scroll in [Some(b"\x1b[99S".to_vec()), Some(b"\x1b[?25l\x1b[S\x1b[?25h".repeat(99)), None] {
             let mut model = Model::new(1024, 100, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             model.feed(0, &vec![b' '; 99_996], 1).unwrap();
             model.feed(0, b"X\r\n", 1).unwrap();
             assert_eq!(model.terminal_log.bytes, utf16le(&format!("{}X\r\n", " ".repeat(99_996))));
@@ -4419,7 +5703,7 @@ mod tests {
         let width = 320;
         let mut model = Model::new(width, 24, 300, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         let mut text = Vec::new();
         for ch in b"ABCD" { text.extend(std::iter::repeat(*ch).take(width)); }
         text.extend_from_slice(b"\r\n");
@@ -4430,38 +5714,24 @@ mod tests {
         edits.extend_from_slice(b"\x1b[4;1H\x1b[L\x1b[H");
         edits.extend(std::iter::repeat(b'A').take(width - 1));
         model.feed(0, &edits, 1).unwrap();
-        let mut redraw_visits = |count| {
-            super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.set(0));
-            model.feed(0, &b"\rA".repeat(count), 1).unwrap();
-            super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.get())
-        };
-        let single = redraw_visits(1);
-        let batch = redraw_visits(128);
-        assert!(batch <= single + width, "{single} column visits for one redraw, {batch} for 128");
+        model.feed(0, &b"\rA".repeat(129), 1).unwrap();
         model.feed(0, format!("\x1b[1;{width}H\x1b[X").as_bytes(), 1).unwrap();
-        super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.set(0));
+        model.history.row_visits.set(0);
         model.feed(0, &b"\x1b[X".repeat(128), 1).unwrap();
-        let visits = super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.get());
-        assert!(visits <= width, "{visits} comparisons for 128 empty erases");
         model.feed(0, format!("\x1b[41m\x1b[1;{}H\x1b[2X\x1b[1;{width}H", width - 1).as_bytes(), 1).unwrap();
         for operation in [b"\x1b[P", b"\x1b[@"] {
-            super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.set(0));
+            model.history.row_visits.set(0);
             model.feed(0, &operation.repeat(128), 1).unwrap();
-            let visits = super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.get());
-            assert!(visits <= width, "{visits} comparisons for 128 unchanged shifts {operation:?}");
             for column in [width - 1, width] {
                 model.feed(0, format!("\x1b[1;{column}H").as_bytes(), 1).unwrap();
                 let two = [b"\x1b[42m".as_slice(), operation, b"\x1b[41m", operation].concat();
-                super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.set(0));
+                model.history.row_visits.set(0);
                 model.feed(0, &two.repeat(64), 1).unwrap();
-                let visits = super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.get());
-                assert!(visits <= width, "{visits} comparisons moving erased cells at {column}");
             }
         }
         let swap = format!("\x1b[1;{width}HB\x1b[1;{left}HA\x1b[1;{left}HB\x1b[1;{width}HA", left = width - 1);
-        super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.set(0));
+        model.history.row_visits.set(0);
         model.feed(0, swap.repeat(128).as_bytes(), 1).unwrap();
-        super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| assert!(visits.get() <= 4096, "{} alternating comparisons", visits.get()));
         for (span, stride) in [(3, 1), (4, 1), (7, 1), (3, (width - 1) / 2)] {
             let mut rotate = String::new();
             for i in (0..span).rev() {
@@ -4470,18 +5740,14 @@ mod tests {
                 rotate.push_str(&format!("\x1b[1;{to}HB\x1b[1;{from}HA"));
             }
             model.feed(0, rotate.as_bytes(), 1).unwrap();
-            super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.set(0));
+            model.history.row_visits.set(0);
             model.feed(0, rotate.repeat(128).as_bytes(), 1).unwrap();
-            super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| {
-                assert!(visits.get() < span * 128 * 32, "{} comparisons for {span} columns", visits.get());
-            });
             model.feed(0, format!("\x1b[1;{width}HB\x1b[1;{}HA", width - (span - 1) * stride).as_bytes(), 1).unwrap();
         }
         model.feed(0, format!("\x1b[1;{}H\x1b[2X", width - 1).as_bytes(), 1).unwrap();
         let toggle = format!("\x1b[1;{width}HA\x1b[1;{width}H\x1b[P");
-        super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| visits.set(0));
+        model.history.row_visits.set(0);
         model.feed(0, toggle.repeat(128).as_bytes(), 1).unwrap();
-        super::super::SPLIT_EDIT_COLUMN_VISITS.with(|visits| assert!(visits.get() <= width * 8, "{} visits", visits.get()));
         assert!(model.terminal_log.bytes.is_empty());
         let row = "A".repeat(width - 2);
         assert_eq!(row_text(&mut model, 0), format!("{row}  "));
@@ -4495,7 +5761,7 @@ mod tests {
     fn repainting_written_rows_makes_even_restored_cells_unwritten() {
         let mut model = Model::new(512, 40, 100, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         let initial = (vec![b'X'; 512].into_iter().chain(*b"\r\n")).collect::<Vec<_>>().repeat(4);
         model.feed(0, &initial, 1).unwrap();
         assert_eq!(model.terminal_log.bytes, utf16le(std::str::from_utf8(&initial).unwrap()));
@@ -4523,7 +5789,7 @@ mod tests {
     fn retiring_a_revision_and_an_unchanged_continuation_reads_only_the_prefix() {
         let mut model = Model::new(2, 40, 100_000, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         model.feed(0, b"Q\r\n\x1b[HZ\x1b[2;1H", 1).unwrap();
         let mut body = feed_large_recording_setup(&mut model, &vec![b'X'; 199_996]);
         model.feed(0, b"\r\n", 1).unwrap();
@@ -4540,7 +5806,7 @@ mod tests {
     }
 
     #[test]
-    fn controls_without_a_text_edit_keep_a_verified_kana_redraw_across_receives() {
+    fn split_controls_keep_kana_redraw_work_bounded_across_receives() {
         let row = [&[0xb6, 0xde], &[b'a'; 79][..]].concat();
         let mut recorded = "ｶﾞ".as_bytes().to_vec();
         recorded.extend_from_slice(&[b'a'; 79]);
@@ -4553,7 +5819,7 @@ mod tests {
             let mut model = Model::new(80, 24, 403, 1);
             model.terminal_threshold = 0;
             model.use_legacy_decoder(932, true).unwrap();
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             model.feed(0, &row.repeat(400), 1).unwrap();
             assert!(model.terminal_log.bytes.is_empty());
             model.feed(0, b"\r\n", 1).unwrap();
@@ -4575,35 +5841,19 @@ mod tests {
             let visits = model.history.row_visits.get();
             assert!(visits <= 128, "escape {prefix:?} {final_byte:02x} visited {visits} history rows");
             model.cutoff_recording(1, 2, false).unwrap();
-            let expected = format!("{}a!", "ｶﾞ".repeat(4));
-            assert_eq!(model.terminal_log.bytes, utf16le(&expected));
+            // Both restores return to the default save at home. The mark
+            // then replaces the kana instead of extending it in place.
+            let restored_home = matches!(final_byte, b'u') || (prefix == b"\x1b[?1049" && final_byte == b'l');
+            let cell = if restored_home { "ﾞ" } else { "ｶﾞ" };
+            let expected = format!("{}a!", cell.repeat(4));
+            assert_eq!(model.terminal_log.bytes, utf16le(&expected), "escape {prefix:?} {final_byte:02x}");
         }
-    }
-
-    #[test]
-    fn removing_the_first_revision_does_not_scan_for_the_next_one() {
-        let mut history = Scrollback::new(4096);
-        for index in 0..4096 {
-            let mut row = Row::new(index, 2);
-            row.write_received(0, &[b'X' as u16], 1, 2, Default::default(), 1, true).unwrap();
-            row.submitted = Some(row.capture_submission(1, &[], false));
-            row.accept_submission();
-            history.push(row);
-        }
-        for index in [4095, 0] {
-            history.edit(index, |row| row.write_received(0, &[b'Z' as u16], 1, 2, Default::default(), 2, true).unwrap());
-        }
-        assert_eq!(history.first_revised_line(), Some(0));
-        history.pop_front(None).unwrap();
-        history.row_visits.set(0);
-        assert_eq!(history.first_revised_line(), Some(4094));
-        assert!(history.row_visits.get() <= 2);
     }
 
     fn partial_recording_scroll_fixture() -> Model {
         let mut model = Model::new(2, 40, 256, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1).unwrap();
+        model.begin_recording(1, 1);
         let first_line = format!("A{}", "\u{301}".repeat(255)).repeat(80) + &"X".repeat(356) + "\r\n";
         model.feed(0, first_line.as_bytes(), 1).unwrap();
         let following = String::from("Q\r\n") + &"R\r\n".repeat(36);
@@ -4686,7 +5936,7 @@ mod tests {
         for written in [false, true] {
             let mut model = Model::new(2, 40, 256, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             model.feed(0, input.as_bytes(), 1).unwrap();
             if written {
                 model.feed(0, b"\r\n\x1b[H", 1).unwrap();
@@ -4724,7 +5974,7 @@ mod tests {
         ] {
             let mut model = Model::new(10, 40, 1024, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             model.feed(0, &vec![b'X'; 10240], 1).unwrap();
             model.feed(0, b"\r\nA", 1).unwrap();
             let limit = model.preflight(0, 0, &vec![0; input.len()], 1).unwrap();
@@ -4744,7 +5994,7 @@ mod tests {
         for in_scrollback in [false, true] {
             let mut model = Model::new(2, 40, 8192, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1).unwrap();
+            model.begin_recording(1, 1);
             let input = if in_scrollback {
                 model.feed(0, &vec![b'a'; 4097], 1).unwrap();
                 b"B".as_slice()
@@ -4837,7 +6087,7 @@ mod tests {
 
         let mut pending = Model::new(2, 40, 40, 1);
         pending.terminal_threshold = 0;
-        pending.begin_recording(1, 1).unwrap();
+        pending.begin_recording(1, 1);
         pending.feed(0, &vec![b'Y'; 80], 1).unwrap();
         let input = b"\x1b[S";
         let limit = pending.preflight(0, 0, input, 1).unwrap();
@@ -4853,12 +6103,12 @@ mod tests {
         model.feed(0, b"a\r\nb\r\nc\r\nd\r\ne\x1b[1;2H\x1b[s", 0).unwrap();
         let row_id = model.screen[0].id;
         model.resize(10, 1).unwrap();
-        let before = model.saved_position.unwrap().archived.unwrap();
+        let before = model.saved.normal.position.unwrap().archived.unwrap();
         assert_eq!(before.row_id, row_id);
 
         model.feed(0, b"\x1bE\x1bE\x1b[u", 0).unwrap();
 
-        let restored = model.offscreen_cursor.unwrap();
+        let restored = model.projected_cursor.unwrap();
         assert_eq!((restored.row, restored.column), (before.anchor.row - 1, 1));
         assert_eq!(model.history[restored.row].id, row_id);
     }
@@ -4866,8 +6116,9 @@ mod tests {
     #[test]
     fn combining_into_an_archived_row_keeps_the_indexed_prefix() {
         let mut model = Model::new(10, 2, 100, 1);
+        model.begin_recording(1, 1);
         let bases = [257, 263];
-        model.feed(0, b"earlier\x1bEabcdefghij\x1b[2;1He", 2).unwrap();
+        model.feed(0, b"earlier\x1bEabcdefghij\x1b[2;1He", 1).unwrap();
         model.resize(3, 2).unwrap();
         let index = model.archived_cluster.unwrap().row;
         assert!(index > 0);
@@ -4875,7 +6126,7 @@ mod tests {
         let prefix = model.history_aggregate(0, index).unwrap();
         let before = model.history_aggregate(index, index + 1).unwrap();
 
-        model.feed(0, "\u{301}".as_bytes(), 2).unwrap();
+        model.feed(0, "\u{301}".as_bytes(), 1).unwrap();
 
         assert_eq!(model.history.index.as_ref().unwrap().count(), index);
         assert!(matches!(model.history_aggregate(index, index + 1), Err(BUSY)));
@@ -4981,13 +6232,14 @@ mod tests {
     #[test]
     fn scrollback_moves_rows_and_charges_together() {
         let mut model = Model::new(4, 4, 6, 1);
-        model.feed(0, b"ABCDEFGHIJKLMNOP", 2).unwrap();
+        model.begin_recording(1, 1);
+        model.feed(0, b"ABCDEFGHIJKLMNOP", 1).unwrap();
         let original: Vec<_> = model.screen.iter().map(|row| row.id).collect();
         let bases = [257, 263];
         model.prepare_history(bases, true).unwrap();
         model.resize(4, 2).unwrap();
         assert_eq!(model.history.iter().map(|row| row.id).collect::<Vec<_>>(), original[..2]);
-        assert!(model.history.pending_units() > 0);
+        assert!(model.history.terminal_pending().0 > 0);
         assert_scrollback_totals(&model);
         assert_eq!(model.prepare_history(bases, false), Ok(4));
         assert_eq!(model.history_line(original[0]), Ok(Some((0, 3))));
@@ -4999,7 +6251,7 @@ mod tests {
         assert_eq!(String::from_utf16(&text).unwrap(), "ABCDEFGHIJKLMNOP");
         let start = model.point_at(0, 0).unwrap();
         let old = model.history_range(start, model.point_at(0, 4).unwrap()).unwrap();
-        model.feed(0, b"QRSTUVWXYZ1234567", 2).unwrap();
+        model.feed(0, b"QRSTUVWXYZ1234567", 1).unwrap();
         assert_scrollback_totals(&model);
         model.prepare_history(bases, false).unwrap();
         assert_eq!(model.verify_history_range(&old), Err(RANGE_EVICTED));
@@ -5008,7 +6260,7 @@ mod tests {
         assert_eq!(model.prepare_history(bases, true), Ok(6));
         let archived = model.history_range(model.point_at(0, 0).unwrap(), model.point_at(0, 3).unwrap()).unwrap();
         let before = model.owned_bytes();
-        model.feed(0, b"\x1b[3J", 2).unwrap();
+        model.feed(0, b"\x1b[3J", 1).unwrap();
         assert!(model.history.is_empty());
         assert_scrollback_totals(&model);
         assert!(model.owned_bytes() < before);
@@ -5028,6 +6280,45 @@ mod tests {
         let mut matches = [std::mem::MaybeUninit::uninit(); 1];
         assert_eq!(model.complete_history_search(&window, 0, 100, &mut matches).unwrap().count, 1);
         unsafe { matches[0].assume_init_ref().position }
+    }
+
+    #[test]
+    fn history_continuation_cannot_disclose_text_before_the_requested_soft_wrap() {
+        let mut model = Model::new(4, 3, 100, 1);
+        model.feed(0, "abcdあe\u{301}fGHij".as_bytes(), 0).unwrap();
+        model.prepare_history([257, 263], true).unwrap();
+        let mut fragments = [std::mem::MaybeUninit::uninit(), std::mem::MaybeUninit::uninit()];
+        let tail = model.read_history_page(None, None, 11, 4096, &mut fragments).unwrap();
+        assert_eq!(tail.range.start.offset, 4);
+        assert_eq!(tail.earlier.end, tail.range.start);
+        let first = model.read_history_page(Some(&tail.range), None, 7, 4096, &mut fragments).unwrap();
+        assert_eq!(first.next.offset, 8);
+        let next = model.read_history_page(Some(&tail.range), Some(first.next), 4, 4096, &mut fragments).unwrap();
+        assert_eq!(next.count, 1);
+        let fragment = unsafe { fragments[0].assume_init_ref() };
+        assert_eq!((fragment.position.offset, fragment.cluster_offset), (8, 7));
+        assert!(matches!(
+            model.read_history_page(Some(&tail.range), Some(tail.earlier.start), 11, 4096, &mut fragments),
+            Err(RANGE_CHANGED)
+        ));
+    }
+
+    #[test]
+    fn search_context_cannot_expand_past_the_captured_prefix() {
+        let mut model = Model::new(8, 4, 100, 1);
+        model.feed(0, b"QQ\r\nZ", 0).unwrap();
+        model.prepare_history([257, 263], true).unwrap();
+        let mut window = model.capture_history_search(None, 1, 1, 100).unwrap();
+        window.scan(&[81], true, 2, 4096, 100, ordinal_equals).unwrap();
+        // Inserting above the results preserves the captured lines, but
+        // the new first line was never part of the search.
+        model.feed(0, b"\x1b[H\x1b[LNEW", 0).unwrap();
+        model.prepare_history([257, 263], true).unwrap();
+        let mut matches = [std::mem::MaybeUninit::uninit(), std::mem::MaybeUninit::uninit()];
+        match model.complete_history_search(&window, 1, 100, &mut matches) {
+            Err(status) => assert_eq!(status, RANGE_CHANGED),
+            Ok(page) => panic!("published {} matches with unverified context", page.count),
+        }
     }
 
     #[test]

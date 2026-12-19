@@ -3,44 +3,136 @@ using TabTty.Core;
 
 internal static class TextRecordingAllocationContracts
 {
+    internal static async Task TextChargesAreIndependentOfRetentionAsync()
+    {
+        var shortHistory = await Increment(100);
+        var longHistory = await Increment(100_000);
+        if (shortHistory != longHistory)
+            throw new InvalidOperationException($"Text charges changed with retention from {shortHistory} to {longHistory}.");
+        Console.WriteLine($"PASS Text charges at 100 and 100000 rows start={shortHistory.Start} received={shortHistory.Received} peak={shortHistory.Peak}");
+
+        static async Task<(long Start, long Received, long Peak)> Increment(int retained)
+        {
+            var raw = await Measure(retained, false);
+            var both = await Measure(retained, true);
+            return (both.Start - raw.Start, both.Received - raw.Received, both.Peak - raw.Peak);
+        }
+
+        static async Task<(long Start, long Received, long Peak)> Measure(int retained, bool text)
+        {
+            var quota = new ResourceQuota(2L * 1024 * 1024 * 1024, collectOnPressure: false, trackPeak: true);
+            var profile = ConnectionProfile.CreateTelnet("Text retention", "localhost", recordRaw: true, recordText: text);
+            var files = new Dictionary<RecordingFormat, ArchitectureOwnershipContracts.HeldRecordingFile>();
+            var part = new SessionRecording(text ? [RecordingFormat.Raw, RecordingFormat.Text] : [RecordingFormat.Raw],
+                TimeProvider.System, format =>
+                {
+                    var file = new ArchitectureOwnershipContracts.HeldRecordingFile(holdFlush: true);
+                    file.CompleteFlush.SetResult();
+                    return files[format] = file;
+                });
+            await using var session = new TerminalSession(new PausedSendWire(), profile, part, retained, (80, 5),
+                terminalState: quota);
+            try
+            {
+                long start = quota.Used;
+                byte[] payload = "received\u001b["u8.ToArray();
+                await session.ProcessPayloadAsync(TerminalReceiveSource.Data, payload, default);
+                var charges = (start, quota.Used, quota.Peak);
+                await session.DisposeAsync();
+                if (quota.Used == 0 || !files[RecordingFormat.Raw].Bytes.ToArray().SequenceEqual(payload) ||
+                    text && !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual("received!![[FRG:hex=1B5B]]!!"u8))
+                    throw new InvalidOperationException("Disconnect lost retained output or changed an eligible recording tail.");
+                return charges;
+            }
+            finally
+            {
+                await session.ReleaseRetainedOutputAsync();
+                if (quota.Used != 0) throw new InvalidOperationException("Recorded output retained a reservation after release.");
+            }
+        }
+    }
+
     internal static void Run()
     {
         OrdinaryFlushesDoNotAllocateForRetainedRows();
         ReceivedEditsRetainEveryOperation();
+        CutoffReservesTheCompleteFragmentBeforeDelivery();
     }
 
     private sealed class TextPart : IDisposable
     {
         private readonly TerminalOutput display = new(120, 100, 4);
-        private readonly TerminalOutput text = new(120, 100, 4);
 
         public TextPart(StringBuilder recorded)
         {
-            text.ConfigureReceiveOnly();
-            display.BeginPart(text, 1, false, null, value => recorded.Append(Encoding.UTF8.GetString(value)),
+            display.BeginPart(1, null, new() { Text = value => recorded.Append(Encoding.UTF8.GetString(value)) },
                 () => throw new InvalidOperationException("Text recording was refused."));
         }
 
         public void Receive(ReadOnlySpan<byte> bytes) =>
-            display.Receive(TerminalReceiveSource.Data, bytes, default, text);
+            display.Receive(TerminalReceiveSource.Data, bytes);
 
-        public void FlushText() => text.FlushText();
+        public void FlushText() => display.FlushText();
 
         public void CompleteReceive()
         {
-            if (!display.TryCompleteReceive(text, flushText: true))
+            if (!display.TryCompleteReceive())
                 throw new InvalidOperationException("Text recording did not complete.");
         }
 
         public void Dispose()
         {
-            try { display.EndPart(text, 1, 2, abort: false); }
-            finally
-            {
-                text.ReleaseNativeState();
-                display.ReleaseNativeState();
-            }
+            try { display.EndPart(1, 2, abort: false); }
+            finally { display.ReleaseNativeState(); }
         }
+    }
+
+    private static void CutoffReservesTheCompleteFragmentBeforeDelivery()
+    {
+        const int limit = 64 * 1024 * 1024;
+        var quota = new ResourceQuota(limit, collectOnPressure: false);
+        var model = new TerminalOutput(80, 100, 5, "utf-8", false, 1, quota);
+        var bytes = new List<byte>();
+        long atDelivery = 0;
+        void RecordText(byte[] chunk)
+        {
+            atDelivery = quota.Used;
+            bytes.AddRange(chunk);
+        }
+        void Begin(int part) => model.BeginPart(part, null, new() { Text = RecordText },
+            () => throw new InvalidOperationException("The Text fragment was refused."));
+        try
+        {
+            Begin(1);
+            model.Receive(TerminalReceiveSource.Data, "\u001b[0;0;0;0;0;0;0m"u8);
+            bytes.Clear();
+            model.Receive(TerminalReceiveSource.Data, "\u001b]"u8);
+            foreach (byte[] chunk in Encoding.ASCII.GetBytes(new string('a', 90_000)).Chunk(1024))
+                model.Receive(TerminalReceiveSource.Data, chunk);
+
+            long before = quota.Used;
+            using (quota.Reserve(limit - before))
+            {
+                try
+                {
+                    model.EndPart(1, 2, abort: false);
+                    throw new InvalidOperationException("Cutoff ran without its reservation.");
+                }
+                catch (ResourceLimitException) { }
+            }
+            if (quota.Used != before || bytes.Count != 0)
+                throw new InvalidOperationException("A refused cutoff emitted a prefix or retained memory.");
+            model.EndPart(1, 2, abort: false);
+            if (bytes.Count != 180_020 || atDelivery - quota.Used < bytes.Count)
+                throw new InvalidOperationException("The complete fragment was not covered through writer handoff.");
+            Begin(3);
+            model.Receive(TerminalReceiveSource.Data, "\u0007Z"u8);
+            model.EndPart(3, 4, abort: false);
+            if (!bytes.Skip(180_020).SequenceEqual("!![[FRG:hex=07]]!!Z"u8.ToArray()))
+                throw new InvalidOperationException("Resuming duplicated the previous fragment or lost the terminator.");
+        }
+        finally { model.ReleaseNativeState(); }
+        if (quota.Used != 0) throw new InvalidOperationException("Text cutoff leaked a reservation.");
     }
 
     private static void ReceivedEditsRetainEveryOperation()

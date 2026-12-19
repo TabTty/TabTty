@@ -89,6 +89,7 @@ internal static partial class ArchitectureOwnershipContracts
         await CompletedRecordingDoesNotWaitForTransportReleaseAsync();
         await RepeatedEofAndPauseShareOneRecordingDrainAsync();
         await RepeatedEofAndPauseShareOneRecordingDrainAsync(failRawFlush: true);
+        await RawAdmissionPrecedesDisplayRetryAsync();
         await TelnetGeometryReportsSupersessionAndFailureAsync();
         await TelnetConsumerFailureSettlesOnlyItsOriginalDeliveryAsync();
         await OrdinarySendsReportTheirDefinitePrefixAsync();
@@ -1379,7 +1380,7 @@ internal static partial class ArchitectureOwnershipContracts
         public void Dispose() { }
     }
 
-    private static async Task CancelledRecordingPreparationRetainsItsWholeGroupAsync(bool failSecondOpen)
+    internal static async Task CancelledRecordingPreparationRetainsItsWholeGroupAsync(bool failSecondOpen)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var activation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
@@ -1448,7 +1449,7 @@ internal static partial class ArchitectureOwnershipContracts
         }
     }
 
-    private static async Task RepeatedEofAndPauseShareOneRecordingDrainAsync(bool failRawFlush = false)
+    internal static async Task RepeatedEofAndPauseShareOneRecordingDrainAsync(bool failRawFlush = false)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var wire = new SplitSourceWire();
@@ -2174,6 +2175,108 @@ internal static partial class ArchitectureOwnershipContracts
                 TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap().WaitAsync(token);
     }
 
+    internal static async Task RawAdmissionPrecedesDisplayRetryAsync()
+    {
+        foreach (int spare in new[] { 0, 128, 32 * 1024 })
+        foreach (bool combined in new[] { false, true })
+        {
+            const int capacity = 16 * 1024 * 1024;
+            var quota = new ResourceQuota(capacity, collectOnPressure: false);
+            var terminal = new TerminalOutput(8, 100, 4, "utf-8", false, 1, quota);
+            var profile = ConnectionProfile.CreateTelnet("Raw admission", "localhost", recordRaw: true,
+                recordText: combined, recordTerminal: combined);
+            var files = Enum.GetValues<RecordingFormat>().ToDictionary(format => format, _ => new HeldRecordingFile(holdFlush: true));
+            foreach (var file in files.Values) file.CompleteFlush.SetResult();
+            var writerQuota = new ResourceQuota(1024, collectOnPressure: false);
+            var part = new SessionRecording(combined ? Enum.GetValues<RecordingFormat>() : [RecordingFormat.Raw],
+                TimeProvider.System, format => files[format], writerQuota);
+            using var pressure = quota.Reserve(0);
+            int refusals = 0;
+            TerminalRecordings? adapter = null;
+            adapter = new TerminalRecordings(terminal, profile, () =>
+            {
+                refusals++;
+                adapter!.End(2, abort: true);
+                pressure.Resize(0);
+            });
+            try
+            {
+                adapter.Start(part, 1);
+                pressure.Resize(capacity - quota.Used - spare);
+                byte[] payload = "A\u001b[6n"u8.ToArray();
+                adapter.Receive(TerminalReceiveSource.Data, payload, default);
+                await part.FinishAsync();
+                if (writerQuota.Used != 0 || refusals != 1 || terminal.GetRows()[0] != "A" ||
+                    terminal.TakeReplies() is not [var reply] || !reply.AsSpan().SequenceEqual("\u001b[1;2R"u8) ||
+                    !files[RecordingFormat.Raw].Bytes.ToArray().AsSpan().SequenceEqual(payload) ||
+                    files[RecordingFormat.Text].WriteCalls != 0 || files[RecordingFormat.Terminal].WriteCalls != 0)
+                    throw new InvalidOperationException("Display admission failure lost or replayed an accepted effect.");
+            }
+            finally
+            {
+                await part.FinishAsync();
+                terminal.ReleaseNativeState();
+            }
+        }
+        await RawWriterReservesBeforeCopyAsync();
+        await ReopenedRawWriterKeepsItsQuotaAsync();
+    }
+
+    private static async Task ReopenedRawWriterKeepsItsQuotaAsync()
+    {
+        var quota = new ResourceQuota(0, collectOnPressure: false);
+        var files = new List<HeldRecordingFile>();
+        var first = new SessionRecording([RecordingFormat.Raw], TimeProvider.System, _ =>
+        {
+            var file = new HeldRecordingFile(holdFlush: true);
+            file.CompleteFlush.SetResult();
+            files.Add(file);
+            return file;
+        }, quota);
+        await first.FinishAsync();
+        var second = first.OpenPart(2);
+        second.EnqueueRaw("A"u8);
+        await second.FinishAsync();
+        if (second.FailureDetail != RecordingFailure.ApplicationLimit || files[1].WriteCalls != 0 || quota.Used != 0)
+            throw new InvalidOperationException("Reopening a recording changed its payload quota.");
+    }
+
+    private static async Task RawWriterReservesBeforeCopyAsync()
+    {
+        const int size = TerminalOutput.ReceiveBatchBytes;
+        foreach (int available in new[] { 0, 128, size })
+        {
+            var quota = new ResourceQuota(available, collectOnPressure: false);
+            var file = new HeldRecordingFile(holdFlush: true, holdWrite: true);
+            file.CompleteFlush.SetResult();
+            var writer = new SessionRecording([RecordingFormat.Raw], TimeProvider.System, _ => file, quota);
+            var input = Enumerable.Repeat((byte)'A', size).ToArray();
+            try
+            {
+                writer.EnqueueRaw(input);
+                if (available < size)
+                {
+                    if (writer.FailureDetail != RecordingFailure.ApplicationLimit || quota.Used != 0)
+                        throw new InvalidOperationException("Raw admission did not fail the group at the writer limit.");
+                }
+                else
+                {
+                    await file.WriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    if (quota.Used != size) throw new InvalidOperationException("Raw payload charge was not held once.");
+                    input.AsSpan().Clear();
+                }
+            }
+            finally
+            {
+                file.CompleteWrite.TrySetResult();
+                await writer.FinishAsync();
+            }
+            byte[] expected = available < size ? [] : Enumerable.Repeat((byte)'A', size).ToArray();
+            if (quota.Used != 0 || !file.Bytes.ToArray().AsSpan().SequenceEqual(expected))
+                throw new InvalidOperationException("Raw ownership or final writer charge changed.");
+        }
+    }
+
     internal static async Task RejectDuplicateRecordingAsync()
     {
         foreach (bool combined in new[] { false, true })
@@ -2181,7 +2284,7 @@ internal static partial class ArchitectureOwnershipContracts
             var profile = ConnectionProfile.CreateTelnet("Raw ownership", "localhost", recordRaw: true,
                 recordText: combined, recordTerminal: combined);
             var terminal = new TerminalOutput();
-            var adapter = new TerminalRecordings(terminal, profile, 100, (80, 24), () => throw new ResourceLimitException());
+            var adapter = new TerminalRecordings(terminal, profile, () => throw new ResourceLimitException());
             var files = Enum.GetValues<RecordingFormat>().ToDictionary(format => format, _ => new HeldRecordingFile(holdFlush: true));
             foreach (var file in files.Values) file.CompleteFlush.SetResult();
             var part = new SessionRecording(combined ? Enum.GetValues<RecordingFormat>() : [RecordingFormat.Raw],
@@ -2203,7 +2306,6 @@ internal static partial class ArchitectureOwnershipContracts
             finally
             {
                 await part.FinishAsync();
-                adapter.ReleaseReceiveOnlyState();
                 terminal.ReleaseNativeState();
             }
         }

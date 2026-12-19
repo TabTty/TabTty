@@ -1,5 +1,7 @@
 //! One reader advances the transport pump. A separate short, serialized
 //! ledger correlates channel requests committed by the shared writer.
+use super::ssh_channel::Recipient;
+
 const TIMER: u32 = 0;
 const PEER_INIT: u32 = 1;
 const RECEIVED: u32 = 2;
@@ -115,7 +117,7 @@ const RELEASE: u32 = 1;
 const COMMIT: u32 = 2;
 const COMPLETE: u32 = 3;
 const ROUTE: u32 = 4;
-const OPEN: u32 = 5;
+pub(super) const OPEN: u32 = 5;
 const LEAVE_WAIT: u32 = 6;
 
 #[derive(Default)]
@@ -155,6 +157,17 @@ fn channel_offsets_match_the_managed_abi() {
 }
 
 impl Channels {
+    fn resolve(&mut self, id: u32) -> Option<(Recipient, &mut Identity)> {
+        if id == 0 {
+            Some((Recipient::Terminal, &mut self.terminal))
+        } else if id == self.active {
+            let channel = Recipient::Transfer { terminal_peer: self.terminal.peer };
+            Some((channel, &mut self.transfer))
+        } else {
+            None
+        }
+    }
+
     fn step(&mut self, event: u32, id: u32) -> u32 {
         if event == RESERVE {
             if self.active != 0 || self.next == u32::MAX || self.waiting != id {
@@ -164,25 +177,20 @@ impl Channels {
             self.active = self.next;
             return self.active;
         }
-        if id != 0 && self.active != id {
-            return 0;
-        }
+        let (channel, slot) = match self.resolve(id) {
+            Some(active) => active,
+            None => return 0,
+        };
         if event == OPEN {
-            let slot = if id == 0 {
-                &mut self.terminal
-            } else {
-                &mut self.transfer
-            };
             if slot.phase != 0 {
                 return 0;
             }
             slot.phase = 1;
             return 1;
         }
-        let pending = if id == 0 {
-            &mut self.terminal_pending
-        } else {
-            &mut self.transfer_pending
+        let pending = match channel {
+            Recipient::Terminal => &mut self.terminal_pending,
+            Recipient::Transfer { .. } => &mut self.transfer_pending,
         };
         match event {
             LEAVE_WAIT if id == 0 && self.waiting == 1 => self.waiting = 0,
@@ -232,26 +240,18 @@ pub extern "C" fn tc_ssh_mux_route(
     value: u32,
     lifetime: u32,
 ) -> i32 {
-    use super::ssh_channel::{tc_ssh_route_received, CONFIRM, IGNORE, REFUSE, REQUEST_CLOSE};
-    if s.step(ROUTE, id) == 0 {
+    use super::ssh_channel::{CONFIRM, IGNORE, REFUSE, REQUEST_CLOSE};
+    let (channel, slot) = match s.resolve(id) {
+        Some(active) => active,
         // Local IDs are monotone. Retired EOF, CLOSE and request replies
         // cannot refer to the active slot even if its peer number is reused.
-        if id <= s.next && matches!(kind, 96 | 97 | 99 | 100) {
-            return IGNORE;
-        }
-        return -1;
-    }
-    let terminal_peer = s.terminal.peer;
-    let slot = if id == 0 {
-        &mut s.terminal
-    } else {
-        &mut s.transfer
+        None => return if id <= s.next && matches!(kind, 96 | 97 | 99 | 100) { IGNORE } else { -1 },
     };
-    let route = tc_ssh_route_received(kind, id, value, slot.phase, id, terminal_peer, lifetime);
+    let route = channel.route(kind, value, slot.phase, lifetime);
     if route == CONFIRM {
         slot.phase = 2;
         slot.peer = value;
-        if id != 0 && lifetime & REQUEST_CLOSE != 0 {
+        if matches!(channel, Recipient::Transfer { .. }) && lifetime & REQUEST_CLOSE != 0 {
             return 13;
         }
     } else if route == REFUSE {
@@ -283,6 +283,8 @@ mod tests {
     #[test]
     fn retired_channel_replies_do_not_tear_down_the_replacement() {
         let s = &mut Channels::default();
+        assert_eq!(tc_ssh_channels(s, OPEN, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, 91, 0, 7, 0), 1);
         let old = tc_ssh_channels(s, RESERVE, 0);
         assert_eq!(tc_ssh_channels(s, OPEN, old), 1);
         assert_eq!(tc_ssh_mux_route(s, 91, old, 11, 0), 1);
@@ -290,11 +292,22 @@ mod tests {
         assert_eq!(tc_ssh_channels(s, RELEASE, old), 1);
         let next = tc_ssh_channels(s, RESERVE, 0);
         assert_eq!(tc_ssh_channels(s, OPEN, next), 1);
-        for kind in [96, 97, 99, 100] {
-            assert_eq!(tc_ssh_mux_route(s, kind, old, 0, 0), 12);
-            assert_eq!(tc_ssh_mux_route(s, kind, next + 1, 0, 0), -1);
-        }
         assert_eq!(tc_ssh_mux_route(s, 91, next, 11, 0), 1);
+        assert_eq!(tc_ssh_channels(s, ROUTE, next), 1);
+        assert_eq!(tc_ssh_channels(s, ROUTE, old), 0);
+        assert_eq!(tc_ssh_channels(s, ROUTE, next + 1), 0);
+        for local in [0, next] {
+            assert_eq!(tc_ssh_channels(s, COMMIT, local), 1);
+        }
+        for kind in 91..=100 {
+            let expected = if matches!(kind, 96 | 97 | 99 | 100) { 12 } else { -1 };
+            assert_eq!(tc_ssh_mux_route(s, kind, old, 11, 0), expected);
+            assert_eq!(tc_ssh_mux_route(s, kind, next + 1, 11, 0), -1);
+        }
+        for local in [0, next] {
+            assert_eq!(tc_ssh_channels(s, COMPLETE, local), 1);
+            assert_eq!(tc_ssh_mux_route(s, 93, local, 12, 0), 3);
+        }
         assert_eq!(tc_ssh_mux_route(s, 94, next, 0, 0), 4);
     }
 

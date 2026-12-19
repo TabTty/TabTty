@@ -7,7 +7,7 @@ namespace TabTty.Core;
 internal static unsafe class NativeSftpReply
 {
     [StructLayout(LayoutKind.Sequential)]
-    private struct View
+    internal struct View
     {
         internal int Offset, Length;
         internal long Size, Accessed, Modified;

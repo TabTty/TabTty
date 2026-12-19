@@ -11,7 +11,7 @@
 | Rust の Terminal | 通常画面の書き込み・消去・移動・退役と、代替画面の切り替えを、実際に画面へ適用した時点で扱う。有効なローカルエコーを含める。 | [画面モデル](../../src/TabTty.Terminal/src/model.rs)・[履歴](../../src/TabTty.Terminal/src/history.rs)・[リフロー](../../src/TabTty.Terminal/src/reflow.rs) |
 | C# のプロファイルとファイル | 接続時に設定と記録形式を確定し、記録パートを準備する。Rust の出力を対応するパートの書き込みキューに入れ、Terminal の BOM、書き込み・永続化・クローズ・失敗・再試行を受け持つ。 | [RecordingSettings.cs](../../src/TabTty.Core/RecordingSettings.cs)・[RecordingLifecycle.cs](../../src/TabTty.Core/RecordingLifecycle.cs)・[SessionRecording.cs](../../src/TabTty.Core/SessionRecording.cs)・[セッションと記録](../specification/session-and-recording-ja-jp.md) |
 
-[プロファイル](../../src/TabTty.Core/ConnectionProfile.cs)から接続開始時に記録設定を確定する。[セッションごとに一つの端末モデル](../specification/native-terminal-core-ja-jp.md#セッションごとに一つの端末モデル)で `tc_part_begin` と `tc_part_end` が選択した全形式に同じ記録区間を適用する。`tc_receive_plan` は表示処理の前に、対象の Raw バイト列にパート番号を付ける。
+[プロファイル](../../src/TabTty.Core/ConnectionProfile.cs)から接続開始時に記録設定を確定する。[セッションごとに一つの端末モデル](../specification/native-terminal-core-ja-jp.md#セッションごとに一つの端末モデル)で `tc_part_begin` と `tc_part_end` が選択した全形式に同じ記録区間を適用する。Text または Terminal を選択して正常終了するとき、アダプターは事前に `tc_part_end_required` を呼び、[記録操作の結果](../specification/native-terminal-core-ja-jp.md#記録操作のインターフェース)に従う。`tc_receive_plan` は表示処理の前に、対象の Raw バイト列にパート番号を付ける。
 
 ## 1. 受信バイトから Text を作る
 

@@ -36,6 +36,7 @@ internal static partial class MacroContracts
         Console.WriteLine("PASS MacroMemberAndIndexPositions");
         await ReceiveAsync();
         Console.WriteLine("PASS MacroReceivesOriginalLinesAndPromptSubstrings");
+        await MacroReceiveContracts.RunAsync();
         await NamedCallsAndReceiveBoundaryAsync();
         Console.WriteLine("PASS MacroNamedCallsAndReceiveBoundary");
         await NamedRecordingCollisionsAsync();
@@ -725,6 +726,7 @@ internal static partial class MacroContracts
     {
         public List<MacroDialogRequest> Dialogs { get; } = [];
         public Wire Wire { get; } = new();
+        public Func<Wire, MacroRun, TerminalSession>? CreateSession { get; init; }
         public string Initial { get; init; } = "";
         public bool OpenRealProfile { get; init; }
         public SshInteraction? Ssh { get; init; }
@@ -763,7 +765,7 @@ internal static partial class MacroContracts
             var profile = Serial
                 ? ConnectionProfile.CreateSerial("Macro", new("COM1"), localEcho: true, transmitEncoding: TransmitEncoding)
                 : ConnectionProfile.CreateTelnet("Macro", "localhost", transmitEncoding: TransmitEncoding);
-            Session = new TerminalSession(Wire, profile, null, 100, macro: run);
+            Session = CreateSession?.Invoke(Wire, run) ?? new TerminalSession(Wire, profile, null, 100, macro: run);
             if (Initial.Length != 0) await Session.ProcessPayloadAsync(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(Initial), token);
             ConnectionEntered.TrySetResult();
             if (WaitAtConnect) await FinishConnect.Task.WaitAsync(token);
@@ -784,6 +786,7 @@ internal static partial class MacroContracts
 
     private sealed class Wire : ISessionWire
     {
+        public TerminalReceiveSource Source { get; set; }
         public List<byte> Bytes { get; } = [];
         public bool FailAfterFirstWrite { get; set; }
         public Func<ValueTask>? OnWrite { get; set; }

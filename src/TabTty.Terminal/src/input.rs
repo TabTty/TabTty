@@ -132,6 +132,22 @@ fn interrupted_alt_text_excludes_unconfirmed_units_from_echo_and_recovery() {
     assert_eq!(progress(6, 1), [5, 6, 1, 0]);
 }
 
+#[test]
+fn paste_maps_complete_scalars_and_joined_crlf_before_any_write() {
+    let wire = "A😀\r\nZ";
+    let text: Vec<_> = wire.encode_utf16().collect();
+    let mut bytes = [0; 6];
+    let mut source = [0; 6];
+    let mut count = 0;
+    assert_eq!(unsafe {
+        crate::tc_transmit_boundaries(0, text.as_ptr(), text.len() as u32, 16,
+            wire.as_ptr(), wire.len() as u32, bytes.as_mut_ptr(), source.as_mut_ptr(),
+            bytes.len() as u32, &mut count)
+    }, 0);
+    assert_eq!(&bytes[..count as usize], &[1, 5, 7, 8]);
+    assert_eq!(&source[..count as usize], &[1, 3, 5, 6]);
+}
+
 // The two lengths describe a single indivisible key and its local rendering.
 #[no_mangle]
 pub unsafe extern "C" fn tc_input_key(
@@ -193,7 +209,7 @@ fn input_turn_resolves_physical_keys_and_their_echo_together() {
     assert_eq!(resolve(5, 25, 0, 0, 0), (vec![49], vec![49]));
 }
 
-pub(crate) fn key(
+fn key(
     key: u32,
     modifiers: u32,
     modes: u32,

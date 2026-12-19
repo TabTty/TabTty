@@ -77,7 +77,7 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SessionOrderGa
     private int interval;
     private volatile bool active = initial is not null;
     private volatile bool protectedClose;
-    private TerminalRecordings? projections;
+    private TerminalRecordings? adapter;
     private Task<RecordingOperationResult>? pause, close;
 
     internal string? Failure => Volatile.Read(ref part)?.Failure;
@@ -123,36 +123,34 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SessionOrderGa
 
     internal Task ActualRelease => Volatile.Read(ref fileRelease);
 
-    internal void Bind(ConnectionProfile profile, int retainedRows, (int Columns, int Rows) grid)
+    internal void Bind(ConnectionProfile profile)
     {
         if (part is not { } current) return;
-        projections = new TerminalRecordings(terminal, profile, retainedRows, grid, RefuseActiveRecording);
-        try { projections.Start(current, checked(++interval)); }
-        catch { projections.ReleaseReceiveOnlyState(); throw; }
+        adapter = new TerminalRecordings(terminal, profile, RefuseActiveRecording);
+        adapter.Start(current, checked(++interval));
         ObserveFailure(current);
     }
 
     internal void Receive(TerminalReceiveSource source, byte[] payload, CancellationToken token)
     {
         StopFailedPart();
-        if (projections is null) terminal.Receive(source, payload, token);
-        else projections.Receive(source, payload, token);
+        if (adapter is null) terminal.Receive(source, payload, token);
+        else adapter.Receive(source, payload, token);
         StopFailedPart();
     }
 
     internal void Echo(ReadOnlySpan<byte> payload, ResourceReservation? prepaid)
     {
         StopFailedPart();
-        if (projections is null) terminal.EchoUtf8(payload, prepaid);
-        else projections.Echo(payload, prepaid);
+        if (adapter is null) terminal.EchoUtf8(payload, prepaid);
+        else adapter.Echo(payload, prepaid);
         StopFailedPart();
     }
 
     internal void Resize(int columns, int rows)
     {
         StopFailedPart();
-        if (projections is null) terminal.Resize(columns, rows);
-        else projections.Resize(columns, rows);
+        terminal.Resize(columns, rows);
         StopFailedPart();
     }
 
@@ -161,8 +159,8 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SessionOrderGa
     {
         try
         {
-            if (projections is null) terminal.CompleteReceive();
-            else projections.CompleteReceive(flushText: keepInterval && active);
+            if (adapter is null) terminal.CompleteReceive();
+            else adapter.CompleteReceive();
         }
         catch (Exception exception) when (exception is ResourceLimitException or NativeTerminalExecutionException)
         {
@@ -177,11 +175,7 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SessionOrderGa
                 StopFailedPart();
                 if (active) part?.FlushReceived();
             }
-            else
-            {
-                try { Cutoff(failure); }
-                finally { ReleaseReceiveOnlyState(); }
-            }
+            else Cutoff(failure);
         }
     }
 
@@ -207,8 +201,6 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SessionOrderGa
         Volatile.Read(ref part)?.MarkIncomplete(failure);
         EndInterval();
     }
-
-    internal void ReleaseReceiveOnlyState() => projections?.ReleaseReceiveOnlyState();
 
     internal Task<RecordingOperationResult> PauseAsync(CancellationToken observation)
     {
@@ -393,7 +385,7 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SessionOrderGa
                     {
                         owner.EnsureCanActivate(stop.Token);
                         if (candidate.Failure is not null) throw new TransportClosedException();
-                        owner.projections!.Start(candidate, checked(++owner.interval));
+                        owner.adapter!.Start(candidate, checked(++owner.interval));
                         owner.active = true;
                         owner.RecordNotice(previous, next);
                         committed = true;
@@ -514,11 +506,11 @@ internal sealed class RecordingLifecycle(TerminalOutput terminal, SessionOrderGa
         if (!active || part is not { } current) return;
         active = false;
         int cutoff = checked(++interval);
-        try { projections?.End(cutoff, abort: current.Failure is not null); }
+        try { adapter?.End(cutoff, abort: current.Failure is not null); }
         catch (ResourceLimitException)
         {
             current.MarkIncomplete(RecordingFailure.ResourceLimit);
-            projections?.End(cutoff, abort: true);
+            adapter?.End(cutoff, abort: true);
         }
     }
 

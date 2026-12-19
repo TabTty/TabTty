@@ -278,7 +278,7 @@ public sealed class SftpClient : IDisposable
     private async Task<T> RequestAsync<T>(NativeSftpRequest requestSpec, CancellationToken token,
         Func<byte[], T> project, NativeSftpRequest.Prepared? prepared = null) where T : class
     {
-        var (type, readLimit, fileData, mutation, length) = prepared ?? requestSpec.Prepare();
+        var (readLimit, fileData, mutation, length) = prepared ?? requestSpec.Prepare();
         var slots = fileData ? fileRequests : controlRequests;
         await slots.WaitAsync(token).ConfigureAwait(false);
         uint id = 0;
@@ -291,7 +291,7 @@ public sealed class SftpClient : IDisposable
             var requestState = new PendingRequest(deadline);
             channel.RetainResponse();
             retained = true;
-            id = protocol.Register(type, readLimit);
+            id = protocol.Register(requestSpec.Command, readLimit);
             if (!pending.TryAdd(id, requestState)) throw InvalidReply();
             byte[] frame = await ExchangeAsync(id, requestSpec, length, requestState, mutation, deadline, sendToken.Token)
                 .ConfigureAwait(false);

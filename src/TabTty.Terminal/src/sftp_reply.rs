@@ -1,4 +1,5 @@
 //! SFTP v3 reply bodies. Name bytes are opaque and belong to the original frame.
+use super::sftp_request::{Response, MAX_BLOCK, MAX_BODY, MAX_HANDLE};
 use super::{ssh_channel::number, ssh_transport::field};
 
 fn single_string(mut body: &[u8]) -> Option<&[u8]> {
@@ -79,15 +80,15 @@ fn names(mut fields: &[u8], resolve: bool) -> Option<()> {
     fields.is_empty().then_some(())
 }
 
-pub(super) fn valid_reply(operation: u16, read_limit: u16, mut body: &[u8]) -> bool {
-    match operation {
-        3 | 11 => single_string(body).map_or(false, |handle| handle.len() <= 256),
-        5 => single_string(body).map_or(false, |data| {
+pub(super) fn valid_reply(response: Response, read_limit: u16, mut body: &[u8]) -> bool {
+    match response {
+        Response::Handle => single_string(body).map_or(false, |handle| handle.len() <= MAX_HANDLE),
+        Response::Data => single_string(body).map_or(false, |data| {
             (1..=read_limit as usize).contains(&data.len())
         }),
-        7 | 8 => attributes(&mut body).is_some() && body.is_empty(),
-        12 | 16 => names(body, operation == 16).is_some(),
-        _ => false,
+        Response::Attributes => attributes(&mut body).is_some() && body.is_empty(),
+        Response::Directory | Response::Path => names(body, response == Response::Path).is_some(),
+        Response::Status => false,
     }
 }
 
@@ -112,15 +113,15 @@ pub unsafe extern "C" fn tc_sftp_reply_view(
     cursor: u32,
     output: &mut Reply,
 ) -> i32 {
-    if bytes.is_null() || !(5..=262144).contains(&size) {
+    if bytes.is_null() || !(5..=MAX_BODY as usize).contains(&size) {
         return -1;
     }
     let frame = std::slice::from_raw_parts(bytes, size);
     let mut body = &frame[5..];
     match frame[0] {
         102 | 103 if cursor == 0 => {
-            let op = if frame[0] == 102 { 3 } else { 5 };
-            if !valid_reply(op, 32768, body) {
+            let response = if frame[0] == 102 { Response::Handle } else { Response::Data };
+            if !valid_reply(response, MAX_BLOCK as u16, body) {
                 return -1;
             }
             *output = Reply {
@@ -167,10 +168,12 @@ pub unsafe extern "C" fn tc_sftp_reply_view(
 mod tests {
     use super::super::sftp::*;
 
+    use super::super::sftp::test_commands::*;
+
     #[test]
     fn fragmented_listing_preserves_non_utf8_names_and_skips_display_only_long_names() {
         let mut session = ready();
-        assert_eq!(request(&mut session, 12, 0), 1);
+        assert_eq!(request(&mut session, READ_DIRECTORY, 0), 1);
         let mut frame =
             b"\x68\0\0\0\x01\0\0\0\x02\0\0\0\x02\xff\x80\0\0\0\x03tmp\0\0\0\x04\0\0\x40\0".to_vec();
         frame.extend_from_slice(b"\0\0\0\x01z\0\0\0\0\0\0\0\0");
@@ -196,8 +199,8 @@ mod tests {
 
     #[test]
     fn directory_entries_and_resolved_paths_apply_different_name_rules() {
-        let mut session = ready();
-        let mut names = |op, count: u32, entries: &[&[u8]], tail: &[u8]| {
+        let names = |op, count: u32, entries: &[&[u8]], tail: &[u8]| {
+            let mut session = ready();
             let mut frame = vec![104, 0, 0, 0, request(&mut session, op, 0) as u8];
             frame.extend_from_slice(&count.to_be_bytes());
             for name in entries {
@@ -208,11 +211,11 @@ mod tests {
             frame.extend_from_slice(tail);
             complete(&mut session, &frame)
         };
-        assert_eq!(names(12, 1, &[b"bad/path"], &[]), -1);
-        assert_eq!(names(16, 1, &[b"/dir/file"], &[]), 6);
-        assert_eq!(names(16, 2, &[b"one", b"two"], &[]), -1);
-        assert_eq!(names(12, 2, &[b".", b".."], &[]), 6);
-        for op in [12, 16] {
+        assert_eq!(names(READ_DIRECTORY, 1, &[b"bad/path"], &[]), -1);
+        assert_eq!(names(RESOLVE, 1, &[b"/dir/file"], &[]), 6);
+        assert_eq!(names(RESOLVE, 2, &[b"one", b"two"], &[]), -1);
+        assert_eq!(names(READ_DIRECTORY, 2, &[b".", b".."], &[]), 6);
+        for op in [READ_DIRECTORY, RESOLVE] {
             assert_eq!(names(op, 0, &[b"a"], &[]), -1);
             assert_eq!(names(op, u32::MAX, &[b"a"], &[]), -1);
             assert_eq!(names(op, 1, &[b""], &[]), -1);
@@ -226,7 +229,7 @@ mod tests {
     fn file_attributes_keep_absent_values_distinct_from_zero_and_unsigned_times() {
         let mut session = ready();
         let attrs = |session: &mut Session, body: &[u8]| {
-            let id = request(session, 8, 0);
+            let id = request(session, GET_ATTRIBUTES, 0);
             let mut frame = vec![105, 0, 0, 0, id as u8];
             frame.extend_from_slice(body);
             assert_eq!(complete(session, &frame), 6);
@@ -260,7 +263,7 @@ mod tests {
     fn invalid_attribute_flags_sizes_extensions_and_trailing_bytes_are_rejected() {
         let mut session = ready();
         let mut attrs = |body: &[u8]| {
-            let id = request(&mut session, 7, 0);
+            let id = request(&mut session, STAT, 0);
             let mut packet = vec![105, 0, 0, 0, id as u8];
             packet.extend_from_slice(body);
             complete(&mut session, &packet)
@@ -284,8 +287,8 @@ mod tests {
     #[test]
     fn read_data_obeys_the_matching_limit_and_returns_only_the_original_bytes() {
         let mut session = ready();
-        let short = request(&mut session, 5, 1);
-        let long = request(&mut session, 5, 8);
+        let short = request(&mut session, READ, 1);
+        let long = request(&mut session, READ, 8);
         let mut data = [103, 0, 0, 0, long as u8, 0, 0, 0, 2, 0, 255];
         assert_eq!(complete(&mut session, &data), 6);
         let mut view = super::Reply::default();
@@ -296,12 +299,12 @@ mod tests {
         assert_eq!((view.offset, view.length), (9, 2));
         data[4] = short as u8;
         assert_eq!(complete(&mut session, &data), -1);
-        let third = request(&mut session, 5, 8);
+        let third = request(&mut session, READ, 8);
         data[4] = third as u8;
         data[8] = 1;
         assert_eq!(complete(&mut session, &data), -1);
         assert_eq!(read(&data, &mut view), -1);
-        let fourth = request(&mut session, 5, 8);
+        let fourth = request(&mut session, READ, 8);
         data[4] = fourth as u8;
         data[8] = 3;
         assert_eq!(complete(&mut session, &data), -1);
@@ -317,7 +320,7 @@ mod tests {
         session
     }
 
-    fn request(session: &mut Session, operation: u16, limit: u16) -> u32 {
+    fn request(session: &mut Session, operation: i32, limit: u16) -> u32 {
         let id = tc_sftp_begin(session, operation, limit);
         assert_ne!(id, 0);
         assert_eq!(tc_sftp_commit(session, id, 0), 1);
@@ -331,8 +334,8 @@ mod tests {
     #[test]
     fn malformed_handle_cannot_claim_another_open_even_with_reordered_replies() {
         let mut session = ready();
-        let open = request(&mut session, 3, 0);
-        let directory = request(&mut session, 11, 0);
+        let open = request(&mut session, OPEN_READ, 0);
+        let directory = request(&mut session, OPEN_DIRECTORY, 0);
         assert_eq!((open, directory), (1, 2));
         let malformed = [102, 0, 0, 0, 2, 0, 0, 0, 1, 9, 8];
         let mut step = Step::default();

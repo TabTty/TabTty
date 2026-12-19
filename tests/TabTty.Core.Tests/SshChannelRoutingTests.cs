@@ -1,0 +1,135 @@
+using System.Buffers.Binary;
+using System.Threading.Channels;
+using TabTty.Core;
+
+internal static class SshChannelRoutingTests
+{
+    private const uint TerminalPeer = 7, TransferPeer = 11, InitialCredit = 1024;
+
+    public static async Task RunAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var profile = ConnectionProfile.CreateSsh("SSH channels", "localhost", "fixture");
+        var interaction = new SshInteraction((_, _) => Task.FromResult(true), (_, _) => Task.FromResult<VaultSecret?>(null));
+        using var packets = new PacketStream();
+        using var wire = new SshSessionWire(packets, packets, SshDestination.Parse("localhost", 22), profile, interaction);
+        wire.CommitTerminalOpen();
+        await wire.ProcessAsync(Frame(91, 0, TerminalPeer), token);
+
+        var original = await BeginTransferAsync();
+        await RefuseSubsystemAsync(original);
+
+        var replacement = await BeginTransferAsync();
+        if (replacement.Id <= original.Id) throw new InvalidOperationException("Reused a retired SSH recipient.");
+        for (byte kind = 91; kind <= 100; kind++)
+        {
+            if (kind is 96 or 97 or 99 or 100)
+                await wire.ProcessAsync(Frame(kind, original.Id), token);
+            else
+                await RejectAsync(Frame(kind, original.Id), SessionProtocolError.SshChannelFrame);
+            await RejectAsync(Frame(kind, replacement.Id + 1), SessionProtocolError.SshChannelFrame);
+        }
+
+        // Both channels still own their original balances while the subsystem request is pending.
+        await CheckSendCreditAsync(0);
+        await CheckSendCreditAsync(replacement.Id);
+        await CheckReceiveCreditAsync(0, TerminalPeer);
+        await CheckReceiveCreditAsync(replacement.Id, TransferPeer);
+        await RefuseSubsystemAsync(replacement);
+
+        async Task<(uint Id, Task<SftpClient> Client)> BeginTransferAsync()
+        {
+            var opening = wire.OpenTransferAsync("utf-8", token);
+            var packet = await packets.NextAsync(90, token);
+            uint id = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(^12));
+            await wire.ProcessAsync(Frame(91, id, TransferPeer), token);
+            await packets.NextAsync(98, token);
+            return (id, opening);
+        }
+
+        async Task RefuseSubsystemAsync((uint Id, Task<SftpClient> Client) transfer)
+        {
+            // Refusal gives the pending subsystem request a distinct, observable outcome.
+            await wire.ProcessAsync(Frame(100, transfer.Id), token);
+            try
+            {
+                using var client = await transfer.Client.WaitAsync(token);
+                throw new InvalidOperationException("The refused subsystem opened.");
+            }
+            catch (SftpException error) when (error.Failure == SftpFailure.SubsystemRefused) { }
+            await packets.NextAsync(97, token);
+            await wire.ProcessAsync(Frame(97, transfer.Id), token);
+        }
+
+        async Task RejectAsync(byte[] packet, SessionProtocolError expected)
+        {
+            try { await wire.ProcessAsync(packet, token); }
+            catch (InvalidDataException error) when (SessionProtocolErrors.Code(error) == expected) { return; }
+            throw new InvalidOperationException($"SSH accepted unexpected message {packet[0]}.");
+        }
+
+        async Task CheckSendCreditAsync(uint id)
+        {
+            // A grant up to the uint32 limit must fit exactly. One more byte must fail.
+            uint room = uint.MaxValue - InitialCredit;
+            await RejectAsync(Frame(93, id, room + 1), SessionProtocolError.SshChannelWindow);
+            await wire.ProcessAsync(Frame(93, id, room), token);
+        }
+
+        async Task CheckReceiveCreditAsync(uint id, uint peer)
+        {
+            // Consume half of each advertised window and check the resulting WINDOW_ADJUST.
+            var block = new byte[32768];
+            block[0] = 42;
+            var packet = Frame(id == 0 ? (byte)94 : (byte)95, id, data: block);
+            var buffer = new byte[block.Length];
+            for (int i = 0; i < 16; i++)
+            {
+                await wire.ProcessAsync(packet, token);
+                if (id == 0 && await wire.DeliverPayloadAsync(buffer, (_, _, _) => Task.CompletedTask, token) != block.Length)
+                    throw new InvalidOperationException("Unexpected terminal data length.");
+            }
+            if (id == 0 && !buffer.AsSpan().SequenceEqual(block))
+                throw new InvalidOperationException("The terminal payload changed.");
+            var grant = await packets.NextAsync(93, token);
+            if (!grant.AsSpan().SequenceEqual(Frame(93, peer, 512 * 1024)))
+                throw new InvalidOperationException($"Incorrect receive credit for SSH peer {peer}.");
+        }
+    }
+
+    private static byte[] Frame(byte kind, uint id, uint value = 1, byte[]? data = null)
+    {
+        using var packet = new SshWriter();
+        packet.Byte(kind);
+        packet.Number(id);
+        switch (kind)
+        {
+            case 91: packet.Number(value); packet.Number(InitialCredit); packet.Number(32768); break;
+            case 92: packet.Number(1); packet.Text(""); packet.Text(""); break;
+            case 93: packet.Number(value); break;
+            case 94: packet.String(data ?? [1]); break;
+            case 95: packet.Number(1); packet.String(data ?? [1]); break;
+            case 98: packet.Text("fixture"); packet.Byte(1); break;
+        }
+        return packet.Memory.ToArray();
+    }
+
+    private sealed class PacketStream : MemoryStream
+    {
+        private readonly Channel<byte[]> writes = Channel.CreateUnbounded<byte[]>();
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
+        {
+            // The fixture runs without encryption. Strip the packet header and random padding.
+            return writes.Writer.WriteAsync(buffer[5..^buffer.Span[4]].ToArray(), token);
+        }
+
+        public async Task<byte[]> NextAsync(byte kind, CancellationToken token)
+        {
+            var packet = await writes.Reader.ReadAsync(token);
+            if (packet[0] != kind) throw new InvalidOperationException($"Expected SSH {kind}, got {packet[0]}.");
+            return packet;
+        }
+    }
+}

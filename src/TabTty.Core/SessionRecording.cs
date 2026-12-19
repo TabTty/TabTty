@@ -31,7 +31,8 @@ internal sealed class SessionRecording
     private readonly record struct Work(RecordingFormat Format, byte[]? Payload, bool Flush = false);
     private RecordingFailure? failure;
     private readonly TaskCompletionSource<string> startFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly ResourceReservation payloadReservation = ApplicationResources.LogPayload.Reserve(0);
+    private readonly ResourceQuota payloadQuota;
+    private readonly ResourceReservation payloadReservation;
     private readonly CancellationTokenSource abandon = new();
     private readonly TaskCompletionSource incomplete = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TimeProvider clock;
@@ -55,24 +56,28 @@ internal sealed class SessionRecording
     }
     private readonly RecordingDestination? destination;
 
-    internal SessionRecording(RecordingFormat[] formats, TimeProvider clock, Func<RecordingFormat, IRecordingFile> open)
-        : this(formats, clock, (_, format) => open(format)) { }
+    internal SessionRecording(RecordingFormat[] formats, TimeProvider clock, Func<RecordingFormat, IRecordingFile> open,
+        ResourceQuota? payloadQuota = null)
+        : this(1, formats, clock, (_, format) => open(format), payloadQuota) { }
 
     internal SessionRecording(RecordingFormat[] formats, TimeProvider clock, Func<int, RecordingFormat, IRecordingFile> open)
         : this(1, formats, clock, open) { }
 
     private SessionRecording(int part, RecordingFormat[] formats, TimeProvider clock,
-        Func<int, RecordingFormat, IRecordingFile> open)
+        Func<int, RecordingFormat, IRecordingFile> open, ResourceQuota? payloadQuota = null)
         : this(part, clock, (owner, token) => owner.AcquireFiles(formats, format =>
         {
             token.ThrowIfCancellationRequested();
             return open(owner.PartNumber, format);
-        }), default) { }
+        }), default, payloadQuota: payloadQuota) { }
 
     private SessionRecording(int part, TimeProvider clock,
         Func<SessionRecording, CancellationToken, Dictionary<RecordingFormat, IRecordingFile>> preparePart,
-        CancellationToken activation, RecordingDestination? destination = null, PartActivation? pending = null)
+        CancellationToken activation, RecordingDestination? destination = null, PartActivation? pending = null,
+        ResourceQuota? payloadQuota = null)
     {
+        this.payloadQuota = payloadQuota ?? ApplicationResources.LogPayload;
+        payloadReservation = this.payloadQuota.Reserve(0);
         this.clock = clock;
         this.preparePart = preparePart;
         this.destination = destination;
@@ -284,11 +289,11 @@ internal sealed class SessionRecording
     }
 
     public SessionRecording OpenPart(int part, CancellationToken token = default) =>
-        new(part, clock, preparePart, token, destination);
+        new(part, clock, preparePart, token, destination, payloadQuota: payloadQuota);
 
     internal SessionRecording PrepareNextPart(int part, CancellationToken token, Action<RecordingFailure> onCloseFailure,
         Func<bool> closeProtected) =>
-        new(part, clock, preparePart, token, destination, new PartActivation(onCloseFailure, closeProtected));
+        new(part, clock, preparePart, token, destination, new PartActivation(onCloseFailure, closeProtected), payloadQuota);
 
     internal Task InitializeAsync(Func<Action<CancellationToken>?, CancellationToken, Task> commit, Action rejected)
     {
@@ -298,7 +303,11 @@ internal sealed class SessionRecording
         return pending.Ready.Task;
     }
 
-    public void Enqueue(RecordingFormat format, byte[] payload)
+    public void Enqueue(RecordingFormat format, byte[] payload) => Enqueue(format, payload, payload);
+
+    internal void EnqueueRaw(ReadOnlySpan<byte> bytes) => Enqueue(RecordingFormat.Raw, bytes, null);
+
+    private void Enqueue(RecordingFormat format, ReadOnlySpan<byte> payload, byte[]? owned)
     {
         if (payload.Length == 0) return;
         lock (gate)
@@ -310,16 +319,23 @@ internal sealed class SessionRecording
                 return;
             }
 
-            pendingBytes += payload.Length;
-            try { payloadReservation.Resize(pendingBytes); }
+            long admitted = pendingBytes + payload.Length;
+            try { payloadReservation.Resize(admitted); }
             catch (ResourceLimitException)
             {
-                pendingBytes -= payload.Length;
                 Fail(RecordingFailure.ApplicationLimit);
                 return;
             }
-            pendingItems++;
-            queue.Writer.TryWrite(new(format, payload));
+            try
+            {
+                if (!queue.Writer.TryWrite(new(format, owned ?? payload.ToArray()))) return;
+                pendingBytes += payload.Length;
+                pendingItems++;
+            }
+            finally
+            {
+                if (pendingBytes != admitted) payloadReservation.Resize(pendingBytes);
+            }
         }
     }
 

@@ -69,8 +69,7 @@ internal sealed class TerminalEncoding
     {
         var bytes = new int[text.Length];
         var source = new int[text.Length];
-        int count = NativeTerminalCore.TransmitBoundaries(NativePage, text, encoded, sevenBitKana,
-            paste: true, encoded.Length, bytes, source, out _);
+        int count = NativeTerminalCore.TransmitBoundaries(NativePage, text, encoded, sevenBitKana, bytes, source);
         Array.Resize(ref bytes, count);
         Array.Resize(ref source, count);
         return new(bytes, source);
@@ -88,8 +87,7 @@ internal sealed class TerminalEncoding
         else
         {
             byte[] encoded = Encode(text, sevenBitKana);
-            NativeTerminalCore.TransmitBoundaries(NativePage, text, encoded, sevenBitKana,
-                paste: true, encoded.Length, [], [], out _);
+            NativeTerminalCore.TransmitBoundaries(NativePage, text, encoded, sevenBitKana, [], []);
         }
     }
 

@@ -2273,18 +2273,28 @@ internal static partial class Program
                 throw new InvalidOperationException("The restored tab drew stale output before the pending snapshot.");
             await WaitForLineAsync("background");
 
-            // Queue a capture, hide the tab before its dispatcher continuation,
-            // then commit another line while the dispatcher is still occupied.
+            // Hide after capture but before presentation, even when the native
+            // viewport is ready in the same dispatcher turn.
             var session = terminal.InputSession!;
             tabs.SelectedItem = otherTab;
             host.UpdateLayout();
             await SendOutputAsync("before-hide\r\n");
             expectedText += "before-hide\r\n" + query;
-            tabs.SelectedItem = sessionTab;
-            host.UpdateLayout();
-            await Dispatcher.Yield(DispatcherPriority.Input);
-            tabs.SelectedItem = otherTab;
-            host.UpdateLayout();
+            var hidden = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void HideAfterCapture()
+            {
+                tabs.SelectedItem = otherTab;
+                host.UpdateLayout();
+                hidden.TrySetResult();
+            }
+            terminal.SnapshotAcquired += HideAfterCapture;
+            try
+            {
+                tabs.SelectedItem = sessionTab;
+                host.UpdateLayout();
+                await hidden.Task.WaitAsync(deadline.Token);
+            }
+            finally { terminal.SnapshotAcquired -= HideAfterCapture; }
             var prior = session.GetOutputAsync(deadline.Token).GetAwaiter().GetResult();
             if (!prior.Contains("before-hide") || surface.Snapshot!.Contains("before-hide") || !terminal.HasPendingFrame)
                 throw new InvalidOperationException("Expected an outstanding viewport update.");
@@ -2326,7 +2336,7 @@ internal static partial class Program
                     operations.Contains("入力", StringComparison.Ordinal) ||
                     operations.Contains("\u001b[5n", StringComparison.Ordinal))
                     throw new InvalidOperationException("The Terminal log did not preserve only committed local echo and display operations.");
-                if (Interlocked.Read(ref NativeTerminalCoreDiagnostics.CreatedModels) - initialModels < 2 ||
+                if (Interlocked.Read(ref NativeTerminalCoreDiagnostics.CreatedModels) - initialModels != 1 ||
                     Interlocked.Read(ref NativeTerminalCoreDiagnostics.FedBytes) <= initialFedBytes)
                     throw new InvalidOperationException("The naturally sized terminal did not stay native through startup, minimize, restore, and tab switching.");
             }

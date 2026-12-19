@@ -15,7 +15,7 @@ internal static class TerminalHistory
     internal static readonly ResourceQuota ControlWorkQuota = new(ControlWorkBytes,
         TransientWork, collectOnPressure: false);
     [StructLayout(LayoutKind.Sequential)]
-    internal readonly record struct HistoryProof(ulong First, ulong Second, ulong FirstPower, ulong SecondPower,
+    internal readonly record struct HistoryProof(ulong First, ulong Second, ulong AnchorSlot, ulong AnchorGeneration,
         long Length, long Revision);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -46,9 +46,26 @@ internal static class TerminalHistory
 
     internal static string? Validate(TerminalOutput model, Span[] ranges, CancellationToken token)
     {
+        using var verification = new NativeTerminalCore.HistoryVerification(ranges, token);
+        return PrepareValidation(model, verification) ?? ValidatePrepared(model, verification);
+    }
+
+    internal static string? PrepareValidation(TerminalOutput model, NativeTerminalCore.HistoryVerification verification)
+    {
+        if (verification.Ranges is null) return "resource_limit";
         try
         {
-            model.VerifyHistoryRanges(ranges, token);
+            if (verification.Ranges.Length != 0) model.PrepareHistory(allowBuild: false);
+            return null;
+        }
+        catch (HistoryException error) { return error.Message; }
+    }
+
+    internal static string? ValidatePrepared(TerminalOutput model, NativeTerminalCore.HistoryVerification verification)
+    {
+        try
+        {
+            model.VerifyHistoryRanges(verification);
             return null;
         }
         catch (HistoryException error) { return error.Message; }

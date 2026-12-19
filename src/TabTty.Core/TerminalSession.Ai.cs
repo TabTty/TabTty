@@ -339,7 +339,18 @@ public sealed partial class TerminalSession
     internal bool TryPublishHistory(TerminalHistory.Span[] dependencies, Action publish,
         CancellationToken token, out string? error)
     {
+        using var verification = new NativeTerminalCore.HistoryVerification(dependencies, token);
         error = null;
+        // Refresh the index in a separate turn. Final verification checks
+        // that the prepared generation still belongs to this terminal.
+        if (!state.TryWait(token)) return false;
+        try
+        {
+            error = terminalReleased ? "session_changed" : TerminalHistory.PrepareValidation(terminal, verification);
+            if (error is not null) return true;
+        }
+        finally { state.Release(); }
+
         if (!state.TryWait(token)) return false;
         try
         {
@@ -348,7 +359,7 @@ public sealed partial class TerminalSession
                 error = "session_changed";
                 return true;
             }
-            error = TerminalHistory.Validate(terminal, dependencies, token);
+            error = TerminalHistory.ValidatePrepared(terminal, verification);
             if (error is null) publish();
             return true;
         }

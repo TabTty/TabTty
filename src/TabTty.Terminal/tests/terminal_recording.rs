@@ -1,21 +1,62 @@
-use std::{cell::Cell, ffi::c_void, mem::MaybeUninit, ptr, slice};
+use std::{ffi::c_void, mem::MaybeUninit, ptr, slice};
 use tabtty_terminal::*;
 
-struct Handle(*mut c_void);
+#[path = "support/handle.rs"]
+mod handle;
+use handle::Handle;
 
-struct Session {
-    display: Handle,
-    interval: Cell<u32>,
+#[path = "support/display.rs"]
+mod display;
+
+#[path = "support/flush.rs"]
+mod flush;
+
+#[path = "support/recording.rs"]
+mod recording;
+use recording::Session;
+
+#[test]
+fn display_admission_cannot_request_reconstruction_of_text_from_rows() {
+    unsafe {
+        let owner = Handle::create(8, 2, 100, 0, false);
+        let display = owner.0;
+        for flags in [2, 3] {
+            for operation in [0, 1, 2] {
+                let mut charge = 1;
+                assert_eq!(tc_preflight(display, operation, 0, ptr::null(), 0, flags, &mut charge), 1);
+                assert_eq!(charge, 0);
+            }
+        }
+    }
 }
 
-unsafe fn check_raw(display: *mut c_void, text: *mut c_void, flags: u32, owner: u32) {
+#[test]
+fn direct_display_rejects_text_before_consuming_input() {
+    unsafe {
+        for flags in [2, 3] {
+            let owner = Handle::create(8, 2, 100, 0, false);
+            let display = owner.0;
+            let mut out = MaybeUninit::uninit();
+            let input = b"X\x1b[6n\n";
+            assert_eq!(tc_feed(display, 0, input.as_ptr(), input.len() as u32,
+                flags, out.as_mut_ptr()), 1);
+            let result = out.assume_init_ref();
+            assert_eq!((result.terminal_length, result.reply_length, result.text_length), (0, 0, 0));
+            assert_eq!(tc_part_begin(display, 1, 1), 0);
+            assert_eq!(tc_feed(display, 0, b"A\n".as_ptr(), 2, 1,
+                out.as_mut_ptr()), 0);
+            Session::check(out.assume_init(), "A\n");
+        }
+    }
+}
+
+unsafe fn check_raw(display: *mut c_void, flags: u32, owner: u32) {
     let payload = [0x41, 0xe3, 0xff];
     let mut plan = ReceivePlan::default();
-    let text_flags = if text.is_null() { 0 } else { 2 };
     // Raw delivery belongs to the receive even if display workspace is refused.
     for (workspace, status) in [(0, 2), (1, 0)] {
         let mut raw = [0; 3];
-        assert_eq!(tc_receive_plan(display, text, text_flags, 0, payload.as_ptr(), payload.len() as u32,
+        assert_eq!(tc_receive_plan(display, 0, payload.as_ptr(), payload.len() as u32,
             flags & 1, raw.as_mut_ptr(), workspace, &mut plan), status);
         assert_eq!(plan.raw_interval, owner);
         assert_eq!(raw, if owner == 0 { [0; 3] } else { payload });
@@ -23,68 +64,266 @@ unsafe fn check_raw(display: *mut c_void, text: *mut c_void, flags: u32, owner: 
 }
 
 #[test]
-fn stale_cutoff_cannot_abort_the_resumed_part() {
+fn only_begin_can_enable_recording() {
     unsafe {
-        let (mut display, mut text) = (ptr::null_mut(), ptr::null_mut());
-        assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut display), 0);
-        assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut text), 0);
-        let (_display, _text) = (Handle(display), Handle(text));
-        assert_eq!(tc_receive_only(text), 0);
-        let (mut screen, mut log) = (MaybeUninit::uninit(), MaybeUninit::uninit());
-        let mut end = |owner, cutoff, abort| tc_part_end(display, text, 9, owner, cutoff, abort,
-            screen.as_mut_ptr(), log.as_mut_ptr());
-        assert_eq!(tc_part_begin(display, text, 9, 1), 0);
-        assert_eq!(end(1, 2, 0), 0);
-        assert_eq!(tc_part_begin(display, text, 9, 3), 0);
-        assert_ne!(end(1, 2, 1), 0);
-        check_raw(display, text, 9, 3);
-        assert_eq!(end(3, 4, 1), 0);
-        assert_eq!(tc_part_begin(display, text, 9, 5), 0);
+        let owner = Handle::create(80, 5, 100, 0, false);
+        let display = owner.0;
+        let mut screen = MaybeUninit::uninit();
+        for owner in [3, 5] {
+            for flags in [3, 1, 2] {
+                assert_eq!(tc_feed(display, 0, b"A\n".as_ptr(), 2, flags,
+                    screen.as_mut_ptr()), 1);
+                assert_eq!((screen.assume_init_ref().terminal_length, screen.assume_init_ref().text_length), (0, 0));
+                assert_eq!(tc_complete(display, flags, screen.as_mut_ptr()), 1);
+            }
+            for flags in [1, 2] {
+                let mut charge = 0;
+                for operation in 0..=2 {
+                    assert_eq!(tc_preflight(display, operation, 0, ptr::null(), 0, flags, &mut charge), 1);
+                }
+                assert_eq!(tc_flush_text(display, flags, screen.as_mut_ptr()), 1);
+            }
+            assert_eq!(tc_feed(display, 2, b"X".as_ptr(), 1, 1,
+                screen.as_mut_ptr()), 1);
+            assert_eq!(tc_part_end(display, 3, owner - 2, owner - 1, 0,
+                screen.as_mut_ptr()), PART_INACTIVE);
+            assert_eq!(tc_feed(display, 0, b"X\r".as_ptr(), 2, 0,
+                screen.as_mut_ptr()), 0);
+            assert_eq!((screen.assume_init_ref().terminal_length, screen.assume_init_ref().text_length), (0, 0));
+            assert_eq!(tc_part_begin(display, 3, owner), 0);
+            assert_eq!(tc_part_begin(display, 2, owner), 1);
+            assert_eq!(tc_feed(display, 0, b"B\r\n".as_ptr(), 3, 1,
+                screen.as_mut_ptr()), 0);
+            let result = screen.assume_init_read();
+            assert_eq!(slice::from_raw_parts(result.text, result.text_length as usize), b"B\r\n");
+            Session::check(result, "B\r\n");
+            assert_eq!(tc_part_end(display, 3, owner, owner + 1, 0,
+                screen.as_mut_ptr()), 0);
+        }
     }
 }
 
 #[test]
-fn failed_paired_start_never_opens_raw_for_a_different_part() {
+fn text_cutoff_admits_capacity_growth_before_consuming_the_fragment() {
+    let cutoff_growth = |formats| unsafe {
+        let terminal = formats & 1;
+        let owner = Handle::create(80, 5, 100, 0, false);
+        let display = owner.0;
+        assert_eq!(tc_part_begin(display, formats, 1), 0);
+        let feed = |data: &[u8]| {
+            let mut screen = MaybeUninit::uninit();
+            assert_eq!(tc_feed(display, 0, data.as_ptr(), data.len() as u32, terminal,
+                screen.as_mut_ptr()), 0);
+        };
+        feed(b"\x1b[0;0;0;0;0;0;0m");
+        feed(b"A\x1b]");
+        for chunk in vec![b'a'; 90_000].chunks(1024) { feed(chunk); }
+        let mut required = 0;
+        assert_eq!(tc_preflight(display, 2, 0, ptr::null(), 0, terminal, &mut required), 0);
+        let before = tc_quota_bytes(display);
+        let end = |owner, status| {
+            let mut screen = MaybeUninit::uninit();
+            assert_eq!(tc_part_end(display, formats, owner, owner + 1, 0,
+                screen.as_mut_ptr()), status);
+            let effect = screen.assume_init();
+            if effect.terminal_length == 0 && effect.text_length == 0 { return (0, Vec::new()); }
+            let text = slice::from_raw_parts(effect.text, effect.text_length as usize).to_vec();
+            let size = effect.terminal_length;
+            Session::check(effect, if terminal != 0 { "A" } else { "" });
+            (size, text)
+        };
+        assert_eq!(tc_set_limit(display, required - 1), 0);
+        assert_eq!(end(1, 2), (0, vec![]));
+        assert_eq!(tc_quota_bytes(display), before);
+        assert_eq!(tc_set_limit(display, required), 0);
+        let (terminal_bytes, fragment) = end(1, 0);
+        assert_eq!(terminal_bytes, 2 * terminal);
+        if formats & 2 != 0 {
+            assert_eq!(fragment, [b"!![[FRG:hex=1B5D".as_slice(), &b"61".repeat(90_000), b"]]!!"].concat());
+        } else {
+            assert!(fragment.is_empty());
+        }
+        let published = fragment.len() as u64 + u64::from(terminal_bytes);
+        assert!(tc_quota_bytes(display) + published <= required,
+            "cutoff retained {} and published {published} against {required}", tc_quota_bytes(display));
+        assert_eq!(end(1, PART_INACTIVE), (0, vec![]));
+        assert_eq!(tc_set_limit(display, u64::MAX), 0);
+        assert_eq!(tc_part_begin(display, formats, 3), 0);
+        feed(b"\x07");
+        assert_eq!(end(3, 0), (0, vec![]));
+        required - before
+    };
+    // Both output buffers survive until the caller can copy both tails.
+    assert_eq!(cutoff_growth(3), cutoff_growth(1) + cutoff_growth(2));
+}
+
+#[test]
+fn begin_and_end_reject_the_same_invalid_recording_identity() {
     unsafe {
-        let (mut display, mut text) = (ptr::null_mut(), ptr::null_mut());
-        assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut display), 0);
-        assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut text), 0);
-        let (_display, _text) = (Handle(display), Handle(text));
-        assert_eq!(tc_receive_only(text), 0);
-        assert_eq!(tc_part_begin(display, text, 0, 1), 0);
-        assert_ne!(tc_part_begin(display, text, 9, 3), 0);
-        check_raw(display, text, 0, 0);
-        let (mut screen, mut log) = (MaybeUninit::uninit(), MaybeUninit::uninit());
-        assert_eq!(tc_part_end(display, text, 0, 1, 2, 1, screen.as_mut_ptr(), log.as_mut_ptr()), 0);
-        assert_eq!(tc_part_begin(display, text, 9, 3), 0);
-        assert_ne!(tc_part_begin(display, text, 9, 4), 0);
-        check_raw(display, text, 9, 3);
+        let owner = Handle::create(8, 2, 100, 0, false);
+        let display = owner.0;
+        for (formats, owner) in [(1, 0), (0, 1), (4, 1), (15, 1), (u32::MAX, 1)] {
+            let mut peak = 1;
+            let mut out = MaybeUninit::uninit();
+            assert_eq!(tc_part_begin(display, formats, owner), 1);
+            assert_eq!(tc_part_end_required(display, formats, owner, &mut peak), 1);
+            assert_eq!(peak, 0);
+            assert_eq!(tc_part_end(display, formats, owner, 2, 0, out.as_mut_ptr()), 1);
+        }
+        assert_eq!(tc_part_begin(display, 11, 1), 0);
+    }
+}
+
+#[test]
+fn every_format_selection_shares_a_single_interval() {
+    unsafe {
+        for flags in [0, 1, 2, 3, 8, 9, 10, 11] {
+            let owner = Handle::create(8, 2, 100, 0, false);
+            let display = owner.0;
+            if flags == 0 {
+                assert_ne!(tc_part_begin(display, flags, 1), 0);
+                check_raw(display, 0, 0);
+                continue;
+            }
+            let end = |abort, expected| {
+                let mut screen = MaybeUninit::uninit();
+                assert_eq!(tc_part_end(display, flags, 1, 2, abort,
+                    screen.as_mut_ptr()), expected);
+                let effect = screen.assume_init();
+                (effect.terminal_length, effect.text_length)
+            };
+            assert_eq!(end(0, PART_INACTIVE), (0, 0));
+            assert_eq!(end(1, PART_INACTIVE), (0, 0));
+            assert_eq!(tc_part_begin(display, flags, 1), 0);
+            assert_ne!(tc_part_begin(display, 8, 3), 0);
+            let mut screen = MaybeUninit::uninit();
+            assert_eq!(tc_feed(display, 0, b"A!".as_ptr(), 2, flags & 1,
+                screen.as_mut_ptr()), 0);
+            assert_eq!(screen.assume_init().text_length, u32::from(flags & 2 != 0));
+            assert_eq!(end(0, 0), (if flags & 1 != 0 { 4 } else { 0 },
+                if flags & 2 != 0 { b"!![[FRG:hex=21]]!!".len() as u32 } else { 0 }));
+            assert_eq!(end(0, PART_INACTIVE), (0, 0));
+            assert_eq!(end(1, PART_INACTIVE), (0, 0));
+        }
+    }
+}
+
+#[test]
+fn recording_end_preflight_rejects_stale_owners_and_skips_inactive_parts() {
+    unsafe {
+        for formats in [1, 2, 3, 8, 9, 10, 11] {
+            let owner = Handle::create(8, 4, 100, 0, false);
+            let display = owner.0;
+            let required = |mask, owner| {
+                let mut peak = u64::MAX;
+                let result = tc_part_end_required(display, mask, owner, &mut peak);
+                (result, peak)
+            };
+            assert_eq!(required(formats, 0), (1, 0));
+            assert_eq!(required(4, 1), (1, 0));
+            assert_eq!(required(formats, 1), (PART_INACTIVE, 0));
+            assert_eq!(tc_part_begin(display, formats, 1), 0);
+            let mut screen = MaybeUninit::uninit();
+            assert_eq!(tc_feed(display, 0, b"A!".as_ptr(), 2, formats & 1, screen.as_mut_ptr()), 0);
+            let mut expected = 0;
+            if formats != 8 {
+                assert_eq!(tc_preflight(display, 2, 0, ptr::null(), 0, formats & 1, &mut expected), 0);
+                assert_ne!(expected, 0);
+            }
+            assert_eq!(required(formats, 1), (0, expected));
+            assert_eq!(tc_part_end(display, formats, 1, 2, 0, screen.as_mut_ptr()), 0);
+            assert_eq!(required(formats, 1), (PART_INACTIVE, 0));
+            assert_eq!(tc_part_begin(display, formats, 3), 0);
+            assert_eq!(required(formats, 1), (1, 0));
+            assert_eq!(required(if formats == 1 { 2 } else { 1 }, 3), (1, 0));
+            assert_eq!(tc_part_end(display, formats, 1, 2, 1, screen.as_mut_ptr()), 1);
+            assert_eq!(tc_part_end(display, formats, 3, 4, 1, screen.as_mut_ptr()), 0);
+            assert_eq!(tc_part_end(display, formats, 3, 4, 1, screen.as_mut_ptr()), PART_INACTIVE);
+            assert_eq!(required(formats, 3), (PART_INACTIVE, 0));
+        }
+    }
+}
+
+#[test]
+fn direct_flags_cannot_change_the_selected_recording_formats() {
+    unsafe {
+        let owner = Handle::create(8, 2, 100, 0, false);
+        let display = owner.0;
+        assert_eq!(tc_part_begin(display, 11, 1), 0);
+        let mut out = MaybeUninit::uninit();
+        for flags in [0, 2, 3, 9, 11] {
+            let mut raw = [0; 1];
+            let mut plan = ReceivePlan::default();
+            assert_eq!(tc_receive_plan(display, 0, b"X".as_ptr(), 1, flags,
+                raw.as_mut_ptr(), 1, &mut plan), 1);
+            assert_eq!((plan.raw_interval, raw), (0, [0]));
+            assert_eq!(tc_feed(display, 0, b"X".as_ptr(), 1, flags, out.as_mut_ptr()), 1);
+            assert_eq!(tc_complete(display, flags, out.as_mut_ptr()), 1);
+            assert_eq!(tc_flush_text(display, flags, out.as_mut_ptr()), 1);
+        }
+        assert_eq!(tc_part_end(display, 9, 1, 2, 1, out.as_mut_ptr()), 1);
+        assert_eq!(tc_feed(display, 0, b"A\n".as_ptr(), 2, 1, out.as_mut_ptr()), 0);
+        let result = out.assume_init();
+        assert_eq!(result.text_length, 2);
+        Session::check(result, "A\n");
+    }
+}
+
+#[test]
+fn stale_cutoff_cannot_abort_the_resumed_part() {
+    unsafe {
+        let owner = Handle::create(80, 4, 100, 0, false);
+        let display = owner.0;
+        let mut screen = MaybeUninit::uninit();
+        let mut end = |owner, cutoff, abort| tc_part_end(display, 11, owner, cutoff, abort,
+            screen.as_mut_ptr());
+        assert_eq!(tc_part_begin(display, 11, 1), 0);
+        assert_eq!(end(1, 2, 0), 0);
+        assert_eq!(tc_part_begin(display, 11, 3), 0);
+        assert_eq!(end(1, 2, 1), 1);
+        check_raw(display, 9, 3);
+        assert_eq!(end(3, 4, 1), 0);
+        assert_eq!(tc_part_begin(display, 11, 5), 0);
+    }
+}
+
+#[test]
+fn failed_start_never_opens_raw_for_a_different_part() {
+    unsafe {
+        let owner = Handle::create(80, 4, 100, 0, false);
+        let display = owner.0;
+        assert_eq!(tc_part_begin(display, 2, 1), 0);
+        assert_ne!(tc_part_begin(display, 11, 3), 0);
+        check_raw(display, 0, 0);
+        let mut screen = MaybeUninit::uninit();
+        assert_eq!(tc_part_end(display, 2, 1, 2, 1, screen.as_mut_ptr()), 0);
+        assert_eq!(tc_part_begin(display, 11, 3), 0);
+        assert_ne!(tc_part_begin(display, 11, 4), 0);
+        check_raw(display, 9, 3);
     }
 }
 
 #[test]
 fn receive_delivers_original_bytes_and_only_the_active_interval() {
     unsafe {
-        let mut handle = ptr::null_mut();
-        assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut handle), 0);
-        let session = Handle(handle);
-        let (mut screen, mut text) = (MaybeUninit::uninit(), MaybeUninit::uninit());
+        let session = Handle::create(80, 4, 100, 0, false);
+        let mut screen = MaybeUninit::uninit();
         let mut output = [0u8; 2];
         let mut plan = ReceivePlan::default();
         for (interval, bytes) in [(1, [0x41, 0xe3]), (0, [0x81, 0x82]), (3, [0xff, 0xfe])] {
             if interval != 0 {
-                assert_eq!(tc_part_begin(session.0, ptr::null_mut(), 8, interval), 0);
+                assert_eq!(tc_part_begin(session.0, 8, interval), 0);
             }
             output.fill(0);
-            assert_eq!(tc_receive_plan(session.0, ptr::null_mut(), 0, 0, bytes.as_ptr(), 2, 0,
+            assert_eq!(tc_receive_plan(session.0, 0, bytes.as_ptr(), 2, 0,
                 output.as_mut_ptr(), 1, &mut plan), 0);
             assert_eq!(plan.raw_interval, interval);
             assert_eq!(output, if interval == 0 { [0, 0] } else { bytes });
-            assert_eq!(tc_feed(session.0, ptr::null_mut(), 0, 0, bytes.as_ptr(), 2, 0,
-                screen.as_mut_ptr(), text.as_mut_ptr()), 0);
+            assert_eq!(tc_feed(session.0, 0, bytes.as_ptr(), 2, 0,
+                screen.as_mut_ptr()), 0);
             if interval != 0 {
-                assert_eq!(tc_part_end(session.0, ptr::null_mut(), 8, interval, interval + 1, 0,
-                    screen.as_mut_ptr(), text.as_mut_ptr()), 0);
+                assert_eq!(tc_part_end(session.0, 8, interval, interval + 1, 0,
+                    screen.as_mut_ptr()), 0);
             }
         }
     }
@@ -92,20 +331,18 @@ fn receive_delivers_original_bytes_and_only_the_active_interval() {
 
 #[test]
 fn raw_receipt_uses_the_open_interval_for_raw_only_and_combined_recordings() {
-    let mut handle = ptr::null_mut();
     unsafe {
-        assert_eq!(tc_create(80, 4, 100, 1, 0, 0, u64::MAX, &mut handle), 0);
-        let session = Handle(handle);
-        let (mut screen, mut text) = (MaybeUninit::uninit(), MaybeUninit::uninit());
-        for (flags, part) in [(8, 1), (9, 3)] {
-            check_raw(session.0, ptr::null_mut(), 0, 0);
-            assert_eq!(tc_part_begin(session.0, ptr::null_mut(), flags, part), 0);
-            assert_ne!(tc_part_begin(session.0, ptr::null_mut(), flags, part + 1), 0);
-            check_raw(session.0, ptr::null_mut(), flags, part);
-            assert_eq!(tc_part_end(session.0, ptr::null_mut(), flags, part, part + 1, 0,
-                screen.as_mut_ptr(), text.as_mut_ptr()), 0);
+        let session = Handle::create(80, 4, 100, 0, false);
+        let mut screen = MaybeUninit::uninit();
+        for (flags, part) in [(8, 1), (9, 3), (10, 5), (11, 7)] {
+            check_raw(session.0, 0, 0);
+            assert_eq!(tc_part_begin(session.0, flags, part), 0);
+            assert_ne!(tc_part_begin(session.0, flags, part + 1), 0);
+            check_raw(session.0, flags, part);
+            assert_eq!(tc_part_end(session.0, flags, part, part + 1, 0,
+                screen.as_mut_ptr()), 0);
         }
-        check_raw(session.0, ptr::null_mut(), 0, 0);
+        check_raw(session.0, 0, 0);
     }
 }
 
@@ -121,13 +358,12 @@ impl Session {
     }
 
     fn retained(columns: i32, rows: i32, retained: i32) -> Self {
-        let mut handle = ptr::null_mut();
-        unsafe {
-            assert_eq!(tc_create(columns, rows, retained, 1, 0, 0, u64::MAX, &mut handle), 0);
-        }
-        let session = Self { display: Handle(handle), interval: Cell::new(0) };
-        session.resume();
-        session
+        Self::encoded(columns, rows, retained, 0, false)
+    }
+
+    fn encoded(columns: i32, rows: i32, retained: i32, page: u32, kana: bool) -> Self {
+        const TERMINAL: u32 = 1;
+        Self::recording(Handle::create(columns, rows, retained, page, kana), TERMINAL)
     }
 
     fn receive(&self, input: &[u8], expected: &str) {
@@ -143,42 +379,25 @@ impl Session {
 
     fn feed(&self, flags: u32, source: u32, input: &[u8], expected: &str) {
         let mut out = MaybeUninit::uninit();
-        let mut unused = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_feed(self.display.0, ptr::null_mut(), 0, source, input.as_ptr(), input.len() as u32, flags,
-                out.as_mut_ptr(), unused.as_mut_ptr()), 0);
+            assert_eq!(tc_feed(self.display.0, source, input.as_ptr(), input.len() as u32, flags,
+                out.as_mut_ptr()), 0);
             Self::check(out.assume_init(), expected);
         }
     }
 
     fn resize(&self, columns: i32, rows: i32, expected: &str) {
-        let mut plan = ptr::null_mut();
-        let mut out = MaybeUninit::uninit();
-        let mut unused = MaybeUninit::uninit();
-        unsafe {
-            assert_eq!(tc_resize_prepare(self.display.0, ptr::null_mut(), columns, rows, &mut plan), 0);
-            let status = tc_resize_apply(self.display.0, ptr::null_mut(), plan, out.as_mut_ptr(), unused.as_mut_ptr());
-            tc_resize_drop(plan);
-            assert_eq!(status, 0);
-            Self::check(out.assume_init(), expected);
-        }
+        let effects = self.display.prepare_resize(columns, rows).apply(0);
+        unsafe { Self::check(effects, expected); }
     }
 
     fn threshold(&self, cells: u64) {
         unsafe { assert_eq!(tc_set_terminal_threshold(self.display.0, cells), 0); }
     }
 
-    fn resume(&self) {
-        let owner = self.interval.get() + 1;
-        unsafe { assert_eq!(tc_part_begin(self.display.0, ptr::null_mut(), 1, owner), 0); }
-        self.interval.set(owner);
-    }
-
     fn viewed_line(&self, latest: bool, offset: usize) -> String {
-        let mut view = MaybeUninit::uninit();
+        let view = self.display.snapshot();
         unsafe {
-            assert_eq!(tc_snapshot(self.display.0, view.as_mut_ptr()), 0);
-            let view = view.assume_init();
             let rows = slice::from_raw_parts(view.rows, view.row_count as usize);
             let row = &rows[if latest { view.screen_start as usize + offset } else { offset }];
             String::from_utf16(slice::from_raw_parts(row.text, row.text_length as usize)).unwrap()
@@ -191,31 +410,14 @@ impl Session {
         assert_eq!(slice::from_raw_parts(out.terminal, out.terminal_length as usize), bytes);
     }
 
+    #[track_caller]
     fn flush_twice(&self) {
-        self.flush_with_flags(1);
+        self.display.check_repeated_flush(1, "Terminal");
     }
 
     fn stop(&self, expected: &str) {
-        let owner = self.interval.get();
-        let mut out = MaybeUninit::uninit();
-        let mut unused = MaybeUninit::uninit();
-        unsafe {
-            assert_eq!(tc_part_end(self.display.0, ptr::null_mut(), 1, owner, owner + 1, 0,
-                out.as_mut_ptr(), unused.as_mut_ptr()), 0);
-            self.interval.set(owner + 1);
-            Self::check(out.assume_init(), expected);
-        }
-        self.flush_with_flags(0);
-    }
-
-    fn flush_with_flags(&self, flags: u32) {
-        for _ in 0..2 {
-            let mut out = MaybeUninit::uninit();
-            unsafe {
-                assert_eq!(tc_flush_text(self.display.0, flags, out.as_mut_ptr()), 0);
-                Self::check(out.assume_init(), "");
-            }
-        }
+        unsafe { Self::check(self.end_interval(), expected); }
+        self.display.check_repeated_flush(0, "after cutoff");
     }
 }
 
@@ -315,6 +517,68 @@ fn reflow_preserves_the_spelling_of_a_tab_split_across_rows() {
     s.receive(b"A\tB", "");
     s.resize(4, 4, "");
     s.stop("A\tB");
+}
+
+#[test]
+#[cfg(windows)]
+fn codec_operations_break_crlf_inside_or_between_reads() {
+    for (page, kana, middle) in [
+        (932, true, &b"\x0e"[..]), (932, true, b"\x0f"),
+        (50220, true, b"\x0e"), (50220, true, b"\x0f"),
+        (50220, false, b"\x1b$B"), (50220, true, b"\x1b$B"),
+    ] {
+        let input = [&b"\r"[..], middle, b"\n"].concat();
+        for split in 0..input.len() {
+            let s = Session::encoded(80, 4, 100, page, kana);
+            if split != 0 { s.feed(1, 0, &input[..split], ""); }
+            s.feed(1, 0, &input[split..], "\n");
+            s.stop("");
+        }
+    }
+}
+
+#[test]
+fn pending_input_breaks_crlf_before_another_source_runs() {
+    for &(page, prefix, completion, expected) in &[
+        (0, &b"\r\xc3"[..], &b"\xa9"[..], "é"),
+        #[cfg(windows)]
+        (932, b"\r\x82", b"\xa0", "あ"),
+        #[cfg(windows)]
+        (50220, b"\r\x1b(", b"Bq", "q"),
+    ] {
+        for split in 0..prefix.len() {
+            let s = Session::encoded(80, 4, 100, page, false);
+            if split != 0 { s.feed(1, 0, &prefix[..split], ""); }
+            s.feed(1, 0, &prefix[split..], "");
+            s.flush_twice();
+            s.feed(1, 1, b"\n", "\n");
+            s.feed(1, 0, completion, "");
+            s.stop(expected);
+        }
+    }
+}
+
+#[test]
+fn only_adjacent_bytes_in_the_same_recording_part_form_crlf() {
+    let s = Session::new();
+    s.feed(1, 0, b"\r\n\n\r", "\r\n\n");
+    s.flush_twice();
+    s.feed(1, 2, b"\n\r", "\r\n");
+    s.feed(1, 1, b"\n", "\r\n");
+    s.feed(1, 0, b"\r", "");
+    s.stop("");
+    s.resume();
+    s.feed(1, 0, b"\n", "\n");
+    s.stop("");
+}
+
+#[test]
+fn carriage_return_inside_an_ignored_string_is_not_a_display_control() {
+    let s = Session::new();
+    s.feed(1, 0, b"\x1b]title\r", "");
+    s.feed(1, 1, b"\n", "\n");
+    s.feed(1, 0, b"\x07", "");
+    s.stop("");
 }
 
 #[test]
@@ -610,6 +874,54 @@ fn editing_a_clipped_alternate_tab_discards_its_hidden_columns() {
 }
 
 #[test]
+fn resize_rechecks_current_allowance_before_retiring_pending_content() {
+    let s = Session::retained(160, 24, 600);
+    s.threshold(0);
+    for chunk in vec![b'A'; 48_960].chunks(1024) { s.feed(1, 0, chunk, ""); }
+    unsafe {
+        let handle = s.display.0;
+        let state = || {
+            let mut out = MaybeUninit::uninit();
+            assert_eq!(tc_screen_state(handle, out.as_mut_ptr()), 0);
+            let view = out.assume_init();
+            (view.columns, view.rows, view.layout_epoch, view.revision)
+        };
+        let before = state();
+        let live = tc_quota_bytes(handle);
+        let mut required = 0;
+        assert_eq!(tc_resize_required(handle, 80, 4, &mut required), 0);
+        for allowance in [live, required - 1, required] {
+            assert_eq!(tc_set_limit(handle, required), 0);
+            let plan = s.display.prepare_resize(80, 4);
+            assert_eq!(tc_set_limit(handle, allowance), 0);
+            let effects = plan.apply(if allowance < required { 5 } else { 0 });
+            if allowance < required {
+                assert_eq!(effects.terminal_length, 0);
+                assert_eq!(state(), before);
+                assert_eq!(tc_quota_bytes(handle), live);
+            } else {
+                Session::check(effects, &"A".repeat(48_640));
+                assert_eq!((state().0, state().1), (80, 4));
+            }
+        }
+        assert_eq!(tc_set_limit(handle, u64::MAX), 0);
+    }
+    s.flush_twice();
+    s.stop(&"A".repeat(320));
+}
+
+#[test]
+fn a_threshold_change_invalidates_pending_resize_delivery() {
+    let s = Session::grid(80, 4);
+    s.receive(b"ABC", "");
+    let plan = s.display.prepare_resize(80, 5);
+    s.threshold(2);
+    assert_eq!(plan.apply(1).terminal_length, 0);
+    s.resize(80, 5, "ABC");
+    s.stop("");
+}
+
+#[test]
 fn height_resize_reserves_the_deferred_terminal_output_before_apply() {
     let s = Session::retained(80, 24, 1000);
     s.threshold(511);
@@ -621,7 +933,7 @@ fn height_resize_reserves_the_deferred_terminal_output_before_apply() {
         assert_eq!(tc_resize_required(s.display.0, 80, 25, &mut required), 0);
         assert_eq!(tc_set_limit(s.display.0, required - 1), 0);
         let mut plan = ptr::null_mut();
-        assert_eq!(tc_resize_prepare(s.display.0, ptr::null_mut(), 80, 25, &mut plan), 5);
+        assert_eq!(tc_resize_prepare(s.display.0, 80, 25, &mut plan), 5);
         assert!(plan.is_null());
         assert_eq!(tc_set_limit(s.display.0, required), 0);
         s.resize(80, 25, &format!("\r\n{body}"));
@@ -846,10 +1158,6 @@ fn t11_stop_drains_unwritten_text_after_standalone_cr() {
     let session = Session::new();
     session.receive(b"ABC\r", "");
     session.stop("ABC");
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) { unsafe { tc_destroy(self.0) } }
 }
 
 #[test]

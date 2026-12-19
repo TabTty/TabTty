@@ -609,28 +609,33 @@ const FAILURE: i32 = 10;
 const STDERR: i32 = 11;
 pub(super) const IGNORE: i32 = 12;
 
-#[no_mangle]
-pub extern "C" fn tc_ssh_route_received(
-    kind: u32, recipient: u32, value: u32, phase: u32, local: u32, terminal_peer: u32,
-    lifetime: u32,
-) -> i32 {
-    if recipient != local { return -1; }
-    // The reply to a peer CLOSE may still be queued during key exchange.
-    if lifetime & PEER_CLOSED != 0 { return IGNORE; }
-    if lifetime & RECEIVE_EOF != 0 && matches!(kind, 94 | 95) { return -1; }
-    match (phase, kind) {
-        (1, 91) if local == 0 || value != terminal_peer => CONFIRM,
-        (1, 92) => REFUSE,
-        (2, 93) => CREDIT,
-        (2, 94) => PAYLOAD,
-        (2, 95) if local == 0 && value == 1 => STDERR,
-        (2, 95) => DISCARD,
-        (2, 96) => EOF,
-        (2, 97) => CLOSE,
-        (2, 98) => REQUEST,
-        (2, 99) => SUCCESS,
-        (2, 100) => FAILURE,
-        _ => -1,
+pub(super) enum Recipient {
+    Terminal,
+    Transfer { terminal_peer: u32 },
+}
+
+impl Recipient {
+    pub(super) fn route(&self, kind: u32, value: u32, phase: u32, lifetime: u32) -> i32 {
+        // The reply to a peer CLOSE may still be queued during key exchange.
+        if lifetime & PEER_CLOSED != 0 { return IGNORE; }
+        if lifetime & RECEIVE_EOF != 0 && matches!(kind, 94 | 95) { return -1; }
+        match (phase, kind) {
+            (1, 91) => match self {
+                Self::Transfer { terminal_peer } if value == *terminal_peer => -1,
+                _ => CONFIRM,
+            },
+            (1, 92) => REFUSE,
+            (2, 93) => CREDIT,
+            (2, 94) => PAYLOAD,
+            (2, 95) if matches!(self, Self::Terminal) && value == 1 => STDERR,
+            (2, 95) => DISCARD,
+            (2, 96) => EOF,
+            (2, 97) => CLOSE,
+            (2, 98) => REQUEST,
+            (2, 99) => SUCCESS,
+            (2, 100) => FAILURE,
+            _ => -1,
+        }
     }
 }
 
@@ -723,6 +728,17 @@ pub extern "C" fn tc_ssh_resize(peer: u32, columns: u32, rows: u32, packet: &mut
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+    use crate::ssh_mux::{tc_ssh_channels, tc_ssh_mux_route, tc_ssh_reserve_transfer, Channels, OPEN};
+
+    fn live_channels() -> Channels {
+        let mut s = Channels::default();
+        assert_eq!(tc_ssh_channels(&mut s, OPEN, 0), 1);
+        assert_eq!(tc_ssh_mux_route(&mut s, 91, 0, 7, 0), CONFIRM);
+        assert_eq!(tc_ssh_reserve_transfer(&mut s, 0, 0), 1);
+        assert_eq!(tc_ssh_channels(&mut s, OPEN, 1), 1);
+        assert_eq!(tc_ssh_mux_route(&mut s, 91, 1, 3, 0), CONFIRM);
+        s
+    }
 
     #[test]
     fn receive_rejects_oversize_without_consuming_credit() {
@@ -760,7 +776,8 @@ mod lifecycle_tests {
     #[test]
     fn eof_rejects_payload_but_allows_control_on_both_channels() {
         for local in [0, 1] {
-            let route = |kind| tc_ssh_route_received(kind, local, 1, 2, local, 7, RECEIVE_EOF);
+            let mut s = live_channels();
+            let mut route = |kind| tc_ssh_mux_route(&mut s, kind, local, 1, RECEIVE_EOF);
             assert_eq!(route(94), -1);
             assert_eq!(route(95), -1);
             assert_eq!(route(93), CREDIT);
@@ -771,27 +788,33 @@ mod lifecycle_tests {
     #[test]
     fn peer_close_seals_both_channels_even_without_eof() {
         for local in [0, 1] {
+            let mut s = live_channels();
             let mut state = REQUEST_CLOSE;
-            assert_eq!(tc_ssh_route_received(94, local, 1, 2, local, 7, state), PAYLOAD);
+            assert_eq!(tc_ssh_mux_route(&mut s, 94, local, 1, state), PAYLOAD);
             assert_eq!(tc_ssh_channel_lifetime(&mut state, PEER_CLOSED), 1);
             assert_ne!(state & RECEIVE_EOF, 0);
             for kind in 93..=100 {
-                assert_eq!(tc_ssh_route_received(kind, local, 1, 2, local, 7, state), IGNORE);
+                assert_eq!(tc_ssh_mux_route(&mut s, kind, local, 1, state), IGNORE);
             }
-            assert_eq!(tc_ssh_route_received(94, local + 1, 1, 2, local, 7, state), -1);
+            assert_eq!(tc_ssh_mux_route(&mut s, 94, 2, 1, state), -1);
         }
     }
 
     #[test]
     fn only_pending_opens_accept_confirmation_and_peer_ids_cannot_collide() {
-        assert_eq!(tc_ssh_route_received(91, 1, 3, 0, 1, 7, 0), -1);
-        assert_eq!(tc_ssh_route_received(91, 1, 7, 1, 1, 7, 0), -1);
-        assert_eq!(tc_ssh_route_received(91, 1, 3, 1, 1, 7, 0), CONFIRM);
-        assert_eq!(tc_ssh_route_received(94, 0, 0, 2, 1, 7, 0), -1);
-        assert_eq!(tc_ssh_route_received(94, 1, 0, 2, 1, 7, 0), PAYLOAD);
-        assert_eq!(tc_ssh_route_received(95, 1, 1, 2, 1, 7, 0), DISCARD);
-        assert_eq!(tc_ssh_route_received(95, 0, 1, 2, 0, 7, 0), STDERR);
-        assert_eq!(tc_ssh_route_received(95, 0, 2, 2, 0, 7, 0), DISCARD);
+        let s = &mut Channels::default();
+        assert_eq!(tc_ssh_channels(s, OPEN, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, 91, 0, 7, 0), CONFIRM);
+        assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, 91, 1, 3, 0), -1);
+        assert_eq!(tc_ssh_channels(s, OPEN, 1), 1);
+        assert_eq!(tc_ssh_mux_route(s, 91, 1, 7, 0), -1);
+        assert_eq!(tc_ssh_mux_route(s, 91, 1, 3, 0), CONFIRM);
+        assert_eq!(tc_ssh_mux_route(s, 91, 1, 3, 0), -1);
+        assert_eq!(tc_ssh_mux_route(s, 94, 1, 0, 0), PAYLOAD);
+        assert_eq!(tc_ssh_mux_route(s, 95, 1, 1, 0), DISCARD);
+        assert_eq!(tc_ssh_mux_route(s, 95, 0, 1, 0), STDERR);
+        assert_eq!(tc_ssh_mux_route(s, 95, 0, 2, 0), DISCARD);
     }
 
     #[test]
@@ -807,12 +830,13 @@ mod lifecycle_tests {
 
     #[test]
     fn channel_reply_routes_and_headers_agree() {
+        let mut channels = live_channels();
         let mut bytes = [0; 32];
         for (command, expected) in [(ACCEPT, SUCCESS), (REJECT, FAILURE), (END, CLOSE)] {
-            assert_eq!(message(command, 42, 0, &[], &mut bytes), 5);
+            assert_eq!(message(command, 1, 0, &[], &mut bytes), 5);
             let mut frame = ChannelFrame::default();
             assert_eq!(decode(&bytes[..5], &mut frame), Some(1));
-            assert_eq!(tc_ssh_route_received(frame.kind, frame.recipient, frame.value, 2, 42, 7, 0), expected);
+            assert_eq!(tc_ssh_mux_route(&mut channels, frame.kind, frame.recipient, frame.value, 0), expected);
         }
         assert_eq!(message(KEEPALIVE, 0, 0, &[], &mut bytes), 27);
         assert_eq!(&bytes[..5], &[80, 0, 0, 0, 21]);
