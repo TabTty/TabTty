@@ -1,4 +1,4 @@
-use super::{formats::TEXT, Handle};
+use super::Handle;
 use std::{cell::Cell, mem::MaybeUninit, slice};
 use tabtty_terminal::{tc_part_begin, tc_part_end, Effects};
 
@@ -45,7 +45,12 @@ impl Session {
     }
 
     #[track_caller]
-    pub(super) fn stop(&self, expected: &str) -> Effects {
+    pub(super) fn stop(&self, terminal: &str) {
+        self.stop_with_text(b"", terminal);
+    }
+
+    #[track_caller]
+    pub(super) fn stop_with_text(&self, text: &[u8], terminal: &str) {
         let owner = self.interval.get();
         let cutoff = owner + 1;
         let mut out = MaybeUninit::uninit();
@@ -53,9 +58,8 @@ impl Session {
             assert_eq!(tc_part_end(self.display.0, self.format, owner, cutoff, 0, out.as_mut_ptr()), 0);
             self.interval.set(cutoff);
             let effects = out.assume_init();
-            Self::check_terminal(&effects, expected);
-            if self.format & TEXT == 0 { assert!(Self::text(&effects).is_empty()); }
-            effects
+            assert_eq!(Self::text(&effects), text);
+            Self::check_terminal(&effects, terminal);
         }
     }
 }

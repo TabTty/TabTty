@@ -31,10 +31,6 @@ impl Session {
         unsafe { Self::check(self.display.feed(source, bytes, 0), expected); }
     }
 
-    fn cutoff(&self, expected: &[u8]) {
-        unsafe { assert_eq!(Self::text(&self.stop("")), expected); }
-    }
-
     fn eof(&self, expected: &[u8]) {
         let mut out = MaybeUninit::uninit();
         unsafe {
@@ -72,7 +68,7 @@ fn eof_settles_a_literal_prefix_before_a_later_partial_character() {
     let s = Session::new();
     s.receive(b"!\xc3", b"");
     s.eof(b"!![[FRG:hex=21]]!!!![[FRG:hex=C3]]!!");
-    s.cutoff(b"");
+    s.stop("");
 }
 
 #[test]
@@ -80,7 +76,7 @@ fn invalid_byte_after_string_escape_belongs_to_a_new_operation() {
     let s = Session::new();
     s.receive(b"\x1b]x\x1b\xffq", b"!![[FRG:hex=1B5D78]]!!!![[FRG:hex=1B]]!!!![[BAD:hex=FF]]!!q");
     s.eof(b"");
-    s.cutoff(b"");
+    s.stop("");
 }
 
 #[test]
@@ -90,11 +86,11 @@ fn incomplete_character_after_string_escape_separates_the_old_string_at_cutoff()
     s.receive(b"\x1b]x\x1b\xc3", b"");
     s.eof(expected);
     s.eof(b"");
-    s.cutoff(b"");
+    s.stop("");
 
     let s = Session::new();
     s.receive(b"\x1b]x\x1b\xc3", b"");
-    s.cutoff(expected);
+    s.stop_with_text(expected, "");
     s.resume();
     s.receive(b"\xa9q", b"!![[FRG:hex=A9]]!!q");
 }
@@ -173,7 +169,7 @@ fn literal_marker_prefix_is_escaped_and_a_partial_prefix_finishes_once() {
     let session = Session::new();
     session.receive(b"!!", b"");
     session.receive(b"[[BS]]!!", b"!![[!![[]]!!BS]]");
-    session.cutoff(b"!![[FRG:hex=2121]]!!");
+    session.stop_with_text(b"!![[FRG:hex=2121]]!!", "");
 }
 
 #[test]
@@ -227,7 +223,7 @@ fn text_acceptance_examples_preserve_each_operation_boundary() {
             match step {
                 Receive(source, input, expected) => session.from_source(*source, input, expected),
                 Eof(expected) => session.eof(expected),
-                Stop(expected) => session.cutoff(expected),
+                Stop(expected) => session.stop_with_text(expected, ""),
                 Resume => session.resume(),
             }
         }

@@ -118,8 +118,17 @@ impl Session {
     }
 
     #[track_caller]
-    fn receive_terminal(&self, input: &[u8], expected: &str) {
-        unsafe { Self::check_terminal(&self.display.feed(0, input, TERMINAL), expected); }
+    fn receive_text(&self, input: &[u8], expected: &str) {
+        assert_eq!(self.receive(0, input).1, expected.as_bytes());
+    }
+
+    #[track_caller]
+    fn receive_terminal(&self, input: &[u8], text: &str, terminal: &str) {
+        let out = self.display.feed(0, input, TERMINAL);
+        unsafe {
+            assert_eq!(Self::text(&out), text.as_bytes());
+            Self::check_terminal(&out, terminal);
+        }
     }
 }
 
@@ -266,16 +275,18 @@ fn decimal_queries_reply_once_and_keep_the_received_spelling_at_every_split() {
         let input = format!("\x1b[{sequence}");
         for split in 1..=input.len() {
             let session = Session::all(20, 4);
-            session.receive(0, b"\x1b[3;7H");
-            let mut text = Vec::new();
-            let mut replies = Vec::new();
+            session.receive_text(b"\x1b[3;7H", "!![[CUP:3;7]]!!");
+            let mut received = 0;
             for part in split_input(input.as_bytes(), split) {
                 let (_, chunk, reply) = session.receive_with_replies(0, part, 0);
-                text.extend(chunk);
-                replies.extend(reply);
+                received += part.len();
+                if received == input.len() {
+                    assert_eq!(reply, expected.as_bytes(), "{sequence} at {split}");
+                    assert_eq!(chunk, format!("!![[{marker}]]!!").as_bytes());
+                } else {
+                    assert!(chunk.is_empty() && reply.is_empty(), "{sequence} at {split}");
+                }
             }
-            assert_eq!(replies, expected.as_bytes(), "{sequence} at {split}");
-            assert_eq!(text, format!("!![[{marker}]]!!").as_bytes());
             session.stop("");
         }
     }
@@ -322,21 +333,23 @@ fn up(session: &Session) -> Vec<u8> {
 fn decimal_modes_apply_in_order_only_after_validating_the_whole_list() {
     let session = Session::all(20, 4);
     assert_eq!(up(&session), b"\x1b[A");
-    session.receive(0, b"\x1b[?001;?025h\x1b[?4294967297h\x1b[1h");
+    session.receive_text(b"\x1b[?001;?025h\x1b[?4294967297h\x1b[1h",
+        "!![[UNK:hex=1B5B3F3030313B3F30323568]]!!!![[SM:?4294967297]]!!!![[SM:1]]!!");
     assert_eq!(up(&session), b"\x1b[A");
-    session.receive(0, b"\x1b[?0001h");
+    session.receive_text(b"\x1b[?0001h", "!![[SM:?0001]]!!");
     assert_eq!(up(&session), b"\x1bOA");
-    session.receive(0, b"\x1b[?0001l");
+    session.receive_text(b"\x1b[?0001l", "!![[RM:?0001]]!!");
     assert_eq!(up(&session), b"\x1b[A");
-    session.receive(0, b"\x1b[003C\x1b[?001;09999;01049h");
+    session.receive_text(b"\x1b[003C\x1b[?001;09999;01049h", "!![[CUF:003]]!!!![[SM:?001;09999;01049]]!!");
     assert_ne!(state(&session).flags & 2, 0);
     assert_eq!(up(&session), b"\x1bOA");
-    session.receive(0, b"\x1b[?01049l");
+    session.receive_text(b"\x1b[?01049l", "!![[RM:?01049]]!!");
     assert_eq!(state(&session).flags & 2, 0);
     assert_eq!(state(&session).cursor_column, 3);
-    session.receive(0, b"\x1b[s\x1b[3C\x1b[000s\x1b[3C\x1b[000u");
+    session.receive_text(b"\x1b[s\x1b[3C\x1b[000s\x1b[3C\x1b[000u",
+        r#"!![[CSI:"s"]]!!!![[CUF:3]]!!!![[CSI:"000s"]]!!!![[CUF:3]]!!!![[CSI:"000u"]]!!"#);
     assert_eq!(state(&session).cursor_column, 9);
-    session.receive(0, b"\x1b[u");
+    session.receive_text(b"\x1b[u", r#"!![[CSI:"u"]]!!"#);
     assert_eq!(state(&session).cursor_column, 3);
     session.stop("");
 }
@@ -359,14 +372,16 @@ fn all_supported_modes_set_and_reset_at_every_split() {
                 for split in 1..=input.len() {
                     let session = Session::all(20, 4);
                     if mode == 6 {
-                        session.receive(0, b"\x1b[2;4r");
+                        session.receive_text(b"\x1b[2;4r", r#"!![[CSI:"2;4r"]]!!"#);
                     }
-                    session.receive(0, b"\x1b[3C");
+                    session.receive_text(b"\x1b[3C", "!![[CUF:3]]!!");
                     if mode != 1048 || !set {
-                        session.receive(0, format!("\x1b[{prefix}{mode}{before}").as_bytes());
+                        let prepare = if set { "RM" } else { "SM" };
+                        session.receive_text(format!("\x1b[{prefix}{mode}{before}").as_bytes(),
+                            &format!("!![[{prepare}:{prefix}{mode}]]!!"));
                     }
                     if mode == 1048 {
-                        session.receive(0, b"\x1b[2C");
+                        session.receive_text(b"\x1b[2C", "!![[CUF:2]]!!");
                     }
                     let text = session.receive_split(input.as_bytes(), split);
                     assert_eq!(text, format!("!![[{name}:{param}]]!!").as_bytes());
@@ -395,7 +410,7 @@ fn verify_mode(session: &Session, mode: u32, set: bool) {
         }
         1048 => {
             if set {
-                session.receive(0, b"\x1b[2C\x1b[?1048l");
+                session.receive_text(b"\x1b[2C\x1b[?1048l", "!![[CUF:2]]!!!![[RM:?1048]]!!");
                 assert_eq!(state(session).cursor_column, 5);
             } else {
                 assert_eq!(screen.cursor_column, 3);
@@ -403,20 +418,20 @@ fn verify_mode(session: &Session, mode: u32, set: bool) {
         }
         6 => assert_eq!(screen.cursor_row, i32::from(set)),
         4 => {
-            session.receive(0, b"\rAB\rX");
+            session.receive_text(b"\rAB\rX", "\rAB\rX");
             let expected = if set { "XAB" } else { "XB" };
             assert_eq!(session.first_row(), expected);
             session.stop(expected);
             return;
         }
         7 => {
-            session.receive(0, b"\x1b[20GAB");
+            session.receive_text(b"\x1b[20GAB", "!![[CHA:20]]!!AB");
             assert_eq!(state(session).cursor_row, i32::from(set));
             session.stop(if set { "AB" } else { "B" });
             return;
         }
         20 => {
-            session.receive_terminal(b"\n", "\n");
+            session.receive_terminal(b"\n", "\n", "\n");
             assert_eq!(state(session).cursor_column, if set { 0 } else { 3 });
         }
         _ => unreachable!(),
@@ -494,14 +509,16 @@ fn all_csi_commands_reject_excess_groups_fields_and_leading_digits_atomically() 
         session.stop("");
     }
     let session = Session::all(20, 4);
-    let query = format!("\x1b[{}5n", "0".repeat(4095));
-    assert_eq!(
-        session.receive_with_replies(0, query.as_bytes(), 0).2,
-        b"\x04\x1b[0n"
-    );
-    session.receive(0, format!("\x1b[?{}1h", "0".repeat(4094)).as_bytes());
+    let zeros = "0".repeat(4095);
+    let query = format!("\x1b[{zeros}5n");
+    let (_, text, replies) = session.receive_with_replies(0, query.as_bytes(), 0);
+    assert_eq!(text, format!("!![[DSR:{zeros}5]]!!").as_bytes());
+    assert_eq!(replies, b"\x04\x1b[0n");
+    let mode = format!("?{}1", "0".repeat(4094));
+    session.receive_text(format!("\x1b[{mode}h").as_bytes(), &format!("!![[SM:{mode}]]!!"));
     assert_eq!(up(&session), b"\x1bOA");
-    session.receive(0, format!("\x1b[38;{}5;196mA", "0".repeat(4088)).as_bytes());
+    let color = format!("38;{}5;196", "0".repeat(4088));
+    session.receive_text(format!("\x1b[{color}mA").as_bytes(), &format!("!![[SGR:{color}]]!!A"));
     let row = session.first_snapshot_row();
     assert!(row.cell_count > 0);
     assert_eq!(unsafe { (*row.cells).foreground }, 0x01ff0000);
@@ -519,12 +536,12 @@ fn mixed_mode_lists_preserve_the_original_marker_and_primary_cursor_at_every_spl
         let input = format!("\x1b[{sequence}");
         for split in 1..=input.len() {
             let session = Session::all(20, 4);
-            session.receive(0, b"\x1b[3;7H");
+            session.receive_text(b"\x1b[3;7H", "!![[CUP:3;7]]!!");
             let text = session.receive_split(input.as_bytes(), split);
             assert_eq!(text, format!("!![[{marker}]]!!").as_bytes());
             assert_eq!(state(&session).flags & 6, if applied { 6 } else { 0 });
             if applied {
-                session.receive(0, b"\x1b[?01049l");
+                session.receive_text(b"\x1b[?01049l", "!![[RM:?01049]]!!");
             }
             let primary = state(&session);
             assert_eq!(
@@ -580,7 +597,8 @@ fn sgr_distinguishes_empty_zero_padded_and_overflowing_fields() {
     let session = Session::all(20, 4);
     let input =
         b"\x1b[31mA\x1b[38;5;mB\x1b[38;5;00mC\x1b[0031mD\x1b[4294967328mE\x1b[38;05;196mF\x1b[mG";
-    session.receive(0, input);
+    session.receive_text(input, concat!("!![[SGR:31]]!!A!![[SGR:38;5;]]!!B!![[SGR:38;5;00]]!!C",
+        "!![[SGR:0031]]!!D!![[SGR:4294967328]]!!E!![[SGR:38;05;196]]!!F!![[SGR]]!!G"));
     let row = session.first_snapshot_row();
     assert!(row.cell_count >= 7);
     let cells = unsafe { slice::from_raw_parts(row.cells, 7) };
@@ -626,20 +644,21 @@ fn check_history(display: &Handle, history: i32, expected: &[(&str, i64, u32)]) 
 fn pending_wrap_after_erases_and_invalid_margins() {
     let right_margin = b"\x06\x1b[1;4R";
     let wrapped = b"\x06\x1b[2;2R";
-    for (edit, cursor, body) in [
-        ("J", right_margin, "ABCX"),
-        ("0J", right_margin, "ABCX"),
-        ("1J", right_margin, "X"),
-        ("K", wrapped, "ABCX"),
-        ("1K", wrapped, "X"),
-        ("2K", wrapped, "X"),
-        ("2J", wrapped, "X"),
-        ("3;2r", wrapped, "ABCDX"),
+    for (edit, marker, cursor, body) in [
+        ("J", "ED", right_margin, "ABCX"),
+        ("0J", "ED:0", right_margin, "ABCX"),
+        ("1J", "ED:1", right_margin, "X"),
+        ("K", "EL", wrapped, "ABCX"),
+        ("1K", "EL:1", wrapped, "X"),
+        ("2K", "EL:2", wrapped, "X"),
+        ("2J", "ED:2", wrapped, "X"),
+        ("3;2r", r#"CSI:"3;2r""#, wrapped, "ABCDX"),
     ] {
         let session = Session::all(4, 3);
-        session.receive(0, b"ABCD");
-        session.receive(0, format!("\x1b[{edit}").as_bytes());
-        let (_, _, replies) = session.receive_with_replies(0, b"X\x1b[6n", 0);
+        session.receive_text(b"ABCD", "ABCD");
+        session.receive_text(format!("\x1b[{edit}").as_bytes(), &format!("!![[{marker}]]!!"));
+        let (_, text, replies) = session.receive_with_replies(0, b"X\x1b[6n", 0);
+        assert_eq!(text, b"X!![[DSR:6]]!!");
         assert_eq!(replies, cursor, "CSI {edit}");
         session.stop(body);
     }
@@ -647,20 +666,21 @@ fn pending_wrap_after_erases_and_invalid_margins() {
 
 #[test]
 fn column_edits_at_either_scroll_margin_keep_wrapped_history_and_unwritten_output_in_sync() {
-    for (row, edit, changed) in [
-        (2, "@", "E FG"), (2, "P", "EGH "), (2, "X", "E GH"),
-        (3, "@", "I JK"), (3, "P", "IKL "), (3, "X", "I KL"),
+    for (row, edit, marker, changed) in [
+        (2, "@", "ICH", "E FG"), (2, "P", "DCH", "EGH "), (2, "X", "ECH", "E GH"),
+        (3, "@", "ICH", "I JK"), (3, "P", "DCH", "IKL "), (3, "X", "ECH", "I KL"),
     ] {
         for line_ending in [false, true] {
             let session = Session::all(4, 4);
-            session.receive(0, b"ABCDEFGHIJKLMNOP\x1b[2;3r");
-            session.receive(0, format!("\x1b[{row};2H\x1b[{edit}").as_bytes());
+            session.receive_text(b"ABCDEFGHIJKLMNOP\x1b[2;3r", r#"ABCDEFGHIJKLMNOP!![[CSI:"2;3r"]]!!"#);
+            session.receive_text(format!("\x1b[{row};2H\x1b[{edit}").as_bytes(),
+                &format!("!![[CUP:{row};2]]!!!![[{marker}]]!!"));
             let mut expected = [("ABCD", 0, 1), ("EFGH", 4, 1), ("IJKL", 8, 1), ("MNOP", 12, 0)];
             expected[row - 1].0 = changed;
             check_history(&session.display, 0, &expected);
             let body = expected.map(|(text, _, _)| text).concat();
             if line_ending {
-                session.receive_terminal(b"\x1b[4;4H\r\n", &format!("{body}\r\n"));
+                session.receive_terminal(b"\x1b[4;4H\r\n", "!![[CUP:4;4]]!!\r\n", &format!("{body}\r\n"));
                 session.stop("");
             } else {
                 session.stop(&body);
@@ -673,12 +693,15 @@ fn column_edits_at_either_scroll_margin_keep_wrapped_history_and_unwritten_outpu
 fn wide_tabs_and_erasure_keep_history_positions_and_terminal_bytes_on_round_trip() {
     for width in [3, 5, 13] {
         let session = Session::all(10, 3);
-        session.receive_terminal("a\t界Z\r\n".as_bytes(), "a\t界Z\r\n");
-        session.receive(0, "123456789界Q\x1b[D\x1b[K".as_bytes());
+        session.receive_terminal("a\t界Z\r\n".as_bytes(), "a\t界Z\r\n", "a\t界Z\r\n");
+        session.receive_text("123456789界Q\x1b[D\x1b[K".as_bytes(), "123456789界Q!![[CUB]]!!!![[EL]]!!");
         check_retained(&session.display);
         for columns in [width, 10] {
             let out = session.display.prepare_resize(columns, 3).apply(0);
-            unsafe { Session::check_terminal(&out, ""); }
+            unsafe {
+                assert!(Session::text(&out).is_empty());
+                Session::check_terminal(&out, "");
+            }
         }
         check_retained(&session.display);
         session.stop("123456789界");
