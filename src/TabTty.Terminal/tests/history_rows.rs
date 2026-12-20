@@ -283,7 +283,13 @@ fn returning_to_normal_skips_the_hidden_alternate_rows() {
 
 #[test]
 fn edits_reflow_and_eviction_preserve_both_wrapped_positions() {
-    for first in ["snapshot", "history", "reflow"] {
+    enum First {
+        Snapshot,
+        History,
+        Reflow,
+    }
+
+    for first in [First::Snapshot, First::History, First::Reflow] {
         let h = Handle::create(4, 2, 100, 0, false);
         h.receive("e\u{301}ABCD");
         let line = h.rows()[0].1;
@@ -295,9 +301,9 @@ fn edits_reflow_and_eviction_preserve_both_wrapped_positions() {
         assert_eq!(h.history().fragments[1], wrapped("D"));
         h.receive("\x1b[1;4H\x1b[K\x1b[2;1HX");
         match first {
-            "snapshot" => assert_eq!(h.rows()[1], ("X".into(), line, 5)),
-            "history" => assert_eq!(h.history().fragments[1], wrapped("X")),
-            _ => {}
+            First::Snapshot => assert_eq!(h.rows()[1], ("X".into(), line, 5)),
+            First::History => assert_eq!(h.history().fragments[1], wrapped("X")),
+            First::Reflow => {}
         }
         h.prepare_resize(5, 2).apply(0);
         assert_eq!(h.rows()[0], ("e\u{301}AB X".into(), line, 0));

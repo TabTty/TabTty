@@ -662,31 +662,24 @@ fn check_history(display: &Handle, history: i32, expected: &[(&str, i64, u32)]) 
 }
 
 #[test]
-fn partial_display_erases_clear_pending_wrap_at_the_right_margin() {
-    for edit in ["J", "0J", "1J"] {
-        let session = Session::all(4, 3);
-        session.receive(0, b"ABCD");
-        session.receive(0, format!("\x1b[{edit}").as_bytes());
-        let (_, _, replies) = session.receive_with_replies(0, b"X\x1b[6n", 0);
-        assert_eq!(replies, b"\x06\x1b[1;4R", "CSI {edit}");
-        session.finish(if edit == "1J" { "X" } else { "ABCX" });
-    }
-}
-
-#[test]
-fn line_and_full_display_erases_and_invalid_margins_leave_wrap_pending() {
-    for (edit, body) in [
-        ("K", "ABCX"),
-        ("1K", "X"),
-        ("2K", "X"),
-        ("2J", "X"),
-        ("3;2r", "ABCDX"),
+fn pending_wrap_after_erases_and_invalid_margins() {
+    let right_margin = b"\x06\x1b[1;4R";
+    let wrapped = b"\x06\x1b[2;2R";
+    for (edit, cursor, body) in [
+        ("J", right_margin, "ABCX"),
+        ("0J", right_margin, "ABCX"),
+        ("1J", right_margin, "X"),
+        ("K", wrapped, "ABCX"),
+        ("1K", wrapped, "X"),
+        ("2K", wrapped, "X"),
+        ("2J", wrapped, "X"),
+        ("3;2r", wrapped, "ABCDX"),
     ] {
         let session = Session::all(4, 3);
         session.receive(0, b"ABCD");
         session.receive(0, format!("\x1b[{edit}").as_bytes());
         let (_, _, replies) = session.receive_with_replies(0, b"X\x1b[6n", 0);
-        assert_eq!(replies, b"\x06\x1b[2;2R", "CSI {edit}");
+        assert_eq!(replies, cursor, "CSI {edit}");
         session.finish(body);
     }
 }

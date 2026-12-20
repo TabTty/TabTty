@@ -408,9 +408,12 @@ fn recorded_string(page: u32, kana: bool, chunks: &[(u32, &[u8])], visible: &str
     String::from_utf8(out.text).unwrap()
 }
 
+const CONTROL_STRINGS: [(u8, &str); 5] =
+    [(b']', "OSC"), (b'P', "DCS"), (b'X', "SOS"), (b'^', "PM"), (b'_', "APC")];
+
 #[test]
 fn string_boundaries_preserve_each_recording_and_bell_at_every_split() {
-    for (intro, family) in [(b']', "OSC"), (b'P', "DCS"), (b'X', "SOS"), (b'^', "PM"), (b'_', "APC")] {
+    for (intro, family) in CONTROL_STRINGS {
         let prefix = [27, intro, b'x'];
         let fragment = format!("!![[FRG:hex=1B{intro:02X}78]]!!");
         let bell = if intro == b']' {
@@ -463,7 +466,7 @@ fn string_boundaries_preserve_each_recording_and_bell_at_every_split() {
 #[cfg(windows)]
 fn only_a_real_string_terminator_keeps_the_escape_in_the_string() {
     for (page, kana) in [(0, false), (932, false), (932, true), (50220, false), (50220, true)] {
-        for (intro, name) in [(b']', "OSC"), (b'P', "DCS"), (b'X', "SOS"), (b'^', "PM"), (b'_', "APC")] {
+        for (intro, name) in CONTROL_STRINGS {
             let interrupted = format!("!![[FRG:hex=1B{intro:02X}78]]!!!![[FRG:hex=1B]]!!!![[BAD:hex=FF]]!!");
             for (last, expected) in [
                 (0xff, format!("{interrupted}q")),
@@ -1208,11 +1211,12 @@ fn csi_recovery_respects_decoded_boundaries_and_string_handoff() {
         "!![[FRG:hex=1B5B]]!!!![[BAD:hex=C0]]!!!![[BAD:hex=AF]]!!q", "�q");
     check_splits(0, false, "\x1b[\u{9f}mq".as_bytes(), "q",
         "!![[FRG:hex=1B5B]]!!!![[CTL:hex=C29F]]!!!![[FRG:hex=6D]]!!q", "q");
-    for (intro, family) in [(']', "OSC"), ('P', "DCS"), ('X', "SOS"), ('^', "PM"), ('_', "APC")] {
+    for (byte, family) in CONTROL_STRINGS {
+        let intro = char::from(byte);
         check_splits(0, false, format!("\x1b{intro}界\x1b\\q").as_bytes(), "q",
             &format!("!![[{family}:\"界\",end=ST]]!!q"), "q");
         check_splits(0, false, format!("\x1b{intro}界\x1b[界q").as_bytes(), "q",
-            &format!("!![[FRG:hex=1B{:02X}E7958C]]!!!![[FRG:hex=1B5B]]!!界q", intro as u8), "q");
+            &format!("!![[FRG:hex=1B{byte:02X}E7958C]]!!!![[FRG:hex=1B5B]]!!界q"), "q");
     }
 }
 
