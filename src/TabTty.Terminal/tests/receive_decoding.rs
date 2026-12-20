@@ -42,6 +42,17 @@ struct Output {
 
 impl Output {
     #[track_caller]
+    fn assert_no_pending_replies(&self) {
+        assert!(self.replies.is_empty(), "unexpected replies: {:?}", self.replies);
+    }
+
+    #[track_caller]
+    fn check_and_clear_replies(&mut self, expected: &[u8]) {
+        assert_eq!(self.replies, expected);
+        self.replies.clear();
+    }
+
+    #[track_caller]
     fn check_recording(&self, raw: &[u8], text: &str, terminal: &str) {
         assert_eq!(self.raw, raw);
         assert_eq!(self.text, text.as_bytes());
@@ -72,6 +83,11 @@ enum Playback {
 mod recording_script;
 use recording_script::RecordingScript;
 
+struct ExpectedReply<'a> {
+    query_end: usize,
+    bytes: &'a [u8],
+}
+
 impl RecordingScript<'_> {
     fn splits(&self) -> impl Iterator<Item = Playback> {
         (0..=self.input().len()).map(Playback::SplitAt)
@@ -88,7 +104,7 @@ impl RecordingScript<'_> {
     ) {
         for split in splits {
             let mut session = Session::new(page, kana);
-            self.play_with(&mut session, split, &between);
+            self.play_with(&mut session, split, &[], &between);
             assert_eq!(session.row(), row, "split {split:?}");
             let out = session.cutoff();
             out.check_recording(b"", "", row);
@@ -96,38 +112,54 @@ impl RecordingScript<'_> {
         }
     }
 
-    #[track_caller]
-    fn receive(&self, session: &mut Session, range: std::ops::Range<usize>) {
-        let (input, text, terminal) = self.expected(range);
-        session.receive_checked(0, input, &text, &terminal);
-    }
-
     #[cfg(windows)]
     #[track_caller]
     fn play_with_retry_at_split(&self, session: &mut Session, playback: Playback) {
-        self.play_with(session, playback, |s, at| s.reject_with_status_request(&self.input()[at..]));
+        self.play_with(session, playback, &[], |s, at| s.reject_with_status_request(&self.input()[at..]));
     }
 
     #[track_caller]
     fn play(&self, session: &mut Session, playback: Playback) {
-        self.play_with(session, playback, |_, _| {});
+        self.play_with_replies(session, playback, &[]);
     }
 
     #[track_caller]
-    fn play_with(&self, session: &mut Session, playback: Playback, between: impl FnOnce(&Session, usize)) {
+    fn play_with_replies(&self, session: &mut Session, playback: Playback, replies: &[ExpectedReply]) {
+        self.play_with(session, playback, replies, |_, _| {});
+    }
+
+    #[track_caller]
+    fn play_with(
+        &self, session: &mut Session, playback: Playback, mut replies: &[ExpectedReply],
+        between: impl FnOnce(&Session, usize),
+    ) {
+        let mut received = 0;
+        let mut receive = |session: &mut Session, (input, text, terminal): (&[u8], String, String)| {
+            session.receive_checked(0, input, &text, &terminal);
+            received += input.len();
+            // A reply is due in the receive that completes its query.
+            let mut expected = Vec::new();
+            while let Some((reply, rest)) = replies.split_first() {
+                if reply.query_end > received { break; }
+                expected.extend_from_slice(reply.bytes);
+                replies = rest;
+            }
+            session.output.check_and_clear_replies(&expected);
+        };
         match playback {
-            Playback::Whole => self.receive(session, 0..self.input().len()),
+            Playback::Whole => receive(session, self.expected(0..self.input().len())),
             Playback::SplitAt(at) => {
-                self.receive(session, 0..at);
+                receive(session, self.expected(0..at));
                 between(session, at);
-                self.receive(session, at..self.input().len());
+                receive(session, self.expected(at..self.input().len()));
             }
             Playback::Bytewise => {
-                for (input, text, terminal) in self.chunks(1) {
-                    session.receive_checked(0, input, &text, &terminal);
+                for chunk in self.chunks(1) {
+                    receive(session, chunk);
                 }
             }
         }
+        assert!(replies.is_empty(), "unreached reply boundary");
     }
 }
 
@@ -190,6 +222,7 @@ impl Session {
     }
 
     fn receive(&mut self, source: u32, bytes: &[u8]) {
+        self.output.assert_no_pending_replies();
         if bytes.is_empty() { return; }
         let mut raw = vec![0; bytes.len()];
         let mut plan = ReceivePlan::default();
@@ -264,6 +297,12 @@ impl Session {
             self.collect(effects::stop(self.display.0, self.formats, self.part, self.part + 1));
         }
         self.part = 0;
+        self.take_output()
+    }
+
+    #[track_caller]
+    fn take_output(&mut self) -> Output {
+        self.output.assert_no_pending_replies();
         std::mem::take(&mut self.output)
     }
 
@@ -340,6 +379,7 @@ fn text_selection_preserves_echo_resize_cursor_replies_and_the_retained_screen_a
         s.receive(0, input);
         s.output.check_and_clear_recording(input,
             selected("!![[DSR:6]]!!!![[SM:?1049]]!!Z!![[RM:?1049]]!!B"), "Ae\r\nZ");
+        s.output.check_and_clear_replies(b"\x06\x1b[1;3R");
         s.resize(40, 5);
         s.output.check_and_clear_recording(b"", "", "");
         s.eof();
@@ -351,7 +391,6 @@ fn text_selection_preserves_echo_resize_cursor_replies_and_the_retained_screen_a
         let screen = s.display.snapshot();
         assert_eq!(unsafe { cursors::snapshot_line(&screen, 0) }.0, "AeB");
         assert_eq!((screen.columns, screen.cursor_row, screen.cursor_column), (40, 0, 3));
-        assert_eq!(out.replies, b"\x06\x1b[1;3R");
         out.decoded
     };
     let off = capture(RAW | TERMINAL);
@@ -1237,7 +1276,7 @@ fn an_unexpected_graphic_at_an_escape_or_csi_is_logged_but_never_printed_or_repe
     let (line, cells) = s.line(0);
     assert_eq!(line, "mABC");
     assert!(cells.iter().all(|cell| cell.foreground == 0));
-    assert_eq!(s.output.replies, b"\x06\x1b[1;5R");
+    s.output.check_and_clear_replies(b"\x06\x1b[1;5R");
     let out = s.cutoff();
     out.check_recording(b"", "", "mABC");
     assert_eq!(out.observed, "mABC");

@@ -1152,6 +1152,7 @@ mod tests {
                     session.check_recordings(alternate, switch_text, &all[outside..]);
                 }
             }
+            session.end_formats(2, b"", "");
         }
 
     }
@@ -1161,6 +1162,7 @@ mod tests {
         let mut session = RecordingSession::new(80);
         session.begin_part(Model::RECORD_TEXT, 1);
         assert_eq!(session.receive(b"KY\x08X\x08Y\r\n"), b"KY!![[BS]]!!X!![[BS]]!!Y\r\n");
+        session.end_formats(2, b"", "");
     }
 
     const CURSOR_SAVE_RESTORE: [(&[u8], &[u8], &[u8], &[u8]); 3] = [
@@ -1547,6 +1549,7 @@ mod tests {
         session.begin_formats(3);
         session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
         session.check_recordings(b"\x1b[5;1H\r\n", b"!![[CUP:5;1]]!!\r\n", "\r\n");
+        session.end_formats(4, b"", "");
     }
 
     #[test]
@@ -1561,6 +1564,7 @@ mod tests {
         session.begin_formats(3);
         session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
         session.check_recordings(b"\x1b[7;1H\r\n", b"!![[CUP:7;1]]!!\r\n", "\r\n");
+        session.end_formats(4, b"", "");
     }
 
     #[test]
@@ -1579,6 +1583,7 @@ mod tests {
             session.begin_formats(3);
             session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
             session.check_recordings(b"\x1b[5;1H\r\n", b"!![[CUP:5;1]]!!\r\n", "\r\n");
+            session.end_formats(4, b"", "");
         }
     }
 
@@ -1594,6 +1599,7 @@ mod tests {
         session.begin_formats(3);
         session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
         session.check_recordings(b"\x1b[5;1H\r\n", b"!![[CUP:5;1]]!!\r\n", "\r\n");
+        session.end_formats(4, b"", "");
     }
 
     #[test]
@@ -1607,6 +1613,7 @@ mod tests {
             assert!(session.feed(b"\x1b[H\x1b[2J", 0).is_empty());
             session.begin_formats(3);
             session.check_recordings(input, text, terminal);
+            session.end_formats(4, b"", "");
         }
     }
 
@@ -1624,6 +1631,7 @@ mod tests {
             session.begin_formats(3);
             session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
             session.check_recordings(b"\x1b[5;1H\r\n", b"!![[CUP:5;1]]!!\r\n", "\r\n");
+            session.end_formats(4, b"", "");
         }
     }
 
@@ -1640,6 +1648,7 @@ mod tests {
         session.check_recordings(&input, &text, "");
         session.resize(16, "");
         session.check_recordings(b"\r\n", b"\r\n", &("a".repeat(1600) + "\r\n"));
+        session.end_formats(4, b"", "");
     }
 
     #[test]
@@ -1655,6 +1664,7 @@ mod tests {
             let input = [b"\x1b[8G".as_slice(), erase, b"\r\n"].concat();
             let text = [b"!![[CHA:8]]!!".as_slice(), erase_text, b"\r\n"].concat();
             session.check_recordings(&input, &text, "abcd\u{feff}ef\r\n");
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -1676,6 +1686,7 @@ mod tests {
             let retired = format!("abcdefghijk\tX\r\n{}", "a".repeat(97 * 32));
             session.check_recordings(&input, &text, &retired);
             session.check_recordings(b"\r\n", b"\r\n", &("a".repeat(3 * 32) + "\r\n"));
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -1701,6 +1712,7 @@ mod tests {
         session.check_recordings(&batch, &expected, "");
         assert_eq!(session.display.quota_bytes(), batch_quota);
         session.check_recordings(b"\r\n", b"\r\n", "A       \r\n");
+        session.end_formats(2, b"", "");
     }
 
     #[test]
@@ -1764,6 +1776,7 @@ mod tests {
         session.resize(10, "");
         assert_eq!(session.receive(b"\x81Y"), "\u{301}Y".as_bytes());
         session.check_completed_line(b"\r\n", b"\r\n", "e\u{301}Ycdefghij");
+        session.end_formats(2, b"", "");
     }
 
     #[test]
@@ -1827,6 +1840,7 @@ mod tests {
             assert_eq!(session.receive("\u{fe0f}".as_bytes()), "\u{fe0f}".as_bytes());
             session.resize(10, "");
             session.check_completed_line(b"Y\r\n", b"Y\r\n", expected);
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -1872,6 +1886,7 @@ mod tests {
         session.cancel_resize(10);
         session.resize(10, "");
         session.check_completed_line(b"\x1b[uY\r\n", b"!![[CSI:\"u\"]]!!Y\r\n", "eYcdefghij");
+        session.end_formats(2, b"", "");
     }
 
     #[test]
@@ -1883,6 +1898,7 @@ mod tests {
         session.resize(10, "");
         assert_eq!(session.receive(b"X\r\n"), b"X\r\n");
         assert_eq!(row_text(&mut session.display, 0), "a      X");
+        session.end_formats(2, b"", "");
     }
 
     #[test]
@@ -1900,6 +1916,7 @@ mod tests {
             assert_eq!(session.receive(b"X"), b"X");
             session.resize(10, "");
             session.check_completed_line(b"\r\n", b"\r\n", "abcdeXghij");
+            session.end_formats(2, b"", "");
 
             let mut session = RecordingSession::with_height(10, 2);
             session.begin_part(Model::RECORD_TEXT, 1);
@@ -1911,6 +1928,7 @@ mod tests {
             assert_eq!(session.receive(restore), restore_text);
             session.resize(10, "");
             session.check_completed_line(b"Y\r\n", b"Y\r\n", "eYcdefghij");
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -1925,6 +1943,7 @@ mod tests {
             assert_eq!(session.receive(b"\x1b[u"), b"!![[CSI:\"u\"]]!!");
             session.resize(10, "");
             session.check_completed_line(b"X\r\n", b"X\r\n", "abcX");
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -1946,6 +1965,7 @@ mod tests {
                 session.resize(10, "");
                 assert_eq!(session.receive(restore), restore_text);
                 session.check_completed_line(b"X\r\n", b"X\r\n", "CXC");
+                session.end_formats(2, b"", "");
             }
         }
     }
@@ -1966,6 +1986,7 @@ mod tests {
                 assert_eq!(session.receive(b"\x1b[u"), b"!![[CSI:\"u\"]]!!");
             }
             session.check_completed_line(b"X\r\n", b"X\r\n", "abcX");
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -2001,6 +2022,7 @@ mod tests {
             assert_eq!(session.display.snapshot().unwrap().screen_start, 0);
             session.resize(10, "");
             session.check_completed_line(b"X\r\n", b"X\r\n", "b      X");
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -2019,6 +2041,7 @@ mod tests {
             session.rows = 3;
             session.resize(8, "");
             session.check_completed_line(b"Z\r\n", b"Z\r\n", "Zail");
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -2035,6 +2058,7 @@ mod tests {
             session.resize(8, "");
             assert_eq!(session.receive(restore), restore_text);
             session.check_completed_line(b"Z\r\n", b"Z\r\n", "  Z");
+            session.end_formats(2, b"", "");
 
             let mut session = RecordingSession::with_height(8, 6);
             session.begin_part(Model::RECORD_TEXT, 1);
@@ -2046,6 +2070,7 @@ mod tests {
             session.rows = 6;
             session.resize(8, "");
             session.check_completed_line(b"Z\r\n", b"Z\r\n", "      Z");
+            session.end_formats(2, b"", "");
 
             let mut session = RecordingSession::with_height(8, 6);
             session.begin_part(Model::RECORD_TEXT, 1);
@@ -2059,6 +2084,7 @@ mod tests {
             session.rows = 3;
             session.resize(8, "");
             session.check_completed_line(b"Z\r\n", b"Z\r\n", "taiZ");
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -2100,6 +2126,7 @@ mod tests {
             session.check_restore_within_limit(b"\x1b[2;3HZ\r\n", split,
                 b"\x1b[uZ\r\n", b"!![[CSI:\"u\"]]!!Z\r\n", "y Z\r\n");
             assert_eq!(row_text(&mut session.display, 1), "y Z");
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -2146,6 +2173,7 @@ mod tests {
                 b"!![[CSI:\"3;4r\"]]!!!![[CSI:\"u\"]]!!!![[ESC:\"M\"]]!!Z\r\n", "d\r\nZ\r\n");
             assert_eq!(row_text(&mut session.display, 2), "Z");
             assert_eq!(row_text(&mut session.display, 3), "c");
+            session.end_formats(2, b"", "");
         }
     }
 
@@ -2160,6 +2188,7 @@ mod tests {
         assert_eq!(session.receive(b"\x1b[?1049l"), b"!![[RM:?1049]]!!");
         session.check_completed_line(b"X\r\n", b"X\r\n", "X");
         assert_eq!(row_text(&mut session.display, 1), "fghij");
+        session.end_formats(2, b"", "");
     }
 
     #[test]
@@ -2357,6 +2386,7 @@ mod tests {
         let overwrite = b"abcdef\rXY\n";
         session.check_recordings(overwrite, overwrite, "XYcdef\n");
         assert_eq!(row_text(&mut session.display, 1), "XYcdef");
+        session.end_formats(2, b"", "");
     }
     #[test]
     fn tabs_sgr_unicode_and_fragmentation() {
@@ -2370,6 +2400,7 @@ mod tests {
         script.push(b"\n", "\n", "A\t界e\u{301}😀!\r\n");
         session.check_bytewise(&script);
         assert_eq!(row_text(&mut session.display, 0), "A       界e\u{301}😀!");
+        session.end_formats(2, b"", "");
     }
     #[test]
     fn independent_decoders_and_truncated_tail() {
@@ -2418,6 +2449,7 @@ mod tests {
         let snap = session.display.snapshot().unwrap();
         assert_eq!(snap.row_count, 100);
         assert!(snap.screen_start > 0);
+        session.end_formats(2, b"", "");
     }
     #[test]
     fn alternate_screen_keeps_normal_output_and_records_its_own_text() {
@@ -2435,6 +2467,7 @@ mod tests {
         session.resize(100, "");
         session.check_recordings(b"\x1b[?47l", b"!![[RM:?47]]!!", "");
         assert_eq!(row_text(&mut session.display, 0), "normal");
+        session.end_formats(2, b"", "");
     }
     #[test]
     fn disabling_autowrap_cancels_pending_wrap() {
@@ -2544,12 +2577,14 @@ mod tests {
         for _ in 0..3000 {
             assert_eq!(session.receive(b"A\tB\r\n"), b"A\tB\r\n");
         }
+        session.end_formats(2, b"", "");
         let mut session = RecordingSession::with_height(32, 4);
         session.begin_part(Model::RECORD_TEXT, 1);
         assert_eq!(session.receive(b"A\tB\r\n"), b"A\tB\r\n");
         assert_eq!(session.receive(b"ZZ"), b"ZZ");
         assert_eq!(session.receive(b"\x1b[1;1H\n"), b"!![[CUP:1;1]]!!\n");
         assert_eq!(session.receive(b"\x1b[1;10H\t\r\n"), b"!![[CUP:1;10]]!!\t\r\n");
+        session.end_formats(2, b"", "");
     }
     #[test]
     fn shell_title_and_bracketed_paste_remain_native_when_fragmented() {
@@ -2565,6 +2600,7 @@ mod tests {
         assert_eq!(session.display.effects().reserved0 & 16, 16);
         session.check_recordings(b"\x1b[?2004l", b"!![[RM:?2004]]!!", "");
         assert_eq!(session.display.effects().reserved0 & 16, 0);
+        session.end_formats(2, b"", "");
     }
     #[test]
     fn osc_escape_reprocesses_csi_and_resumes_after_terminator() {
@@ -2582,6 +2618,7 @@ mod tests {
         session.check_recordings("\x1b]0;界\x1b".as_bytes(), b"", "");
         assert_eq!(session.display.preflight(0, 0, b"[6n", 1 | 128 << 8), Err(4));
         session.check_recordings(b"\\C\r\n", "!![[OSC:0,\"界\",end=ST]]!!C\r\n".as_bytes(), "ABC\r\n");
+        session.end_formats(2, b"", "");
     }
     #[test]
     fn osc_size_limit_recovers_without_consuming_overflow() {
@@ -2629,6 +2666,7 @@ mod tests {
         session.begin_formats(1);
         let input = "AAAAAA\u{2764}\u{fe0f}\u{fe0e}\tZ\r\n";
         session.check_recordings(input.as_bytes(), input.as_bytes(), input);
+        session.end_formats(2, b"", "");
     }
     #[test]
     fn scrolled_blank_keeps_erase_background_and_late_tab_is_recorded() {
@@ -2646,5 +2684,6 @@ mod tests {
         session.begin_part(Model::RECORD_TEXT, 1);
         assert_eq!(session.receive(b"Q\r\n"), b"Q\r\n");
         assert_eq!(session.receive(b"\x1b[1;2H\t\r\n"), b"!![[CUP:1;2]]!!\t\r\n");
+        session.end_formats(2, b"", "");
     }
 }
