@@ -11,6 +11,7 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'TabTty.Core' and '$(OS)' == 'Windows_NT'">
     <TerminalCoreSource Include="$(MSBuildThisFileDirectory)src/TabTty.Terminal/src/**/*;$(MSBuildThisFileDirectory)src/TabTty.Terminal/Cargo.toml;$(MSBuildThisFileDirectory)src/TabTty.Terminal/Cargo.lock;$(MSBuildThisFileDirectory)eng/Build-TerminalCore.ps1;$(MSBuildThisFileDirectory)eng/TerminalBundle.props;$(MSBuildThisFileDirectory)eng/TerminalBundle.ps1;$(MSBuildThisFileDirectory)src/TabTty.Terminal/Unicode-Data-LICENSE.txt" />
+    <TerminalCoreSource Include="$(MSBuildThisFileDirectory)eng/UnicodeInputs.json" />
     <TerminalBundleOutput Include="@(TerminalBundleFile->'$(TabTtyTerminalDirectory)/%(Identity)')" />
     <!-- Pin the native build in the managed assembly, independently of loose files at runtime. -->
     <EmbeddedResource Include="$(TabTtyTerminalDirectory)/terminal-build.json" LogicalName="TabTty.Terminal.Build" />

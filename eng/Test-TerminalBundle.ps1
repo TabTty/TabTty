@@ -40,3 +40,55 @@ Assert-RejectedRecord 'duplicate source field' $original.Replace('"path"', '"pat
 $missing = $original | ConvertFrom-Json
 $missing.sources = @($missing.sources | Select-Object -Skip 1)
 Assert-RejectedRecord 'incomplete source inventory' ($missing | ConvertTo-Json -Depth 5)
+$record = $original | ConvertFrom-Json -AsHashtable
+$record.Remove('unicode')
+Assert-RejectedRecord 'missing Unicode inventory' ($record | ConvertTo-Json -Depth 5)
+$record = $original | ConvertFrom-Json -AsHashtable
+$record.unicode.inputs['emoji-test.txt'].sha256 = '0' * 64
+Assert-RejectedRecord 'incorrect Emoji source hash' ($record | ConvertTo-Json -Depth 5)
+$record = $original | ConvertFrom-Json -AsHashtable
+$record.unicode.inputs['EastAsianWidth.txt'].url = 'https://www.unicode.org/Public/latest/ucd/EastAsianWidth.txt'
+Assert-RejectedRecord 'unversioned Unicode source' ($record | ConvertTo-Json -Depth 5)
+
+# Change the source and its build record together. Comparing the two alone must not pass.
+$eng = New-Item -ItemType Directory -Path (Join-Path $probe 'eng')
+$crate = New-Item -ItemType Directory -Path (Join-Path $probe 'src/TabTty.Terminal') -Force
+foreach ($file in 'Build-TerminalCore.ps1', 'TerminalBundle.ps1', 'TerminalBundle.props', 'UnicodeInputs.json') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $eng
+}
+foreach ($file in 'Cargo.toml', 'Cargo.lock', 'src') {
+    Copy-Item -LiteralPath (Join-Path $root "src/TabTty.Terminal/$file") -Destination $crate -Recurse
+}
+$verify = Join-Path $eng 'Build-TerminalCore.ps1'
+$inventory = Join-Path $eng 'UnicodeInputs.json'
+Set-Content -LiteralPath $manifest -Value $original -Encoding utf8
+& $verify -VerifyOnly -OutputDirectory $probe
+
+function Assert-RejectedUnicodeSource([string]$Case, [scriptblock]$Change) {
+    $record = $original | ConvertFrom-Json -AsHashtable
+    & $Change $record
+    $record.unicode | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $inventory -Encoding utf8
+    $record | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifest -Encoding utf8
+    try { & $verify -VerifyOnly -OutputDirectory $probe }
+    catch { Write-Output "PASS rejected $Case"; return }
+    throw "Accepted $Case"
+}
+Assert-RejectedUnicodeSource 'missing PropList' { param($r) $r.unicode.inputs.Remove('PropList.txt') }
+Assert-RejectedUnicodeSource 'incorrect Unicode version' { param($r) $r.unicode.version = '16.0.0' }
+Assert-RejectedUnicodeSource 'incorrect UAX revision' { param($r) $r.unicode.uax29Revision = 46 }
+Assert-RejectedUnicodeSource 'invalid input hash' { param($r) $r.unicode.inputs['emoji-data.txt'].sha256 = 'x' * 64 }
+Assert-RejectedUnicodeSource 'incorrect source path' { param($r) $r.unicode.inputs['PropList.txt'].url += '.old' }
+Assert-RejectedUnicodeSource 'missing output pin' { param($r) $r.unicode.outputs.Remove('Emoji17.bin') }
+Assert-RejectedUnicodeSource 'wrong output pin' { param($r) $r.unicode.outputs['Unicode17.bin'] = '0' * 64 }
+foreach ($name in 'Unicode17.bin', 'Emoji17.bin') {
+    $binary = Join-Path $crate "src/$name"
+    $bytes = [IO.File]::ReadAllBytes($binary)
+    $bytes[-1] = $bytes[-1] -bxor 1
+    [IO.File]::WriteAllBytes($binary, $bytes)
+    Assert-RejectedUnicodeSource "corrupt $name with matching source hash" {
+        param($r)
+        $source = $r.sources | Where-Object { $_.path -ceq "src/$name" }
+        $source.sha256 = (Get-FileHash -LiteralPath $binary).Hash
+    }
+    Copy-Item -LiteralPath (Join-Path $root "src/TabTty.Terminal/src/$name") -Destination $binary
+}

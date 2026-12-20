@@ -16,6 +16,7 @@ if ($VerifyOnly) {
     return
 }
 $sources = @(Get-TerminalSources)
+$unicode = Get-TerminalUnicodeInputs
 $crate = Join-Path $repository 'src/TabTty.Terminal'
 $targetDirectory = Join-Path $repository 'artifacts/terminal-rust-build'
 $target = 'x86_64-pc-windows-msvc'
@@ -74,6 +75,7 @@ try {
         rustFlags = $env:RUSTFLAGS
         librarySha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $OutputDirectory 'tabtty_terminal.dll')).Hash
         sources = $sources
+        unicode = $unicode | ConvertFrom-Json -AsHashtable
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'terminal-build.json') -Encoding utf8
     # Cargo and license copies preserve old source timestamps. Mark the completed
     # bundle as this target's output so MSBuild can skip an unchanged native build.
