@@ -1,3 +1,5 @@
+#[path = "support/dense_formats.rs"]
+mod dense_formats;
 #[path = "support/display.rs"]
 mod display;
 #[path = "support/feed.rs"]
@@ -210,13 +212,7 @@ fn dense_format_positions_fit_the_snapshot_on_either_screen() {
 
     for alternate in [false, true] {
         let h = Handle::create(256, 5, 4000, 0, false);
-        if alternate {
-            h.receive(&"ab\r\n".repeat(2000));
-            h.receive("\x1b[?47h");
-        }
-        for column in 1..=256 {
-            h.receive(&format!("\x1b[{column}G{marks}"));
-        }
+        dense_formats::feed(alternate, |input| h.receive(input));
         let before = unsafe { tc_quota_bytes(h.0) };
         let (native, managed) = h.snapshot_costs();
         assert!(native <= ALLOWANCE);

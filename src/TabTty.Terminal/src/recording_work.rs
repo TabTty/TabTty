@@ -3,6 +3,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
+#[path = "../tests/support/dense_formats.rs"]
+mod dense_formats;
+
 static MEASURING: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -124,16 +127,11 @@ fn snapshot_allocations_fit_the_admitted_expansion() {
 #[test]
 #[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
 fn dense_format_snapshot_peak_fits_the_admitted_expansion() {
-    let marks = "\u{feff}".repeat(128);
     for alternate in [true, false] {
         let mut model = Model::new(256, 5, 4000, 1);
-        if alternate {
-            model.feed(0, &b"ab\r\n".repeat(2000), 0).unwrap();
-            model.feed(0, b"\x1b[?47h", 0).unwrap();
-        }
-        for column in 1..=256 {
-            model.feed(0, format!("\x1b[{column}G{marks}").as_bytes(), 0).unwrap();
-        }
+        dense_formats::feed(alternate, |input| {
+            model.feed(0, input.as_bytes(), 0).unwrap();
+        });
         let label = if alternate { "alternate dense formats" } else { "normal dense formats" };
         export(&mut model, label);
     }
