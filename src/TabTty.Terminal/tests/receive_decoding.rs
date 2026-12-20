@@ -273,6 +273,7 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
             assert_eq!(tc_set_limit(raw, plan.display_bytes), 0);
             assert_eq!(feed(), 0);
             let delivered = effect.assume_init_ref();
+            assert_eq!(delivered.recording_refused, 0);
             let expected = if formats & TEXT != 0 { &b"A!![[SGR:31]]!!B"[..] } else { b"" };
             assert_eq!(slice::from_raw_parts(delivered.text, delivered.text_length as usize), expected);
             let mut stats = MaybeUninit::uninit();
@@ -289,6 +290,7 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
             assert_eq!(tc_set_limit(raw, cutoff), 0);
             assert_eq!(tc_part_end(raw, formats, 1, 2, 0, effect.as_mut_ptr()), 0);
             let tail = effect.assume_init_ref();
+            assert_eq!(tail.recording_refused, 0);
             let expected = if formats & TEXT != 0 { &b"!![[FRG:hex=1B5B33]]!!"[..] } else { b"" };
             assert_eq!(slice::from_raw_parts(tail.text, tail.text_length as usize), expected);
             let stopped = tc_quota_bytes(raw);

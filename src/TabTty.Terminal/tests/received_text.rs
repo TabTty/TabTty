@@ -30,7 +30,7 @@ impl Session {
     }
 
     fn cutoff(&self, expected: &[u8]) {
-        unsafe { Self::check(self.end_interval(), expected); }
+        unsafe { Self::check_text(self.stop(""), expected); }
     }
 
     fn eof(&self, expected: &[u8]) {
@@ -42,7 +42,11 @@ impl Session {
     }
 
     unsafe fn check(out: Effects, expected: &[u8]) {
-        assert_eq!(out.recording_refused, 0);
+        Self::check_terminal(&out, "");
+        Self::check_text(out, expected);
+    }
+
+    unsafe fn check_text(out: Effects, expected: &[u8]) {
         assert_eq!(slice::from_raw_parts(out.text, out.text_length as usize), expected);
     }
 }

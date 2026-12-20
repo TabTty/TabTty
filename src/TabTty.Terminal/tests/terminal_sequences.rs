@@ -56,7 +56,7 @@ impl Session {
             assert!(plan.display_bytes > 0);
             assert_eq!(tc_set_limit(self.display.0, plan.display_bytes), 0);
             let out = self.display.feed(source, input, flags);
-            assert_eq!((out.recording_refused, out.terminal_length), (0, 0));
+            Self::check_terminal(&out, "");
             let replies = slice::from_raw_parts(out.replies, out.reply_length as usize).to_vec();
             let text = slice::from_raw_parts(out.text, out.text_length as usize).to_vec();
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
@@ -114,23 +114,7 @@ impl Session {
 
     #[track_caller]
     fn receive_terminal(&self, input: &[u8], expected: &str) {
-        Self::check_terminal(self.display.feed(0, input, 1), expected);
-    }
-
-    fn finish(&self, expected: &str) {
-        Self::check_terminal(self.end_interval(), expected);
-    }
-
-    #[track_caller]
-    fn check_terminal(out: Effects, expected: &str) {
-        let bytes = unsafe { slice::from_raw_parts(out.terminal, out.terminal_length as usize) };
-        assert_eq!(
-            bytes,
-            expected
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect::<Vec<_>>()
-        );
+        unsafe { Self::check_terminal(&self.display.feed(0, input, 1), expected); }
     }
 }
 
@@ -175,7 +159,7 @@ fn rep_uses_the_bounded_prefix_and_tracks_the_next_boundary_per_source() {
             assert_eq!(session.receive(1, b"\x1b[2b").1, marker);
             let expected = format!("{prefix}{prefix}{prefix}BBQBBQQ");
             assert_eq!(session.first_row(), expected);
-            session.finish(&expected);
+            session.stop(&expected);
         }
     }
 }
@@ -188,7 +172,7 @@ fn rep_over_budget_rejects_the_whole_edit_and_keeps_the_previous_graphic() {
     session.assert_feed_status(input.as_bytes(), 1, 3);
     assert_eq!(session.first_row(), "A");
     assert_eq!(session.receive(0, b"\x1b[b").1, b"!![[REP]]!!");
-    session.finish("AA");
+    session.stop("AA");
 }
 
 #[test]
@@ -212,7 +196,7 @@ fn csi_spelling_and_action_eligibility_survive_every_split() {
                 "{sequence} at {split}"
             );
             assert_eq!(session.first_row(), expected);
-            session.finish(expected);
+            session.stop(expected);
         }
     }
 }
@@ -249,7 +233,7 @@ fn queries_reserve_reply_slots_before_any_display_edit() {
     let (_, text, replies) = session.receive_with_replies(0, input, 127);
     assert_eq!(text, b"X!![[DSR:005]]!!");
     assert_eq!(replies, b"\x04\x1b[0n");
-    session.finish("X");
+    session.stop("X");
 }
 
 #[test]
@@ -287,7 +271,7 @@ fn decimal_queries_reply_once_and_keep_the_received_spelling_at_every_split() {
             }
             assert_eq!(replies, expected.as_bytes(), "{sequence} at {split}");
             assert_eq!(text, format!("!![[{marker}]]!!").as_bytes());
-            session.finish("");
+            session.stop("");
         }
     }
 }
@@ -349,7 +333,7 @@ fn decimal_modes_apply_in_order_only_after_validating_the_whole_list() {
     assert_eq!(state(&session).cursor_column, 9);
     session.receive(0, b"\x1b[u");
     assert_eq!(state(&session).cursor_column, 3);
-    session.finish("");
+    session.stop("");
 }
 
 #[test]
@@ -417,13 +401,13 @@ fn verify_mode(session: &Session, mode: u32, set: bool) {
             session.receive(0, b"\rAB\rX");
             let expected = if set { "XAB" } else { "XB" };
             assert_eq!(session.first_row(), expected);
-            session.finish(expected);
+            session.stop(expected);
             return;
         }
         7 => {
             session.receive(0, b"\x1b[20GAB");
             assert_eq!(state(session).cursor_row, i32::from(set));
-            session.finish(if set { "AB" } else { "B" });
+            session.stop(if set { "AB" } else { "B" });
             return;
         }
         20 => {
@@ -432,7 +416,7 @@ fn verify_mode(session: &Session, mode: u32, set: bool) {
         }
         _ => unreachable!(),
     }
-    session.finish("");
+    session.stop("");
 }
 
 #[test]
@@ -481,7 +465,7 @@ fn extended_colors_preserve_group_boundaries_and_following_attributes() {
                     );
                     assert_eq!(cell.flags & 1, bold);
                 }
-                session.finish("XYZ");
+                session.stop("XYZ");
             }
         }
     }
@@ -502,7 +486,7 @@ fn all_csi_commands_reject_excess_groups_fields_and_leading_digits_atomically() 
         let input = format!("X\x1b[5n\x1b[{parameters}");
         session.assert_feed_status(input.as_bytes(), 1, 2);
         assert_eq!(session.display.snapshot().row_count, 0);
-        session.finish("");
+        session.stop("");
     }
     let session = Session::all(20, 4);
     let query = format!("\x1b[{}5n", "0".repeat(4095));
@@ -516,7 +500,7 @@ fn all_csi_commands_reject_excess_groups_fields_and_leading_digits_atomically() 
     let row = session.first_snapshot_row();
     assert!(row.cell_count > 0);
     assert_eq!(unsafe { (*row.cells).foreground }, 0x01ff0000);
-    session.finish("A");
+    session.stop("A");
 }
 
 #[test]
@@ -542,7 +526,7 @@ fn mixed_mode_lists_preserve_the_original_marker_and_primary_cursor_at_every_spl
                 (primary.flags & 2, primary.cursor_row, primary.cursor_column),
                 (0, 2, 6)
             );
-            session.finish("");
+            session.stop("");
         }
     }
 }
@@ -582,7 +566,7 @@ fn csi_limits_reject_before_editing_the_prefix() {
             session.receive(0, input.as_bytes()).1,
             format!("A!![[SGR:{params}]]!!B").as_bytes()
         );
-        session.finish("AB");
+        session.stop("AB");
     }
 }
 
@@ -600,7 +584,7 @@ fn sgr_distinguishes_empty_zero_padded_and_overflowing_fields() {
         cells.iter().map(|cell| cell.foreground).collect::<Vec<_>>(),
         [red, red, 0x01000000, red, red, 0x01ff0000, 0]
     );
-    session.finish("ABCDEFG");
+    session.stop("ABCDEFG");
 }
 
 fn check_retained(display: &Handle) {
@@ -652,7 +636,7 @@ fn pending_wrap_after_erases_and_invalid_margins() {
         session.receive(0, format!("\x1b[{edit}").as_bytes());
         let (_, _, replies) = session.receive_with_replies(0, b"X\x1b[6n", 0);
         assert_eq!(replies, cursor, "CSI {edit}");
-        session.finish(body);
+        session.stop(body);
     }
 }
 
@@ -672,9 +656,9 @@ fn column_edits_at_either_scroll_margin_keep_wrapped_history_and_unwritten_outpu
             let body = expected.map(|(text, _, _)| text).concat();
             if line_ending {
                 session.receive_terminal(b"\x1b[4;4H\r\n", &format!("{body}\r\n"));
-                session.finish("");
+                session.stop("");
             } else {
-                session.finish(&body);
+                session.stop(&body);
             }
         }
     }
@@ -689,10 +673,10 @@ fn wide_tabs_and_erasure_keep_history_positions_and_terminal_bytes_on_round_trip
         check_retained(&session.display);
         for columns in [width, 10] {
             let out = session.display.prepare_resize(columns, 3).apply(0);
-            assert_eq!(out.terminal_length, 0);
+            unsafe { Session::check_terminal(&out, ""); }
         }
         check_retained(&session.display);
-        session.finish("123456789界");
+        session.stop("123456789界");
     }
 }
 
@@ -706,5 +690,5 @@ fn rep_tracks_emoji_joiners_beyond_the_stored_prefix() {
     assert_eq!(session.receive(0, b"\x1b[b").1, b"!![[REP]]!!");
     let expected = prefix.repeat(2);
     assert_eq!(session.first_row(), expected);
-    session.finish(&expected);
+    session.stop(&expected);
 }

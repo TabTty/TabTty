@@ -1,5 +1,5 @@
 use super::Handle;
-use std::{cell::Cell, mem::MaybeUninit};
+use std::{cell::Cell, mem::MaybeUninit, slice};
 use tabtty_terminal::{tc_part_begin, tc_part_end, Effects};
 
 pub(super) struct Session {
@@ -9,6 +9,19 @@ pub(super) struct Session {
 }
 
 impl Session {
+    /// Check the borrowed output before the next operation on its display.
+    #[track_caller]
+    pub(super) unsafe fn check_terminal(out: &Effects, expected: &str) {
+        assert_eq!(out.recording_refused, 0);
+        if expected.is_empty() {
+            assert_eq!(out.terminal_length, 0);
+            return;
+        }
+        let bytes: Vec<_> = expected.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(out.terminal_length as usize, bytes.len());
+        assert_eq!(slice::from_raw_parts(out.terminal, bytes.len()), bytes);
+    }
+
     #[track_caller]
     pub(super) fn recording(display: Handle, format: u32) -> Self {
         let session = Self { display, format, interval: Cell::new(0) };
@@ -24,14 +37,16 @@ impl Session {
     }
 
     #[track_caller]
-    pub(super) fn end_interval(&self) -> Effects {
+    pub(super) fn stop(&self, expected: &str) -> Effects {
         let owner = self.interval.get();
         let cutoff = owner + 1;
         let mut out = MaybeUninit::uninit();
         unsafe {
             assert_eq!(tc_part_end(self.display.0, self.format, owner, cutoff, 0, out.as_mut_ptr()), 0);
             self.interval.set(cutoff);
-            out.assume_init()
+            let effects = out.assume_init();
+            Self::check_terminal(&effects, expected);
+            effects
         }
     }
 }

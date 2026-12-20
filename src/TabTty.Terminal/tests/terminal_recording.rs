@@ -42,7 +42,7 @@ fn direct_display_rejects_text_before_consuming_input() {
             let result = out.assume_init_ref();
             assert_eq!((result.terminal_length, result.reply_length, result.text_length), (0, 0, 0));
             assert_eq!(tc_part_begin(display, 1, 1), 0);
-            Session::check(owner.feed(0, b"A\n", 1), "A\n");
+            Session::check_terminal(&owner.feed(0, b"A\n", 1), "A\n");
         }
     }
 }
@@ -84,14 +84,16 @@ fn only_begin_can_enable_recording() {
             assert_eq!(tc_part_end(display, 3, owner - 2, owner - 1, 0,
                 screen.as_mut_ptr()), PART_INACTIVE);
             let inactive = handle.feed(0, b"X\r", 0);
-            assert_eq!((inactive.terminal_length, inactive.text_length), (0, 0));
+            Session::check_terminal(&inactive, "");
+            assert_eq!(inactive.text_length, 0);
             assert_eq!(tc_part_begin(display, 3, owner), 0);
             assert_eq!(tc_part_begin(display, 2, owner), 1);
             let result = handle.feed(0, b"B\r\n", 1);
             assert_eq!(slice::from_raw_parts(result.text, result.text_length as usize), b"B\r\n");
-            Session::check(result, "B\r\n");
+            Session::check_terminal(&result, "B\r\n");
             assert_eq!(tc_part_end(display, 3, owner, owner + 1, 0,
                 screen.as_mut_ptr()), 0);
+            Session::check_terminal(screen.assume_init_ref(), "");
         }
     }
 }
@@ -110,22 +112,24 @@ fn text_cutoff_admits_capacity_growth_before_consuming_the_fragment() {
         let mut required = 0;
         assert_eq!(tc_part_end_required(display, formats, 1, &mut required), 0);
         let before = tc_quota_bytes(display);
-        let end = |owner, status| {
+        let end = |owner, status, expected: &str| {
             let mut screen = MaybeUninit::uninit();
             assert_eq!(tc_part_end(display, formats, owner, owner + 1, 0,
                 screen.as_mut_ptr()), status);
             let effect = screen.assume_init();
-            if effect.terminal_length == 0 && effect.text_length == 0 { return (0, Vec::new()); }
+            if status != 0 {
+                assert_eq!((effect.terminal_length, effect.text_length), (0, 0));
+                return (0, Vec::new());
+            }
+            Session::check_terminal(&effect, expected);
             let text = slice::from_raw_parts(effect.text, effect.text_length as usize).to_vec();
-            let size = effect.terminal_length;
-            Session::check(effect, if terminal != 0 { "A" } else { "" });
-            (size, text)
+            (effect.terminal_length, text)
         };
         assert_eq!(tc_set_limit(display, required - 1), 0);
-        assert_eq!(end(1, 2), (0, vec![]));
+        assert_eq!(end(1, 2, ""), (0, vec![]));
         assert_eq!(tc_quota_bytes(display), before);
         assert_eq!(tc_set_limit(display, required), 0);
-        let (terminal_bytes, fragment) = end(1, 0);
+        let (terminal_bytes, fragment) = end(1, 0, if terminal != 0 { "A" } else { "" });
         assert_eq!(terminal_bytes, 2 * terminal);
         if formats & 2 != 0 {
             assert_eq!(fragment, [b"!![[FRG:hex=1B5D".as_slice(), &b"61".repeat(90_000), b"]]!!"].concat());
@@ -135,11 +139,11 @@ fn text_cutoff_admits_capacity_growth_before_consuming_the_fragment() {
         let published = fragment.len() as u64 + u64::from(terminal_bytes);
         assert!(tc_quota_bytes(display) + published <= required,
             "cutoff retained {} and published {published} against {required}", tc_quota_bytes(display));
-        assert_eq!(end(1, PART_INACTIVE), (0, vec![]));
+        assert_eq!(end(1, PART_INACTIVE, ""), (0, vec![]));
         assert_eq!(tc_set_limit(display, u64::MAX), 0);
         assert_eq!(tc_part_begin(display, formats, 3), 0);
         feed(b"\x07");
-        assert_eq!(end(3, 0), (0, vec![]));
+        assert_eq!(end(3, 0, ""), (0, vec![]));
         required - before
     };
     // Both output buffers survive until the caller can copy both tails.
@@ -179,6 +183,9 @@ fn every_format_selection_shares_a_single_interval() {
                 assert_eq!(tc_part_end(display, flags, 1, 2, abort,
                     screen.as_mut_ptr()), expected);
                 let effect = screen.assume_init();
+                if expected == 0 {
+                    Session::check_terminal(&effect, if flags & 1 != 0 { "A!" } else { "" });
+                }
                 (effect.terminal_length, effect.text_length)
             };
             assert_eq!(end(0, PART_INACTIVE), (0, 0));
@@ -188,6 +195,7 @@ fn every_format_selection_shares_a_single_interval() {
             assert_ne!(tc_part_begin(display, 8, 3), 0);
             check_raw(display, flags, u32::from(flags & 8 != 0));
             let screen = owner.feed(0, b"A!", flags & 1);
+            Session::check_terminal(&screen, "");
             assert_eq!(screen.text_length, u32::from(flags & 2 != 0));
             assert_eq!(end(0, 0), (if flags & 1 != 0 { 4 } else { 0 },
                 if flags & 2 != 0 { b"!![[FRG:hex=21]]!!".len() as u32 } else { 0 }));
@@ -221,6 +229,7 @@ fn recording_end_preflight_rejects_stale_owners_and_skips_inactive_parts() {
             assert_eq!(tc_preflight(display, 2, 0, ptr::null(), 0, formats & 1, &mut unowned), 1);
             assert_eq!(unowned, 0);
             assert_eq!(tc_part_end(display, formats, 1, 2, 0, screen.as_mut_ptr()), 0);
+            Session::check_terminal(screen.assume_init_ref(), if formats & 1 != 0 { "A!" } else { "" });
             assert_eq!(required(formats, 1), (PART_INACTIVE, 0));
             assert_eq!(tc_part_begin(display, formats, 3), 0);
             assert_eq!(required(formats, 1), (1, 0));
@@ -231,7 +240,8 @@ fn recording_end_preflight_rejects_stale_owners_and_skips_inactive_parts() {
             owner.feed(0, b"Z!", formats & 1);
             assert_eq!(tc_part_end(display, formats, 3, 4, 1, screen.as_mut_ptr()), 0);
             let aborted = screen.assume_init_ref();
-            assert_eq!((aborted.text_length, aborted.terminal_length), (0, 0));
+            Session::check_terminal(aborted, "");
+            assert_eq!(aborted.text_length, 0);
             assert_eq!(tc_part_end(display, formats, 3, 4, 1, screen.as_mut_ptr()), PART_INACTIVE);
             assert_eq!(required(formats, 3), (PART_INACTIVE, 0));
         }
@@ -257,6 +267,7 @@ fn only_applied_part_transitions_invalidate_a_prepared_resize() {
 
                 let plan = display.prepare_resize(8, 2);
                 assert_eq!(tc_part_end(display.0, formats, 1, 2, abort, out.as_mut_ptr()), 0);
+                Session::check_terminal(out.assume_init_ref(), "");
                 plan.apply(1);
             }
         }
@@ -282,7 +293,7 @@ fn direct_flags_cannot_change_the_selected_recording_formats() {
         assert_eq!(tc_part_end(display, 9, 1, 2, 1, out.as_mut_ptr()), 1);
         let result = owner.feed(0, b"A\n", 1);
         assert_eq!(result.text_length, 2);
-        Session::check(result, "A\n");
+        Session::check_terminal(&result, "A\n");
     }
 }
 
@@ -292,8 +303,11 @@ fn stale_cutoff_cannot_abort_the_resumed_part() {
         let owner = Handle::create(80, 4, 100, 0, false);
         let display = owner.0;
         let mut screen = MaybeUninit::uninit();
-        let mut end = |owner, cutoff, abort| tc_part_end(display, 11, owner, cutoff, abort,
-            screen.as_mut_ptr());
+        let mut end = |owner, cutoff, abort| {
+            let status = tc_part_end(display, 11, owner, cutoff, abort, screen.as_mut_ptr());
+            if status == 0 { Session::check_terminal(screen.assume_init_ref(), ""); }
+            status
+        };
         assert_eq!(tc_part_begin(display, 11, 1), 0);
         assert_eq!(end(1, 2, 0), 0);
         assert_eq!(tc_part_begin(display, 11, 3), 0);
@@ -314,6 +328,7 @@ fn failed_start_never_opens_raw_for_a_different_part() {
         check_raw(display, 0, 0);
         let mut screen = MaybeUninit::uninit();
         assert_eq!(tc_part_end(display, 2, 1, 2, 1, screen.as_mut_ptr()), 0);
+        Session::check_terminal(screen.assume_init_ref(), "");
         assert_eq!(tc_part_begin(display, 11, 3), 0);
         assert_ne!(tc_part_begin(display, 11, 4), 0);
         check_raw(display, 9, 3);
@@ -340,6 +355,7 @@ fn receive_delivers_original_bytes_and_only_the_active_interval() {
             if interval != 0 {
                 assert_eq!(tc_part_end(session.0, 8, interval, interval + 1, 0,
                     screen.as_mut_ptr()), 0);
+                Session::check_terminal(screen.assume_init_ref(), "");
             }
         }
     }
@@ -357,6 +373,7 @@ fn raw_receipt_uses_the_open_interval_for_raw_only_and_combined_recordings() {
             check_raw(session.0, flags, part);
             assert_eq!(tc_part_end(session.0, flags, part, part + 1, 0,
                 screen.as_mut_ptr()), 0);
+            Session::check_terminal(screen.assume_init_ref(), "");
         }
         check_raw(session.0, 0, 0);
     }
@@ -394,12 +411,12 @@ impl Session {
     }
 
     fn feed(&self, flags: u32, source: u32, input: &[u8], expected: &str) {
-        unsafe { Self::check(self.display.feed(source, input, flags), expected); }
+        unsafe { Self::check_terminal(&self.display.feed(source, input, flags), expected); }
     }
 
     fn resize(&self, columns: i32, rows: i32, expected: &str) {
         let effects = self.display.prepare_resize(columns, rows).apply(0);
-        unsafe { Self::check(effects, expected); }
+        unsafe { Self::check_terminal(&effects, expected); }
     }
 
     fn threshold(&self, cells: u64) {
@@ -413,16 +430,6 @@ impl Session {
             let row = &rows[if latest { view.screen_start as usize + offset } else { offset }];
             String::from_utf16(slice::from_raw_parts(row.text, row.text_length as usize)).unwrap()
         }
-    }
-
-    unsafe fn check(out: Effects, expected: &str) {
-        let bytes: Vec<_> = expected.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_eq!(out.recording_refused, 0);
-        assert_eq!(slice::from_raw_parts(out.terminal, out.terminal_length as usize), bytes);
-    }
-
-    fn stop(&self, expected: &str) {
-        unsafe { Self::check(self.end_interval(), expected); }
     }
 }
 
@@ -896,7 +903,7 @@ fn resize_rechecks_current_allowance_before_retiring_pending_content() {
                 assert_eq!(state(), before);
                 assert_eq!(tc_quota_bytes(handle), live);
             } else {
-                Session::check(effects, &"A".repeat(48_640));
+                Session::check_terminal(&effects, &"A".repeat(48_640));
                 assert_eq!((state().0, state().1), (80, 4));
             }
         }

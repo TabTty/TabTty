@@ -1235,6 +1235,7 @@ mod tests {
             let display = &mut self.display as *mut Model as *mut c_void;
             let mut out = std::mem::MaybeUninit::uninit();
             assert_eq!(unsafe { tc_part_end(display, self.formats, self.owner, interval, 0, out.as_mut_ptr()) }, 0);
+            assert_eq!(unsafe { out.assume_init_ref() }.recording_refused, 0);
             self.owner = 0;
             self.formats = 0;
             assert_eq!(effects(&self.display).0, text);
