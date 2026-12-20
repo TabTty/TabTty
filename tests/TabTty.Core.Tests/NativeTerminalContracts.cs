@@ -18,6 +18,7 @@ internal static class NativeTerminalContracts
         RefusedSnapshotKeepsTheNativeTerminal();
         // At 300 lines, reclaiming the snapshot alone is insufficient without its row data.
         ReleasedSnapshotMakesRoomForTheAlternateScreen(300);
+        ReleasedSnapshotMakesRoomForTheAlternateScreen(301);
         ReleasedSnapshotMakesRoomForTheAlternateScreen(2_000);
         LiveSnapshotSharesUnchangedRows();
         AlternateSnapshotAllocationIsIndependentOfCachedHistory();
@@ -259,9 +260,10 @@ internal static class NativeTerminalContracts
         var terminal = new TerminalOutput(80, 4000, 5, "utf-8", false, 1, quota);
         try
         {
-            string batch = string.Concat(Enumerable.Repeat("ab\r\n", 100));
-            for (int i = 0; i < lines; i += 100) Feed(terminal, batch);
-            using var pressure = HoldRemainingBudget(terminal, quota);
+            const int batchSize = 100;
+            for (int i = 0; i < lines; i += batchSize)
+                Feed(terminal, string.Concat(Enumerable.Repeat("ab\r\n", Math.Min(batchSize, lines - i))));
+            using var pressure = HoldRemainingBudget(terminal, quota, lines);
             GC.Collect();
             GC.WaitForPendingFinalizers();
             var alternate = terminal.GetRows();
@@ -271,9 +273,11 @@ internal static class NativeTerminalContracts
         finally { terminal.ReleaseNativeState(); }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static ResourceReservation HoldRemainingBudget(TerminalOutput terminal, ResourceQuota quota)
+        static ResourceReservation HoldRemainingBudget(TerminalOutput terminal, ResourceQuota quota, int lines)
         {
             var normal = terminal.GetRows();
+            if (normal.Count != lines + 1 || normal[lines] != "")
+                throw new InvalidOperationException($"Expected {lines} completed rows and an empty cursor row.");
             Feed(terminal, "\x1b[?47hX");
             GC.Collect();
             GC.WaitForPendingFinalizers();
