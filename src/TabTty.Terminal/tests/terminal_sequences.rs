@@ -16,6 +16,9 @@ mod display;
 #[path = "support/recording.rs"]
 mod recording;
 use recording::Session;
+#[path = "support/recording_script.rs"]
+mod recording_script;
+use recording_script::RecordingScript;
 
 impl Session {
     fn all(columns: i32, rows: i32) -> Self {
@@ -23,10 +26,8 @@ impl Session {
     }
 
     #[track_caller]
-    fn receive(&self, source: u32, input: &[u8]) -> (u64, Vec<u8>) {
-        let (budget, text, replies) = self.receive_with_replies(source, input, 0);
-        assert!(replies.is_empty());
-        (budget, text)
+    fn receive(&self, source: u32, input: &[u8], text: &str) -> u64 {
+        self.receive_with_replies(source, input, 0, text, "", b"")
     }
 
     #[track_caller]
@@ -35,7 +36,10 @@ impl Session {
         source: u32,
         input: &[u8],
         pending: u32,
-    ) -> (u64, Vec<u8>, Vec<u8>) {
+        text: &str,
+        terminal: &str,
+        replies: &[u8],
+    ) -> u64 {
         unsafe {
             let flags = TERMINAL | pending << 8;
             let mut plan = ReceivePlan::default();
@@ -59,20 +63,16 @@ impl Session {
             assert!(plan.display_bytes > 0);
             assert_eq!(tc_set_limit(self.display.0, plan.display_bytes), 0);
             let out = self.display.feed(source, input, flags);
-            Self::check_terminal(&out, "");
-            let replies = slice::from_raw_parts(out.replies, out.reply_length as usize).to_vec();
-            let text = Self::text(&out).to_vec();
+            Self::check_recording(&out, text.as_bytes(), terminal);
+            assert_eq!(slice::from_raw_parts(out.replies, out.reply_length as usize), replies);
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
-            (plan.display_bytes, text, replies)
+            plan.display_bytes
         }
     }
 
     #[track_caller]
-    fn assert_feed_status(&self, input: &[u8], flags: u32, expected: i32) {
-        if expected == 0 {
-            self.display.feed(0, input, flags);
-            return;
-        }
+    fn assert_feed_rejected(&self, input: &[u8], flags: u32, expected: i32) {
+        assert_ne!(expected, 0);
         let mut out = MaybeUninit::uninit();
         unsafe {
             assert_eq!(
@@ -95,12 +95,15 @@ impl Session {
     }
 
     #[track_caller]
-    fn receive_split(&self, input: &[u8], split: usize) -> Vec<u8> {
-        let mut text = Vec::new();
-        for part in split_input(input, split) {
-            text.extend(self.receive(0, part).1);
+    fn receive_split(&self, script: &RecordingScript, split: usize, replies: &[u8]) {
+        let len = script.input().len();
+        assert!((1..=len).contains(&split));
+        for range in [0..split, split..len] {
+            if range.is_empty() { continue; }
+            let expected = if range.end == len { replies } else { b"" };
+            let (input, text, terminal) = script.expected(range);
+            self.receive_with_replies(0, input, 0, &text, &terminal, expected);
         }
-        text
     }
 
     #[track_caller]
@@ -119,16 +122,12 @@ impl Session {
 
     #[track_caller]
     fn receive_text(&self, input: &[u8], expected: &str) {
-        assert_eq!(self.receive(0, input).1, expected.as_bytes());
+        self.receive(0, input, expected);
     }
 
     #[track_caller]
     fn receive_terminal(&self, input: &[u8], text: &str, terminal: &str) {
-        let out = self.display.feed(0, input, TERMINAL);
-        unsafe {
-            assert_eq!(Self::text(&out), text.as_bytes());
-            Self::check_terminal(&out, terminal);
-        }
+        self.receive_with_replies(0, input, 0, text, terminal, b"");
     }
 }
 
@@ -137,21 +136,19 @@ fn rep_uses_the_bounded_prefix_and_tracks_the_next_boundary_per_source() {
     for count in [255, 256, 257] {
         let cluster = format!("a{}", "\u{301}".repeat(count - 1));
         let prefix = format!("a{}", "\u{301}".repeat(count.min(256) - 1));
-        for split in [false, true] {
+        let mut script = RecordingScript::literal(&cluster);
+        script.push(b"\x1b[b", "!![[REP]]!!", "");
+        script.append_literal(&cluster);
+        script.append_text(&[(b"B", "B"), (b"\x1b[b", "!![[REP]]!!")]);
+        let len = script.input().len();
+        for chunk_size in [len, 17] {
             let session = Session::all(20, 4);
-            let input = format!("{cluster}\x1b[b{cluster}B\x1b[b");
-            let mut text = Vec::new();
-            for part in input
-                .as_bytes()
-                .chunks(if split { 17 } else { input.len() })
-            {
-                text.extend(session.receive(0, part).1);
+            for start in (0..len).step_by(chunk_size) {
+                let end = (start + chunk_size).min(len);
+                let (input, text, terminal) = script.expected(start..end);
+                session.receive_terminal(input, &text, &terminal);
             }
-            assert_eq!(
-                text,
-                format!("{cluster}!![[REP]]!!{cluster}B!![[REP]]!!").as_bytes()
-            );
-            assert_eq!(session.receive(1, b"Q").1, b"Q");
+            session.receive(1, b"Q", "Q");
             let mut charge = 0;
             unsafe {
                 assert_eq!(
@@ -167,10 +164,9 @@ fn rep_uses_the_bounded_prefix_and_tracks_the_next_boundary_per_source() {
                     0
                 );
             }
-            let (actual, marker) = session.receive(0, b"\x1b[2b");
-            assert_eq!(marker, b"!![[REP:2]]!!");
+            let actual = session.receive(0, b"\x1b[2b", "!![[REP:2]]!!");
             assert_eq!(actual, charge);
-            assert_eq!(session.receive(1, b"\x1b[2b").1, marker);
+            session.receive(1, b"\x1b[2b", "!![[REP:2]]!!");
             let expected = format!("{prefix}{prefix}{prefix}BBQBBQQ");
             assert_eq!(session.first_row(), expected);
             session.stop(&expected);
@@ -181,11 +177,11 @@ fn rep_uses_the_bounded_prefix_and_tracks_the_next_boundary_per_source() {
 #[test]
 fn rep_over_budget_rejects_the_whole_edit_and_keeps_the_previous_graphic() {
     let session = Session::all(20, 4);
-    assert_eq!(session.receive(0, b"A").1, b"A");
+    session.receive_text(b"A", "A");
     let input = format!("B{}\x1b[1024b\x1b[1024b\x1b[1024b", "\u{301}".repeat(256));
-    session.assert_feed_status(input.as_bytes(), TERMINAL, 3);
+    session.assert_feed_rejected(input.as_bytes(), TERMINAL, 3);
     assert_eq!(session.first_row(), "A");
-    assert_eq!(session.receive(0, b"\x1b[b").1, b"!![[REP]]!!");
+    session.receive_text(b"\x1b[b", "!![[REP]]!!");
     session.stop("AA");
 }
 
@@ -200,15 +196,12 @@ fn csi_spelling_and_action_eligibility_survive_every_split() {
         (";3H", "!![[CUP:;3]]!!", "A B"),
         ("000s", "!![[CSI:\"000s\"]]!!", "AB"),
     ] {
-        let input = format!("A\x1b[{sequence}B");
-        for split in 1..=input.len() {
+        let script = RecordingScript::text(&[
+            (b"A", "A"), (format!("\x1b[{sequence}").as_bytes(), marker), (b"B", "B"),
+        ]);
+        for split in 1..=script.input().len() {
             let session = Session::all(20, 4);
-            let text = session.receive_split(input.as_bytes(), split);
-            assert_eq!(
-                text,
-                format!("A{marker}B").as_bytes(),
-                "{sequence} at {split}"
-            );
+            session.receive_split(&script, split, b"");
             assert_eq!(session.first_row(), expected);
             session.stop(expected);
         }
@@ -240,13 +233,11 @@ fn queries_reserve_reply_slots_before_any_display_edit() {
             );
             assert_eq!((plan.raw_interval, raw.as_slice()), (1, input));
         }
-        session.assert_feed_status(input, flags, 4);
+        session.assert_feed_rejected(input, flags, 4);
         let view = session.display.snapshot();
         assert_eq!((view.row_count, view.cursor_column), (0, 0));
     }
-    let (_, text, replies) = session.receive_with_replies(0, input, 127);
-    assert_eq!(text, b"X!![[DSR:005]]!!");
-    assert_eq!(replies, b"\x04\x1b[0n");
+    session.receive_with_replies(0, input, 127, "X!![[DSR:005]]!!", "", b"\x04\x1b[0n");
     session.stop("X");
 }
 
@@ -272,29 +263,15 @@ fn decimal_queries_reply_once_and_keep_the_received_spelling_at_every_split() {
         ("4294967301n", "DSR:4294967301", ""),
         ("4294967296c", "DA:4294967296", ""),
     ] {
-        let input = format!("\x1b[{sequence}");
-        for split in 1..=input.len() {
+        let text = format!("!![[{marker}]]!!");
+        let script = RecordingScript::text(&[(format!("\x1b[{sequence}").as_bytes(), &text)]);
+        for split in 1..=script.input().len() {
             let session = Session::all(20, 4);
             session.receive_text(b"\x1b[3;7H", "!![[CUP:3;7]]!!");
-            let mut received = 0;
-            for part in split_input(input.as_bytes(), split) {
-                let (_, chunk, reply) = session.receive_with_replies(0, part, 0);
-                received += part.len();
-                if received == input.len() {
-                    assert_eq!(reply, expected.as_bytes(), "{sequence} at {split}");
-                    assert_eq!(chunk, format!("!![[{marker}]]!!").as_bytes());
-                } else {
-                    assert!(chunk.is_empty() && reply.is_empty(), "{sequence} at {split}");
-                }
-            }
+            session.receive_split(&script, split, expected.as_bytes());
             session.stop("");
         }
     }
-}
-
-fn split_input(input: &[u8], split: usize) -> impl Iterator<Item = &[u8]> {
-    let (first, second) = input.split_at(split);
-    [first, second].into_iter().filter(|part| !part.is_empty())
 }
 
 fn state(session: &Session) -> ScreenState {
@@ -368,8 +345,9 @@ fn all_supported_modes_set_and_reset_at_every_split() {
                 } else {
                     ('h', 'l', "RM")
                 };
-                let input = format!("\x1b[{param}{command}");
-                for split in 1..=input.len() {
+                let text = format!("!![[{name}:{param}]]!!");
+                let script = RecordingScript::text(&[(format!("\x1b[{param}{command}").as_bytes(), &text)]);
+                for split in 1..=script.input().len() {
                     let session = Session::all(20, 4);
                     if mode == 6 {
                         session.receive_text(b"\x1b[2;4r", r#"!![[CSI:"2;4r"]]!!"#);
@@ -383,8 +361,7 @@ fn all_supported_modes_set_and_reset_at_every_split() {
                     if mode == 1048 {
                         session.receive_text(b"\x1b[2C", "!![[CUF:2]]!!");
                     }
-                    let text = session.receive_split(input.as_bytes(), split);
-                    assert_eq!(text, format!("!![[{name}:{param}]]!!").as_bytes());
+                    session.receive_split(&script, split, b"");
                     verify_mode(&session, mode, set);
                 }
             }
@@ -466,12 +443,16 @@ fn extended_colors_preserve_group_boundaries_and_following_attributes() {
         (";05;4294967296", 0),
     ] {
         for (key, reset, pair) in [(38, 39, (color, 0)), (48, 49, (0, color))] {
-            let input = format!("\x1b[{key}{selector};1mX\x1b[{reset}mY\x1b[mZ");
-            let marker = format!("!![[SGR:{key}{selector};1]]!!X!![[SGR:{reset}]]!!Y!![[SGR]]!!Z");
-            for split in 1..=input.len() {
+            let color_text = format!("!![[SGR:{key}{selector};1]]!!");
+            let reset_text = format!("!![[SGR:{reset}]]!!");
+            let script = RecordingScript::text(&[
+                (format!("\x1b[{key}{selector};1m").as_bytes(), &color_text), (b"X", "X"),
+                (format!("\x1b[{reset}m").as_bytes(), &reset_text), (b"Y", "Y"),
+                (b"\x1b[m", "!![[SGR]]!!"), (b"Z", "Z"),
+            ]);
+            for split in 1..=script.input().len() {
                 let session = Session::all(20, 4);
-                let text = session.receive_split(input.as_bytes(), split);
-                assert_eq!(text, marker.as_bytes());
+                session.receive_split(&script, split, b"");
                 let row = session.first_snapshot_row();
                 assert!(row.cell_count >= 3);
                 let cells = unsafe { slice::from_raw_parts(row.cells, 3) };
@@ -481,7 +462,7 @@ fn extended_colors_preserve_group_boundaries_and_following_attributes() {
                     assert_eq!(
                         (cell.foreground, cell.background),
                         colors,
-                        "{input:?} at {split}"
+                        "SGR {key}{selector} at {split}"
                     );
                     assert_eq!(cell.flags & 1, bold);
                 }
@@ -504,16 +485,14 @@ fn all_csi_commands_reject_excess_groups_fields_and_leading_digits_atomically() 
     ] {
         let session = Session::all(20, 4);
         let input = format!("X\x1b[5n\x1b[{parameters}");
-        session.assert_feed_status(input.as_bytes(), TERMINAL, 2);
+        session.assert_feed_rejected(input.as_bytes(), TERMINAL, 2);
         assert_eq!(session.display.snapshot().row_count, 0);
         session.stop("");
     }
     let session = Session::all(20, 4);
     let zeros = "0".repeat(4095);
     let query = format!("\x1b[{zeros}5n");
-    let (_, text, replies) = session.receive_with_replies(0, query.as_bytes(), 0);
-    assert_eq!(text, format!("!![[DSR:{zeros}5]]!!").as_bytes());
-    assert_eq!(replies, b"\x04\x1b[0n");
+    session.receive_with_replies(0, query.as_bytes(), 0, &format!("!![[DSR:{zeros}5]]!!"), "", b"\x04\x1b[0n");
     let mode = format!("?{}1", "0".repeat(4094));
     session.receive_text(format!("\x1b[{mode}h").as_bytes(), &format!("!![[SM:{mode}]]!!"));
     assert_eq!(up(&session), b"\x1bOA");
@@ -533,12 +512,12 @@ fn mixed_mode_lists_preserve_the_original_marker_and_primary_cursor_at_every_spl
         ("?001;?025h", "UNK:hex=1B5B3F3030313B3F30323568", false),
         ("?4294967297h", "SM:?4294967297", false),
     ] {
-        let input = format!("\x1b[{sequence}");
-        for split in 1..=input.len() {
+        let text = format!("!![[{marker}]]!!");
+        let script = RecordingScript::text(&[(format!("\x1b[{sequence}").as_bytes(), &text)]);
+        for split in 1..=script.input().len() {
             let session = Session::all(20, 4);
             session.receive_text(b"\x1b[3;7H", "!![[CUP:3;7]]!!");
-            let text = session.receive_split(input.as_bytes(), split);
-            assert_eq!(text, format!("!![[{marker}]]!!").as_bytes());
+            session.receive_split(&script, split, b"");
             assert_eq!(state(&session).flags & 6, if applied { 6 } else { 0 });
             if applied {
                 session.receive_text(b"\x1b[?01049l", "!![[RM:?01049]]!!");
@@ -570,7 +549,18 @@ fn escape_limits_count_parameter_and_intermediate_bytes_only() {
                     status
                 );
             }
-            session.assert_feed_status(input.as_bytes(), TERMINAL, status);
+            if status == 0 {
+                let marker = match final_byte {
+                    "m" => format!("!![[SGR:{}]]!!", "0".repeat(body_len)),
+                    "q" => format!("!![[UNK:hex=1B5B{}71]]!!", "20".repeat(body_len)),
+                    "B" => format!("!![[UNK:hex=1B{}42]]!!", "28".repeat(body_len)),
+                    _ => unreachable!(),
+                };
+                session.receive_text(input.as_bytes(), &marker);
+            } else {
+                session.assert_feed_rejected(input.as_bytes(), TERMINAL, status);
+            }
+            session.stop("");
         }
     }
 }
@@ -581,13 +571,10 @@ fn csi_limits_reject_before_editing_the_prefix() {
         let session = Session::all(20, 4);
         let params = byte.repeat(limit);
         let input = format!("X\x1b[{params}{byte}m");
-        session.assert_feed_status(input.as_bytes(), TERMINAL, 2);
+        session.assert_feed_rejected(input.as_bytes(), TERMINAL, 2);
         assert_eq!(session.display.snapshot().row_count, 0);
         let input = format!("A\x1b[{params}mB");
-        assert_eq!(
-            session.receive(0, input.as_bytes()).1,
-            format!("A!![[SGR:{params}]]!!B").as_bytes()
-        );
+        session.receive_text(input.as_bytes(), &format!("A!![[SGR:{params}]]!!B"));
         session.stop("AB");
     }
 }
@@ -657,9 +644,7 @@ fn pending_wrap_after_erases_and_invalid_margins() {
         let session = Session::all(4, 3);
         session.receive_text(b"ABCD", "ABCD");
         session.receive_text(format!("\x1b[{edit}").as_bytes(), &format!("!![[{marker}]]!!"));
-        let (_, text, replies) = session.receive_with_replies(0, b"X\x1b[6n", 0);
-        assert_eq!(text, b"X!![[DSR:6]]!!");
-        assert_eq!(replies, cursor, "CSI {edit}");
+        session.receive_with_replies(0, b"X\x1b[6n", 0, "X!![[DSR:6]]!!", "", cursor);
         session.stop(body);
     }
 }
@@ -698,10 +683,7 @@ fn wide_tabs_and_erasure_keep_history_positions_and_terminal_bytes_on_round_trip
         check_retained(&session.display);
         for columns in [width, 10] {
             let out = session.display.prepare_resize(columns, 3).apply(0);
-            unsafe {
-                assert!(Session::text(&out).is_empty());
-                Session::check_terminal(&out, "");
-            }
+            unsafe { Session::check_recording(&out, b"", ""); }
         }
         check_retained(&session.display);
         session.stop("123456789界");
@@ -713,9 +695,9 @@ fn rep_tracks_emoji_joiners_beyond_the_stored_prefix() {
     let prefix = format!("👩{}", "\u{301}".repeat(255));
     let suffix = "\u{200d}💻";
     let session = Session::all(20, 4);
-    assert_eq!(session.receive(0, prefix.as_bytes()).1, prefix.as_bytes());
-    assert_eq!(session.receive(0, suffix.as_bytes()).1, suffix.as_bytes());
-    assert_eq!(session.receive(0, b"\x1b[b").1, b"!![[REP]]!!");
+    session.receive_text(prefix.as_bytes(), &prefix);
+    session.receive_text(suffix.as_bytes(), &suffix);
+    session.receive_text(b"\x1b[b", "!![[REP]]!!");
     let expected = prefix.repeat(2);
     assert_eq!(session.first_row(), expected);
     session.stop(&expected);

@@ -113,39 +113,32 @@ fn text_cutoff_admits_capacity_growth_before_consuming_the_fragment() {
         let mut required = 0;
         assert_eq!(tc_part_end_required(display, formats, 1, &mut required), 0);
         let before = tc_quota_bytes(display);
-        let end = |owner, status, expected: &str| {
+        let end = |owner, status, text: &[u8], terminal: &str| {
             let mut screen = MaybeUninit::uninit();
             assert_eq!(tc_part_end(display, formats, owner, owner + 1, 0,
                 screen.as_mut_ptr()), status);
             let effect = screen.assume_init();
             if status != 0 {
                 assert_eq!((effect.terminal_length, effect.text_length), (0, 0));
-                return (0, Vec::new());
+                return 0;
             }
-            Session::check_terminal(&effect, expected);
-            let text = Session::text(&effect).to_vec();
-            (effect.terminal_length, text)
+            check_selected(&effect, formats, text, terminal);
+            u64::from(effect.terminal_length) + u64::from(effect.text_length)
         };
         assert_eq!(tc_set_limit(display, required - 1), 0);
-        assert_eq!(end(1, 2, ""), (0, vec![]));
+        assert_eq!(end(1, 2, b"", ""), 0);
         assert_eq!(tc_quota_bytes(display), before);
         assert_eq!(tc_set_limit(display, required), 0);
-        let (terminal_bytes, fragment) = end(1, 0, if terminal != 0 { "A" } else { "" });
-        assert_eq!(terminal_bytes, 2 * terminal);
-        if formats & TEXT != 0 {
-            assert_eq!(fragment, [b"!![[FRG:hex=1B5D".as_slice(), &b"61".repeat(90_000), b"]]!!"].concat());
-        } else {
-            assert!(fragment.is_empty());
-        }
-        let published = fragment.len() as u64 + u64::from(terminal_bytes);
+        let fragment = [b"!![[FRG:hex=1B5D".as_slice(), &b"61".repeat(90_000), b"]]!!"].concat();
+        let published = end(1, 0, &fragment, "A");
         assert!(tc_quota_bytes(display) + published <= required,
             "cutoff retained {} and published {published} against {required}", tc_quota_bytes(display));
-        assert_eq!(end(1, PART_INACTIVE, ""), (0, vec![]));
+        assert_eq!(end(1, PART_INACTIVE, b"", ""), 0);
         assert_eq!(tc_set_limit(display, u64::MAX), 0);
         assert_eq!(tc_part_begin(display, formats, 3), 0);
         // BEL terminates the OSC from the previous part. Only BEL is eligible.
         feed(b"\x07", b"!![[FRG:hex=07]]!!");
-        assert_eq!(end(3, 0, ""), (0, vec![]));
+        assert_eq!(end(3, 0, b"", ""), 0);
         required - before
     };
     // Both output buffers survive until the caller can copy both tails.
@@ -171,8 +164,8 @@ fn begin_and_end_reject_the_same_invalid_recording_identity() {
 
 #[track_caller]
 unsafe fn check_selected(out: &Effects, formats: u32, text: &[u8], terminal: &str) {
-    assert_eq!(Session::text(out), if formats & TEXT != 0 { text } else { &[] });
-    Session::check_terminal(out, if formats & TERMINAL != 0 { terminal } else { "" });
+    Session::check_recording(out, if formats & TEXT != 0 { text } else { &[] },
+        if formats & TERMINAL != 0 { terminal } else { "" });
 }
 
 #[test]
