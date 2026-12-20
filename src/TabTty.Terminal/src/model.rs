@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 std::thread_local! {
     pub(super) static TAB_TAIL_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
     pub(super) static TEXT_CONTENT_COLUMN_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static DISPLAY_CELL_READS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, windows))]
@@ -768,6 +769,7 @@ struct RowItems<'a> {
     row: &'a Row,
     column: usize,
     end: usize,
+    last: Option<CellView>,
     formats: std::iter::Peekable<std::slice::Iter<'a, FormatView>>,
 }
 
@@ -787,8 +789,12 @@ impl<'a> Iterator for RowItems<'a> {
                 });
             }
             if column >= self.end { return None; }
-            let cell = self.row.cells.get(column).copied();
             self.column += 1;
+            let cell = if self.column == self.end {
+                self.last.take().or_else(|| self.row.display_cell(column))
+            } else {
+                self.row.display_cell(column)
+            };
             if cell.map_or(false, |cell| cell.width < 0) { continue; }
             let graphic = cell.filter(|cell| cell.width > 0);
             return Some(RowItem {
@@ -1862,21 +1868,51 @@ impl Row {
         if self.promoted_wrap_padding() { 0..0 } else { self.recorded_wrap_padding.clone() }
     }
 
+    fn display_cell(&self, column: usize) -> Option<CellView> {
+        let cell = self.cells.get(column)?;
+        #[cfg(test)]
+        DISPLAY_CELL_READS.with_borrow_mut(|reads| {
+            if let Some(reads) = reads { reads.push(column); }
+        });
+        Some(*cell)
+    }
+
     fn row_items(&self, end: usize) -> RowItems<'_> {
         RowItems {
             row: self,
             column: 0,
             end,
+            last: None,
             formats: self.format_views().iter().peekable(),
         }
     }
 
-    fn display_columns(&self, blank_end: usize) -> usize {
-        self.cells.len().max(blank_end).max(self.last_format_column())
+    fn display_items(&self) -> RowItems<'_> {
+        self.row_items(self.cells.len().max(self.display_blank_extent()).max(self.last_format_column()))
     }
 
-    fn display_items(&self) -> RowItems<'_> {
-        self.row_items(self.display_columns(self.display_blank_extent()))
+    fn trimmed_items(&self, blank_end: usize) -> RowItems<'_> {
+        // Padding and format marks already require the prefix. Search only
+        // the remaining suffix and reuse the boundary cell on the way forward.
+        let required = blank_end.max(self.last_format_column());
+        let upper = self.graphics.extent().min(self.cells.len());
+        for column in (required..upper).rev() {
+            let cell = self.display_cell(column).unwrap();
+            if cell.width != 0 {
+                let mut items = self.row_items(column + 1);
+                items.last = Some(cell);
+                return items;
+            }
+        }
+        self.row_items(required)
+    }
+
+    fn visit_history(&self, visit: impl FnMut(&[u16], usize, u16)) -> usize {
+        let blank_end = self.history_gap_end();
+        let items = self.trimmed_items(blank_end);
+        let end = items.end;
+        items.visit_display(blank_end, visit);
+        end
     }
 
     fn history_text(&self) -> &[u16] {
@@ -2016,22 +2052,31 @@ impl Row {
         if !self.dirty() { return; }
         let mut plain = std::mem::take(&mut self.plain);
         plain.clear();
-        if self.cells.last().map_or(false, |cell| cell.width != 0) {
-            plain.reserve(self.cells.len());
-        }
         let mut positions = Vec::new();
         let blank_end = self.display_blank_extent();
-        let position_limit = self.display_columns(blank_end) + self.format_views().len();
-        self.display_padding = self.visit_display(blank_end, |text, column, width|
+        let items = self.trimmed_items(blank_end);
+        let position_limit = items.end + self.format_views().len();
+        plain.reserve(position_limit);
+        self.display_padding = items.visit_display(blank_end, |text, column, width|
             append_display(&mut plain, &mut positions, position_limit, text, column, width));
         self.plain = plain;
         self.positions = positions;
         self.state &= !ROW_DIRTY;
     }
 
-    fn visit_display(&self, blank_end: usize, mut visit: impl FnMut(&[u16], usize, u16)) -> u16 {
+    fn last_format_column(&self) -> usize {
+        self.format_views().last().map_or(0, |mark| mark.column as usize)
+    }
+
+    fn text_end(&self) -> usize {
+        self.trimmed_items(0).end
+    }
+}
+
+impl RowItems<'_> {
+    fn visit_display(self, blank_end: usize, mut visit: impl FnMut(&[u16], usize, u16)) -> u16 {
         let mut column = 0;
-        for item in self.display_items().filter(|item| !item.blank) {
+        for item in self.filter(|item| !item.blank) {
             for blank_column in column..item.column {
                 visit(&[32], blank_column, 1);
             }
@@ -2043,17 +2088,6 @@ impl Row {
         }
         // Received spaces are glyphs and have already advanced column.
         blank_end.saturating_sub(column) as u16
-    }
-    fn last_format_column(&self) -> usize {
-        self.format_views().last().map_or(0, |mark| mark.column as usize)
-    }
-
-    fn text_end(&self) -> usize {
-        self.cells
-            .iter()
-            .rposition(|cell| cell.width != 0)
-            .map_or(0, |last| last + 1)
-            .max(self.last_format_column())
     }
 }
 fn append_display(

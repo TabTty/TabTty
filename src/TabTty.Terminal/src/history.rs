@@ -751,7 +751,7 @@ impl JoinTable {
         // directly, without materializing plain text or mutating the row.
         // Trailing display padding contributes no history positions.
         // An erased wrap with no stored span keeps its display slot.
-        row.visit_display(row.history_gap_end(), |text, column, width| {
+        let end_column = row.visit_history(|text, column, width| {
             if previous != Some(column) { rank = 0; }
             let kind = if width == 0 { AnchorItem::Format(rank) } else { AnchorItem::Cell };
             while let Some(item) = pending.get_mut(next) {
@@ -771,7 +771,6 @@ impl JoinTable {
             last_span.offset = offset;
             offset += text.len() as i64;
         });
-        let end_column = row.history_columns();
         for item in &mut pending[next..] {
             let anchor = &mut joins[item.slot()].anchor;
             // A trailing cell can disappear independently of the prefix.

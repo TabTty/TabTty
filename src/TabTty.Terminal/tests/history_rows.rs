@@ -58,6 +58,22 @@ impl Handle {
         }
     }
 
+    #[track_caller]
+    fn assert_snapshot_refused(&self, allowance: u64) {
+        let before = unsafe { tc_quota_bytes(self.0) };
+        let exports = self.exports();
+        let costs = self.snapshot_costs();
+        let mut view = MaybeUninit::uninit();
+        unsafe {
+            assert_eq!(tc_set_limit(self.0, before + allowance), 0);
+            assert_eq!(tc_snapshot(self.0, view.as_mut_ptr()), 2);
+            assert_eq!(view.assume_init().row_count, 0);
+            assert_eq!(tc_quota_bytes(self.0), before);
+        }
+        assert_eq!(self.exports(), exports);
+        assert_eq!(self.snapshot_costs(), costs);
+    }
+
     fn search(&self, query: &str) -> Vec<HistoryPoint> {
         const SEARCH_HAS_NEXT: u32 = 1 << 2;
         struct Window(*mut HistorySearchWindow);
@@ -181,14 +197,9 @@ fn visible_expansion_is_reserved_before_export_and_can_be_retried() {
     let before = unsafe { tc_quota_bytes(h.0) };
     let cost = h.snapshot_costs();
     assert!(cost.0 > empty.0 && cost.1 > empty.1);
-    let mut view = MaybeUninit::uninit();
+    assert_eq!(h.exports(), 2);
+    h.assert_snapshot_refused(cost.0 - 1);
     unsafe {
-        assert_eq!(tc_set_limit(h.0, before + cost.0 - 1), 0);
-        assert_eq!(tc_snapshot(h.0, view.as_mut_ptr()), 2);
-        assert_eq!(view.assume_init().row_count, 0);
-        assert_eq!(tc_quota_bytes(h.0), before);
-        assert_eq!(h.exports(), 2);
-        assert_eq!(h.snapshot_costs(), cost);
         assert_eq!(tc_set_limit(h.0, before + cost.0), 0);
         assert_eq!(h.rows()[0].0, text);
         assert_eq!(h.exports(), 3);
@@ -199,6 +210,48 @@ fn visible_expansion_is_reserved_before_export_and_can_be_retried() {
     assert!(h.rows().is_empty());
     h.receive("\x1b[?47h");
     assert_eq!(h.rows()[0].0, text);
+}
+
+#[test]
+fn styled_trailing_cells_do_not_increase_retained_snapshot_positions() {
+    fn retained(columns: i32, rows: i32, erase: &str) -> u64 {
+        let h = Handle::create(columns, rows, 100, 0, false);
+        let mut line = String::from("\x1b[41m\x1b[2K界");
+        if !erase.is_empty() {
+            let column = columns - 1;
+            line.push_str(&format!("\x1b[{column}Gx\x1b[{column}G\x1b[{erase}"));
+        }
+        h.receive(&line);
+        for _ in 1..rows {
+            h.receive(&format!("\r\n{line}"));
+        }
+        let before = unsafe { tc_quota_bytes(h.0) };
+        let view = h.snapshot();
+        assert_eq!(view.row_count, rows as u32);
+        for row in unsafe { slice::from_raw_parts(view.rows, view.row_count as usize) } {
+            assert_eq!(row.cell_count, columns as u32);
+            let cells = unsafe { slice::from_raw_parts(row.cells, row.cell_count as usize) };
+            assert_ne!(cells[0].background, 0);
+            assert_eq!(cells.last().unwrap().background, cells[0].background);
+            assert_eq!(row.position_count, 1);
+            let pos = unsafe { &*row.positions };
+            assert_eq!((pos.column, pos.width), (0, 2));
+            let text = unsafe { slice::from_raw_parts(row.text, row.text_length as usize) };
+            assert_eq!(text, &['界' as u16]);
+        }
+        unsafe { tc_quota_bytes(h.0) - before }
+    }
+
+    for rows in [100, 1] {
+        let baseline = retained(80, rows, "");
+        assert_eq!(retained(1024, rows, ""), baseline);
+        for erase in ["X", "K", "P"] {
+            let narrow = retained(80, rows, erase);
+            let wide = retained(1024, rows, erase);
+            eprintln!("{rows} styled rows, CSI {erase}: baseline {baseline}, 80 columns {narrow}, 1024 columns {wide}");
+            assert_eq!((narrow, wide), (baseline, baseline), "{rows} rows, CSI {erase}");
+        }
+    }
 }
 
 #[test]
@@ -217,16 +270,10 @@ fn dense_format_positions_fit_the_snapshot_on_either_screen() {
         let (native, managed) = h.snapshot_costs();
         assert!(native <= ALLOWANCE);
         assert!(managed >= buffer_bytes + 256 + 256 + 24 + 24);
+        // Even tightly packed text and positions cannot fit.
+        assert_eq!(h.exports(), 0);
+        h.assert_snapshot_refused(buffer_bytes - 1);
         unsafe {
-            // Even tightly packed text and positions cannot fit.
-            assert_eq!(tc_set_limit(h.0, before + buffer_bytes - 1), 0);
-            let mut refused = MaybeUninit::uninit();
-            assert_eq!(tc_snapshot(h.0, refused.as_mut_ptr()), 2);
-            assert_eq!(refused.assume_init().row_count, 0);
-            assert_eq!(tc_quota_bytes(h.0), before);
-            assert_eq!(h.exports(), 0);
-            assert_eq!(h.snapshot_costs(), (native, managed));
-
             assert_eq!(tc_set_limit(h.0, before + ALLOWANCE), 0);
             let view = h.snapshot();
             assert_eq!(view.row_count, 1);

@@ -104,6 +104,30 @@ fn export(model: &mut Model, label: &str) {
 }
 
 #[test]
+fn snapshot_reads_each_stored_column_at_most_once() {
+    for input in [
+        "ABC",
+        "A界B",
+        "\x1b[41m\x1b[2K界\x1b[1023Gx\x1b[1023G\x1b[X",
+        "\x1b[41m\x1b[2K界\x1b[1024G\u{feff}",
+        "\x1b[41m\x1b[2K\x1b[1024G\u{feff}",
+        "\x1b[41m\x1b[2K\x1b[1024GZ",
+    ] {
+        let mut model = Model::new(1024, 1, 100, 1);
+        model.feed(0, input.as_bytes(), 0).unwrap();
+        super::DISPLAY_CELL_READS.set(Some(Vec::new()));
+        let view = model.snapshot().unwrap();
+        let mut reads = super::DISPLAY_CELL_READS.take().unwrap();
+        assert_eq!(view.row_count, 1);
+        assert!(!reads.is_empty());
+        let count = reads.len();
+        reads.sort_unstable();
+        reads.dedup();
+        assert_eq!(count, reads.len(), "repeated cell read for {input:?}");
+    }
+}
+
+#[test]
 #[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
 fn snapshot_allocations_fit_the_admitted_expansion() {
     for lines in [0, 100, 2000] {
