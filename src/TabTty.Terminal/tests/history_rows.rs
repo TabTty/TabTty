@@ -365,12 +365,12 @@ fn edits_reflow_and_eviction_preserve_both_wrapped_positions() {
             First::History => assert_eq!(h.history().fragments[1], wrapped("X")),
             First::Reflow => {}
         }
-        h.prepare_resize(5, 2).apply(0);
+        effects::assert_empty(&h.prepare_resize(5, 2).apply(0));
         assert_eq!(h.rows()[0], SnapshotRow {
             text: "e\u{301}AB X".into(),
             at: HistoryPoint { line, offset: 0 },
         });
-        h.prepare_resize(4, 2).apply(0);
+        effects::assert_empty(&h.prepare_resize(4, 2).apply(0));
         assert_eq!(h.history().fragments[1], wrapped("X"));
         h.receive(&"\x1bE".repeat(99));
         let rows = h.history().fragments;
@@ -379,7 +379,7 @@ fn edits_reflow_and_eviction_preserve_both_wrapped_positions() {
         assert_ne!(rows[1].at.line, line);
         assert_eq!((rows[1].at.offset, rows[1].stored), (0, 0));
         assert_eq!(h.rows()[0], edited);
-        h.prepare_resize(6, 2).apply(0);
+        effects::assert_empty(&h.prepare_resize(6, 2).apply(0));
         assert_eq!(h.history().fragments[0], wrapped("X"));
     }
 }
@@ -442,7 +442,7 @@ fn page_cuts_respect_cluster_utf8_and_escaped_json_costs() {
 fn empty_wrapped_rows_do_not_hide_or_duplicate_a_cluster() {
     let h = Handle::create(8, 5, 100, 0, false);
     h.receive("\x1b[3g界\t");
-    h.prepare_resize(2, 5).apply(0);
+    effects::assert_empty(&h.prepare_resize(2, 5).apply(0));
     assert!(h.rows().len() > 1);
     let all = h.history();
     for range in [Some(&all.view.range), None] {

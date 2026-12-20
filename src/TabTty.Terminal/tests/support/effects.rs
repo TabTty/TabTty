@@ -23,6 +23,13 @@ pub fn call_with_sentinels(call: impl FnOnce(&mut Effects) -> i32) -> (i32, Effe
 }
 
 #[track_caller]
+pub fn expect_success(call: impl FnOnce(&mut Effects) -> i32) -> Effects {
+    let (status, out) = call_with_sentinels(call);
+    assert_eq!(status, 0);
+    out
+}
+
+#[track_caller]
 pub fn expect_empty(expected_status: i32, call: impl FnOnce(&mut Effects) -> i32) -> Effects {
     let (status, out) = call_with_sentinels(call);
     assert_eq!(status, expected_status);
@@ -36,8 +43,7 @@ pub fn expect_recording_only(expected_status: i32, call: impl FnOnce(&mut Effect
     if expected_status != 0 {
         return expect_empty(expected_status, call);
     }
-    let (status, out) = call_with_sentinels(call);
-    assert_eq!(status, expected_status);
+    let out = expect_success(call);
     assert_no_receive_effects(&out);
     out
 }

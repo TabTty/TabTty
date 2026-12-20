@@ -1,4 +1,3 @@
-use std::mem::MaybeUninit;
 use tabtty_terminal::*;
 
 #[path = "support/effects.rs"]
@@ -34,10 +33,9 @@ impl Session {
     }
 
     fn eof(&self, expected: &[u8]) {
-        let mut out = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_complete(self.display.0, 0, out.as_mut_ptr()), 0);
-            effects::assert_recording(out.assume_init_ref(), expected, "");
+            let out = effects::expect_recording_only(0, |out| tc_complete(self.display.0, 0, out));
+            effects::assert_recording(&out, expected, "");
         }
     }
 }

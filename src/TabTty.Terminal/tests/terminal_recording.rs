@@ -236,7 +236,7 @@ fn only_applied_part_transitions_invalidate_a_prepared_resize() {
                 let mut required = 0;
                 assert_eq!(tc_part_end_required(display.0, formats, 1, &mut required), 0);
                 effects::end_part(display.0, formats, 3, 4, abort, 1);
-                plan.apply(0);
+                effects::assert_empty(&plan.apply(0));
 
                 let plan = display.prepare_resize(8, 2);
                 let end = effects::end_part(display.0, formats, 1, 2, abort, 0);

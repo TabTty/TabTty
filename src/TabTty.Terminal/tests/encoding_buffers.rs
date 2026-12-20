@@ -2,6 +2,11 @@ use std::ptr;
 use tabtty_terminal::{tc_encode_legacy, tc_encode_utf8};
 
 #[cfg(windows)]
+use tabtty_terminal::{tc_part_end, Effects};
+#[cfg(windows)]
+#[path = "support/effects.rs"]
+pub mod effects;
+#[cfg(windows)]
 #[path = "support/encodings.rs"]
 mod encodings;
 
@@ -112,11 +117,11 @@ fn all_profile_encodings_admit_their_declared_workspace_and_convert_the_same_inp
             assert_eq!(tc_transmit_boundaries(page, input.as_ptr(), 1, 0, bytes.as_ptr(), 1,
                 ptr::null_mut(), ptr::null_mut(), 0, &mut written), 0);
             assert_eq!(written, 1);
-            let mut effect = std::mem::MaybeUninit::uninit();
             assert_eq!(tabtty_terminal::tc_set_limit(handle, u64::MAX), 0);
-            assert_eq!(tc_feed(handle, 0, bytes.as_ptr(), 1, 4, effect.as_mut_ptr()), 0);
-            let effect = effect.assume_init();
+            let effect = effects::expect_success(|out| tc_feed(handle, 0, bytes.as_ptr(), 1, 4, out));
+            assert_eq!(effect.recording_refused, 0);
             assert_eq!(effect.observation_count, 1);
+            assert!(!effect.observations.is_null());
             assert_eq!((*effect.observations).scalar, u32::from(b'A'));
             tc_destroy(handle);
         }

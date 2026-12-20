@@ -1188,22 +1188,30 @@ mod tests {
         }
 
         fn receive_both(&mut self, bytes: &[u8], source: u32) -> Vec<u8> {
+            unsafe { Self::copy_text(self.receive_both_effects(bytes, source)) }
+        }
+
+        fn receive_both_effects(&mut self, bytes: &[u8], source: u32) -> Effects {
             if self.owner == 0 { self.begin_formats(1); }
-            self.feed(bytes, source)
+            self.feed_effects(bytes, source)
         }
 
         fn feed(&mut self, bytes: &[u8], source: u32) -> Vec<u8> {
-            let result = self.feed_effects(bytes, source);
+            unsafe { Self::copy_text(self.feed_effects(bytes, source)) }
+        }
+
+        unsafe fn copy_text(result: Effects) -> Vec<u8> {
             assert_eq!(result.recording_refused, 0);
-            unsafe { slice::from_raw_parts(result.text, result.text_length as usize).to_vec() }
+            assert!(!result.text.is_null());
+            slice::from_raw_parts(result.text, result.text_length as usize).to_vec()
         }
 
         fn feed_effects(&mut self, bytes: &[u8], source: u32) -> Effects {
             let display = &mut self.display as *mut Model as *mut c_void;
-            let mut out = std::mem::MaybeUninit::uninit();
-            assert_eq!(unsafe { tc_feed(display, source, bytes.as_ptr(), bytes.len() as u32,
-                self.formats & Model::RECORD_TERMINAL, out.as_mut_ptr()) }, 0);
-            unsafe { out.assume_init() }
+            test_effects::expect_success(|out| unsafe {
+                tc_feed(display, source, bytes.as_ptr(), bytes.len() as u32,
+                    self.formats & Model::RECORD_TERMINAL, out)
+            })
         }
 
         fn resize(&mut self, columns: i32, apply: bool) -> Vec<u8> {
@@ -1225,8 +1233,7 @@ mod tests {
         }
 
         fn check_recordings(&mut self, input: &[u8], text: &[u8], terminal: &str) {
-            if self.owner == 0 { self.begin_formats(1); }
-            let out = self.feed_effects(input, 0);
+            let out = self.receive_both_effects(input, 0);
             unsafe { super::test_effects::assert_recording(&out, text, terminal); }
         }
 
@@ -2496,8 +2503,11 @@ mod tests {
         batch.extend_from_slice(b"\n\x1b[6n");
         session.begin_part(Model::RECORD_TEXT, 1);
         let result = session.feed_effects(&batch, 0);
-        assert_eq!((result.text_length, result.recording_refused), (0, 1));
-        assert_ne!(result.reply_length, 0);
+        assert_eq!((result.text_length, result.terminal_length, result.recording_refused), (0, 0, 1));
+        let expected = b"\x08\x1b[40;65R";
+        assert_eq!(result.reply_length as usize, expected.len());
+        assert!(!result.replies.is_null());
+        assert_eq!(unsafe { slice::from_raw_parts(result.replies, expected.len()) }, expected);
         assert_eq!(row_text(&mut session.display, 0), "x".repeat(120));
     }
     #[test]

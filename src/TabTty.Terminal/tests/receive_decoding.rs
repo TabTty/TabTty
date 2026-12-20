@@ -209,6 +209,8 @@ impl Session {
 
     unsafe fn collect(&mut self, display: Effects) {
         assert_eq!(display.recording_refused, 0);
+        assert!(!display.replies.is_null() && !display.text.is_null());
+        assert!(!display.terminal.is_null() && !display.observations.is_null());
         self.output.bells += display.reserved0 >> 8;
         self.output.replies.extend_from_slice(slice::from_raw_parts(display.replies, display.reply_length as usize));
         self.output.text.extend_from_slice(slice::from_raw_parts(display.text, display.text_length as usize));
@@ -266,11 +268,9 @@ impl Session {
     }
 
     fn eof(&mut self) {
-        let mut display = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_complete(self.display.0, self.receive_flags(),
-                display.as_mut_ptr()), 0);
-            self.collect(display.assume_init());
+            let display = effects::expect_success(|out| tc_complete(self.display.0, self.receive_flags(), out));
+            self.collect(display);
         }
     }
 }
