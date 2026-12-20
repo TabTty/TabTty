@@ -12,12 +12,37 @@ pub struct Admission {
     receive: u64,
 }
 
+impl Admission {
+    // A deferred reply takes the receive ticket. Insert a replacement
+    // reservation immediately behind it, ahead of any newer input.
+    unsafe fn enqueue(&mut self, tickets: *mut u64, capacity: u32, after: Option<u64>) -> i32 {
+        if self.waiting >= capacity {
+            return -1;
+        }
+        let n = self.waiting as usize;
+        let queue = slice::from_raw_parts_mut(tickets, n + 1);
+        let at = match after {
+            None => n,
+            Some(id) if self.current == id => 0,
+            Some(id) => match queue[..n].iter().position(|&ticket| ticket == id) {
+                Some(index) => index + 1,
+                None => return -2,
+            },
+        };
+        queue.copy_within(at..n, at + 1);
+        self.last += 1;
+        queue[at] = self.last;
+        self.waiting += 1;
+        0
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tc_order_enter(
     state: &mut Admission,
     tickets: *mut u64,
     capacity: u32,
-    id: u64,
+    wait: u64,
 ) -> i32 {
     if state.closed != 0 {
         return -2;
@@ -27,16 +52,10 @@ pub unsafe extern "C" fn tc_order_enter(
         state.current = state.last;
         return 1;
     }
-    if id == 0 {
+    if wait == 0 {
         return 0;
-    } // Non-blocking observation.
-    if state.waiting >= capacity {
-        return -1;
     }
-    state.last += 1;
-    *tickets.add(state.waiting as usize) = state.last;
-    state.waiting += 1;
-    0
+    state.enqueue(tickets, capacity, None)
 }
 
 // The in-flight writer still owns its result. No queued operation was issued.
@@ -74,25 +93,14 @@ pub unsafe extern "C" fn tc_order_deferred_reply(
     if id == 0 {
         return 0;
     }
-    if state.waiting >= capacity {
-        return u64::MAX;
-    }
-    let n = state.waiting as usize;
-    let queue = slice::from_raw_parts_mut(tickets, n + 1);
-    let next = if state.current == id {
-        0
-    } else {
-        match queue[..n].iter().position(|&ticket| ticket == id) {
-            Some(index) => index + 1,
-            None => return 0,
+    match state.enqueue(tickets, capacity, Some(id)) {
+        -1 => u64::MAX,
+        0 => {
+            state.receive = state.last;
+            id
         }
-    };
-    queue.copy_within(next..n, next + 1);
-    state.last += 1;
-    state.receive = state.last;
-    queue[next] = state.receive;
-    state.waiting += 1;
-    id
+        _ => 0,
+    }
 }
 
 #[no_mangle]
@@ -105,17 +113,14 @@ pub extern "C" fn tc_order_reply(state: &mut Admission) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn tc_order_received(state: &mut Admission, tickets: *mut u64) -> u64 {
     let id = std::mem::take(&mut state.receive);
-    if id != 0 {
-        if state.current == id {
-            return tc_order_release(state, tickets);
-        }
-        tc_order_cancel(state, tickets, id);
-    }
-    0
+    tc_order_cancel(state, tickets, id)
 }
 
+// Return the successor to notify if cancellation raced a grant.
 #[no_mangle]
-pub unsafe extern "C" fn tc_order_cancel(state: &mut Admission, tickets: *mut u64, id: u64) -> i32 {
+pub unsafe extern "C" fn tc_order_cancel(state: &mut Admission, tickets: *mut u64, id: u64) -> u64 {
+    if id == 0 { return 0; }
+    if id == state.current { return tc_order_release(state, tickets); }
     if state.waiting == 0 {
         return 0;
     }
@@ -123,7 +128,6 @@ pub unsafe extern "C" fn tc_order_cancel(state: &mut Admission, tickets: *mut u6
     if let Some(index) = queue.iter().position(|waiting| *waiting == id) {
         queue.copy_within(index + 1.., index);
         state.waiting -= 1;
-        return 1;
     }
     0
 }
@@ -535,6 +539,29 @@ mod session_contracts {
     }
 
     #[test]
+    fn full_queue_retries_once_and_cancelling_a_grant_hands_off_once() {
+        let mut order = Admission::default();
+        let mut storage = [0; 4];
+        let queue = storage.as_mut_ptr();
+        unsafe {
+            assert_eq!(tc_order_enter(&mut order, queue, 0, 0), 1);
+            assert_eq!(tc_order_enter(&mut order, queue, 0, 0), 0);
+            assert_eq!(tc_order_receive(&mut order, queue, 0), -1);
+            assert_eq!(tc_order_receive(&mut order, queue, 1), 0);
+            assert_eq!(tc_order_enter(&mut order, queue, 1, 1), -1);
+            assert_eq!(tc_order_enter(&mut order, queue, 2, 1), 0);
+            assert_eq!(tc_order_deferred_reply(&mut order, queue, 2), u64::MAX);
+            assert_eq!(tc_order_deferred_reply(&mut order, queue, 4), 2);
+            assert_eq!(tc_order_reply(&mut order), 4);
+            assert_eq!(tc_order_release(&mut order, queue), 2);
+            assert_eq!(tc_order_cancel(&mut order, queue, 2), 4);
+            assert_eq!(tc_order_cancel(&mut order, queue, 2), 0);
+            assert_eq!(tc_order_release(&mut order, queue), 3);
+            assert_eq!(tc_order_release(&mut order, queue), 0);
+        }
+    }
+
+    #[test]
     fn ending_a_paste_mid_receive_keeps_the_later_query_ahead_of_new_input() {
         unsafe {
             let mut order: Admission = std::mem::zeroed();
@@ -542,9 +569,9 @@ mod session_contracts {
             let queue = storage.as_mut_ptr();
             assert_eq!(tc_order_enter(&mut order, queue, 5, 0), 1);
             assert_eq!(tc_order_receive(&mut order, queue, 5), 0);
-            assert_eq!(tc_order_enter(&mut order, queue, 5, 3), 0);
-            assert_eq!(tc_order_enter(&mut order, queue, 5, 4), 0);
-            assert_eq!(tc_order_cancel(&mut order, queue, 3), 1);
+            assert_eq!(tc_order_enter(&mut order, queue, 5, 1), 0);
+            assert_eq!(tc_order_enter(&mut order, queue, 5, 1), 0);
+            assert_eq!(tc_order_cancel(&mut order, queue, 3), 0);
             let deferred = tc_order_deferred_reply(&mut order, queue, 5);
             assert_eq!(tc_order_release(&mut order, queue), deferred);
             let later_query = tc_order_reply(&mut order);

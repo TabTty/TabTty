@@ -200,6 +200,18 @@ consume these results without reconstructing mutable terminal state.
 
 ### Key input and transmit progress
 
+Rust assigns session tickets and reserves the next receive position directly
+after a deferred reply. C# supplies queue storage and registers notifications.
+If registration fails, cancel that ticket before releasing the lock.
+`tc_order_cancel` returns the 64-bit successor ticket to notify when a grant
+raced cancellation, or zero when no notification is due.
+
+If a Telnet negotiation reply cannot be queued or its notification cannot
+be registered, stop new submissions before releasing the protocol lock.
+With a held writer and an incoming DO BINARY, a queued CR follows WILL
+BINARY on success. On registration failure, no CR can reach the wire
+while the receiver finalizes the failed delivery.
+
 `tc_encode_utf8` and `tc_encode_legacy` validate UTF-16 and measure the full
 encoded input, including the final JIS shift, within the 1 MiB output limit.
 After successful measurement, `required` gives the exact byte count. A null

@@ -203,6 +203,7 @@ try
     }
     if (args is ["--session-input-order"])
     {
+        await SessionOrderContracts.CheckAsync();
         await MacroContracts.SessionCharacterSetsAsync();
         await ArchitectureOwnershipContracts.OrdinaryTextEchoKeepsOnlyDefiniteCompleteUnitsAsync();
         await DirectKeypadEnterUsesSessionMappingAsync();

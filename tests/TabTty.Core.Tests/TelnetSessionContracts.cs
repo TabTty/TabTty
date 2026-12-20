@@ -553,9 +553,73 @@ internal static class TelnetSessionContracts
 
     public static async Task RejectedBinaryReplyStopsSubmissionBeforeFinalization()
     {
+        await CheckBinaryReplyRegistrationAsync(null);
+        await CheckBinaryReplyRegistrationAsync(new OperationCanceledException());
+        await CheckBinaryReplyRegistrationAsync(new IOException("Failed to register the negotiation reply."));
         await CheckBinaryFailureAsync(malformed: false);
         await CheckBinaryFailureAsync(malformed: true);
         await CheckShutdownBeforeBinaryReplyAsync();
+    }
+
+    private static async Task CheckBinaryReplyRegistrationAsync(Exception? failure)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        using var receive = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var wire = new QueuedWritePeer { Incoming = [255, 253, 0] };
+        wire.Resume();
+        var finalizing = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int registrations = 0;
+        var writer = new SessionOrderGate(() =>
+        {
+            if (++registrations == 1 && failure is not null)
+            {
+                if (failure is OperationCanceledException) receive.Cancel();
+                throw failure;
+            }
+            return new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        });
+        var transport = new SessionTransport(wire, ConnectionProfile.CreateTelnet("BINARY", "localhost"),
+            (80, 24), (_, _, _) => Task.CompletedTask, (_, _) => Task.CompletedTask, (_, _) => Task.CompletedTask,
+            receiveFailed: (_, error) => { finalizing.SetResult(error); return finish.Task.WaitAsync(token); },
+            writer: writer);
+        try
+        {
+            await transport.StartAsync(token);
+            wire.Payload.SetLength(0);
+            await writer.WaitAsync(token);
+            Task<ReceiveOutcome> reading;
+            ValueTask<TransportSendResult> sending;
+            try
+            {
+                reading = transport.ReceiveAsync(receive.Token);
+                await Task.WhenAny(reading, finalizing.Task).WaitAsync(token);
+                if (registrations != 1) throw new IOException("The reply did not queue behind the active writer.");
+                sending = transport.SubmitPayloadAsync([13], token);
+            }
+            finally { writer.Release(); }
+            var result = await sending.AsTask().WaitAsync(token);
+            ExpectBytes(wire.Payload.ToArray(), failure is null ? [255, 251, 0, 13] : []);
+            if (failure is null)
+            {
+                await reading;
+                await transport.CompleteControlWritesAsync(token);
+                return;
+            }
+            if (!result.DefinitelyUnsent || transport.AcceptsTerminalWork ||
+                !finalizing.Task.IsCompletedSuccessfully || !ReferenceEquals(await finalizing.Task, failure))
+                throw new IOException("Failed reply registration did not seal input before receive finalization.");
+            finish.SetResult();
+            try { await reading; throw new IOException("Lost the reply registration error."); }
+            catch (Exception error) when (ReferenceEquals(error, failure)) { }
+        }
+        finally
+        {
+            finish.TrySetResult();
+            await transport.DisconnectAsync().WaitAsync(token);
+            await transport.ActualRelease.WaitAsync(token);
+        }
     }
 
     private static async Task CheckShutdownBeforeBinaryReplyAsync()

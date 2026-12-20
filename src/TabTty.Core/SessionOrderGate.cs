@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace TabTty.Core;
 
-internal sealed class SessionOrderGate
+internal sealed class SessionOrderGate(Func<TaskCompletionSource>? createNotification = null)
 {
     private readonly Dictionary<ulong, TaskCompletionSource> notifications = [];
     private Admission state;
@@ -51,37 +51,40 @@ internal sealed class SessionOrderGate
         lock (notifications)
         {
             ulong id = reply ? ClaimReply(deferred) : 0;
-            bool reserved = id != 0;
-            if (reserved)
+            if (id != 0)
             {
                 if (id == state.Current) return Task.CompletedTask;
             }
             else
             {
-                int result = Enter(0);
+                int result = Enter(wait: true);
+                if (result == -1)
+                {
+                    GrowQueue();
+                    result = Enter(wait: true);
+                }
                 if (result == -2) return Task.FromException(new TransportClosedException());
                 if (result > 0) return Task.CompletedTask;
-                id = checked(state.Last + 1);
+                id = state.Last;
             }
-            return RegisterWaiter(id, token, enter: !reserved);
+            return RegisterWaiter(id, token);
         }
     }
 
     // Call while holding notifications. A reserved turn is already in the native queue.
-    private Task RegisterWaiter(ulong id, CancellationToken token, bool enter)
+    private Task RegisterWaiter(ulong id, CancellationToken token)
     {
-        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        notifications.Add(id, ready);
         try
         {
-            if (enter && Enter(id) < 0)
-            {
-                GrowQueue();
-                Enter(id);
-            }
+            var ready = createNotification?.Invoke() ?? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            notifications.Add(id, ready);
+            return token.CanBeCanceled ? AwaitGrant(ready.Task, id, token) : ready.Task;
         }
-        catch { notifications.Remove(id); throw; }
-        return token.CanBeCanceled ? AwaitGrant(ready.Task, id, token) : ready.Task;
+        catch
+        {
+            Cancel(id);
+            throw;
+        }
     }
 
     internal unsafe Task TelnetTurn(TelnetProtocol protocol, bool reply, CancellationToken token,
@@ -103,14 +106,14 @@ internal sealed class SessionOrderGate
             if (result < 0) return Task.FromException(new TransportClosedException());
             framing = new(binary != 0);
             if (result > 0) return Task.CompletedTask;
-            return RegisterWaiter(state.Last, token, enter: false);
+            return RegisterWaiter(state.Last, token);
         }
     }
 
     internal bool TryWait(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        lock (notifications) return Enter(0) > 0;
+        lock (notifications) return Enter(wait: false) > 0;
     }
 
     private async Task AwaitGrant(Task ready, ulong id, CancellationToken token)
@@ -118,11 +121,7 @@ internal sealed class SessionOrderGate
         try { await ready.WaitAsync(token).ConfigureAwait(false); }
         catch (OperationCanceledException)
         {
-            lock (notifications)
-            {
-                if (Remove(id)) notifications.Remove(id);
-                else if (state.Current == id) GrantNext(); // Cancellation raced a grant, not closure.
-            }
+            lock (notifications) Cancel(id);
             throw;
         }
     }
@@ -143,15 +142,16 @@ internal sealed class SessionOrderGate
         lock (notifications) GrantNext();
     }
 
-    private unsafe int Enter(ulong id)
+    private unsafe int Enter(bool wait)
     {
         fixed (ulong* queue = tickets)
-            return Native.Enter(ref state, queue, (uint)tickets.Length, id);
+            return Native.Enter(ref state, queue, (uint)tickets.Length, wait ? 1UL : 0UL);
     }
 
-    private unsafe bool Remove(ulong id)
+    private unsafe void Cancel(ulong id)
     {
-        fixed (ulong* queue = tickets) return Native.Cancel(ref state, queue, id) != 0;
+        notifications.Remove(id);
+        fixed (ulong* queue = tickets) Notify(Native.Cancel(ref state, queue, id));
     }
 
     private unsafe void GrantNext()
@@ -188,9 +188,9 @@ internal sealed class SessionOrderGate
         internal static extern int TelnetWriter(NativeTelnetNegotiation protocol, ref Admission state,
             ulong* queue, uint capacity, int reply, out int binary);
         [DllImport("tabtty_terminal", EntryPoint = "tc_order_enter")]
-        internal static extern int Enter(ref Admission state, ulong* queue, uint capacity, ulong id);
+        internal static extern int Enter(ref Admission state, ulong* queue, uint capacity, ulong wait);
         [DllImport("tabtty_terminal", EntryPoint = "tc_order_cancel")]
-        internal static extern int Cancel(ref Admission state, ulong* queue, ulong id);
+        internal static extern ulong Cancel(ref Admission state, ulong* queue, ulong id);
         [DllImport("tabtty_terminal", EntryPoint = "tc_order_release")]
         internal static extern ulong Release(ref Admission state, ulong* queue);
     }

@@ -147,7 +147,8 @@ internal sealed class SessionTransport
     internal SessionTransport(ISessionWire? wire, ConnectionProfile profile, (int Columns, int Rows) grid,
         TerminalPayloadConsumer consume, Func<bool, CancellationToken, Task> remoteEchoChanged,
         Func<byte[], CancellationToken, Task> receiveEof, Func<SerialSettings, ISessionWire>? openSerial = null,
-        Func<byte[], Exception, Task>? receiveFailed = null, Action? abortSession = null)
+        Func<byte[], Exception, Task>? receiveFailed = null, Action? abortSession = null,
+        SessionOrderGate? writer = null)
     {
         this.wire = wire;
         this.profile = profile;
@@ -159,7 +160,7 @@ internal sealed class SessionTransport
         receiveMemory = ApplicationResources.Receive.Reserve(ReceiveWorkspace + (IsTelnet ? TelnetWorkspace : 0));
         Progress = new(IsSsh);
         reader = new();
-        writer = new();
+        this.writer = writer ?? new();
         geometryWriter = new();
         this.openSerial = openSerial ?? NativeSerialSessionWire.Open;
         if (profile.Type == "telnet")
@@ -380,18 +381,23 @@ internal sealed class SessionTransport
                             try { reply = (writer.TelnetTurn(telnet, true, default, out _), ownership); }
                             catch { ownership.Dispose(); throw; }
                         }
-                        catch (ResourceLimitException limit)
+                        catch (Exception error)
                         {
-                            // The limit was reached after parsing. Complete any
-                            // outstanding NVT CR before sealing the failed interval.
-                            parseFailure ??= limit;
+                            // Reserving the turn can consume the negotiation barrier
+                            // even if registering the writer notification then fails.
+                            parseFailure ??= error;
+                        }
+                    }
+                    if (parseFailure is not null)
+                    {
+                        // Seal submission before exposing an unacknowledged BINARY mode.
+                        StopSubmissionAfterFailure(parseFailure);
+                        if (received.response.Length != 0 && reply is null)
+                        {
                             byte[] tail = CompleteReceive(out _);
                             if (tail.Length != 0) received.body = [.. received.body, .. tail];
                         }
                     }
-                    // A later parse error can discard a reply after BINARY changed.
-                    // Close admission before exposing that unacknowledged mode.
-                    if (parseFailure is not null) StopSubmissionAfterFailure(parseFailure);
                 }
                 if (reply is { } reserved)
                 {
