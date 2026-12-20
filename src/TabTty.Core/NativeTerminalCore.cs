@@ -48,9 +48,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     private readonly CoreHandle handle;
     private readonly ResourceQuota quota;
     private readonly ResourceReservation memory;
-    private readonly Dictionary<long, TerminalSnapshot.Row> rowCache = new();
-    private readonly HashSet<long> visibleIds = new();
-    private readonly List<long> expiredIds = new();
+    private readonly WeakReference<TerminalSnapshot?> cachedSnapshot = new(null);
     private bool disposed, completed;
     // One source preview, its fixed parameter buffer and bounded parser stack.
     private const int PreviewWorkspaceBytes = 16 * 1024;
@@ -608,32 +606,27 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         {
             int count = checked((int)snapshot.RowCount);
             var result = new TerminalSnapshot.Row[count];
-            visibleIds.Clear();
+            // Let admission reclaim an unowned snapshot before borrowing its rows.
+            cachedSnapshot.TryGetTarget(out var previousSnapshot);
             for (int index = 0; index < count; index++)
             {
                 RowView row = snapshot.Rows[index];
-                visibleIds.Add(row.Id);
-                if (!rowCache.TryGetValue(row.Id, out TerminalSnapshot.Row cached) ||
+                if (previousSnapshot is null || !previousSnapshot.TryGetRow(row.Id, out var cached) ||
                     cached.DisplayRevision != row.DisplayRevision || cached.LogicalId != row.LogicalId ||
                     cached.LogicalOffset != row.LogicalOffset || cached.SoftWrapToNext != (row.SoftWrap != 0))
-                {
                     cached = MaterializeRow(row, copies);
-                    rowCache[row.Id] = cached;
-                }
                 result[index] = cached;
             }
-            expiredIds.Clear();
-            foreach (long id in rowCache.Keys)
-                if (!visibleIds.Contains(id)) expiredIds.Add(id);
-            foreach (long id in expiredIds) rowCache.Remove(id);
             var rows = new TerminalSnapshot(result, (snapshot.Flags & 4) != 0, snapshot.CursorRow,
                 snapshot.CursorColumn, snapshot.Columns, snapshot.ScreenRows, snapshot.ScreenStart,
                 (snapshot.Flags & 1) != 0, (TerminalCursorShape)snapshot.CursorShape,
-                (snapshot.Flags & 2) != 0, DecodeMouseMode(snapshot.MouseTracking, snapshot.MouseGeneration), admittedCopies: copies)
+                (snapshot.Flags & 2) != 0, DecodeMouseMode(snapshot.MouseTracking, snapshot.MouseGeneration),
+                admittedCopies: copies, previous: previousSnapshot)
             {
                 LayoutEpoch = LayoutEpoch
             };
             GC.KeepAlive(handle);
+            cachedSnapshot.SetTarget(rows);
             resultSnapshot = rows;
             return true;
         }
@@ -797,9 +790,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         disposed = true;
         handle.Dispose();
         memory.Dispose();
-        rowCache.Clear();
-        visibleIds.Clear();
-        expiredIds.Clear();
+        cachedSnapshot.SetTarget(null);
     }
 
     internal sealed class CoreHandle : SafeHandleZeroOrMinusOneIsInvalid

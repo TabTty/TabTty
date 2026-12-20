@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -15,6 +16,9 @@ internal static class NativeTerminalContracts
         RejectedOperationPublishesNothingAndOwnedSnapshotSurvives();
         RefusedCreationDoesNotStartAManagedTerminal();
         RefusedSnapshotKeepsTheNativeTerminal();
+        ReleasedSnapshotMakesRoomForTheAlternateScreen();
+        LiveSnapshotSharesUnchangedRows();
+        AlternateSnapshotAllocationIsIndependentOfCachedHistory();
         DisplayResizeHoldsOnlyItsOwnPeakUntilConsumed();
         ReflowKeepsReceiveOrderAndEchoSeparate();
         RecordingTextPreservesDisplayRepliesAndTerminal();
@@ -244,6 +248,96 @@ internal static class NativeTerminalContracts
                 throw new InvalidOperationException("A refused snapshot changed or handed off the native terminal.");
         }
         finally { terminal.ReleaseNativeState(); }
+    }
+
+    private static void ReleasedSnapshotMakesRoomForTheAlternateScreen()
+    {
+        const long limit = 64L * 1024 * 1024;
+        var quota = new ResourceQuota(limit, collectOnPressure: false);
+        var terminal = new TerminalOutput(80, 4000, 5, "utf-8", false, 1, quota);
+        try
+        {
+            string batch = string.Concat(Enumerable.Repeat("ab\r\n", 100));
+            for (int i = 0; i < 20; i++) Feed(terminal, batch);
+            using var pressure = HoldRemainingBudget(terminal, quota);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            var alternate = terminal.GetRows();
+            if (!alternate.IsAlternateScreen || alternate.Count != 1 || alternate[0] != "X")
+                throw new InvalidOperationException("Reclaiming the normal snapshot changed the alternate screen.");
+        }
+        finally { terminal.ReleaseNativeState(); }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static ResourceReservation HoldRemainingBudget(TerminalOutput terminal, ResourceQuota quota)
+        {
+            var normal = terminal.GetRows();
+            Feed(terminal, "\x1b[?47hX");
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            var pressure = quota.Reserve(limit - quota.Used);
+            GC.KeepAlive(normal);
+            return pressure;
+        }
+    }
+
+    private static void LiveSnapshotSharesUnchangedRows()
+    {
+        var terminal = new TerminalOutput(20, 100, 4);
+        try
+        {
+            Feed(terminal, "retained 界\r\nedit");
+            var before = terminal.GetRows();
+            var cells = before.GetCells(0);
+            Feed(terminal, "ed");
+            var after = terminal.GetRows();
+            if (before[1] != "edit" || after[1] != "edited" || cells.IsEmpty ||
+                !ReferenceEquals(before[0], after[0]) || !cells.Equals(after.GetCells(0)))
+                throw new InvalidOperationException("Editing one row lost shared text or cells from an unchanged row.");
+        }
+        finally { terminal.ReleaseNativeState(); }
+    }
+
+    private static void AlternateSnapshotAllocationIsIndependentOfCachedHistory()
+    {
+        // tc_snapshot_copy_required for the single X below, including snapshot and row storage.
+        const long oneRowBudget = 840;
+        // 1,931 also fills a dictionary to a growth boundary on .NET 10.
+        foreach (int lines in new[] { 0, 100, 1_931, 2_000, 20_000 })
+        {
+            long allocated = Measure(lines);
+            // Exclude one-time runtime allocations. Each sample starts with a fresh terminal and cache.
+            if (allocated > oneRowBudget) allocated = Math.Min(allocated, Measure(lines));
+            if (allocated > oneRowBudget)
+                throw new InvalidOperationException(
+                    $"One alternate row allocated {allocated} bytes after caching {lines} lines, exceeding {oneRowBudget}.");
+        }
+
+        static long Measure(int lines)
+        {
+            var terminal = new TerminalOutput(80, 24_000, 5);
+            try
+            {
+                if (lines > 0) Feed(terminal, string.Join("\r\n", Enumerable.Repeat("ab", lines)));
+                var normal = terminal.GetRows();
+                if (normal.IsAlternateScreen || normal.Count < lines)
+                    throw new InvalidOperationException("The normal snapshot did not include the requested history.");
+
+                Feed(terminal, "\x1b[?47hX");
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                var alternate = terminal.GetRows();
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                if (!alternate.IsAlternateScreen || alternate.Count != 1 || alternate[0] != "X")
+                    throw new InvalidOperationException("The alternate snapshot did not contain just X.");
+
+                Feed(terminal, "\x1b[?47l");
+                var restored = terminal.GetRows();
+                if (restored.IsAlternateScreen || !restored.SequenceEqual(normal))
+                    throw new InvalidOperationException("The normal snapshot changed across the screen switch.");
+                return allocated;
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
     }
 
     private static void HeightOnlyResizeKeepsRetainedRowIdentities()

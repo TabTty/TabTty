@@ -19,7 +19,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     }
     private readonly Row[] rows;
     private readonly ResourceReservation? memory;
-    private Dictionary<long, int>? indices;
+    private readonly Dictionary<long, int>? indices;
     private Dictionary<long, int>? logicalIndices;
     public bool IsAlternateScreen { get; }
     internal long LayoutEpoch { get; init; }
@@ -115,6 +115,35 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     public ReadOnlyMemory<TerminalCell> GetCells(int row) => rows[row].Cells;
     internal (long Id, long Revision) DisplayIdentity(int row) => (rows[row].Id, rows[row].DisplayRevision);
 
+    private bool TryGetIndex(long id, out int index)
+    {
+        if (indices is not null) return indices.TryGetValue(id, out index);
+        index = 0;
+        return rows.Length == 1 && rows[0].Id == id;
+    }
+
+    internal bool TryGetRow(long id, out Row row)
+    {
+        bool found = TryGetIndex(id, out int index);
+        row = found ? rows[index] : default;
+        return found;
+    }
+
+    private static Dictionary<long, int>? IndexRows(Row[] rows, TerminalSnapshot? previous)
+    {
+        if (rows.Length <= 1) return null;
+        // The index is immutable and can outlive the rows it originally described.
+        if (previous is not null && previous.Count == rows.Length)
+        {
+            int index = 0;
+            while (index < rows.Length && rows[index].Id == previous.rows[index].Id) index++;
+            if (index == rows.Length) return previous.indices;
+        }
+        var result = new Dictionary<long, int>(rows.Length);
+        for (int index = 0; index < rows.Length; index++) result.Add(rows[index].Id, index);
+        return result;
+    }
+
     internal bool HasSameHighlightText(TerminalSnapshot previous)
     {
         if (ReferenceEquals(this, previous)) return true;
@@ -131,11 +160,13 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
 
     internal TerminalSnapshot(Row[] rows, bool isAlternateScreen, int cursorRow, int cursorColumn, int columns,
         int screenRows, int screenStartRow, bool cursorVisible, TerminalCursorShape cursorShape, bool cursorBlink,
-        TerminalMouseMode mouse, ResourceQuota? budget = null, ResourceReservation? admittedCopies = null)
+        TerminalMouseMode mouse, ResourceQuota? budget = null, ResourceReservation? admittedCopies = null,
+        TerminalSnapshot? previous = null)
     {
         long charge = rows.LongLength * 256 + 256;
         memory = admittedCopies?.Separate(charge) ?? budget?.Reserve(charge);
         this.rows = rows;
+        indices = IndexRows(rows, previous);
         IsAlternateScreen = isAlternateScreen;
         CursorRow = cursorRow;
         CursorColumn = cursorColumn;
@@ -245,9 +276,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         int length = match.EndRow - match.StartRow + 1;
         if (match.StartRow < 0 || length <= 0 || match.EndRow >= previous.Count) return null;
         long anchor = previous.rows[match.StartRow].Id;
-        var lookup = LazyInitializer.EnsureInitialized(ref indices, () => rows
-            .Select(static (row, index) => (row.Id, index)).ToDictionary(static entry => entry.Id, static entry => entry.index));
-        if (lookup.TryGetValue(anchor, out int start) && start + length <= Count)
+        if (TryGetIndex(anchor, out int start) && start + length <= Count)
         {
             bool sameRows = true;
             for (int index = 0; index < length; index++)
@@ -272,9 +301,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     {
         if (previous.IsAlternateScreen != IsAlternateScreen || Count == 0) return 0;
         if (row < 0 || row >= previous.Count) return 0;
-        var lookup = LazyInitializer.EnsureInitialized(ref indices, () => rows
-            .Select(static (entry, index) => (entry.Id, index)).ToDictionary(static entry => entry.Id, static entry => entry.index));
-        if (Columns == previous.Columns && lookup.TryGetValue(previous.rows[row].Id, out int index)) return index;
+        if (Columns == previous.Columns && TryGetIndex(previous.rows[row].Id, out int index)) return index;
         return MapPoint(previous, row, 0, end: false)?.Row ?? 0;
     }
 
