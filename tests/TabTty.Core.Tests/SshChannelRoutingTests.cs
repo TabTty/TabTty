@@ -170,8 +170,10 @@ internal static class SshChannelRoutingTests
                 return Task.CompletedTask;
             }, token), token);
             await registered.Task.WaitAsync(token);
-            delayed.Notify();
-            Receive(100).Notify();
+            bool firstAccepted = delayed.Notify();
+            bool nextAccepted = Receive(100).Notify();
+            if (!firstAccepted || nextAccepted)
+                throw new InvalidOperationException("SSH dispatch returned the wrong channel request result.");
             if (await next || (!cancel && !await first))
                 throw new InvalidOperationException("A past SSH reply reached the new observer.");
         }

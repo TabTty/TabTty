@@ -1218,10 +1218,9 @@ internal sealed partial class SshSessionWire : ISessionWire
                 break;
             case SshChannelFrame.Route.Success:
             case SshChannelFrame.Route.Failure:
-                bool accepted = route == SshChannelFrame.Route.Success;
                 lock (creditGate)
                 {
-                    dispatch.Notify();
+                    bool accepted = dispatch.Notify();
                     terminalStartup.Reply(startupAttempt, accepted, enqueuedTerminalBytes, channelClosure.State);
                     // Do not start the next output callback until startup advances.
                     // This also separates adjacent DATA packets in the same ring.

@@ -3,7 +3,13 @@ namespace TabTty.Core;
 internal readonly struct SshChannelDispatch(SshChannelFrame.Route route, TaskCompletionSource<bool>? target)
 {
     internal SshChannelFrame.Route Route => route;
-    internal void Notify() => target!.SetResult(route == SshChannelFrame.Route.Success);
+
+    internal bool Notify()
+    {
+        bool accepted = route == SshChannelFrame.Route.Success;
+        target!.SetResult(accepted);
+        return accepted;
+    }
 }
 
 // A committed want-reply request retains its correlation slot even when the
