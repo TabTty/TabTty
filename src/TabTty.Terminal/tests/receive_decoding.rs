@@ -67,17 +67,42 @@ struct RecordingScript<'a> {
 
 impl<'a> RecordingScript<'a> {
     fn text(units: &[(&[u8], &'a str)]) -> Self {
-        Self::new(&units.iter().map(|&(bytes, text)| (bytes, text, "")).collect::<Vec<_>>())
+        let mut script = Self::new(&[]);
+        script.append_text(units);
+        script
     }
 
     fn new(units: &[(&[u8], &'a str, &'a str)]) -> Self {
-        let mut input = Vec::new();
-        let mut outputs = Vec::new();
+        let mut script = Self { input: Vec::new(), outputs: Vec::new() };
         for &(bytes, text, terminal) in units {
-            input.extend_from_slice(bytes);
-            outputs.push((input.len(), text, terminal));
+            script.push(bytes, text, terminal);
         }
-        Self { input, outputs }
+        script
+    }
+
+    fn push(&mut self, bytes: &[u8], text: &'a str, terminal: &'a str) {
+        self.input.extend_from_slice(bytes);
+        self.outputs.push((self.input.len(), text, terminal));
+    }
+
+    // Plain UTF-8 is published one scalar at a time, even across byte splits.
+    fn literal(text: &'a str) -> Self {
+        let mut script = Self::new(&[]);
+        script.append_literal(text);
+        script
+    }
+
+    fn append_literal(&mut self, text: &'a str) {
+        for (start, ch) in text.char_indices() {
+            let unit = &text[start..start + ch.len_utf8()];
+            self.push(unit.as_bytes(), unit, "");
+        }
+    }
+
+    fn append_text(&mut self, units: &[(&[u8], &'a str)]) {
+        for &(bytes, text) in units {
+            self.push(bytes, text, "");
+        }
     }
 
     #[track_caller]
@@ -304,28 +329,12 @@ fn text_is_selected_once_on_the_live_terminal_part() {
 
 #[test]
 fn ris_resets_graphics_for_text_and_display_but_raw_and_observations_keep_the_input() {
-    use cursors::Operation::{Data, Stop};
-    cursors::check_text_steps(&[
-        (Data(b"\x1b(0"), cursors::GRAPHICS, ""),
-        (Data(b"q"), "─", "─"),
-        (Data(b"\x1bc"), r#"!![[ESC:"c"]]!!"#, ""),
-        (Data(b"q"), "q", "q"),
-        (Stop("q"), "", "q"),
-    ]);
-    let script = RecordingScript::new(&[
-        (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#, ""), (b"q", "─", ""),
-        (b"\x1bc", r#"!![[ESC:"c"]]!!"#, ""), (b"q", "q", ""),
-    ]);
-    for split in (0..=script.input.len()).map(Some).chain([None]) {
-        let mut s = Session::new(0, false);
-        script.play_split_with(&mut s, split, |session, _| {
-            if split == Some(4) { assert_eq!(session.row(), "─"); }
-        });
-        assert_eq!(s.row(), "q");
-        let out = s.cutoff();
-        out.check_recording(b"", "", "q");
-        assert_eq!(out.observed, "qq");
-    }
+    cursors::check_cursor_script(&[
+        (b"\x1b(0", cursors::GRAPHICS, ""),
+        (b"q", "─", "─"),
+        (b"\x1bc", r#"!![[ESC:"c"]]!!"#, ""),
+        (b"q", "q", "q"),
+    ], "qq");
 }
 
 #[test]
@@ -1309,12 +1318,12 @@ fn every_profile_consumes_one_decoded_graphic_and_keeps_the_following_byte() {
 fn a_consumed_format_mark_does_not_need_another_display_slot_in_admission() {
     let mut s = Session::new(0, false);
     let full = format!("A{}", "\u{feff}".repeat(256));
-    s.receive(0, full.as_bytes());
+    s.receive_checked(0, full.as_bytes(), &full, "");
     s.expect_rejection("\u{feff}".as_bytes(), 0, 3);
-    s.receive(0, "\x1b[\u{feff}q".as_bytes());
+    s.receive_checked(0, "\x1b[\u{feff}q".as_bytes(), "!![[FRG:hex=1B5B]]!!\u{feff}q", "");
     assert_eq!(s.row(), format!("{full}q"));
     let out = s.cutoff();
-    assert_eq!(out.text, format!("{full}!![[FRG:hex=1B5B]]!!\u{feff}q").as_bytes());
+    out.check_recording(b"", "", &format!("{full}q"));
     assert_eq!(out.observed, format!("{full}q"));
 }
 
