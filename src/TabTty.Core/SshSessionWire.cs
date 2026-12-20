@@ -1165,7 +1165,8 @@ internal sealed partial class SshSessionWire : ISessionWire
             await ProcessTransferAsync(frame, packet, token, duringExchange).ConfigureAwait(false);
             return;
         }
-        var route = mux.Route(frame, channelClosure);
+        var dispatch = terminalRequests.Dispatch(frame, channelClosure);
+        var route = dispatch.Route;
         switch (route)
         {
             case SshChannelFrame.Route.Ignore:
@@ -1220,7 +1221,7 @@ internal sealed partial class SshSessionWire : ISessionWire
                 bool accepted = route == SshChannelFrame.Route.Success;
                 lock (creditGate)
                 {
-                    terminalRequests.Complete(accepted);
+                    dispatch.Notify();
                     terminalStartup.Reply(startupAttempt, accepted, enqueuedTerminalBytes, channelClosure.State);
                     // Do not start the next output callback until startup advances.
                     // This also separates adjacent DATA packets in the same ring.

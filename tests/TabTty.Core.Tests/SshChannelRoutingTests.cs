@@ -10,6 +10,7 @@ internal static class SshChannelRoutingTests
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var token = deadline.Token;
+        await CheckDelayedNotificationAsync(token);
         var profile = ConnectionProfile.CreateSsh("SSH channels", "localhost", "fixture");
         var interaction = new SshInteraction((_, _) => Task.FromResult(true), (_, _) => Task.FromResult<VaultSecret?>(null));
         using var packets = new PacketStream();
@@ -19,6 +20,8 @@ internal static class SshChannelRoutingTests
         await RejectAsync([20], SessionProtocolError.SshControlMessage, duringExchange: true);
 
         var original = await BeginTransferAsync(token);
+        await RejectAsync(Frame(99, 0), SessionProtocolError.SshChannelFrame);
+        await RejectAsync(Frame(100, 0), SessionProtocolError.SshChannelFrame);
         await RefuseSubsystemAsync(original);
 
         var replacement = await BeginTransferAsync(token);
@@ -50,6 +53,8 @@ internal static class SshChannelRoutingTests
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
         await packets.NextAsync(97, token);
         await wire.ProcessAsync(Frame(99, cancelled.Id), token);
+        await RejectAsync(Frame(99, cancelled.Id), SessionProtocolError.SshChannelFrame);
+        await RejectAsync(Frame(100, cancelled.Id), SessionProtocolError.SshChannelFrame);
         await wire.ProcessAsync(Frame(97, cancelled.Id), token);
 
         var ended = await BeginTransferAsync(token);
@@ -122,6 +127,62 @@ internal static class SshChannelRoutingTests
             var grant = await packets.NextAsync(93, token);
             if (!grant.AsSpan().SequenceEqual(Frame(93, peer, 512 * 1024)))
                 throw new InvalidOperationException($"Incorrect receive credit for SSH peer {peer}.");
+        }
+    }
+
+    private static async Task CheckDelayedNotificationAsync(CancellationToken token)
+    {
+        var mux = new NativeSshMux();
+        var requests = new SshChannelRequests(mux);
+        var closure = new SshChannelClosure();
+        mux.Open(0);
+        if (Receive(91).Route != SshChannelFrame.Route.Confirm)
+            throw new InvalidOperationException("Terminal OPEN was not confirmed.");
+
+        foreach (bool cancel in new[] { false, true })
+        {
+            using var observation = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var first = requests.RequestAsync(Submit, observation.Token);
+            if (cancel)
+            {
+                observation.Cancel();
+                try
+                {
+                    await first;
+                    throw new InvalidOperationException("The first observer did not cancel.");
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+            }
+            try
+            {
+                await requests.RequestAsync(Submit, token);
+                throw new InvalidOperationException("A second request replaced a pending request.");
+            }
+            catch (InvalidDataException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshChannelFrame) { }
+
+            // Let the writer register the next request before the reader notifies the first.
+            var delayed = Receive(99);
+            var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var next = Task.Run(() => requests.RequestAsync(commit =>
+            {
+                commit();
+                registered.SetResult();
+                return Task.CompletedTask;
+            }, token), token);
+            await registered.Task.WaitAsync(token);
+            delayed.Notify();
+            Receive(100).Notify();
+            if (await next || (!cancel && !await first))
+                throw new InvalidOperationException("A past SSH reply reached the new observer.");
+        }
+
+        SshChannelDispatch Receive(byte kind) =>
+            requests.Dispatch(SshChannelFrame.Read(Frame(kind, 0, TerminalPeer), out _), closure);
+
+        static Task Submit(Action commit)
+        {
+            commit();
+            return Task.CompletedTask;
         }
     }
 

@@ -59,9 +59,9 @@ internal sealed partial class SshSessionWire
             var startup = new NativeSshChannelStartup();
             await OpenAsync(startup.Open(channel.Id, ReceiveWindow, MaxChunk, sftp: true)).ConfigureAwait(false);
             var subsystem = startup.Confirm(channel.PeerId);
-            var reply = await channel.Requests.RequestAsync(commit => SendTransferPacketAsync(subsystem, deadline.Token,
+            bool accepted = await channel.Requests.RequestAsync(commit => SendTransferPacketAsync(subsystem, deadline.Token,
                 () => channel.IsUsable, commit), deadline.Token).ConfigureAwait(false);
-            if (!reply.Success) throw new SftpException(SftpFailure.SubsystemRefused);
+            if (!accepted) throw new SftpException(SftpFailure.SubsystemRefused);
             await sftp.InitializeAsync(deadline).ConfigureAwait(false);
             return sftp;
 
@@ -224,7 +224,8 @@ internal sealed partial class SshSessionWire
             discardedCredit = 0;
             lock (gate)
             {
-                var route = owner.mux.Route(frame, closure);
+                var dispatch = Requests.Dispatch(frame, closure);
+                var route = dispatch.Route;
                 switch (route)
                 {
                     case SshChannelFrame.Route.Ignore:
@@ -278,7 +279,7 @@ internal sealed partial class SshSessionWire
                         using (SshWriter failure = Message(frame.Response)) return failure.Memory.ToArray();
                     case SshChannelFrame.Route.Success:
                     case SshChannelFrame.Route.Failure:
-                        Requests.Complete(route == SshChannelFrame.Route.Success);
+                        dispatch.Notify();
                         return null;
                     default:
                         throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);

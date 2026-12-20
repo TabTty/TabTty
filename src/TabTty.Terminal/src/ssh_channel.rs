@@ -650,8 +650,8 @@ const DISCARD: i32 = 5;
 const EOF: i32 = 6;
 const CLOSE: i32 = 7;
 const REQUEST: i32 = 8;
-const SUCCESS: i32 = 9;
-const FAILURE: i32 = 10;
+pub(super) const SUCCESS: i32 = 9;
+pub(super) const FAILURE: i32 = 10;
 const STDERR: i32 = 11;
 pub(super) const IGNORE: i32 = 12;
 
@@ -770,7 +770,7 @@ pub extern "C" fn tc_ssh_resize(peer: u32, columns: u32, rows: u32, packet: &mut
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
-    use crate::ssh_mux::{tc_ssh_channels, tc_ssh_mux_route, tc_ssh_reserve_transfer, Channels, OPEN};
+    use crate::ssh_mux::{tc_ssh_channels, tc_ssh_mux_route, tc_ssh_reserve_transfer, Channels, COMMIT, OPEN};
 
     fn live_channels() -> Channels {
         let mut s = Channels::default();
@@ -875,6 +875,9 @@ mod lifecycle_tests {
         let mut channels = live_channels();
         let mut bytes = [0; 32];
         for (command, expected) in [(ACCEPT, SUCCESS), (REJECT, FAILURE), (END, CLOSE)] {
+            if command != END {
+                assert_eq!(tc_ssh_channels(&mut channels, COMMIT, 1), 1);
+            }
             assert_eq!(message(command, 1, 0, &[], &mut bytes), 5);
             let mut frame = ChannelFrame::default();
             assert_eq!(decode(&bytes[..5], &mut frame), Some(1));

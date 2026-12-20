@@ -12,7 +12,7 @@ internal sealed class NativeSshMux
         OpenControl = 6, Hold = 7, Drain = 8, Ready = 9
     }
     internal enum Decision { Wait = 0, Probe = 1, Rekey = 2, Backpressure = 4 }
-    private enum Channel { Release = 1, Commit = 2, Complete = 3, Route = 4, Open = 5, LeaveWait = 6 }
+    private enum Channel { Release = 1, Commit = 2, Route = 4, Open = 5, LeaveWait = 6 }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pump
@@ -87,7 +87,6 @@ internal sealed class NativeSshMux
         lock (gate) return Dispatch(ref channels, frame.Kind, frame.Recipient, frame.Value, closure?.State ?? 0);
     }
     internal void Commit(uint id) => Apply(Channel.Commit, id);
-    internal void Complete(uint id) => Apply(Channel.Complete, id);
 
     private void Apply(Channel input, uint id)
     {

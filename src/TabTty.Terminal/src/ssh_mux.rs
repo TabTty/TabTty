@@ -110,8 +110,7 @@ pub extern "C" fn tc_ssh_poll(s: &mut Pump, event: u32, n: u64, interval: u64, f
 }
 
 const RELEASE: u32 = 1;
-const COMMIT: u32 = 2;
-const COMPLETE: u32 = 3;
+pub(super) const COMMIT: u32 = 2;
 const ROUTE: u32 = 4;
 pub(super) const OPEN: u32 = 5;
 const LEAVE_WAIT: u32 = 6;
@@ -153,12 +152,12 @@ fn channel_offsets_match_the_managed_abi() {
 }
 
 impl Channels {
-    fn resolve(&mut self, id: u32) -> Option<(Recipient, &mut Identity)> {
+    fn resolve(&mut self, id: u32) -> Option<(Recipient, &mut Identity, &mut u32)> {
         if id == 0 {
-            Some((Recipient::Terminal, &mut self.terminal))
+            Some((Recipient::Terminal, &mut self.terminal, &mut self.terminal_pending))
         } else if id == self.active {
             let channel = Recipient::Transfer { terminal_peer: self.terminal.peer };
-            Some((channel, &mut self.transfer))
+            Some((channel, &mut self.transfer, &mut self.transfer_pending))
         } else {
             None
         }
@@ -167,30 +166,22 @@ impl Channels {
 
 #[no_mangle]
 pub extern "C" fn tc_ssh_channels(s: &mut Channels, event: u32, id: u32) -> u32 {
-    let (channel, slot) = match s.resolve(id) {
+    if event == LEAVE_WAIT && id == 0 && s.waiting == 1 {
+        s.waiting = 0;
+        return 1;
+    }
+    let (_, slot, pending) = match s.resolve(id) {
         Some(active) => active,
         None => return 0,
     };
-    if event == OPEN {
-        if slot.phase != 0 {
-            return 0;
-        }
-        slot.phase = 1;
-        return 1;
-    }
-    let pending = match channel {
-        Recipient::Terminal => &mut s.terminal_pending,
-        Recipient::Transfer { .. } => &mut s.transfer_pending,
-    };
     match event {
-        LEAVE_WAIT if id == 0 && s.waiting == 1 => s.waiting = 0,
+        OPEN if slot.phase == 0 => slot.phase = 1,
         RELEASE if id != 0 => {
-            s.active = 0;
-            s.transfer = Identity::default();
+            *slot = Identity::default();
             *pending = 0;
+            s.active = 0;
         }
-        COMMIT if *pending == 0 => *pending = 1,
-        COMPLETE if *pending != 0 => *pending = 0,
+        COMMIT if slot.phase == 2 && *pending == 0 => *pending = 1,
         ROUTE => (),
         _ => return 0,
     }
@@ -229,8 +220,8 @@ pub extern "C" fn tc_ssh_mux_route(
     value: u32,
     lifetime: u32,
 ) -> i32 {
-    use super::ssh_channel::{CONFIRM, IGNORE, REFUSE, REQUEST_CLOSE};
-    let (channel, slot) = match s.resolve(id) {
+    use super::ssh_channel::{CONFIRM, FAILURE, IGNORE, REFUSE, REQUEST_CLOSE, SUCCESS};
+    let (channel, slot, pending) = match s.resolve(id) {
         Some(active) => active,
         // Local IDs are monotone. Retired EOF, CLOSE and request replies
         // cannot refer to the active slot even if its peer number is reused.
@@ -245,6 +236,11 @@ pub extern "C" fn tc_ssh_mux_route(
         }
     } else if route == REFUSE {
         slot.phase = 3;
+    } else if matches!(route, SUCCESS | FAILURE) {
+        if *pending == 0 {
+            return -1;
+        }
+        *pending = 0;
     }
     route
 }
@@ -272,12 +268,14 @@ mod tests {
     #[test]
     fn exhausted_transfer_ids_never_wrap_or_consume_terminal_replies() {
         let s = &mut Channels { next: u32::MAX - 1, ..Channels::default() };
+        assert_eq!(tc_ssh_channels(s, OPEN, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, 91, 0, 7, 0), 1);
         assert_eq!(tc_ssh_channels(s, COMMIT, 0), 1);
         assert_eq!(tc_ssh_channels(s, 0, 0), 0); // Retired generic reservation.
         assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), i64::from(u32::MAX));
         assert_eq!(tc_ssh_channels(s, RELEASE, u32::MAX), 1);
         assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), 0);
-        assert_eq!(tc_ssh_channels(s, COMPLETE, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, 99, 0, 0, 0), 9);
     }
 
     #[test]
@@ -299,6 +297,7 @@ mod tests {
         let old = tc_ssh_reserve_transfer(s, 0, 0) as u32;
         assert_eq!(tc_ssh_channels(s, OPEN, old), 1);
         assert_eq!(tc_ssh_mux_route(s, 91, old, 11, 0), 1);
+        assert_eq!(tc_ssh_channels(s, COMMIT, old), 1);
         assert_eq!(tc_ssh_mux_route(s, 97, old, 0, 0), 7);
         assert_eq!(tc_ssh_channels(s, RELEASE, old), 1);
         let next = tc_ssh_reserve_transfer(s, 0, 0) as u32;
@@ -306,6 +305,8 @@ mod tests {
         assert_eq!(tc_ssh_mux_route(s, 91, next, 11, 0), 1);
         assert_eq!(tc_ssh_channels(s, ROUTE, next), 1);
         assert_eq!(tc_ssh_channels(s, ROUTE, old), 0);
+        assert_eq!(tc_ssh_channels(s, COMMIT, old), 0);
+        assert_eq!(tc_ssh_mux_route(s, 99, next, 0, 0), -1);
         assert_eq!(tc_ssh_channels(s, ROUTE, next + 1), 0);
         for local in [0, next] {
             assert_eq!(tc_ssh_channels(s, COMMIT, local), 1);
@@ -316,7 +317,8 @@ mod tests {
             assert_eq!(tc_ssh_mux_route(s, kind, next + 1, 11, 0), -1);
         }
         for local in [0, next] {
-            assert_eq!(tc_ssh_channels(s, COMPLETE, local), 1);
+            assert_eq!(tc_ssh_mux_route(s, 99, local, 0, 0), 9);
+            assert_eq!(tc_ssh_mux_route(s, 100, local, 0, 0), -1);
             assert_eq!(tc_ssh_mux_route(s, 93, local, 12, 0), 3);
         }
         assert_eq!(tc_ssh_mux_route(s, 94, next, 0, 0), 4);
@@ -412,20 +414,42 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_observer_does_not_free_its_channel_request() {
-        let mut s = Channels::default();
-        let id = tc_ssh_reserve_transfer(&mut s, 0, 0) as u32;
-        assert_eq!(id, 1);
-        assert_eq!(tc_ssh_reserve_transfer(&mut s, 0, 0), 0);
-        assert_eq!(tc_ssh_channels(&mut s, COMMIT, id), 1);
-        assert_eq!(tc_ssh_channels(&mut s, COMMIT, id), 0);
-        assert_eq!(tc_ssh_channels(&mut s, COMMIT, 0), 1);
-        assert_eq!(tc_ssh_channels(&mut s, COMPLETE, 0), 1);
-        assert_eq!(tc_ssh_channels(&mut s, COMPLETE, 0), 0);
-        assert_eq!(tc_ssh_channels(&mut s, COMPLETE, id), 1);
-        assert_eq!(tc_ssh_channels(&mut s, RELEASE, id), 1);
-        assert_eq!(tc_ssh_reserve_transfer(&mut s, 0, 0), 2);
-        assert_eq!(tc_ssh_channels(&mut s, COMMIT, id), 0);
+    fn commitment_requires_open_confirmation_for_both_channels() {
+        for decision in [91, 92] {
+            let s = &mut Channels::default();
+            assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), 1);
+            for id in [0, 1] {
+                assert_eq!(tc_ssh_channels(s, COMMIT, id), 0);
+                assert_eq!(tc_ssh_channels(s, OPEN, id), 1);
+                assert_eq!(tc_ssh_channels(s, COMMIT, id), 0);
+                assert_eq!(tc_ssh_mux_route(s, 99, id, 0, 0), -1);
+                assert_eq!(tc_ssh_mux_route(s, decision, id, 7 + id, 0), if decision == 91 { 1 } else { 2 });
+                assert_eq!(tc_ssh_channels(s, COMMIT, id), u32::from(decision == 91));
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_consumes_only_the_matching_pending_request_once() {
+        let s = &mut Channels::default();
+        assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), 1);
+        for id in [0, 1] {
+            assert_eq!(tc_ssh_channels(s, OPEN, id), 1);
+            assert_eq!(tc_ssh_mux_route(s, 91, id, 7 + id, 0), 1);
+            assert_eq!(tc_ssh_mux_route(s, 99, id, 0, 0), -1);
+            assert_eq!(tc_ssh_mux_route(s, 100, id, 0, 0), -1);
+            assert_eq!(tc_ssh_channels(s, COMMIT, id), 1);
+            assert_eq!(tc_ssh_channels(s, 3, id), 0); // Retired COMPLETE event.
+            assert_eq!(tc_ssh_channels(s, COMMIT, id), 0);
+        }
+        assert_eq!(tc_ssh_mux_route(s, 100, 1, 0, 0), 10);
+        assert_eq!(tc_ssh_mux_route(s, 100, 1, 0, 0), -1);
+        assert_eq!(tc_ssh_mux_route(s, 99, 1, 0, 0), -1);
+        assert_eq!(tc_ssh_channels(s, COMMIT, 0), 0);
+        assert_eq!(tc_ssh_channels(s, COMMIT, 1), 1);
+        assert_eq!(tc_ssh_mux_route(s, 99, 0, 0, 0), 9);
+        assert_eq!(tc_ssh_mux_route(s, 99, 0, 0, 0), -1);
+        assert_eq!(tc_ssh_mux_route(s, 99, 1, 0, 0), 9);
     }
 
     #[test]
