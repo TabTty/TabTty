@@ -51,6 +51,13 @@ impl<'a> RecordingScript<'a> {
         }
     }
 
+    pub(super) fn chunks(&self, size: usize) -> impl Iterator<Item = (&[u8], String, String)> + '_ {
+        self.input().chunks(size).enumerate().map(move |(index, bytes)| {
+            let start = index * size;
+            self.expected(start..start + bytes.len())
+        })
+    }
+
     pub(super) fn expected(&self, range: std::ops::Range<usize>) -> (&[u8], String, String) {
         let mut text = String::new();
         let mut terminal = String::new();

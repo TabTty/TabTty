@@ -123,8 +123,8 @@ impl RecordingScript<'_> {
                 self.receive(session, at..self.input().len());
             }
             Playback::Bytewise => {
-                for i in 0..self.input().len() {
-                    self.receive(session, i..i + 1);
+                for (input, text, terminal) in self.chunks(1) {
+                    session.receive_checked(0, input, &text, &terminal);
                 }
             }
         }

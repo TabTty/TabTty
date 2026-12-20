@@ -1051,12 +1051,19 @@ mod tests {
         }
     }
 
+    impl<'a> Resize<'a> {
+        #[track_caller]
+        fn for_model(display: &'a mut Model, columns: i32, rows: i32) -> Self {
+            // The plan keeps the model borrowed until it is applied or dropped.
+            unsafe { Self::prepare(ptr::from_mut(display).cast(), columns, rows) }
+        }
+    }
+
     #[test]
     fn local_echo_and_resize_do_not_modify_received_text() {
         let text = b"abcdefghijklmnopqrstuvwx";
         let mut display = Model::new(8, 2, 3, 1);
         display.begin_part(2, 1).unwrap();
-        let display_handle = &mut display as *mut Model as *mut c_void;
         unsafe {
             let (status, received) = receive_through_abi(&mut display, 0, text, 0);
             assert_eq!(status, 0);
@@ -1067,22 +1074,18 @@ mod tests {
             assert_eq!(status, 0);
             test_effects::assert_empty(&echoed);
 
-            let mut discarded = ptr::null_mut();
-            assert_eq!(tc_resize_prepare(display_handle, 4, 2, &mut discarded), 0);
+            drop(Resize::for_model(&mut display, 4, 2));
             assert!(effects(&display).0.is_empty());
-            tc_resize_drop(discarded);
-            let mut stale = ptr::null_mut();
-            assert_eq!(tc_resize_prepare(display_handle, 4, 2, &mut stale), 0);
-            display.feed(2, b"+", 0).unwrap();
-            test_effects::expect_empty(1, |out| tc_resize_apply(display_handle, stale, out));
-            tc_resize_drop(stale);
+
+            // Invalidate the plan through the same handle it will use at apply.
+            let handle = ptr::from_mut(&mut display).cast();
+            let stale = Resize::prepare(handle, 4, 2);
+            test_effects::expect_empty(0, |out| tc_feed(handle, 2, b"+".as_ptr(), 1, 0, out));
+            stale.apply(1);
             assert!(effects(&display).0.is_empty());
             assert_eq!(display.snapshot().unwrap().columns, 8);
 
-            let mut applied = ptr::null_mut();
-            assert_eq!(tc_resize_prepare(display_handle, 4, 2, &mut applied), 0);
-            test_effects::expect_empty(0, |out| tc_resize_apply(display_handle, applied, out));
-            tc_resize_drop(applied);
+            test_effects::assert_empty(&Resize::for_model(&mut display, 4, 2).apply(0));
             assert_eq!(display.snapshot().unwrap().columns, 4);
             assert!(effects(&display).0.is_empty());
             let (status, received) = receive_through_abi(&mut display, 0, b"\n", 0);
@@ -1099,7 +1102,6 @@ mod tests {
         ] {
             let mut display = Model::new(32, 2, 100, 1);
             display.begin_part(2, 1).unwrap();
-            let display_handle = &mut display as *mut Model as *mut c_void;
             let mut input = prefix.to_vec();
             input.extend_from_slice(&[b'a'; 1600]);
             unsafe {
@@ -1107,10 +1109,7 @@ mod tests {
                 assert_eq!(status, 0);
                 test_effects::assert_recording(&received, &[recorded, &[b'a'; 1600]].concat(), "");
 
-                let mut resize = ptr::null_mut();
-                assert_eq!(tc_resize_prepare(display_handle, 16, 2, &mut resize), 0);
-                test_effects::expect_empty(0, |out| tc_resize_apply(display_handle, resize, out));
-                tc_resize_drop(resize);
+                test_effects::assert_empty(&Resize::for_model(&mut display, 16, 2).apply(0));
             }
         }
     }
@@ -1212,8 +1211,7 @@ mod tests {
         }
 
         fn prepare_resize(&mut self, columns: i32) -> Resize<'_> {
-            let display = &mut self.display as *mut Model as *mut c_void;
-            unsafe { Resize::prepare(display, columns, self.rows) }
+            Resize::for_model(&mut self.display, columns, self.rows)
         }
 
         fn cancel_resize(&mut self, columns: i32) {
@@ -1242,8 +1240,7 @@ mod tests {
         }
 
         fn check_bytewise(&mut self, script: &RecordingScript) {
-            for index in 0..script.input().len() {
-                let (input, text, terminal) = script.expected(index..index + 1);
+            for (input, text, terminal) in script.chunks(1) {
                 self.check_recordings(input, text.as_bytes(), &terminal);
             }
         }

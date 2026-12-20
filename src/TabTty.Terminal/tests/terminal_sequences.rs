@@ -129,9 +129,7 @@ fn rep_uses_the_bounded_prefix_and_tracks_the_next_boundary_per_source() {
         let len = script.input().len();
         for chunk_size in [len, 17] {
             let session = Session::all(20, 4);
-            for start in (0..len).step_by(chunk_size) {
-                let end = (start + chunk_size).min(len);
-                let (input, text, terminal) = script.expected(start..end);
+            for (input, text, terminal) in script.chunks(chunk_size) {
                 session.receive_terminal(input, &text, &terminal);
             }
             session.receive(1, b"Q", "Q");

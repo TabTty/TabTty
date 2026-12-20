@@ -23,6 +23,22 @@ impl RecordingSession {
             &format!("!![[CUP:{row};{column}]]!!!![[ECH]]!!"),
         );
     }
+
+    #[track_caller]
+    fn finish_after_edits(&mut self, paused: bool, pending: &str) {
+        if paused {
+            self.end_formats(4, b"", "");
+        } else {
+            self.end_formats(2, b"", pending);
+        }
+    }
+}
+
+fn write_at_margin_then_insert(width: usize, insert_column: usize) -> (String, String) {
+    (
+        format!("\x1b[1;{width}HV\x1b[1;{insert_column}H\x1b[@"),
+        format!("!![[CUP:1;{width}]]!!V!![[CUP:1;{insert_column}]]!!!![[ICH]]!!"),
+    )
 }
 
 fn trimmed_grid(width: usize, retained: usize) -> RecordingSession {
@@ -50,14 +66,11 @@ fn bounded_edit_queries_do_not_rescan_survivors_or_unrelated_spaces() {
             &format!("!![[CUP:1;{column}]]!!A"),
         );
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(0));
-        let step = format!("\x1b[1;{width}HV\x1b[1;{}H\x1b[@", column + 1);
-        let text = format!(
-            "!![[CUP:1;{width}]]!!V!![[CUP:1;{}]]!!!![[ICH]]!!",
-            column + 1
-        );
+        let (step, text) = write_at_margin_then_insert(width, column + 1);
         session.repeat_edit(32, &step, &text);
         model::TEXT_CONTENT_COLUMN_VISITS
             .with(|n| assert!(n.get() <= 128, "clip {width}: {}", n.get()));
+        session.end_formats(2, b"", "A");
     }
 }
 
@@ -69,12 +82,12 @@ fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
             &format!("A\x1b[1;{width}H\x1b[41m\x1b[X\x1b[0m"),
             &format!("A!![[CUP:1;{width}]]!!!![[SGR:41]]!!!![[ECH]]!!!![[SGR:0]]!!"),
         );
-        let step = format!("\x1b[1;{width}HV\x1b[1;2H\x1b[@");
-        let text = format!("!![[CUP:1;{width}]]!!V!![[CUP:1;2]]!!!![[ICH]]!!");
+        let (step, text) = write_at_margin_then_insert(width, 2);
         session.edit(&step, &text);
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(0));
         session.repeat_edit(32, &step, &text);
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| assert!(n.get() <= 256, "{width}: {}", n.get()));
+        session.end_formats(2, b"", "A");
 
         // The opposite placement must not turn the fast tail search into
         // a full-width prefix walk when the sole survivor is on the right.
@@ -86,6 +99,7 @@ fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(0));
         session.edit("\x1b[1;2H\x1b[@", "!![[CUP:1;2]]!!!![[ICH]]!!");
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| assert!(n.get() <= 16, "{width}: {}", n.get()));
+        session.end_formats(2, b"", "A");
 
         for pause in [false, true] {
             let mut session = trimmed_grid(2 * width, 1400);
@@ -112,6 +126,7 @@ fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
             }
             model::TEXT_CONTENT_COLUMN_VISITS
                 .with(|n| assert!(n.get() <= width * 2, "{width}: {}", n.get()));
+            session.finish_after_edits(pause, "  界 \u{feff}\r\nZ");
         }
     }
 }
@@ -136,6 +151,7 @@ fn rewriting_a_tab_tail_visits_only_the_newly_addressed_columns() {
             &format!("{marker}V{marker}X"),
         );
         assert!(model::TAB_TAIL_VISITS.with(|visits| visits.get()) <= 256);
+        session.end_formats(2, b"", &format!("T{}X\r\nZ", " ".repeat(width / 2 - 2)));
     }
 }
 
@@ -196,6 +212,7 @@ fn clearing_the_endpoints_first_does_not_rescan_the_projection_per_cell() {
                 model::TEXT_CONTENT_COLUMN_VISITS.with(|visits| visits.get()),
                 0
             );
+            session.finish_after_edits(pause, "Z");
         }
     }
 }
