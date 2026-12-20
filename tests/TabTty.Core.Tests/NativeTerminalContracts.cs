@@ -705,7 +705,9 @@ internal static class NativeTerminalContracts
             if (terminal.ReadAiScreenState() != observed)
                 throw new InvalidOperationException("An unchanged screen published a new revision during history observation.");
             var after = terminal.GetRows();
-            if (after.MapMatchFrom(before, match) is null)
+            if (after.MapMatchFrom(before, match) is not { } mapped ||
+                after.MapViewportRowFrom(before, match.StartRow) != mapped.StartRow ||
+                after.DisplayIdentity(mapped.StartRow).Id != before.DisplayIdentity(match.StartRow).Id)
                 throw new InvalidOperationException("A retained search anchor was lost after observation.");
             if (!before.SequenceEqual(frozenText) ||
                 !Enumerable.Range(0, before.Count).Select(before.DisplayIdentity).SequenceEqual(identities))
