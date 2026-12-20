@@ -348,21 +348,14 @@ fn text_selection_preserves_echo_resize_cursor_replies_and_the_retained_screen_a
     let input = b"\x1b[6n\x1b[?1049hZ\x1b[?1049lB\x1b[3";
     let capture = |formats| {
         let mut s = Session::recording(0, false, formats);
-        let selected = |text: &'static str| if formats & TEXT != 0 { text } else { "" };
-        s.receive(0, b"A");
-        s.output.check_and_clear_recording(b"A", selected("A"), "");
+        s.receive_checked(0, b"A", "A", "");
         s.echo(b"e");
         s.output.check_and_clear_recording(b"", "", "");
-        s.receive(0, input);
-        s.output.check_and_clear_recording(input,
-            selected("!![[DSR:6]]!!!![[SM:?1049]]!!Z!![[RM:?1049]]!!B"), "Ae\r\nZ");
+        s.receive_checked(0, input, "!![[DSR:6]]!!!![[SM:?1049]]!!Z!![[RM:?1049]]!!B", "Ae\r\nZ");
         s.output.check_and_clear_replies(b"\x06\x1b[1;3R");
         s.resize(40, 5);
         s.output.check_and_clear_recording(b"", "", "");
-        s.eof();
-        s.output.check_and_clear_recording(b"", selected("!![[FRG:hex=1B5B33]]!!"), "");
-        s.eof();
-        s.output.check_and_clear_recording(b"", "", "");
+        s.check_repeated_eof(if formats & TEXT != 0 { "!![[FRG:hex=1B5B33]]!!" } else { "" });
         let mut out = s.cutoff();
         out.check_and_clear_recording(b"", "", "\r\nB");
         let screen = s.display.snapshot();
@@ -1453,10 +1446,8 @@ fn refused_eof_preserves_both_remote_tails_in_data_then_stderr_order() {
             r#"!![[FRG:hex=24]]!!B!![[ESC:"$B"]]!!"#, "!![[FRG:hex=25]]!!"),
     ] {
         let mut s = Session::new(page, false);
-        s.receive(0, data);
-        s.output.check_and_clear_recording(data, data_text, "");
-        s.receive(1, stderr);
-        s.output.check_and_clear_recording(stderr, stderr_text, "");
+        s.receive_checked(0, data, data_text, "");
+        s.receive_checked(1, stderr, stderr_text, "");
         s.echo(b"\xe4");
         s.output.check_and_clear_recording(b"", "", "");
         let handle = s.display.0;

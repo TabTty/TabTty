@@ -1171,6 +1171,11 @@ mod tests {
         (b"\x1b[?1048h", b"!![[SM:?1048]]!!", b"\x1b[?1048l", b"!![[RM:?1048]]!!"),
     ];
 
+    enum RecordingEnd<'a> {
+        Cutoff { text: &'a [u8], terminal: &'a str },
+        Abort,
+    }
+
     struct RecordingSession {
         display: Model,
         formats: u32,
@@ -1259,24 +1264,29 @@ mod tests {
         }
 
         #[track_caller]
-        fn abort_formats(&mut self, interval: u32) {
+        fn finish_part(&mut self, interval: u32, end: RecordingEnd<'_>) {
             let display = ptr::from_mut(&mut self.display).cast();
-            unsafe { test_effects::end_part(display, self.formats, self.owner, interval, true, 0); }
+            match end {
+                RecordingEnd::Cutoff { text, terminal } => unsafe {
+                    let out = test_effects::stop(display, self.formats, self.owner, interval);
+                    test_effects::assert_recording(&out, text, terminal);
+                },
+                RecordingEnd::Abort => unsafe {
+                    test_effects::end_part(display, self.formats, self.owner, interval, true, 0);
+                },
+            }
             self.owner = 0;
             self.formats = 0;
         }
 
         #[track_caller]
         fn end_formats(&mut self, interval: u32, text: &[u8], terminal: &str) {
-            let display = ptr::from_mut(&mut self.display).cast();
-            let out = unsafe { test_effects::stop(display, self.formats, self.owner, interval) };
-            unsafe { test_effects::assert_recording(&out, text, terminal); }
-            self.owner = 0;
-            self.formats = 0;
+            self.finish_part(interval, RecordingEnd::Cutoff { text, terminal });
         }
 
         #[track_caller]
-        fn check_resumed_line_breaks(&mut self, last_row: usize) {
+        fn check_resumed_line_breaks(&mut self) {
+            let last_row = self.rows;
             self.begin_formats(3);
             self.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
             self.check_recordings(
@@ -1566,7 +1576,7 @@ mod tests {
         session.resize(4, "");
         session.resize(3, "");
         assert!(session.feed(b"\x1b[H\x1b[2K\x1b[2;1H\x1b[2K\x1b[M", 0).is_empty());
-        session.check_resumed_line_breaks(5);
+        session.check_resumed_line_breaks();
     }
 
     #[test]
@@ -1578,7 +1588,7 @@ mod tests {
         session.resize(3, "");
         session.end_formats(2, b"", "");
         assert!(session.feed(b"\x1b[HZZZZ\x1b[H\x1b[2K\x1b[2;1H\x1b[2M", 0).is_empty());
-        session.check_resumed_line_breaks(7);
+        session.check_resumed_line_breaks();
     }
 
     #[test]
@@ -1594,7 +1604,7 @@ mod tests {
             if let Some(width) = resize { session.resize(width, ""); }
             session.end_formats(2, b"", "");
             assert!(session.feed(edit, 0).is_empty());
-            session.check_resumed_line_breaks(5);
+            session.check_resumed_line_breaks();
         }
     }
 
@@ -1607,7 +1617,7 @@ mod tests {
         session.resize(40, "");
         session.end_formats(2, b"", "");
         assert!(session.feed(b"\x1b[2;4r\x1b[2;1H\x1b[M", 0).is_empty());
-        session.check_resumed_line_breaks(5);
+        session.check_resumed_line_breaks();
     }
 
     #[test]
@@ -1636,7 +1646,7 @@ mod tests {
                 session.resize(narrow, "");
             }
             session.end_formats(2, b"", "");
-            session.check_resumed_line_breaks(5);
+            session.check_resumed_line_breaks();
         }
     }
 
@@ -2584,7 +2594,7 @@ mod tests {
         check_display(&mut session.display);
 
         // Abort discards the recording tail, but the display can still complete the CSI.
-        session.abort_formats(2);
+        session.finish_part(2, RecordingEnd::Abort);
         check_display(&mut session.display);
         let continued = session.feed_effects(b"6n", 0);
         unsafe {
