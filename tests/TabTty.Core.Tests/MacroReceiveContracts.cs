@@ -11,6 +11,7 @@ internal static class MacroReceiveContracts
             await SourceLocalCrLfAsync(recording);
             await PendingJisDesignationsAsync(recording);
             await InterruptedStringsAsync(recording);
+            await InterruptedControlWaitsAsync(recording);
         }
         Console.WriteLine("PASS MacroReceiveSourceLocalDelimitersAndInterruptedStrings");
     }
@@ -75,6 +76,29 @@ internal static class MacroReceiveContracts
     }
 
     private static string Fragment(string hex) => hex.Length == 0 ? "" : $"!![[FRG:hex={hex}]]!!";
+
+    private static async Task InterruptedControlWaitsAsync(bool recording)
+    {
+        foreach (var (encoding, bytes, scalar, text) in new (string, byte[], string, string)[]
+        {
+            ("utf-8", "界"u8.ToArray(), "界", "界"),
+            ("utf-8", [0xff], "�", "!![[BAD:hex=FF]]!!"),
+            ("utf-8", "�"u8.ToArray(), "�", "�"),
+            ("jis", [0xb1], "ｱ", "ｱ")
+        })
+        {
+            byte[] input = [27, 91, .. bytes, 113];
+            foreach (var source in new[] { Data, StandardError })
+            for (int split = 0; split <= input.Length; split++)
+            {
+                var snapshot = Capture(encoding, false, recording, input, split,
+                    ($"!![[FRG:hex=1B5B]]!!{text}q", "q"), source: source);
+                CheckLines(snapshot, [("q", false)]);
+                await CheckWaitAsync(snapshot, scalar, false, prompt: true);
+                await CheckWaitAsync(snapshot, "q", true, prompt: true);
+            }
+        }
+    }
 
     private static async Task InterruptedStringsAsync(bool recording)
     {
@@ -164,11 +188,14 @@ internal static class MacroReceiveContracts
             throw new Exception($"Unexpected macro history {string.Join(", ", actual)}. Expected {string.Join(", ", expected)}.");
     }
 
-    private static async Task CheckCompletedWaitAsync(MacroReceiveSnapshot snapshot, string text, bool expected)
+    private static Task CheckCompletedWaitAsync(MacroReceiveSnapshot snapshot, string text, bool expected)
+        => CheckWaitAsync(snapshot, text, expected, prompt: false);
+
+    private static async Task CheckWaitAsync(MacroReceiveSnapshot snapshot, string text, bool expected, bool prompt)
     {
         var result = await MacroReceiveHistory.SearchAsync(snapshot,
-            [new("line", new MacroPattern(text, false, false))], false, -1, () => true, default);
+            [new("line", new MacroPattern(text, false, false))], prompt, -1, () => true, default);
         if (result.Match.HasValue != expected)
-            throw new Exception($"Unexpected completed-line result for '{text}'.");
+            throw new Exception($"Unexpected wait result for '{text}' (prompt={prompt}).");
     }
 }

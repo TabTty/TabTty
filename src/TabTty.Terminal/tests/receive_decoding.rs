@@ -8,6 +8,10 @@ use handle::Handle;
 #[path = "support/display.rs"]
 mod display;
 
+#[cfg(windows)]
+#[path = "support/encodings.rs"]
+mod encodings;
+
 #[path = "receive_decoding/cursors.rs"]
 mod cursors;
 
@@ -558,8 +562,8 @@ fn invalid_jis_bytes_are_final_before_cutoff_eof_or_other_source_input() {
 #[test]
 #[cfg(windows)]
 fn an_invalid_cp932_lead_ends_csi_before_kana_decoding_resumes() {
-    check_splits(932, true, b"\x0e\x1b[3\x82!q", "�｡q",
-        "!![[SO]]!!!![[FRG:hex=1B5B33]]!!!![[BAD:hex=82]]!!｡q", "�｡q");
+    check_splits(932, true, b"\x0e\x1b[3\x82!q", "｡q",
+        "!![[SO]]!!!![[FRG:hex=1B5B33]]!!!![[BAD:hex=82]]!!｡q", "｡q");
 }
 
 #[test]
@@ -568,8 +572,8 @@ fn an_invalid_jis_control_final_preserves_the_next_two_kanji() {
     for kana in [false, true] {
         check_splits(50220, kana, b"\x1b$B\x1b(\xff$\"$$\x1b(Bq", "あいq",
             r#"!![[ESC:"$B"]]!!!![[FRG:hex=1B28]]!!!![[BAD:hex=FF]]!!あい!![[ESC:"(B"]]!!q"#, "あいq");
-        check_splits(50220, kana, b"\x1b$B\x1b[3\xff$\"$$\x1b(Bq", "�あいq",
-            r#"!![[ESC:"$B"]]!!!![[FRG:hex=1B5B33]]!!!![[BAD:hex=FF]]!!あい!![[ESC:"(B"]]!!q"#, "�あいq");
+        check_splits(50220, kana, b"\x1b$B\x1b[3\xff$\"$$\x1b(Bq", "あいq",
+            r#"!![[ESC:"$B"]]!!!![[FRG:hex=1B5B33]]!!!![[BAD:hex=FF]]!!あい!![[ESC:"(B"]]!!q"#, "あいq");
     }
 }
 
@@ -581,7 +585,7 @@ fn a_control_ending_in_invalid_input_resumes_in_the_original_repertoire() {
             r#"!![[ESC:"$B"]]!!!![[FRG:hex=1B28]]!!"#,
             r#"X!![[BAD:hex=FF]]!!あ!![[ESC:"(B"]]!!q"#, "Xあq"),
         (932, b"\x0e\x1b[3\x82", b"!q",
-            "!![[SO]]!!!![[FRG:hex=1B5B3382]]!!", "X｡q", "X�｡q"),
+            "!![[SO]]!!!![[FRG:hex=1B5B3382]]!!", "X｡q", "X｡q"),
     ] {
         let mut s = Session::new(page, true);
         s.receive(0, prefix);
@@ -975,8 +979,8 @@ fn a_retried_cp932_byte_records_its_kana_only_in_the_resumed_part() {
     let after = session.cutoff();
     assert_eq!(after.raw, b"!");
     assert_eq!(after.text, "｡".as_bytes());
-    assert_eq!(after.observed, "�｡");
-    assert_eq!(session.row(), "�｡");
+    assert_eq!(after.observed, "｡");
+    assert_eq!(session.row(), "｡");
 }
 
 #[test]
@@ -1124,7 +1128,116 @@ fn cp932_control_string_shifts_do_not_change_the_subsequent_kana_or_terminal_set
 }
 
 #[test]
-fn a_character_interrupting_csi_restarts_at_its_first_byte_even_across_a_pause() {
+fn an_unexpected_graphic_at_an_escape_or_csi_is_logged_but_never_printed_or_repeated() {
+    for (prefix, hex) in [("\x1b", "1B"), ("\x1b)", "1B29"), ("\x1b[", "1B5B")] {
+        let input = format!("{prefix}界q");
+        check_splits(0, false, input.as_bytes(), "q", &format!("!![[FRG:hex={hex}]]!!界q"), "q");
+    }
+    check_splits(0, false, "\x1b[3あmZ".as_bytes(), "mZ", "!![[FRG:hex=1B5B33]]!!あmZ", "mZ");
+    check_splits(0, false, "A\x1b[界\x1b[1b".as_bytes(), "AA",
+        "A!![[FRG:hex=1B5B]]!!界!![[REP:1]]!!", "A");
+
+    let mut s = Session::new(0, false);
+    s.receive(0, "\x1b[31界mABC\x1b[6n".as_bytes());
+    let (line, cells) = s.line(0);
+    assert_eq!(line, "mABC");
+    assert!(cells.iter().all(|cell| cell.foreground == 0));
+    assert_eq!(s.output.replies, b"\x06\x1b[1;5R");
+}
+
+#[test]
+#[cfg(windows)]
+fn every_profile_consumes_one_decoded_graphic_and_keeps_the_following_byte() {
+    for page in encodings::PROFILE_PAGES {
+        let (bytes, scalar, spelling) = match page {
+            0 => (&b"\xff"[..], '�', "!![[BAD:hex=FF]]!!".to_owned()),
+            932 => (&b"\x82\xa0"[..], 'あ', "あ".to_owned()),
+            936 => (&b"\xd6\xd0"[..], '中', "中".to_owned()),
+            949 => (&b"\xb0\xa1"[..], '가', "가".to_owned()),
+            950 => (&b"\xa4\xa4"[..], '中', "中".to_owned()),
+            51932 => (&b"\xa4\xa2"[..], 'あ', "あ".to_owned()),
+            50220 => (&b"\xb1"[..], 'ｱ', "ｱ".to_owned()),
+            _ => {
+                // Compare the same high byte in ground state and inside CSI.
+                let mut plain = Session::new(page, false);
+                plain.receive(0, &[0xff]);
+                let out = plain.cutoff();
+                let scalar = char::from_u32(out.decoded[0].0).unwrap();
+                assert!(scalar >= '\u{a0}', "page {page}");
+                (&b"\xff"[..], scalar, String::from_utf8(out.text).unwrap())
+            }
+        };
+        let input = [&b"\x1b["[..], bytes, b"q"].concat();
+        for split in 0..=input.len() {
+            let mut s = Session::new(page, false);
+            s.receive(0, &input[..split]);
+            s.reject_with_status_request(&input[split..]);
+            s.receive(0, &input[split..]);
+            s.eof();
+            s.eof();
+            assert_eq!(s.row(), "q", "page {page}, split {split}");
+            let out = s.cutoff();
+            assert_eq!(out.raw, input);
+            assert_eq!(out.text, format!("!![[FRG:hex=1B5B]]!!{spelling}q").as_bytes());
+            assert_eq!(out.terminal, b"q\0");
+            assert_eq!(&out.decoded[2..], [(scalar as u32, 0), (113, 2)]);
+            assert_eq!(out.observed, "q");
+        }
+    }
+}
+
+#[test]
+fn a_consumed_format_mark_does_not_need_another_display_slot_in_admission() {
+    let mut s = Session::new(0, false);
+    let full = format!("A{}", "\u{feff}".repeat(256));
+    s.receive(0, full.as_bytes());
+    s.expect_rejection("\u{feff}".as_bytes(), 0, 3);
+    s.receive(0, "\x1b[\u{feff}q".as_bytes());
+    assert_eq!(s.row(), format!("{full}q"));
+    let out = s.cutoff();
+    assert_eq!(out.text, format!("{full}!![[FRG:hex=1B5B]]!!\u{feff}q").as_bytes());
+    assert_eq!(out.observed, format!("{full}q"));
+}
+
+#[test]
+fn csi_recovery_respects_decoded_boundaries_and_string_handoff() {
+    check_splits(0, false, "\x1b[\u{a0}q".as_bytes(), "q", "!![[FRG:hex=1B5B]]!!\u{a0}q", "q");
+    check_splits(0, false, "\x1b[�q".as_bytes(), "q", "!![[FRG:hex=1B5B]]!!�q", "q");
+    check_splits(0, false, b"\x1b[\xe3\x81q", "q", "!![[FRG:hex=1B5B]]!!!![[BAD:hex=E381]]!!q", "q");
+    check_splits(0, false, b"\x1b[\xc0\xafq", "�q",
+        "!![[FRG:hex=1B5B]]!!!![[BAD:hex=C0]]!!!![[BAD:hex=AF]]!!q", "�q");
+    check_splits(0, false, "\x1b[\u{9f}mq".as_bytes(), "q",
+        "!![[FRG:hex=1B5B]]!!!![[CTL:hex=C29F]]!!!![[FRG:hex=6D]]!!q", "q");
+    for (intro, family) in [(']', "OSC"), ('P', "DCS"), ('X', "SOS"), ('^', "PM"), ('_', "APC")] {
+        check_splits(0, false, format!("\x1b{intro}界\x1b\\q").as_bytes(), "q",
+            &format!("!![[{family}:\"界\",end=ST]]!!q"), "q");
+        check_splits(0, false, format!("\x1b{intro}界\x1b[界q").as_bytes(), "q",
+            &format!("!![[FRG:hex=1B{:02X}E7958C]]!!!![[FRG:hex=1B5B]]!!界q", intro as u8), "q");
+    }
+}
+
+#[test]
+fn csi_interruption_survives_an_intervening_source_and_a_partial_character_at_eof() {
+    for source in [0, 1] {
+        let mut s = Session::new(0, false);
+        s.receive(source, b"\x1b[\xe7");
+        s.receive(1 - source, b"X");
+        s.receive(source, b"\x95\x8cq\x1b[\xe3\x81");
+        s.eof();
+        s.eof();
+        assert_eq!(s.row(), "Xq");
+        let out = s.cutoff();
+        assert_eq!(out.raw, b"\x1b[\xe7X\x95\x8cq\x1b[\xe3\x81");
+        assert_eq!(out.text, b"!![[FRG:hex=1B5BE7]]!!X!![[FRG:hex=958C]]!!q!![[FRG:hex=1B5BE381]]!!");
+        assert_eq!(out.terminal, b"X\0q\0");
+        assert_eq!(out.decoded[3], ('界' as u32, source));
+        assert_eq!(out.decoded.last(), Some(&(0xfffd, source)));
+        assert_eq!(out.observed, "Xq");
+    }
+}
+
+#[test]
+fn a_character_split_across_a_pause_is_hidden_only_when_it_interrupts_csi() {
     let mut s = Session::new(0, false);
     s.cutoff();
     s.receive(0, b"\xc3");
@@ -1145,10 +1258,11 @@ fn a_character_interrupting_csi_restarts_at_its_first_byte_even_across_a_pause()
     let resumed = s.cutoff();
     assert_eq!(resumed.raw, b"\xa9m");
     assert_eq!(resumed.text, b"!![[FRG:hex=A9]]!!m");
-    assert_eq!(s.row(), "ém");
-    assert_eq!(resumed.observed, "ém");
-    check_splits(0, false, b"\x1b[3\xffm\xef\xbf\xbd", "�m�",
-        "!![[FRG:hex=1B5B33]]!!!![[BAD:hex=FF]]!!m�", "�m�");
+    assert_eq!(s.row(), "m");
+    assert_eq!(resumed.observed, "m");
+    assert_eq!(resumed.terminal, b"m\0");
+    check_splits(0, false, b"\x1b[3\xffm\xef\xbf\xbd", "m�",
+        "!![[FRG:hex=1B5B33]]!!!![[BAD:hex=FF]]!!m�", "m�");
 }
 
 #[test]

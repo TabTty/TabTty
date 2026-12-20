@@ -175,10 +175,13 @@ For a cancellation, the cancelling CAN/SUB is outside the preceding FRG; a new
 ESC belongs to its new sequence, not to both sequences. A completed sequence
 already represented in fragments is not later re-emitted under its mnemonic.
 
-If an ordinary decoded character cannot belong to an unfinished CSI, emit the
-accepted CSI prefix as FRG and process the character again as ordinary input.
-This recovery starts at the character's first byte and consumes it exactly once,
-including when its multibyte encoding spans reads.
+When a decoded scalar at or above U+00A0 cancels an unfinished ESC (including
+intermediate bytes) or CSI, emit the eligible control prefix as FRG. In the
+same uninterrupted part, record the scalar once as ordinary Text, including
+a literal U+FFFD. Record an invalid span as BAD instead. Keep the existing
+fragment rules across recording parts, source changes and EOF. Raw preserves
+the original bytes. The [terminal](terminal-and-encodings.md) consumes the
+scalar without displaying it or including it in macro matches.
 
 ## Recording boundaries and ordering
 

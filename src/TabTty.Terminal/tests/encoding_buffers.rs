@@ -1,6 +1,10 @@
 use std::ptr;
 use tabtty_terminal::{tc_encode_legacy, tc_encode_utf8};
 
+#[cfg(windows)]
+#[path = "support/encodings.rs"]
+mod encodings;
+
 const PAGES: &[u32] = &[
     0,
     #[cfg(windows)]
@@ -80,15 +84,9 @@ fn invalid_input_and_overflow_write_no_bytes() {
 #[test]
 fn all_profile_encodings_admit_their_declared_workspace_and_convert_the_same_input() {
     use tabtty_terminal::{tc_create, tc_create_required, tc_destroy, tc_feed, tc_quota_bytes, tc_transmit_boundaries};
-    let single_byte = [
-        437, 737, 775, 850, 852, 855, 857, 860, 861, 862, 863, 864, 865, 866, 869, 874,
-        1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258, 20866, 28591, 28592, 28593,
-        28594, 28595, 28596, 28597, 28598, 28599, 28600, 28601, 28603, 28604, 28605,
-    ];
-    let pages = [0, 932, 936, 949, 950, 51932, 50220].into_iter().chain(single_byte);
     let mut utf8_cost = 0;
     let mut utf8_live = 0;
-    for page in pages {
+    for page in encodings::PROFILE_PAGES {
         let workspace = match page {
             50220 => 32 * 1024,
             51932 | 28600 | 28601 | 28604 => 16 * 1024,

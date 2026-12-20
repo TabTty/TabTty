@@ -50,7 +50,7 @@ not authorize executing their external effects.
 | Received bytes or operation | Text output |
 | --- | --- |
 | Source A begins with `EF`, B sends `X`, A continues with `BB BF` | `!![[FRG:hex=EF]]!!X!![[FRG:hex=BBBF]]!!` in order. With only ordinary chunk splits, consume A's complete initial BOM. |
-| In UTF-8, receive `ESC [ 3` followed by `あmZ` | `!![[FRG:hex=1B5B33]]!!あmZ`. Reprocess the first valid character outside the malformed CSI as ordinary input. |
+| In UTF-8, receive `ESC [ 3` followed by `あmZ` | `!![[FRG:hex=1B5B33]]!!あmZ`. The display, Terminal and macro line contain only `mZ`. |
 | Ordinary text `!![[BS]]!!`, ordinary flush, then stop | Output through the flush is `!![[!![[]]!!BS]]`. Stop adds `!![[FRG:hex=2121]]!!`. |
 
 A changed character followed by its restoration remains two received operations.

@@ -506,7 +506,11 @@ bytes and decode them again.
 
 Observe decoded literal text and delimiter/control classification before
 screen-editing effects. Remove complete terminal sequences and other controls
-except TAB and line delimiters. A sequence-generated display effect, such as
+except TAB and line delimiters. When a decoded scalar cancels an unfinished
+ESC or CSI under the [terminal recovery rule](../specification/terminal-and-encodings.md),
+keep its observation but exclude it from the receive line. For example, after
+`<ESC>[界q` a prompt wait for `界` misses and a wait for `q` succeeds.
+A sequence-generated display effect, such as
 REP copying the preceding character, contributes no macro text. Likewise screen
 erasure, cursor movement, wrapping and received alternate charset selection do
 not reconstruct a display string for matching. Retain actual decoded text and

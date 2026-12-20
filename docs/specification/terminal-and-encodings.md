@@ -57,6 +57,21 @@ ESC beginning a new sequence cancels the incomplete preceding sequence unless
 it is the string terminator. Truncated controls at EOF are discarded, not
 printed as text. Over-limit parser work follows explicit resource failure.
 
+Across all 47 encodings, if an unfinished ESC (including its intermediate
+bytes) or CSI encounters a decoded scalar at or above U+00A0, cancel the
+control and consume that scalar once. Resume with the next decoded unit.
+This includes halfwidth kana, a literal U+FFFD and a replacement produced
+for an invalid span. Keep the codec's byte boundaries. Never mask the high
+bit or decode those bytes again. Valid JIS designations and control string
+payloads retain their usual handling. An ESC that starts a new command
+inside a string is subject to this rule.
+
+Keep the decoded observation and exclude the consumed scalar from macro
+line matching. It occupies no cells, leaves the cursor and REP graphic
+unchanged and adds nothing to Terminal. For example, `<ESC>[31界mABC`
+displays `mABC` in the existing rendition. `A<ESC>[界<ESC>[1b` displays
+`AA`. See [Text recording](text-log-format.md) for the retained evidence.
+
 ED2 erases the active page without first scrolling it into history. ED3 erases
 history only, preserving active page/cursor/margins. IND keeps its column even
 under LNM. Neither LNM nor RIS rewrites profile Enter/encoding settings,

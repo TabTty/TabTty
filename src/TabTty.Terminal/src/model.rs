@@ -3723,8 +3723,8 @@ impl Model {
         }
         let in_sequence = prior_escape != Ground || c == 27;
         let in_string = matches!(prior_escape, String(_) | StringEscape(_));
-        let interrupted = prior_escape != Ground && (matches!(unit, Unit::Cancel)
-            || !in_string && (c < 32 || c > 126));
+        let interrupted = prior_escape != Ground && (matches!(unit, Unit::Cancel | Unit::InterruptedGraphic)
+            || !in_string && is_control(c));
         if interrupted {
             if !source.text_sequence.is_empty() {
                 self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
@@ -3751,7 +3751,7 @@ impl Model {
             _ if (!in_string || interrupted) && (0x80..=0x9f).contains(&c) => {
                 self.text_log.hex_marker(b"CTL", &[decoded.bytes.eligible()]);
             }
-            _ if interrupted && c > 127 => self.ordinary_text(resolved),
+            Unit::InterruptedGraphic => self.ordinary_text(c),
             Unit::StringEnd(family, end) => {
                 let sequence = if legacy { &source.decoded_sequence } else { &source.text_sequence };
                 self.text_log.string_marker(sequence, *family, *end);
@@ -3800,7 +3800,7 @@ impl Model {
         if self.observe && self.active_source < 2 {
             // ESC may have cancelled a control string. Only the parser knows
             // whether this delimiter executed or belonged to the payload.
-            let visible = prior_escape == ParserState::Ground || matches!(unit, Unit::Graphic)
+            let visible = prior_escape == ParserState::Ground
                 || matches!(unit, Unit::Control) && matches!(c, 9 | 10 | 13);
             self.observations.push(ReceiveObservation {
                 scalar: c,
@@ -3857,7 +3857,7 @@ impl Model {
 
     fn apply_display_unit(&mut self, source: &mut Source, unit: Unit, c: u32, previous_cr: bool) -> Result<(), i32> {
         match unit {
-            Unit::Ignored | Unit::StringEnd(..) | Unit::Cancel => {
+            Unit::Ignored | Unit::StringEnd(..) | Unit::Cancel | Unit::InterruptedGraphic => {
                 return Ok(());
             }
             Unit::Bell => {
@@ -5387,6 +5387,7 @@ enum Unit {
     Ignored,
     StringEnd(StringFamily, StringEnd),
     Cancel,
+    InterruptedGraphic,
     Bell,
     Graphic,
     Control,
@@ -5507,6 +5508,12 @@ fn interpret_scalar(
     }
     match *escape {
         ParserState::Ground => return Ok(Unit::Graphic),
+        // A decoded non-ASCII graphic cannot complete a seven-bit control.
+        // Consume it once, keeping its spelling for Text and its observation.
+        ParserState::Escape | ParserState::Intermediate | ParserState::Csi if scalar >= 0xa0 => {
+            *escape = ParserState::Ground;
+            return Ok(Unit::InterruptedGraphic);
+        }
         ParserState::Escape => {
             if let Some(family) = StringFamily::introduced_by(scalar) {
                 *escape = ParserState::String(family);
@@ -5541,10 +5548,6 @@ fn interpret_scalar(
             if matches!(scalar, 48 | 66) {
                 return Ok(Unit::Escape(Escape::Designate(slot, scalar == 48)));
             }
-        }
-        ParserState::Csi if scalar > 159 => {
-            *escape = ParserState::Ground;
-            return Ok(Unit::Graphic);
         }
         _ if (0x40..=0x7e).contains(&scalar) => {
             *escape = ParserState::Ground;
