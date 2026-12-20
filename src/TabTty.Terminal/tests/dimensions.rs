@@ -1,6 +1,8 @@
 use std::{mem::MaybeUninit, ptr};
 use tabtty_terminal::*;
 
+#[path = "support/effects.rs"]
+pub mod effects;
 #[path = "support/handle.rs"]
 mod handle;
 use handle::Handle;
@@ -46,8 +48,7 @@ fn create_and_resize_check_the_same_dimensions_but_only_resize_clamps() {
         assert_eq!(cost, clamped);
         assert_eq!(tc_set_limit(display.0, cost), 0);
         assert_eq!(tc_resize_prepare(display.0, 2, 101, &mut plan), 0);
-        let mut out = MaybeUninit::uninit();
-        assert_eq!(tc_resize_apply(display.0, plan, out.as_mut_ptr()), 0);
+        effects::expect_empty(0, |out| tc_resize_apply(display.0, plan, out));
         tc_resize_drop(plan);
         let mut screen = MaybeUninit::uninit();
         assert_eq!(tc_screen_state(display.0, screen.as_mut_ptr()), 0);
@@ -77,20 +78,19 @@ fn exact_creation_budget_and_resize_plan_ownership_are_checked_at_use() {
 
         let owner = Handle::create(8, 5, 100, 0, false);
         let other = Handle::create(8, 5, 100, 0, false);
-        let mut out = MaybeUninit::uninit();
         let prepare = || {
             let mut plan = ptr::null_mut();
             assert_eq!(tc_resize_prepare(owner.0, 7, 4, &mut plan), 0);
             plan
         };
         let foreign = prepare();
-        assert_eq!(tc_resize_apply(other.0, foreign, out.as_mut_ptr()), 1);
+        effects::expect_empty(1, |out| tc_resize_apply(other.0, foreign, out));
         tc_resize_drop(foreign);
         let stale = prepare();
         let current = prepare();
-        assert_eq!(tc_resize_apply(owner.0, current, out.as_mut_ptr()), 0);
-        assert_eq!(tc_resize_apply(owner.0, current, out.as_mut_ptr()), 1);
-        assert_eq!(tc_resize_apply(owner.0, stale, out.as_mut_ptr()), 1);
+        effects::expect_empty(0, |out| tc_resize_apply(owner.0, current, out));
+        effects::expect_empty(1, |out| tc_resize_apply(owner.0, current, out));
+        effects::expect_empty(1, |out| tc_resize_apply(owner.0, stale, out));
         tc_resize_drop(current);
         tc_resize_drop(stale);
     }

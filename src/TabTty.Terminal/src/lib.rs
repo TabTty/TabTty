@@ -1135,14 +1135,13 @@ mod tests {
                 Self::ResizeRetirement(columns) => {
                     // At two columns the 21 ten-digit lines occupy 105 physical rows.
                     session.check_recordings(&b"\x1bE0123456789".repeat(21), &br#"!![[ESC:"E"]]!!0123456789"#.repeat(21), "");
-                    assert!(session.resize(columns, false).is_empty());
-                    assert!(session.resize(columns, true).is_empty());
+                    session.cancel_resize(columns);
                     let all = format!("{pending}{}", "\r\n0123456789".repeat(21));
                     let inside = session.rows as usize * columns as usize;
                     // If the final logical line fits the window, its separator
                     // belongs to the later capture along with the whole line.
                     let outside = all.len() - inside - 2 * (inside / 10);
-                    assert_eq!(effects(&session.display).1, utf16le(&all[..outside]));
+                    session.resize(columns, &all[..outside]);
                     session.check_recordings(alternate, switch_text, &all[outside..]);
                 }
             }
@@ -1214,27 +1213,44 @@ mod tests {
             })
         }
 
-        fn resize(&mut self, columns: i32, apply: bool) -> Vec<u8> {
+        fn prepare_resize(&mut self, columns: i32) -> *mut c_void {
             let display = &mut self.display as *mut Model as *mut c_void;
             let mut plan = ptr::null_mut();
-            let mut out = std::mem::MaybeUninit::uninit();
+            assert_eq!(unsafe { tc_resize_prepare(display, columns, self.rows, &mut plan) }, 0);
+            assert!(!plan.is_null());
+            plan
+        }
+
+        fn cancel_resize(&mut self, columns: i32) {
+            unsafe { tc_resize_drop(self.prepare_resize(columns)); }
+        }
+
+        #[track_caller]
+        fn resize(&mut self, columns: i32, expected_terminal: &str) {
+            let plan = self.prepare_resize(columns);
+            let display = &mut self.display as *mut Model as *mut c_void;
             unsafe {
-                assert_eq!(tc_resize_prepare(display, columns, self.rows, &mut plan), 0);
-                if !apply {
+                let result = test_effects::expect_recording_only(0, |out| {
+                    let status = tc_resize_apply(display, plan, out);
                     tc_resize_drop(plan);
-                    return Vec::new();
-                }
-                assert_eq!(tc_resize_apply(display, plan, out.as_mut_ptr()), 0);
-                tc_resize_drop(plan);
-                let result = out.assume_init();
-                assert_eq!(result.recording_refused, 0);
-                slice::from_raw_parts(result.text, result.text_length as usize).to_vec()
+                    status
+                });
+                test_effects::assert_recording(&result, b"", expected_terminal);
             }
         }
 
+        #[track_caller]
         fn check_recordings(&mut self, input: &[u8], text: &[u8], terminal: &str) {
+            self.check_outputs(input, text, terminal, b"");
+        }
+
+        #[track_caller]
+        fn check_outputs(&mut self, input: &[u8], text: &[u8], terminal: &str, replies: &[u8]) {
             let out = self.receive_both_effects(input, 0);
-            unsafe { super::test_effects::assert_recording(&out, text, terminal); }
+            unsafe {
+                test_effects::assert_recording(&out, text, terminal);
+                test_effects::assert_replies(&out, replies);
+            }
         }
 
         fn begin_formats(&mut self, interval: u32) {
@@ -1510,9 +1526,9 @@ mod tests {
             let join = format!("\x1b[1;{width}HAB\x1b[2;{width}HBC\x1b[2;1H\x1b[M\x1b[2;2H\t");
             let text = format!("!![[CUP:1;{width}]]!!AB!![[CUP:2;{width}]]!!BC!![[CUP:2;1]]!!!![[DL]]!!!![[CUP:2;2]]!!\t");
             session.check_recordings(join.as_bytes(), text.as_bytes(), "");
-            assert!(session.resize(wider, true).is_empty());
+            session.resize(wider, "");
             session.check_recordings(b"\x1b[H\x1bD", br#"!![[CUP]]!!!![[ESC:"D"]]!!"#, "");
-            assert!(session.resize(narrower, true).is_empty());
+            session.resize(narrower, "AC");
 
             let visible = RecordingSession::visible_cell(&mut session.display, 1, 4);
             assert_eq!(visible, [b'X' as u16]);
@@ -1535,8 +1551,8 @@ mod tests {
         session.check_recordings(b"\x1b[2;1H\r\n", b"!![[CUP:2;1]]!!\r\n", "\r\n");
         session.end_formats(2, b"", "");
         assert!(session.feed(b"\x1b[HZZZZ", 0).is_empty());
-        assert!(session.resize(4, true).is_empty());
-        assert!(session.resize(3, true).is_empty());
+        session.resize(4, "");
+        session.resize(3, "");
         assert!(session.feed(b"\x1b[H\x1b[2K\x1b[2;1H\x1b[2K\x1b[M", 0).is_empty());
         session.begin_formats(3);
         session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
@@ -1549,7 +1565,7 @@ mod tests {
         session.begin_formats(1);
         session.check_recordings(b"\x1b[2;1HA\r\n", b"!![[CUP:2;1]]!!A\r\n", "A\r\n");
         session.check_recordings(b"\x1b[2;2H\x1b[41m\x1b[K", b"!![[CUP:2;2]]!!!![[SGR:41]]!!!![[EL]]!!", "");
-        assert!(session.resize(3, true).is_empty());
+        session.resize(3, "");
         session.end_formats(2, b"", "");
         assert!(session.feed(b"\x1b[HZZZZ\x1b[H\x1b[2K\x1b[2;1H\x1b[2M", 0).is_empty());
         session.begin_formats(3);
@@ -1567,7 +1583,7 @@ mod tests {
             let mut session = RecordingSession::with_height(width, 5);
             session.begin_formats(1);
             session.check_recordings(setup, text, terminal);
-            if let Some(width) = resize { assert!(session.resize(width, true).is_empty()); }
+            if let Some(width) = resize { session.resize(width, ""); }
             session.end_formats(2, b"", "");
             assert!(session.feed(edit, 0).is_empty());
             session.begin_formats(3);
@@ -1582,7 +1598,7 @@ mod tests {
         session.begin_formats(1);
         session.check_recordings(b"\r\n", b"\r\n", "\r\n");
         session.check_recordings(b"\x1b[H\x1b[41m\x1b[K", b"!![[CUP]]!!!![[SGR:41]]!!!![[EL]]!!", "");
-        assert!(session.resize(40, true).is_empty());
+        session.resize(40, "");
         session.end_formats(2, b"", "");
         assert!(session.feed(b"\x1b[2;4r\x1b[2;1H\x1b[M", 0).is_empty());
         session.begin_formats(3);
@@ -1612,7 +1628,7 @@ mod tests {
             session.check_recordings(b"\r\n", b"\r\n", "\r\n");
             if let Some(narrow) = narrow {
                 session.check_recordings(b"\x1b[H\x1b[41m\x1b[K", b"!![[CUP]]!!!![[SGR:41]]!!!![[EL]]!!", "");
-                assert!(session.resize(narrow, true).is_empty());
+                session.resize(narrow, "");
             }
             session.end_formats(2, b"", "");
             session.begin_formats(3);
@@ -1632,8 +1648,7 @@ mod tests {
         input.extend_from_slice(&[b'a'; 1600]);
         let text = [br#"!![[ESC:"E"]]!!"#.as_slice(), &[b'a'; 1600]].concat();
         session.check_recordings(&input, &text, "");
-        assert!(session.resize(16, true).is_empty());
-        assert!(effects(&session.display).1.is_empty());
+        session.resize(16, "");
         session.check_recordings(b"\r\n", b"\r\n", &("a".repeat(1600) + "\r\n"));
     }
 
@@ -1645,7 +1660,7 @@ mod tests {
             let prefix = "abcd\u{feff}";
             session.check_recordings(prefix.as_bytes(), prefix.as_bytes(), "");
             session.check_recordings(b"ef", b"ef", "");
-            assert!(session.resize(8, true).is_empty());
+            session.resize(8, "");
             let input = [b"\x1b[8G".as_slice(), erase, b"\r\n"].concat();
             let text = [b"!![[CHA:8]]!!".as_slice(), erase_text, b"\r\n"].concat();
             session.check_recordings(&input, &text, "abcd\u{feff}ef\r\n");
@@ -1657,12 +1672,12 @@ mod tests {
         for narrow in [12, 16] {
             let mut session = RecordingSession::new(32);
             session.check_recordings(b"abcdefghijk\tX", b"abcdefghijk\tX", "");
-            assert!(session.resize(narrow, true).is_empty());
+            session.resize(narrow, "");
             if narrow == 12 {
                 assert_eq!(row_text(&mut session.display, 0), "abcdefghijk ");
                 assert_eq!(row_text(&mut session.display, 1), "    X");
             }
-            assert!(session.resize(32, true).is_empty());
+            session.resize(32, "");
             let mut input = b"\x1bE".to_vec();
             input.extend_from_slice(&[b'a'; 3200]);
             let text = [br#"!![[ESC:"E"]]!!"#.as_slice(), &[b'a'; 3200]].concat();
@@ -1730,8 +1745,8 @@ mod tests {
             session.check_recordings(alternate, b"!![[SM:?1049]]!!!![[RM:?1049]]!!", "abcdefghij");
             session.check_recordings(b"\re", b"\re", "");
             for width in [3, 10] {
-                assert!(session.resize(width, false).is_empty());
-                assert!(session.resize(width, true).is_empty());
+                session.cancel_resize(width);
+                session.resize(width, "");
             }
             session.check_recordings("\u{301}Y".as_bytes(), "\u{301}Y".as_bytes(), "");
             assert_eq!(row_text(&mut session.display, 0), expected);
@@ -1746,11 +1761,11 @@ mod tests {
         assert_eq!(session.receive(b"\x1b[?1049h\x1b[?1049l"), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
         assert_eq!(session.receive(b"\x1b[1;1He"), b"!![[CUP:1;1]]!!e");
         session.rows = 1;
-        assert!(session.resize(10, true).is_empty());
+        session.resize(10, "");
         assert!(session.receive(b"\xcc").is_empty());
         session.display.snapshot().unwrap();
         session.rows = 2;
-        assert!(session.resize(10, true).is_empty());
+        session.resize(10, "");
         assert_eq!(session.receive(b"\x81Y"), "\u{301}Y".as_bytes());
         session.check_completed_line(b"\r\n", b"\r\n", "e\u{301}Ycdefghij");
     }
@@ -1763,14 +1778,12 @@ mod tests {
                 session.check_recordings(b"head\x1b[3;2H", b"head!![[CUP:3;2]]!!", "");
                 if height_only {
                     session.rows = 5;
-                    assert!(session.resize(10, true).is_empty());
+                    session.resize(10, "");
                 } else {
-                    assert!(session.resize(8, true).is_empty());
-                    assert!(session.resize(10, true).is_empty());
+                    session.resize(8, "");
+                    session.resize(10, "");
                 }
-                session.check_recordings(b"\x1b[6n", b"!![[DSR:6]]!!", "");
-                let reply = session.display.effects();
-                assert_eq!(unsafe { slice::from_raw_parts(reply.replies, reply.reply_length as usize) }, b"\x06\x1b[3;2R");
+                session.check_outputs(b"\x1b[6n", b"!![[DSR:6]]!!", "", b"\x06\x1b[3;2R");
                 session.check_recordings(b"X", b"X", "");
                 assert_eq!(row_text(&mut session.display, 0), "head");
                 assert_eq!(row_text(&mut session.display, 2), " X");
@@ -1793,9 +1806,9 @@ mod tests {
                 session.check_recordings(b"abcdefghij", b"abcdefghij", "");
                 session.check_recordings(alternate, b"!![[SM:?1049]]!!!![[RM:?1049]]!!", "abcdefghij");
                 session.check_recordings(b"\re", b"\re", "");
-                assert!(session.resize(3, true).is_empty());
+                session.resize(3, "");
                 session.check_recordings(input.as_bytes(), input_text.as_bytes(), "");
-                assert!(session.resize(10, true).is_empty());
+                session.resize(10, "");
                 session.check_recordings(b"Y", b"Y", "");
                 assert_eq!(row_text(&mut session.display, 0), expected);
                 path.check_cursor_capture(&mut session, pending);
@@ -1811,9 +1824,9 @@ mod tests {
             assert_eq!(session.receive(b"abcdefghij"), b"abcdefghij");
             assert_eq!(session.receive(alternate), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
             assert_eq!(session.receive(position.as_bytes()), received.as_bytes());
-            assert!(session.resize(3, true).is_empty());
+            session.resize(3, "");
             assert_eq!(session.receive("\u{fe0f}".as_bytes()), "\u{fe0f}".as_bytes());
-            assert!(session.resize(10, true).is_empty());
+            session.resize(10, "");
             session.check_completed_line(b"Y\r\n", b"Y\r\n", expected);
         }
     }
@@ -1835,13 +1848,11 @@ mod tests {
                     session.check_recordings(alternate, b"!![[SM:?1049]]!!!![[RM:?1049]]!!", prefix);
                     session.check_recordings(before.as_bytes(), before_text.as_bytes(), "");
                 }
-                assert!(session.resize(3, true).is_empty());
+                session.resize(3, "");
                 session.check_recordings(between.as_bytes(), between_text.as_bytes(), "");
-                assert!(session.resize(10, true).is_empty());
-                session.check_recordings(b"\x1b[6n", b"!![[DSR:6]]!!", "");
-                let reply = session.display.effects();
+                session.resize(10, "");
                 let expected_reply = format!("\x06\x1b[{};{}R", cursor.0, cursor.1);
-                assert_eq!(unsafe { slice::from_raw_parts(reply.replies, reply.reply_length as usize) }, expected_reply.as_bytes());
+                session.check_outputs(b"\x1b[6n", b"!![[DSR:6]]!!", "", expected_reply.as_bytes());
                 session.check_recordings(edit.as_bytes(), edit.as_bytes(), "");
                 assert_eq!(row_text(&mut session.display, cursor.0 - 1), row);
                 path.check_cursor_capture(&mut session, pending);
@@ -1855,10 +1866,10 @@ mod tests {
         assert_eq!(session.receive(b"abcdefghij"), b"abcdefghij");
         assert_eq!(session.receive(b"\x1b[?1049h\x1b[?1049l"), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
         assert_eq!(session.receive(b"\re"), b"\re");
-        assert!(session.resize(3, true).is_empty());
+        session.resize(3, "");
         assert_eq!(session.receive(b"\x1b[s\x1b[2;3H"), b"!![[CSI:\"s\"]]!!!![[CUP:2;3]]!!");
-        assert!(session.resize(10, false).is_empty());
-        assert!(session.resize(10, true).is_empty());
+        session.cancel_resize(10);
+        session.resize(10, "");
         session.check_completed_line(b"\x1b[uY\r\n", b"!![[CSI:\"u\"]]!!Y\r\n", "eYcdefghij");
     }
 
@@ -1866,8 +1877,8 @@ mod tests {
     fn reflow_keeps_the_cursor_in_the_unused_tail_of_a_nonempty_row() {
         let mut session = RecordingSession::with_height(10, 4);
         assert_eq!(session.receive(b"a\x1b[1;8H"), b"a!![[CUP:1;8]]!!");
-        assert!(session.resize(3, true).is_empty());
-        assert!(session.resize(10, true).is_empty());
+        session.resize(3, "");
+        session.resize(10, "");
         assert_eq!(session.receive(b"X\r\n"), b"X\r\n");
         assert_eq!(row_text(&mut session.display, 0), "a      X");
     }
@@ -1881,20 +1892,20 @@ mod tests {
             assert_eq!(session.receive(alternate), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
             assert_eq!(session.receive(b"\x1b[1;6H"), b"!![[CUP:1;6]]!!");
             assert_eq!(session.receive(save), save_text);
-            assert!(session.resize(3, true).is_empty());
+            session.resize(3, "");
             assert_eq!(session.receive(restore), restore_text);
             assert_eq!(session.receive(b"X"), b"X");
-            assert!(session.resize(10, true).is_empty());
+            session.resize(10, "");
             session.check_completed_line(b"\r\n", b"\r\n", "abcdeXghij");
 
             let mut session = RecordingSession::with_height(10, 2);
             assert_eq!(session.receive(b"abcdefghij"), b"abcdefghij");
             assert_eq!(session.receive(alternate), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
             assert_eq!(session.receive(b"\re"), b"\re");
-            assert!(session.resize(3, true).is_empty());
+            session.resize(3, "");
             assert_eq!(session.receive(save), save_text);
             assert_eq!(session.receive(restore), restore_text);
-            assert!(session.resize(10, true).is_empty());
+            session.resize(10, "");
             session.check_completed_line(b"Y\r\n", b"Y\r\n", "eYcdefghij");
         }
     }
@@ -1905,9 +1916,9 @@ mod tests {
             let mut session = RecordingSession::with_height(10, 4);
             if !auto_wrap { assert_eq!(session.receive(b"\x1b[?7l"), b"!![[RM:?7]]!!"); }
             assert_eq!(session.receive(b"abc\x1b[s\r"), b"abc!![[CSI:\"s\"]]!!\r");
-            assert!(session.resize(3, true).is_empty());
+            session.resize(3, "");
             assert_eq!(session.receive(b"\x1b[u"), b"!![[CSI:\"u\"]]!!");
-            assert!(session.resize(10, true).is_empty());
+            session.resize(10, "");
             session.check_completed_line(b"X\r\n", b"X\r\n", "abcX");
         }
     }
@@ -1924,9 +1935,9 @@ mod tests {
                 assert_eq!(session.receive(b"\x1b[S"), b"!![[SU]]!!");
                 assert_eq!(session.receive(restore), restore_text);
                 if height_only { session.rows = 4; }
-                assert!(session.resize(if height_only { 10 } else { 11 }, true).is_empty());
+                session.resize(if height_only { 10 } else { 11 }, "");
                 session.rows = 3;
-                assert!(session.resize(10, true).is_empty());
+                session.resize(10, "");
                 assert_eq!(session.receive(restore), restore_text);
                 session.check_completed_line(b"X\r\n", b"X\r\n", "CXC");
             }
@@ -1938,12 +1949,12 @@ mod tests {
         for restore_before_widen in [false, true] {
             let mut session = RecordingSession::with_height(10, 4);
             assert_eq!(session.receive(b"abc\x1b[s\r"), b"abc!![[CSI:\"s\"]]!!\r");
-            assert!(session.resize(3, true).is_empty());
+            session.resize(3, "");
             assert_eq!(session.receive(b"\x1b[?7l"), b"!![[RM:?7]]!!");
             if restore_before_widen {
                 assert_eq!(session.receive(b"\x1b[u"), b"!![[CSI:\"u\"]]!!");
             }
-            assert!(session.resize(10, true).is_empty());
+            session.resize(10, "");
             if !restore_before_widen {
                 assert_eq!(session.receive(b"\x1b[u"), b"!![[CSI:\"u\"]]!!");
             }
@@ -1958,9 +1969,9 @@ mod tests {
             session.check_recordings(b"abc", b"abc", "");
             session.check_recordings(b"\x1b[?1049h\x1b[?1049l", b"!![[SM:?1049]]!!!![[RM:?1049]]!!", "abc");
             session.check_recordings(b"\x1b[s", br#"!![[CSI:"s"]]!!"#, "");
-            assert!(session.resize(3, true).is_empty());
+            session.resize(3, "");
             session.check_recordings(b"\x1b[uX", br#"!![[CSI:"u"]]!!X"#, "");
-            assert!(session.resize(10, true).is_empty());
+            session.resize(10, "");
             assert_eq!(row_text(&mut session.display, 0), "abcX");
             path.check_cursor_capture(&mut session, "X");
         }
@@ -1975,11 +1986,11 @@ mod tests {
             assert_eq!(session.receive(b"a\x1b\x45b"), b"a!![[ESC:\"E\"]]!!b");
             assert_eq!(session.receive(b"\x1b[?1049h\x1b[?1049l"), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
             assert_eq!(session.receive(b"\x1b[2;8H"), b"!![[CUP:2;8]]!!");
-            assert!(session.resize(3, true).is_empty());
+            session.resize(3, "");
             assert!(session.receive(b"\x1b[3").is_empty());
             assert_eq!(session.receive(b"J"), b"!![[ED:3]]!!");
             assert_eq!(session.display.snapshot().unwrap().screen_start, 0);
-            assert!(session.resize(10, true).is_empty());
+            session.resize(10, "");
             session.check_completed_line(b"X\r\n", b"X\r\n", "b      X");
         }
     }
@@ -1992,11 +2003,11 @@ mod tests {
                 b"a\r\nb\r\nc\r\nd\r\ne\r\ntail!![[CUP:3;1]]!!");
             assert_eq!(session.receive(save), save_text);
             session.rows = 2;
-            assert!(session.resize(8, true).is_empty());
+            session.resize(8, "");
             assert_eq!(session.receive(&[b"\x1b[3J".as_slice(), restore].concat()),
                 [b"!![[ED:3]]!!".as_slice(), restore_text].concat());
             session.rows = 3;
-            assert!(session.resize(8, true).is_empty());
+            session.resize(8, "");
             session.check_completed_line(b"Z\r\n", b"Z\r\n", "Zail");
         }
     }
@@ -2008,9 +2019,9 @@ mod tests {
             assert_eq!(session.receive(b"x\r\ny\x1b[5;3H"), b"x\r\ny!![[CUP:5;3]]!!");
             assert_eq!(session.receive(&[save, b"\x1b[H"].concat()), [save_text, b"!![[CUP]]!!"].concat());
             session.rows = 2;
-            assert!(session.resize(8, true).is_empty());
+            session.resize(8, "");
             session.rows = 6;
-            assert!(session.resize(8, true).is_empty());
+            session.resize(8, "");
             assert_eq!(session.receive(restore), restore_text);
             session.check_completed_line(b"Z\r\n", b"Z\r\n", "  Z");
 
@@ -2018,10 +2029,10 @@ mod tests {
             assert_eq!(session.receive(b"x\r\ny\x1b[5;7H"), b"x\r\ny!![[CUP:5;7]]!!");
             assert_eq!(session.receive(save), save_text);
             session.rows = 2;
-            assert!(session.resize(4, true).is_empty());
+            session.resize(4, "");
             assert_eq!(session.receive(restore), restore_text);
             session.rows = 6;
-            assert!(session.resize(8, true).is_empty());
+            session.resize(8, "");
             session.check_completed_line(b"Z\r\n", b"Z\r\n", "      Z");
 
             let mut session = RecordingSession::with_height(8, 6);
@@ -2029,11 +2040,11 @@ mod tests {
                 b"a\r\nb\r\nc\r\nd\r\ne\r\ntail!![[CUP:3;7]]!!");
             assert_eq!(session.receive(save), save_text);
             session.rows = 2;
-            assert!(session.resize(4, true).is_empty());
+            session.resize(4, "");
             assert_eq!(session.receive(&[b"\x1b[3J".as_slice(), restore].concat()),
                 [b"!![[ED:3]]!!".as_slice(), restore_text].concat());
             session.rows = 3;
-            assert!(session.resize(8, true).is_empty());
+            session.resize(8, "");
             session.check_completed_line(b"Z\r\n", b"Z\r\n", "taiZ");
         }
     }
@@ -2050,7 +2061,7 @@ mod tests {
             session.begin_formats(1);
             assert_eq!(session.receive_both(&input, 0), [line.as_bytes(), b"\r\ny!![[CUP:9;3]]!!"].concat());
             session.rows = 2;
-            assert!(session.resize(8, true).is_empty());
+            session.resize(8, "");
             // Match the equal-length direct address on this test build,
             // which also accounts for the test-only history counters.
             let limit = session.display.preflight(0, 0, b"\x1b[2;3HZ\r\n", 1).unwrap();
@@ -2080,7 +2091,7 @@ mod tests {
                 assert_eq!(session.receive(&input),
                     [initial.as_slice(), br#"ff!![[CSI:"3;6r"]]!!!![[SM:?6]]!!"#, position_text, save_text].concat());
                 session.rows = 4;
-                assert!(session.resize(8, true).is_empty());
+                session.resize(8, "");
                 let input = [margins, restore, b"\x1b[6n\x1b[?6nZ\r\n"].concat();
                 assert_eq!(session.receive(&input),
                     [margins_text, restore_text, b"!![[DSR:6]]!!!![[DSR:?6]]!!Z\r\n"].concat());
@@ -2102,7 +2113,7 @@ mod tests {
             session.begin_formats(1);
             assert_eq!(session.receive_both(b"a\r\nb\r\nc\r\nd\x1b[?6h\x1b[5;1H\x1b7", 0), b"a\r\nb\r\nc\r\nd!![[SM:?6]]!!!![[CUP:5;1]]!!!![[ESC:\"7\"]]!!");
             session.rows = 4;
-            assert!(session.resize(8, true).is_empty());
+            session.resize(8, "");
             assert_eq!(session.receive_both(b"\x1b[1;2r\x1b8", 0), br#"!![[CSI:"1;2r"]]!!!![[ESC:"8"]]!!"#);
             // Restoring row five into rows 1..2 moved the cursor to row two.
             // Restoring that new save into rows 3..4 selects the top margin.
@@ -2129,7 +2140,7 @@ mod tests {
         assert_eq!(session.receive(b"abcdefghij"), b"abcdefghij");
         assert_eq!(session.receive(b"\x1b[?1049h"), b"!![[SM:?1049]]!!");
         assert_eq!(session.receive(b"\x1b[?7l"), b"!![[RM:?7]]!!");
-        assert!(session.resize(5, true).is_empty());
+        session.resize(5, "");
         assert_eq!(session.receive(b"\x1b[?1049l"), b"!![[RM:?1049]]!!");
         session.check_completed_line(b"X\r\n", b"X\r\n", "X");
         assert_eq!(row_text(&mut session.display, 1), "fghij");
@@ -2504,10 +2515,7 @@ mod tests {
         session.begin_part(Model::RECORD_TEXT, 1);
         let result = session.feed_effects(&batch, 0);
         assert_eq!((result.text_length, result.terminal_length, result.recording_refused), (0, 0, 1));
-        let expected = b"\x08\x1b[40;65R";
-        assert_eq!(result.reply_length as usize, expected.len());
-        assert!(!result.replies.is_null());
-        assert_eq!(unsafe { slice::from_raw_parts(result.replies, expected.len()) }, expected);
+        unsafe { test_effects::assert_replies(&result, b"\x08\x1b[40;65R"); }
         assert_eq!(row_text(&mut session.display, 0), "x".repeat(120));
     }
     #[test]

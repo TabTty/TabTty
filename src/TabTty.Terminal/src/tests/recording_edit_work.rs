@@ -59,7 +59,7 @@ fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
             let mut session = trimmed_grid(2 * width, 1400);
             session.edit(b"\x1b[HQ\x1b[2;2H\r\n\x1b[4;1HZ");
             session.rows = 28;
-            session.resize(width as i32, true);
+            session.resize(width as i32, "");
             session.edit(
                 format!(
                     "\x1b[2;{}H \t\x1b[2;{}H界\x1b[3;2H\u{feff}",
@@ -88,11 +88,11 @@ fn rewriting_a_tab_tail_visits_only_the_newly_addressed_columns() {
         let mut session = trimmed_grid(width, 1400);
         session.edit(b"\x1b[HQ\x1b[2;2H\r\n\x1b[4;1HZ");
         session.rows = 28;
-        session.resize(width as i32 / 2, true);
+        session.resize(width as i32 / 2, "");
         session.edit(b"\x1b[2;1HT\x1b[2;1H\t");
         session.rows = 24;
         for columns in [width, width + 1, width] {
-            session.resize(columns as i32, true);
+            session.resize(columns as i32, "");
         }
         let cursor = format!("\x1b[1;{width}H");
         session.edit(format!("{cursor}X").as_bytes());
@@ -109,18 +109,18 @@ fn clearing_the_endpoints_first_does_not_rescan_the_projection_per_cell() {
             let mut session = trimmed_grid(width, 1400);
             session.edit(b"\x1b[HQ\x1b[2;2H\r\n\x1b[4;1HZ");
             session.rows = 28;
-            session.resize(width as i32 / 2, true);
+            session.resize(width as i32 / 2, "");
             session.edit("\x1b[2;1H\t\u{feff}\x1b[2;1H ".as_bytes());
             session.rows = 24;
-            session.resize(width as i32, true);
+            session.resize(width as i32, "");
             if pause {
                 session.end_formats(2, b"", "        \u{feff}\r\nZ");
                 session.begin_formats(3);
             }
             session.rows = 28;
-            session.resize(width as i32 - 1, true);
+            session.resize(width as i32 - 1, "");
             session.rows = 24;
-            session.resize(width as i32, true);
+            session.resize(width as i32, "");
             for col in [1, width].into_iter().chain(2..width) {
                 session.edit(format!("\x1b[1;{col}H\x1b[X").as_bytes());
             }
