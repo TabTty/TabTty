@@ -157,6 +157,20 @@ struct ResolvedChannel<'a> {
     pending: &'a mut u32,
 }
 
+impl ResolvedChannel<'_> {
+    fn commit_request(self) -> bool {
+        if self.identity.phase != OPEN_CONFIRMED || *self.pending != 0 {
+            return false;
+        }
+        *self.pending = 1;
+        true
+    }
+
+    fn take_pending_request(self) -> bool {
+        std::mem::take(self.pending) != 0
+    }
+}
+
 impl Channels {
     fn resolve(&mut self, id: u32) -> Option<ResolvedChannel<'_>> {
         if id == 0 {
@@ -188,10 +202,10 @@ pub extern "C" fn tc_ssh_channels(s: &mut Channels, event: u32, id: u32) -> u32 
         OPEN if channel.identity.phase == OPEN_NOT_REQUESTED => channel.identity.phase = OPEN_PENDING,
         RELEASE if matches!(channel.recipient, Recipient::Transfer { .. }) => {
             *channel.identity = Identity::default();
-            *channel.pending = 0;
+            channel.take_pending_request();
             s.active = 0;
         }
-        COMMIT if channel.identity.phase == OPEN_CONFIRMED && *channel.pending == 0 => *channel.pending = 1,
+        COMMIT => return u32::from(channel.commit_request()),
         ROUTE => (),
         _ => return 0,
     }
@@ -246,11 +260,8 @@ pub extern "C" fn tc_ssh_mux_route(
         }
     } else if route == REFUSE {
         channel.identity.phase = OPEN_REFUSED;
-    } else if matches!(route, SUCCESS | FAILURE) {
-        if *channel.pending == 0 {
-            return -1;
-        }
-        *channel.pending = 0;
+    } else if matches!(route, SUCCESS | FAILURE) && !channel.take_pending_request() {
+        return -1;
     }
     route
 }
