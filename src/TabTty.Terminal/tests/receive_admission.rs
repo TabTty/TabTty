@@ -87,6 +87,7 @@ fn receive_limits_only_publish_accepted_raw_bytes() {
                 status
             );
             if status == 0 {
+                assert_eq!(effects.assume_init_ref().recording_refused, 0);
                 assert_eq!(plan.raw_interval, 7);
                 assert_eq!(raw[..len], input[..len]);
                 assert_eq!(raw[len], 42);
@@ -124,6 +125,7 @@ fn receive_limits_only_publish_accepted_raw_bytes() {
         );
         assert_eq!(tc_preflight(h, 0, 0, ptr::null(), 0, 0, &mut need), 0);
         assert_eq!(tc_feed(h, 0, ptr::null(), 0, 0, effects.as_mut_ptr()), 0);
+        assert_eq!(effects.assume_init_ref().recording_refused, 0);
         assert!(raw.iter().all(|&x| x == 42));
         assert_eq!(
             tc_receive_plan(h, 0, data, 1, 0, raw.as_mut_ptr(), 0, &mut plan),
@@ -138,6 +140,7 @@ fn receive_limits_only_publish_accepted_raw_bytes() {
             0
         );
         assert_eq!(tc_feed(h, 0, data, 1, 0, effects.as_mut_ptr()), 0);
+        assert_eq!(effects.assume_init_ref().recording_refused, 0);
         let mut state = MaybeUninit::uninit();
         assert_eq!(tc_screen_state(h, state.as_mut_ptr()), 0);
         assert_eq!(state.assume_init().cursor_column, 3);

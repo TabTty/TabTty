@@ -1047,12 +1047,12 @@ mod tests {
         let display_handle = &mut display as *mut Model as *mut c_void;
         unsafe {
             let mut out = std::mem::MaybeUninit::uninit();
-            assert_eq!(tc_feed(display_handle, 0, text.as_ptr(), text.len() as u32, 0, out.as_mut_ptr()), 0);
+            assert_eq!(receive_through_abi(&mut display, 0, text, 0).0, 0);
             assert_eq!(effects(&display).0, text);
             assert_eq!(display.snapshot().unwrap().screen_start, 1);
             let echo = b"ECHO";
-            assert_eq!(tc_feed(display_handle, 2, echo.as_ptr(), echo.len() as u32, 0, out.as_mut_ptr()), 0);
-            assert_eq!(out.assume_init_ref().text_length, 0);
+            let (status, echoed) = receive_through_abi(&mut display, 2, echo, 0);
+            assert_eq!((status, echoed.text_length), (0, 0));
 
             let mut discarded = ptr::null_mut();
             assert_eq!(tc_resize_prepare(display_handle, 4, 2, &mut discarded), 0);
@@ -1072,8 +1072,7 @@ mod tests {
             tc_resize_drop(applied);
             assert_eq!(display.snapshot().unwrap().columns, 4);
             assert!(effects(&display).0.is_empty());
-            assert_eq!(tc_feed(display_handle, 0, b"\n".as_ptr(), 1, 0,
-                out.as_mut_ptr()), 0);
+            assert_eq!(receive_through_abi(&mut display, 0, b"\n", 0).0, 0);
             assert_eq!(effects(&display).0, b"\n");
         }
     }
@@ -1091,8 +1090,7 @@ mod tests {
             input.extend_from_slice(&[b'a'; 1600]);
             unsafe {
                 let mut out = std::mem::MaybeUninit::uninit();
-                assert_eq!(tc_feed(display_handle, 0, input.as_ptr(), input.len() as u32, 0,
-                    out.as_mut_ptr()), 0);
+                assert_eq!(receive_through_abi(&mut display, 0, &input, 0).0, 0);
                 assert_eq!(effects(&display).0, [recorded, &[b'a'; 1600]].concat());
 
                 let mut resize = ptr::null_mut();
@@ -2162,14 +2160,16 @@ mod tests {
         assert_eq!(row_text(&mut terminal, 1), "");
     }
 
-    #[cfg(windows)]
+    #[track_caller]
     fn receive_through_abi(model: &mut Model, source: u32, payload: &[u8], flags: u32) -> (i32, Effects) {
         let mut display = std::mem::MaybeUninit::uninit();
         let status = unsafe {
             tc_feed(model as *mut Model as *mut c_void, source,
                 payload.as_ptr(), payload.len() as u32, flags, display.as_mut_ptr())
         };
-        unsafe { (status, display.assume_init()) }
+        let effects = unsafe { display.assume_init() };
+        if status == 0 { assert_eq!(effects.recording_refused, 0); }
+        (status, effects)
     }
 
     #[cfg(windows)]

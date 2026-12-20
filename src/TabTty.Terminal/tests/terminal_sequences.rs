@@ -66,6 +66,10 @@ impl Session {
 
     #[track_caller]
     fn assert_feed_status(&self, input: &[u8], flags: u32, expected: i32) {
+        if expected == 0 {
+            self.display.feed(0, input, flags);
+            return;
+        }
         let mut out = MaybeUninit::uninit();
         unsafe {
             assert_eq!(
@@ -79,13 +83,11 @@ impl Session {
                 ),
                 expected
             );
-            if expected != 0 {
-                // tc_feed initializes the effects before it checks admission.
-                let out = out.assume_init();
-                assert_eq!(out.text_length, 0, "rejected input emitted Text");
-                assert_eq!(out.terminal_length, 0, "rejected input emitted Terminal");
-                assert_eq!(out.reply_length, 0, "rejected input emitted a reply");
-            }
+            // tc_feed initializes the effects before it checks admission.
+            let out = out.assume_init();
+            assert_eq!(out.text_length, 0, "rejected input emitted Text");
+            assert_eq!(out.terminal_length, 0, "rejected input emitted Terminal");
+            assert_eq!(out.reply_length, 0, "rejected input emitted a reply");
         }
     }
 
