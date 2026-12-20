@@ -2,7 +2,7 @@ name: Verify Unicode data
 
 on:
   push:
-    paths:
+    paths: &unicode_paths
       - .github/workflows/unicode-data.yml
       - eng/UnicodeInputs.json
       - eng/TerminalBundle.ps1
@@ -10,13 +10,7 @@ on:
       - eng/unicode_data.py
       - src/TabTty.Terminal/src/*.bin
   pull_request:
-    paths:
-      - .github/workflows/unicode-data.yml
-      - eng/UnicodeInputs.json
-      - eng/TerminalBundle.ps1
-      - eng/Generate-*Data.py
-      - eng/unicode_data.py
-      - src/TabTty.Terminal/src/*.bin
+    paths: *unicode_paths
 
 permissions:
   contents: read
