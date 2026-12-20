@@ -1,5 +1,6 @@
 //! Independent peer credit and outstanding reservations for one SSH channel.
 
+use crate::ssh_writer::Writer;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PTY_SENT: u32 = 3;
@@ -102,45 +103,26 @@ pub extern "C" fn tc_ssh_shell_event(
     }
 }
 
-struct ChannelPacket<'a> {
-    output: &'a mut [u8],
-    used: usize,
-}
-
-impl ChannelPacket<'_> {
-    fn bytes(&mut self, data: &[u8]) {
-        let end = self.used + data.len();
-        self.output[self.used..end].copy_from_slice(data);
-        self.used = end;
+impl Writer<'_> {
+    fn request(&mut self, peer: u32, name: &[u8], want_reply: bool) -> Result<(), i32> {
+        self.bytes(&[98])?;
+        self.number(peer)?;
+        self.string(name)?;
+        self.bytes(&[want_reply as u8])
     }
 
-    fn number(&mut self, n: u32) {
-        self.bytes(&n.to_be_bytes());
-    }
-
-    fn string(&mut self, data: &[u8]) {
-        self.number(data.len() as u32);
-        self.bytes(data);
-    }
-
-    fn request(&mut self, peer: u32, name: &[u8], want_reply: bool) {
-        self.bytes(&[98]);
-        self.number(peer);
-        self.string(name);
-        self.bytes(&[want_reply as u8]);
-    }
-
-    fn dimensions(&mut self, columns: u32, rows: u32) {
+    fn dimensions(&mut self, columns: u32, rows: u32) -> Result<(), i32> {
         for n in [columns, rows, 0, 0] {
-            self.number(n);
+            self.number(n)?;
         }
+        Ok(())
     }
 }
 
 impl Startup {
     fn advance(
         &mut self,
-        packet: &mut ChannelPacket<'_>,
+        packet: &mut Writer<'_>,
         event: u32,
         channel: u32,
         window: u32,
@@ -149,37 +131,37 @@ impl Startup {
         columns: u32,
         rows: u32,
         utf8: bool,
-    ) -> Option<usize> {
+    ) -> Result<usize, i32> {
         match (self.phase, event) {
             (0, 0 | 1) if (event == 0) == (self.generation != 0) => {
-                packet.bytes(&[90]);
-                packet.string(b"session");
+                packet.bytes(&[90])?;
+                packet.string(b"session")?;
                 for n in [channel, window, max_packet] {
-                    packet.number(n);
+                    packet.number(n)?;
                 }
                 self.phase = if event == 0 { 1 } else { 2 };
             }
             (1 | 2, 2) => {
-                self.peer = channel;
                 if self.phase == 1 {
-                    packet.request(channel, b"pty-req", true);
-                    packet.string(term);
-                    packet.dimensions(columns, rows);
-                    packet.string(if utf8 { &[42, 0, 0, 0, 1, 0] } else { &[0] });
+                    packet.request(channel, b"pty-req", true)?;
+                    packet.string(term)?;
+                    packet.dimensions(columns, rows)?;
+                    packet.string(if utf8 { &[42, 0, 0, 0, 1, 0] } else { &[0] })?;
                     self.phase = PTY_SENT;
                 } else {
-                    packet.request(channel, b"subsystem", true);
-                    packet.string(b"sftp");
+                    packet.request(channel, b"subsystem", true)?;
+                    packet.string(b"sftp")?;
                     self.phase = SUBSYSTEM_SENT;
                 }
+                self.peer = channel;
             }
             (SHELL_GRANTED, 3) => {
-                packet.request(self.peer, b"shell", true);
+                packet.request(self.peer, b"shell", true)?;
                 self.phase = SHELL_SENT;
             }
-            _ => return None,
+            _ => return Err(-1),
         }
-        Some(packet.used)
+        Ok(packet.len())
     }
 }
 
@@ -215,7 +197,7 @@ pub unsafe extern "C" fn tc_ssh_channel_startup(
     };
     let output = std::slice::from_raw_parts_mut(output, STARTUP_CAPACITY);
     match state.advance(
-        &mut ChannelPacket { output, used: 0 },
+        &mut Writer::new(Some(output)),
         event,
         channel,
         window,
@@ -225,8 +207,8 @@ pub unsafe extern "C" fn tc_ssh_channel_startup(
         rows,
         utf8 != 0,
     ) {
-        Some(size) => size as i32,
-        None => -1,
+        Ok(size) => size as i32,
+        Err(status) => status,
     }
 }
 #[repr(C)]
@@ -699,37 +681,35 @@ const ACCEPT: u32 = 4;
 const REJECT: u32 = 5;
 const KEEPALIVE: u32 = 6;
 
-fn message(command: u32, peer: u32, grant: u32, data: &[u8], buffer: &mut [u8]) -> i32 {
+fn write_message(command: u32, peer: u32, grant: u32, data: &[u8], buffer: &mut [u8]) -> Result<usize, i32> {
     let has_payload = !data.is_empty();
-    if buffer.len() < 32 || (command == DATA) != has_payload || (command == ADJUST) != (grant > 0) {
-        return -1;
+    let capacity = buffer.len();
+    if capacity < 32 || (command == DATA) != has_payload || (command == ADJUST) != (grant > 0) {
+        return Err(-1);
     }
+    let mut packet = Writer::new(Some(buffer));
     if command == KEEPALIVE {
-        let probe = b"\x50\x00\x00\x00\x15keepalive@openssh.com\x01";
-        buffer[..probe.len()].copy_from_slice(probe);
-        return probe.len() as i32;
+        packet.bytes(&[80])?;
+        packet.string(b"keepalive@openssh.com")?;
+        packet.bytes(&[1])?;
+        return Ok(packet.len());
     }
-    buffer[0] = match command {
-        DATA if data.len() <= buffer.len() - 9 => 94,
+    let kind = match command {
+        DATA if data.len() <= capacity - 9 => 94,
         ADJUST => 93,
         END => 97,
         ACCEPT => 99,
         REJECT => 100,
-        _ => return -1,
+        _ => return Err(-1),
     };
-    buffer[1..5].copy_from_slice(&peer.to_be_bytes());
+    packet.bytes(&[kind])?;
+    packet.number(peer)?;
     match command {
-        DATA => {
-            buffer[5..9].copy_from_slice(&(data.len() as u32).to_be_bytes());
-            buffer[9..9 + data.len()].copy_from_slice(data);
-            (9 + data.len()) as i32
-        }
-        ADJUST => {
-            buffer[5..9].copy_from_slice(&grant.to_be_bytes());
-            9
-        }
-        _ => 5,
+        DATA => packet.string(data)?,
+        ADJUST => packet.number(grant)?,
+        _ => (),
     }
+    Ok(packet.len())
 }
 
 #[no_mangle]
@@ -754,23 +734,21 @@ pub unsafe extern "C" fn tc_ssh_channel_message(
     } else {
         std::slice::from_raw_parts(input, length)
     };
-    message(
-        command,
-        peer,
-        grant,
-        data,
-        std::slice::from_raw_parts_mut(output, capacity),
-    )
+    let buffer = std::slice::from_raw_parts_mut(output, capacity);
+    match write_message(command, peer, grant, data, buffer) {
+        Ok(size) => size as i32,
+        Err(status) => status,
+    }
 }
 
 // RFC 4254 section 6.7. A notification never takes a want-reply slot.
 #[no_mangle]
 pub extern "C" fn tc_ssh_resize(peer: u32, columns: u32, rows: u32, packet: &mut [u8; 39]) -> i32 {
     if columns == 0 || rows == 0 { return 0; }
-    let mut packet = ChannelPacket { output: packet, used: 0 };
-    packet.request(peer, b"window-change", false);
-    packet.dimensions(columns, rows);
-    1
+    let mut packet = Writer::new(Some(packet));
+    let written = packet.request(peer, b"window-change", false)
+        .and_then(|_| packet.dimensions(columns, rows));
+    i32::from(written.is_ok())
 }
 
 #[cfg(test)]
@@ -865,6 +843,12 @@ mod lifecycle_tests {
         assert_eq!(tc_ssh_mux_route(s, 95, 0, 2, 0), DISCARD);
     }
 
+    fn message(command: u32, peer: u32, grant: u32, data: &[u8], out: &mut [u8]) -> i32 {
+        unsafe {
+            tc_ssh_channel_message(command, peer, grant, data.as_ptr(), data.len(), out.as_mut_ptr(), out.len())
+        }
+    }
+
     #[test]
     fn data_and_credit_are_complete_messages() {
         let mut out = [0; 32];
@@ -872,8 +856,10 @@ mod lifecycle_tests {
         assert_eq!(&out[..11], &[94, 0, 0, 0, 42, 0, 0, 0, 2, 65, 66]);
         assert_eq!(message(ADJUST, 7, 1024, &[], &mut out), 9);
         assert_eq!(&out[..9], &[93, 0, 0, 0, 7, 0, 0, 4, 0]);
+        let before = out;
         assert_eq!(message(DATA, 0, 0, &[9; 24], &mut out), -1);
         assert_eq!(message(ADJUST, 0, 0, &[], &mut out), -1);
+        assert_eq!(out, before);
     }
 
     #[test]

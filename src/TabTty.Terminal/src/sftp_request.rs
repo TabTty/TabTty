@@ -1,5 +1,7 @@
 //! SFTP v3 request bodies. The channel adapter owns the framed output.
 
+use crate::ssh_writer::Writer;
+
 #[repr(C)]
 #[derive(Default)]
 pub struct Parameters {
@@ -99,41 +101,13 @@ pub(super) fn operation(command: i32) -> Option<Operation> {
 
 // A size pass reserves no request ID and holds no file or path bytes.
 // The second pass writes directly into the caller's bounded buffer.
-struct Body<'a> {
-    output: Option<&'a mut [u8]>,
-    used: usize,
-}
-
-impl Body<'_> {
-    fn bytes(&mut self, bytes: &[u8]) -> Result<(), i32> {
-        let end = self.used + bytes.len();
-        if let Some(output) = &mut self.output {
-            output
-                .get_mut(self.used..end)
-                .ok_or(-1)?
-                .copy_from_slice(bytes);
-        }
-        self.used = end;
-        Ok(())
-    }
-
-    fn number(&mut self, n: u32) -> Result<(), i32> {
-        self.bytes(&n.to_be_bytes())
-    }
-
-    fn string(&mut self, bytes: &[u8]) -> Result<(), i32> {
-        self.number(bytes.len() as u32)?;
-        self.bytes(bytes)
-    }
-}
-
 fn build(
     args: &Parameters,
     operation: Option<Operation>,
     id: u32,
     target: &[u8],
     data: &[u8],
-    body: &mut Body<'_>,
+    body: &mut Writer<'_>,
     plan: &mut Plan,
 ) -> Result<(), i32> {
     if args.command == INIT {
@@ -158,7 +132,7 @@ fn build(
         _ => (),
     }
     body.bytes(&[op.wire])?;
-    if id == 0 && body.output.is_some() {
+    if id == 0 && !body.is_measuring() {
         return Err(-1);
     }
     body.number(id)?;
@@ -257,13 +231,11 @@ pub unsafe extern "C" fn tc_sftp_request(
     } else {
         std::slice::from_raw_parts(data, data_len)
     };
-    let mut body = Body {
-        output: (!output.is_null()).then(|| std::slice::from_raw_parts_mut(output, capacity)),
-        used: 0,
-    };
+    let buffer = (!output.is_null()).then(|| std::slice::from_raw_parts_mut(output, capacity));
+    let mut body = Writer::new(buffer);
     *plan = Plan::default();
     match build(args, op, id, target, data, &mut body, plan) {
-        Ok(()) => body.used as i32,
+        Ok(()) => body.len() as i32,
         Err(code) => code,
     }
 }
@@ -295,7 +267,10 @@ mod tests {
             assert_eq!(make(id, out.as_mut_ptr(), out.len(), &mut plan), length);
             return Err(length);
         }
-        let mut out = vec![0; length as usize];
+        let mut out = vec![0x55; length as usize];
+        assert_eq!(make(id, out.as_mut_ptr(), out.len() - 1, &mut plan), -1);
+        assert_eq!(out.last(), Some(&0x55));
+        out.fill(0);
         assert_eq!(make(id, out.as_mut_ptr(), out.len(), &mut plan), length);
         assert_eq!(plan, measured);
         Ok((plan, out))

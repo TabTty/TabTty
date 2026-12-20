@@ -24,6 +24,7 @@ mod ssh_negotiation;
 mod ssh_packet;
 mod ssh_transport;
 mod ssh_trust;
+mod ssh_writer;
 mod telnet;
 #[cfg(windows)]
 mod tcp_session;
