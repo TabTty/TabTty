@@ -6,7 +6,7 @@ mod handle;
 use handle::Handle;
 #[path = "support/formats.rs"]
 pub mod formats;
-use formats::{RAW, TERMINAL};
+use formats::{RAW, TERMINAL, TEXT};
 
 #[test]
 fn cached_estimates_require_the_entire_input_and_current_allowance() {
@@ -105,7 +105,7 @@ fn receive_limits_only_publish_accepted_raw_bytes() {
             for (source, p, flags, dest) in [
                 (2, data, 0, raw.as_mut_ptr()),
                 (0, ptr::null(), 0, raw.as_mut_ptr()),
-                (0, data, 2, raw.as_mut_ptr()),
+                (0, data, TEXT, raw.as_mut_ptr()),
                 (0, data, 0, ptr::null_mut()),
             ] {
                 assert_eq!(
