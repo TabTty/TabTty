@@ -4,12 +4,27 @@ using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
 using TabTty.Core;
 
-internal static class RecordingCollisionContracts
+internal static partial class RecordingCollisionContracts
 {
     private static readonly string[] Suffixes = [".log", ".raw.tttylog", ".term.tttylog"];
+    private readonly record struct Formats(bool Text, bool Raw, bool Terminal);
+
+    private static IEnumerable<Formats> Selections()
+    {
+        bool[] choices = [false, true];
+        foreach (bool text in choices)
+        foreach (bool raw in choices)
+        foreach (bool terminal in choices)
+            yield return new(text, raw, terminal);
+    }
 
     internal static async Task RunAsync()
     {
+        await CanceledPreparationReleasesFilesAsync();
+        await TextExamplesFlushAsync();
+        await TerminalExamplesFlushAsync();
+        foreach (var selection in Selections())
+            if (selection != default) await WriterFlushesKeepSplitColorAsync(selection);
         await TerminalPreambleAsync();
         await TerminalStopPayloadAsync();
         await ReflowRetirementAsync();
@@ -29,6 +44,82 @@ internal static class RecordingCollisionContracts
         Console.WriteLine("PASS RecordingCollisionPoliciesAndPartLifecycle");
     }
 
+    private static async Task CanceledPreparationReleasesFilesAsync()
+    {
+        using var folder = new TemporaryDirectory();
+        string PathFor(RecordingFormat format) => Path.Combine(folder.Path, format.ToString());
+        RecordingFormat[] formats = [RecordingFormat.Text, RecordingFormat.Terminal];
+        var canceled = new CancellationToken(canceled: true);
+        try
+        {
+            var writer = new WriterProbe(formats, PathFor, canceled);
+            await writer.Part.FinishAsync();
+            throw new InvalidOperationException("Canceled Terminal preparation succeeded.");
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == canceled) { }
+
+        // Both the already accepted Text file and the unfinished Terminal file must be released.
+        foreach (var format in formats) CheckReleasedFile(PathFor(format));
+    }
+
+    private static void CheckReleasedFile(string path, long expectedLength = 0)
+    {
+        using var reopened = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        if (reopened.Length != expectedLength)
+            throw new InvalidOperationException($"Expected {expectedLength} bytes in {path} after failed preparation, got {reopened.Length}.");
+    }
+
+    private static async Task WriterFlushesKeepSplitColorAsync(Formats selection)
+    {
+        using var folder = new TemporaryDirectory();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        string PathFor(RecordingFormat format) => Path.Combine(folder.Path, format.ToString());
+        var profile = ConnectionProfile.CreateTelnet("split", "127.0.0.1", 23,
+            recordText: selection.Text, recordRaw: selection.Raw, recordTerminal: selection.Terminal);
+        List<RecordingFormat> formats = [];
+        if (profile.RecordRaw) formats.Add(RecordingFormat.Raw);
+        if (profile.RecordText) formats.Add(RecordingFormat.Text);
+        if (profile.RecordTerminal) formats.Add(RecordingFormat.Terminal);
+        var writer = new WriterProbe(formats.ToArray(), PathFor, deadline.Token);
+        await using var session = new TerminalSession(new RecordingFailureWire(), profile, writer.Part, 100);
+        var expected = new Dictionary<RecordingFormat, byte[]>
+        {
+            [RecordingFormat.Raw] = "A\u001b["u8.ToArray(),
+            [RecordingFormat.Text] = [65],
+            [RecordingFormat.Terminal] = [0xff, 0xfe]
+        };
+        await ReceiveAsync("A\u001b[");
+        expected[RecordingFormat.Raw] = "A\u001b[31"u8.ToArray();
+        await ReceiveAsync("31");
+        expected[RecordingFormat.Raw] = "A\u001b[31mB"u8.ToArray();
+        expected[RecordingFormat.Text] = "A!![[SGR:31]]!!B"u8.ToArray();
+        await ReceiveAsync("mB");
+
+        // LF dirties Terminal as well. Leave C pending for the part cutoff.
+        expected[RecordingFormat.Raw] = "A\u001b[31mB\nC"u8.ToArray();
+        expected[RecordingFormat.Text] = "A!![[SGR:31]]!!B\nC"u8.ToArray();
+        expected[RecordingFormat.Terminal] = [0xff, 0xfe, 65, 0, 66, 0, 10, 0];
+        await ReceiveAsync("\nC");
+        await session.PauseRecordingAsync(deadline.Token);
+        if (writer.Part.Failure is { } failure) throw new InvalidOperationException(failure);
+        expected[RecordingFormat.Terminal] = [0xff, 0xfe, 65, 0, 66, 0, 10, 0, 67, 0];
+        writer.Check(expected);
+
+        async Task ReceiveAsync(string text)
+        {
+            await session.ProcessPayloadAsync(TerminalReceiveSource.Data, System.Text.Encoding.UTF8.GetBytes(text), deadline.Token);
+            await writer.FlushTwiceAsync(expected, deadline.Token);
+        }
+    }
+
+    private static void CheckFile(string path, byte[] expected)
+    {
+        using var reader = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        byte[] actual = new byte[reader.Length];
+        reader.ReadExactly(actual);
+        Bytes(actual, expected);
+    }
+
     internal static async Task TerminalPreambleAsync()
     {
         using var folder = new TemporaryDirectory();
@@ -41,10 +132,7 @@ internal static class RecordingCollisionContracts
             var part = SessionRecording.Open(path, profile);
             try
             {
-                using var reader = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                using var content = new MemoryStream();
-                await reader.CopyToAsync(content);
-                Bytes(content.ToArray(), existing is { Length: > 0 } ? existing : [0xff, 0xfe]);
+                CheckFile(file, existing is { Length: > 0 } ? existing : [0xff, 0xfe]);
             }
             finally { await part.FinishAsync(); }
         }
@@ -226,7 +314,8 @@ internal static class RecordingCollisionContracts
                 using (File.Open(Path.Combine(directory, locked + Suffixes[2]), FileMode.CreateNew, FileAccess.Write, FileShare.Read))
                     await RefusesOpen(locked, policy);
                 if (policy != LogCollisionPolicy.Error) Bytes(File.ReadAllBytes(first), prefixes[1]);
-                using var reopened = File.Open(first, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+                CheckReleasedFile(first, policy == LogCollisionPolicy.Error ? 0 : prefixes[1].Length);
+                CheckReleasedFile(Path.Combine(directory, locked + Suffixes[0]));
             }
         }
 
@@ -260,29 +349,33 @@ internal static class RecordingCollisionContracts
 
     private static async Task FormatSelectionsAsync(string directory, CancellationToken token)
     {
-        for (int selection = 0; selection < 8; selection++)
+        int index = 0;
+        foreach (var selection in Selections())
         {
-            string stem = "selected-" + selection;
+            string stem = "selected-" + index++;
             var original = ConnectionProfile.CreateSerial("Recording", new("COM1"), localEcho: true);
             var json = JsonNode.Parse(original.ToEditorJson())!;
             var logging = json["logging"]!;
             logging["directory"] = ".";
             logging["filenameTemplate"] = stem;
-            logging["text"] = (selection & 1) != 0;
-            logging["raw"] = (selection & 2) != 0;
-            logging["terminal"] = (selection & 4) != 0;
+            logging["text"] = selection.Text;
+            logging["raw"] = selection.Raw;
+            logging["terminal"] = selection.Terminal;
             var profile = original.Edit(json.ToJsonString());
-            var part = selection == 0 ? null : SessionRecording.Open(Path.Combine(directory, "profile.ttty"), profile);
+            var part = selection == default ? null : SessionRecording.Open(Path.Combine(directory, "profile.ttty"), profile);
             var wire = new RecordingFailureWire { Next = "R\u001b[31m"u8.ToArray() };
             await using var session = new TerminalSession(wire, profile, part, 100);
             await session.ReadOutputAsync(token);
             await session.DeliverInputAsync(new TerminalInput(TerminalInputKind.Text, "L"), token);
             if (part is not null) await session.PauseRecordingAsync(token);
-            byte[][] expected = ["R!![[SGR:31]]!!"u8.ToArray(), "R\u001b[31m"u8.ToArray(), [255, 254, 82, 0, 76, 0]];
-            for (int i = 0; i < expected.Length; i++)
+            await Check(selection.Text, ".log", "R!![[SGR:31]]!!"u8.ToArray());
+            await Check(selection.Raw, ".raw.tttylog", "R\u001b[31m"u8.ToArray());
+            await Check(selection.Terminal, ".term.tttylog", [255, 254, 82, 0, 76, 0]);
+
+            async Task Check(bool enabled, string suffix, byte[] expected)
             {
-                string file = Path.Combine(directory, stem + Suffixes[i]);
-                if ((selection & (1 << i)) != 0) Bytes(await File.ReadAllBytesAsync(file, token), expected[i]);
+                string file = Path.Combine(directory, stem + suffix);
+                if (enabled) Bytes(await File.ReadAllBytesAsync(file, token), expected);
                 else if (File.Exists(file)) throw new InvalidOperationException("Unselected recording file: " + file);
             }
         }
@@ -337,21 +430,25 @@ internal static class RecordingCollisionContracts
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        var profile = Profile("locked-bom", LogCollisionPolicy.Append, port);
-        string path = Path.Combine(directory, "locked-bom.ttty");
+        const string stem = "locked-bom";
+        var profile = Profile(stem, LogCollisionPolicy.Append, port);
+        string path = Path.Combine(directory, stem + ".ttty");
         await profile.SaveNewAsync(path, token);
-        string terminal = Path.Combine(directory, "locked-bom.term.tttylog");
+        string terminal = Path.Combine(directory, stem + ".term.tttylog");
         await File.WriteAllBytesAsync(terminal, [], token);
-        using var reader = new FileStream(terminal, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        reader.Lock(0, 2);
-        try
+        // Allow the writer to open all three files, then fail only the BOM write.
+        using (var blocker = File.Open(terminal, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
         {
-            await using var session = await TerminalSession.ConnectAsync(path, token);
-            throw new InvalidOperationException("An unwritable Terminal BOM allowed the connection to start.");
+            blocker.Lock(0, 2);
+            try
+            {
+                await using var session = await TerminalSession.ConnectAsync(path, token);
+                throw new InvalidOperationException("An unwritable Terminal BOM allowed the connection to start.");
+            }
+            catch (RecordingStartException) { }
         }
-        catch (RecordingStartException) { }
-        if (reader.Length != 0 || listener.Pending())
-            throw new InvalidOperationException("Failed BOM preparation wrote payload or opened the transport.");
+        foreach (string suffix in Suffixes) CheckReleasedFile(Path.Combine(directory, stem + suffix));
+        if (listener.Pending()) throw new InvalidOperationException("Failed BOM preparation opened the transport.");
     }
 
     [SupportedOSPlatform("windows")]

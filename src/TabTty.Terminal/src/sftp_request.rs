@@ -41,6 +41,7 @@ const REPLACE: i32 = 16;
 pub(super) const MAX_BODY: u32 = 262_144;
 pub(super) const MAX_HANDLE: usize = 256;
 pub(super) const MAX_BLOCK: usize = 32_768;
+pub(super) const MAX_PATH: usize = 32_768;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Response {
@@ -223,7 +224,7 @@ pub unsafe extern "C" fn tc_sftp_request(
     if data_len > MAX_BLOCK {
         return if args.command == WRITE { -5 } else { -2 };
     }
-    if target_len > 32768 {
+    if target_len > MAX_PATH {
         return -2;
     }
     if (target.is_null() && target_len != 0)

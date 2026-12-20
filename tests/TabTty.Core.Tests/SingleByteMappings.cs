@@ -17,25 +17,22 @@ internal static class SingleByteMappings
         foreach (string id in identities)
         {
             ushort[] expected = ReadExpected(id, referenceDirectory, input);
-            var actual = new List<Rune>(input.Length);
-            using var decoder = new LegacyReceiver(new TerminalEncoding(id), sevenBitKana: false);
-            decoder.Decode(input, flush: true, 1, (rune, interval) =>
-            {
-                if (interval != 1) throw new InvalidOperationException($"{id} lost its receive interval.");
-                actual.Add(rune);
-            }, () => false);
-            if (decoder.HasIncompleteUnit || actual.Count != 256)
-                throw new InvalidOperationException($"{id} did not decode one scalar per input byte.");
+            var codec = new TerminalEncoding(id);
             foreach (byte value in input)
             {
-                if (actual[value].Value != expected[value])
-                    throw new InvalidOperationException($"{id} byte {value:X2} produced U+{actual[value].Value:X4}, expected U+{expected[value]:X4}.");
+                try
+                {
+                    string actual = codec.DecodeFileName([value]);
+                    if (expected[value] == 0xFFFD || actual.Length != 1 || actual[0] != expected[value])
+                        throw new InvalidOperationException($"{id} byte {value:X2} did not match its strict component mapping.");
+                }
+                catch (DecoderFallbackException) when (expected[value] == 0xFFFD) { }
                 BinaryPrimitives.WriteUInt16LittleEndian(referenceBytes.AsSpan(value * sizeof(ushort)), expected[value]);
             }
             Console.WriteLine($"{id} 256 positions {Convert.ToHexString(SHA256.HashData(referenceBytes))}");
             if (id == "cp864")
-                Console.WriteLine($"cp864 Win32 low-byte vector 25 -> U+{actual[0x25].Value:X4}");
-            if (id == "cp1258" && actual[0xEC].Value != 0x0301)
+                Console.WriteLine($"cp864 Win32 low-byte vector 25 -> U+{(int)codec.DecodeFileName([0x25])[0]:X4}");
+            if (id == "cp1258" && codec.DecodeFileName([0xEC]) != "\u0301")
                 throw new InvalidOperationException("cp1258 did not preserve its combining acute accent.");
         }
 

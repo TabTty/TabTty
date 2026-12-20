@@ -94,43 +94,34 @@ impl Unicode {
     }
 
     pub fn analyze_paste_page(&self, text: &[u16], context: u32) -> Result<[u32; 4], i32> {
-        let mut length = text.len().min(1024);
-        if length < text.len() && (0xd800..=0xdbff).contains(&text[length - 1]) {
-            length -= 1;
-        }
-        let mut state = GraphemeState::decode(context);
-        let mut newline = context & (1 << 14) != 0;
-        let (mut characters, mut lines) = (0, 0);
-        for c in char::decode_utf16(text[..length].iter().copied()) {
-            let c = c.map_err(|_| 1)?;
-            if c.is_control() && !matches!(c, '\t' | '\r' | '\n') {
-                return Err(1);
-            }
-            let had_grapheme = state.previous.is_some();
-            if state.push(self, c as u32) {
-                characters += u32::from(had_grapheme);
-                lines += u32::from(had_grapheme && newline);
-                newline = matches!(c, '\r' | '\n');
-            }
-        }
-        if length == text.len() && state.previous.is_some() {
-            characters += 1;
-            lines += u32::from(newline);
-        }
-        Ok([length as u32, characters, lines, state.encode() | (u32::from(newline) << 14)])
+        self.scan_paste_page(text, context, true, |_| false)
     }
 
     pub fn paste_chunk(
         &self,
         text: &[u16],
-        mut context: u32,
+        context: u32,
         character_delay: u32,
         line_delay: u32,
     ) -> Result<[u32; 4], i32> {
+        let mut delay = 0;
+        let [length, completed, _, next] = self.scan_paste_page(text, context, false, |newline| {
+            delay = character_delay + if newline { line_delay } else { 0 };
+            delay != 0
+        })?;
+        Ok([length, completed, delay, next])
+    }
+
+    fn scan_paste_page(
+        &self,
+        text: &[u16],
+        context: u32,
+        validate_controls: bool,
+        mut stop_after_grapheme: impl FnMut(bool) -> bool,
+    ) -> Result<[u32; 4], i32> {
         const MAX_UNITS: usize = 1024;
         let mut state = GraphemeState::decode(context);
-        let mut newline = context & (1 << 14) != 0;
-        let (mut length, mut completed, mut delay) = (0, 0, 0);
+        let (mut length, mut completed, mut breaks) = (0, 0, 0);
         let mut chars = char::decode_utf16(text.iter().copied()).peekable();
         while let Some(value) = chars.next() {
             let c = value.map_err(|_| 1)?;
@@ -143,21 +134,22 @@ impl Unicode {
             if length + width + usize::from(c == '\r' && next == Some('\n')) > MAX_UNITS {
                 break;
             }
-            length += width;
-            if state.push(self, c as u32) {
-                newline = matches!(c, '\r' | '\n');
+            if validate_controls && c.is_control() && !matches!(c, '\t' | '\r' | '\n') {
+                return Err(1);
             }
+            length += width;
+            state.push(self, c as u32);
             if next.map_or(true, |next| !state.joins(self, next as u32)) {
+                // CRLF stays together, so its final scalar identifies the break.
+                let newline = matches!(c, '\r' | '\n');
                 completed += 1;
-                delay = character_delay + if newline { line_delay } else { 0 };
+                breaks += u32::from(newline);
                 state = GraphemeState::default();
-                newline = false;
-                if delay != 0 { break; }
+                if stop_after_grapheme(newline) { break; }
             }
             if length == MAX_UNITS { break; }
         }
-        context = state.encode() | (u32::from(newline) << 14);
-        Ok([length as u32, completed, delay, context])
+        Ok([length as u32, completed, breaks, state.encode()])
     }
 
     pub fn next_grapheme(&self, text: &[u16]) -> Result<usize, i32> {

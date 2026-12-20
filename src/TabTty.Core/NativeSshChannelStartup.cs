@@ -62,7 +62,7 @@ internal sealed class NativeSshChannelStartup
     internal ReadOnlyMemory<byte> Confirm(uint peer, string terminal = "", int columns = 0, int rows = 0, bool utf8 = false) =>
         Next(2, peer, terminal: Encoding.ASCII.GetBytes(terminal), columns: (uint)columns, rows: (uint)rows, utf8: utf8);
 
-    internal ReadOnlyMemory<byte> Accepted() => Next(3);
+    internal ReadOnlyMemory<byte> RequestShell() => Next(3);
 
     internal static unsafe ReadOnlyMemory<byte> Resize(uint peer, int columns, int rows)
     {
@@ -83,7 +83,7 @@ internal sealed class NativeSshChannelStartup
         {
             int length = Advance(ref state, response, channel, window, maximum, name, (uint)terminal.Length,
                 columns, rows, utf8 ? 1u : 0u, output, (uint)packet.Length);
-            if (length < 0) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
+            if (length <= 0) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
             return packet.AsMemory(0, length);
         }
     }

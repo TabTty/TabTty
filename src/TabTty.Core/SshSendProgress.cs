@@ -39,7 +39,11 @@ internal sealed class SshSendProgress(int length)
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct Counts { public int Confirmed, Pending, Uncertain, Settled; }
+    internal struct Counts
+    {
+        public int Confirmed, Pending, Uncertain, Settled;
+        public Outcome Result;
+    }
     internal enum PacketEvent { Reserve, Commit, Submitted, Failed, Settle }
     internal enum Outcome { Resume, Complete, Uncertain, FinalUncertain, Interrupted }
     [StructLayout(LayoutKind.Sequential)]
@@ -48,7 +52,6 @@ internal sealed class SshSendProgress(int length)
         public Counts Counts;
         public ulong Generation;
         public int Reserved;
-        public Outcome Result;
         public int FinalPacket;
     }
     private Cursor cursor;
@@ -57,7 +60,7 @@ internal sealed class SshSendProgress(int length)
     private Func<bool>? accepts;
     private bool transfer;
 
-    internal Outcome Result { get { lock (gate) return cursor.Result; } }
+    internal Outcome Result { get { lock (gate) return cursor.Counts.Result; } }
     internal bool FinalPacket { get { lock (gate) return cursor.FinalPacket != 0; } }
     internal const int AwaitRekey = -2;
 

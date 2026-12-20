@@ -46,7 +46,6 @@ fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(0));
         session.edit(step.repeat(32).as_bytes());
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| assert!(n.get() <= 256, "{width}: {}", n.get()));
-        assert!(session.flush().is_empty());
 
         // The opposite placement must not turn the fast tail search into
         // a full-width prefix walk when the sole survivor is on the right.
@@ -55,7 +54,6 @@ fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(0));
         session.edit(b"\x1b[1;2H\x1b[@");
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| assert!(n.get() <= 16, "{width}: {}", n.get()));
-        assert!(session.flush().is_empty());
 
         for pause in [false, true] {
             let mut session = trimmed_grid(2 * width, 1400);
@@ -70,7 +68,6 @@ fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
                 )
                 .as_bytes(),
             );
-            assert!(session.flush().is_empty());
             if pause {
                 session.end_formats(2, b"", "  界 \u{feff}\r\nZ");
                 session.begin_formats(3);
@@ -102,7 +99,6 @@ fn rewriting_a_tab_tail_visits_only_the_newly_addressed_columns() {
         model::TAB_TAIL_VISITS.with(|visits| visits.set(0));
         session.edit(format!("{cursor}V{cursor}X").repeat(64).as_bytes());
         assert!(model::TAB_TAIL_VISITS.with(|visits| visits.get()) <= 256);
-        assert!(session.flush().is_empty());
     }
 }
 
@@ -117,7 +113,6 @@ fn clearing_the_endpoints_first_does_not_rescan_the_projection_per_cell() {
             session.edit("\x1b[2;1H\t\u{feff}\x1b[2;1H ".as_bytes());
             session.rows = 24;
             session.resize(width as i32, true);
-            assert!(session.flush().is_empty());
             if pause {
                 session.end_formats(2, b"", "        \u{feff}\r\nZ");
                 session.begin_formats(3);
@@ -126,40 +121,29 @@ fn clearing_the_endpoints_first_does_not_rescan_the_projection_per_cell() {
             session.resize(width as i32 - 1, true);
             session.rows = 24;
             session.resize(width as i32, true);
-            model::ERASED_COLUMN_VISITS.with(|visits| visits.set(0));
             for col in [1, width].into_iter().chain(2..width) {
                 session.edit(format!("\x1b[1;{col}H\x1b[X").as_bytes());
             }
-            assert!(model::ERASED_COLUMN_VISITS.with(|visits| visits.get()) <= 4 * width);
-            model::ERASED_COLUMN_VISITS.with(|visits| visits.set(0));
             session.edit(format!("\x1b[1;{}H{}", width / 2, "\x1b[X".repeat(128)).as_bytes());
-            assert!(model::ERASED_COLUMN_VISITS.with(|visits| visits.get()) <= 256);
             for addressed in [2, width - 2] {
                 let repaint = format!("\x1b[1;{addressed}H!\x1b[1;{addressed}H\x1b[X");
-                model::ERASED_COLUMN_VISITS.with(|visits| visits.set(0));
                 model::TEXT_CONTENT_COLUMN_VISITS.with(|visits| visits.set(0));
                 session.edit(repaint.repeat(128).as_bytes());
                 assert_eq!(
                     model::TEXT_CONTENT_COLUMN_VISITS.with(|visits| visits.get()),
                     0
                 );
-                assert!(model::ERASED_COLUMN_VISITS.with(|visits| visits.get()) <= 512);
             }
             let mark = format!("\x1b[1;{}H\u{feff}\x1b[X", width - 2);
-            model::ERASED_COLUMN_VISITS.with(|v| v.set(0));
             session.edit(mark.repeat(128).as_bytes());
-            assert!(model::ERASED_COLUMN_VISITS.with(|v| v.get()) <= 512);
             let far = width - 2;
             let cycle = format!("\x1b[1;2H!\x1b[1;{far}H!\x1b[1;2H\x1b[X\x1b[1;{far}H\x1b[X");
-            model::ERASED_COLUMN_VISITS.with(|visits| visits.set(0));
             model::TEXT_CONTENT_COLUMN_VISITS.with(|visits| visits.set(0));
             session.edit(cycle.repeat(128).as_bytes());
             assert_eq!(
                 model::TEXT_CONTENT_COLUMN_VISITS.with(|visits| visits.get()),
                 0
             );
-            assert!(model::ERASED_COLUMN_VISITS.with(|visits| visits.get()) <= 512);
-            assert!(session.flush().is_empty());
         }
     }
 }

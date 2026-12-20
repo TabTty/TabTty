@@ -880,7 +880,7 @@ struct RowCharge {
     bytes: usize,
     terminal_cells: u64,
     terminal_items: usize,
-    trimmed_wraps: usize,
+    erased_wraps: usize,
     cell_capacity: u64,
 }
 
@@ -891,7 +891,7 @@ impl RowCharge {
             bytes: row.bytes(),
             terminal_cells,
             terminal_items,
-            trimmed_wraps: usize::from(row.soft && row.trimmed_wrap_padding() || row.erased_wrap()),
+            erased_wraps: usize::from(row.erased_wrap()),
             cell_capacity: row.cells.capacity() as u64,
         }
     }
@@ -901,7 +901,7 @@ impl RowCharge {
         self.bytes += row.bytes;
         self.terminal_cells += row.terminal_cells;
         self.terminal_items += row.terminal_items;
-        self.trimmed_wraps += row.trimmed_wraps;
+        self.erased_wraps += row.erased_wraps;
         self.cell_capacity += row.cell_capacity;
     }
 
@@ -910,7 +910,7 @@ impl RowCharge {
         self.bytes -= row.bytes;
         self.terminal_cells -= row.terminal_cells;
         self.terminal_items -= row.terminal_items;
-        self.trimmed_wraps -= row.trimmed_wraps;
+        self.erased_wraps -= row.erased_wraps;
         self.cell_capacity -= row.cell_capacity;
     }
 
@@ -1008,7 +1008,7 @@ impl Scrollback {
 
     pub(super) fn len(&self) -> usize { self.rows.len() }
     pub(super) fn is_empty(&self) -> bool { self.rows.is_empty() }
-    pub(super) fn has_trimmed_wraps(&self) -> bool { self.charge.trimmed_wraps != 0 }
+    pub(super) fn has_erased_wraps(&self) -> bool { self.charge.erased_wraps != 0 }
     pub(super) fn reserve_rows(&mut self, additional: usize) { self.rows.reserve(additional); }
 
     pub(super) fn capacity(&self) -> usize { self.rows.capacity() }
@@ -3250,7 +3250,7 @@ mod tests {
         let run = |pages: usize| {
             let mut model = Model::new(80, 24, 2_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let page = b"A\r\n".repeat(23);
             let mut changes: Vec<u8> = (1..24).flat_map(|row| format!("\x1b[{row};1HB").into_bytes()).collect();
             changes.extend_from_slice(b"\x1b[24S");
@@ -3270,10 +3270,8 @@ mod tests {
             let archived = if pages == 0 { String::new() } else { "B\r\n".repeat(23) };
             let expected = format!("{archived}{line}{}", format!("A\r\n{line}").repeat(11));
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("A"));
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
             visits
         };
         let short = run(0);
@@ -3303,9 +3301,13 @@ mod tests {
 
     #[test]
     fn a_new_display_model_charges_both_row_ring_allocations() {
-        for (height, screen_slots) in [(1, 2), (24, 32)] {
+        for height in [1, 24] {
             let model = Model::new(2, height, 1_000, 1);
-            let rows = screen_slots + 1_024 + 2; // Screen ring, history ring, and spare row vector.
+            // VecDeque capacity need not be rounded to a power of two.
+            // Charge one extra slot per ring, plus the two spare rows.
+            assert!(model.screen.capacity() >= height);
+            assert!(model.history.capacity() >= 1_000);
+            let rows = model.screen.capacity() + model.history.capacity() + 2 + 2;
             let owned = size_of::<Model>() + rows * size_of::<Row>()
                 + model.replies.capacity() + model.cluster.capacity() * size_of::<u32>()
                 + model.screen[0].bytes();
@@ -3328,7 +3330,7 @@ mod tests {
         let input = b"A\r\n".repeat(126);
         let mut model = Model::new(4, 3, 378, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, &input, 1).unwrap();
         assert_eq!(model.terminal_log.bytes, utf16le(std::str::from_utf8(&input).unwrap()));
         for height in [126, 3, 126] {
@@ -3337,10 +3339,6 @@ mod tests {
             model.resize(4, height).unwrap();
             assert_eq!(model.screen_rows, height);
             assert!(model.quota_bytes() <= required);
-            model.flush(1).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
-            model.flush(1).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
         }
     }
 
@@ -3413,12 +3411,8 @@ mod tests {
         fn finish(&mut self, model: &mut Model) {
             let expected = self.expected(model, 0..0, true);
             assert!(row_text(model, model.history.len()).starts_with('A'));
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, expected);
-            for _ in 0..2 {
-                model.flush(0).unwrap();
-                assert!(model.terminal_log.bytes.is_empty());
-            }
         }
     }
 
@@ -3427,7 +3421,7 @@ mod tests {
         let visit_count = |rows: usize, edit_prefix: bool, batched: bool, replacement: &[u8], margins: &[u8], fills_gap: bool| {
             let mut model = Model::new(4, 24, rows + 240, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let mut text = vec![b'P'; rows * 4];
             text.extend_from_slice(b"AAAABBBBCCCCDDDD\r\n");
             model.feed(0, &text, 1).unwrap();
@@ -3482,7 +3476,7 @@ mod tests {
         for recording in [false, true] {
             let mut model = Model::new(4, 512, 512, 1);
             model.terminal_threshold = 0;
-            if recording { model.begin_recording(1, 1); }
+            if recording { model.begin_part(1, 1).unwrap(); }
             let flags = if recording { 1 } else { 0 };
             model.feed(0, b"\x1b[3;1H", flags).unwrap();
             let body = vec![b'K'; 4 * 480];
@@ -3498,7 +3492,7 @@ mod tests {
             if recording {
                 let expected = format!("X\r\n{}{}", "K".repeat(body.len()), "\r\nX".repeat(255));
                 assert_eq!(model.terminal_log.bytes, utf16le(&expected));
-                model.cutoff_recording(1, 2, false).unwrap();
+                assert!(model.end_part(1, 1, 2, false).unwrap());
                 assert!(model.terminal_log.bytes.is_empty());
             } else {
                 assert!(model.terminal_log.bytes.is_empty());
@@ -3511,7 +3505,7 @@ mod tests {
         for submitted in [false, true] {
             let mut model = Model::new(4, 485, 780, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             model.feed(0, b"\x1b[483;1HK\x1b[481;482r", 1).unwrap();
             if submitted {
                 model.feed(0, b"\n", 1).unwrap();
@@ -3524,7 +3518,7 @@ mod tests {
             let expected = format!("{first}{}", "\r\nX".repeat(511));
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
             assert_eq!(row_text(&mut model, 482), "K");
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
         }
     }
@@ -3534,7 +3528,7 @@ mod tests {
         let visits = |height: usize, control: &[u8]| {
             let mut model = Model::new(4, height, height + 100, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             model.feed(0, b"AAAABBBBCCCC\r\n", 1).unwrap();
             let insert = format!("\x1b[3;4H+\x1b[3;1H\x1b[{}L\x1b[2;1H\x1b[2L\x1b[3;1HVVVV", height - 12);
             model.feed(0, insert.as_bytes(), 1).unwrap();
@@ -3547,7 +3541,7 @@ mod tests {
             model.feed(0, b"\x1b[T", 1).unwrap();
             let visits = model.history.row_visits.get();
             assert_eq!(model.terminal_log.bytes, utf16le("VVVV\r\n+"));
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             visits
         };
@@ -3564,7 +3558,7 @@ mod tests {
         let work = |height: usize, insert: bool, batch: bool, after: &str| {
             let mut model = Model::new(4, height, height + 100, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             model.feed(0, b"AAAABBBBCCCCDDDD\r\n", 1).unwrap();
             let gaps = if insert { format!("\x1b[7;1H\x1b[{}L", height - 12) } else { String::new() };
             let count = if batch { height - 12 } else { 1 };
@@ -3576,7 +3570,7 @@ mod tests {
             assert_eq!(model.terminal_log.bytes, utf16le(&format!("{first}\r\nYYYY\r\nR")));
             assert_eq!(row_text(&mut model, 0), "AA!A");
             assert_eq!(row_text(&mut model, height - 1), "R");
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             count
         };
@@ -3607,7 +3601,7 @@ mod tests {
         let work = |width, stride| {
             let mut model = Model::new(width, 24, 350, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let source = format!("{}{}{}{}", "界".repeat(width / 2), "B".repeat(width), "C".repeat(width), "D".repeat(width));
             model.feed(0, format!("{source}\r\n").as_bytes(), 1).unwrap();
             let setup = format!("\x1b[H{}\x1b[4;1H\x1b[L\x1b[H{}", "語".repeat(width / 2), "界".repeat(width / 2 - 1));
@@ -3621,7 +3615,7 @@ mod tests {
             model.feed(0, cycle.repeat(128).as_bytes(), 1).unwrap();
             let count = model.history.row_visits.get();
             assert!(model.terminal_log.bytes.is_empty());
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             let mut expected = "界".repeat(width / 2);
             let offset = (column(2) - 1) / 2 * "界".len();
             expected.replace_range(offset..offset + "界".len(), "語");
@@ -3639,7 +3633,7 @@ mod tests {
             let width = groups * 3;
             let mut model = Model::new(width, 24, 350, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let original = format!("{}{}{}{}", "ABC".repeat(groups), "B".repeat(width), "C".repeat(width), "D".repeat(width));
             model.feed(0, format!("{original}\r\n").as_bytes(), 1).unwrap();
             let setup = format!("\x1b[H{}\x1b[4;1H\x1b[L\x1b[H{}", "x".repeat(width), "ABC".repeat(groups - 1));
@@ -3672,7 +3666,7 @@ mod tests {
             model.feed(0, cycle.repeat(128).as_bytes(), 1).unwrap();
             let cost = model.history.row_visits.get();
             assert!(model.terminal_log.bytes.is_empty());
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             let mut expected = "ABC".repeat(groups);
             expected.replace_range(offset..offset + 3, replacement);
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
@@ -3692,7 +3686,7 @@ mod tests {
         let visits = |gap: usize| {
             let mut model = Model::new(4, gap + 24, gap + 500, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let at = |row, col| format!("\x1b[{};{col}H", gap + row);
             let original = b"AAAABBBBCCCCDDDD\r\n";
             model.feed(0, &[at(1usize, 1).as_bytes(), original].concat(), 1).unwrap();
@@ -3704,7 +3698,7 @@ mod tests {
             model.feed(0, format!("{}X\x1b[2T", at(3, 1)).repeat(64).as_bytes(), 1).unwrap();
             let count = model.history.row_visits.get();
             assert_eq!(row_text(&mut model, gap), "A!AA");
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             count
         };
@@ -3716,7 +3710,7 @@ mod tests {
         let visits = |rows: usize| {
             let mut model = Model::new(4, 24, rows + 250, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let mut text = vec![b'P'; rows * 4];
             text.extend_from_slice(b"AAAABBBBCCCCDDDD\r\n");
             model.feed(0, &text, 1).unwrap();
@@ -3730,11 +3724,9 @@ mod tests {
             model.feed(0, b"\x1b[S", 1).unwrap();
             let count = model.history.row_visits.get();
             assert!(model.terminal_log.bytes.is_empty());
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             assert_eq!(row_text(&mut model, 0), "PPPP");
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
             count
         };
         let short = visits(100);
@@ -3747,7 +3739,7 @@ mod tests {
         let work = |rows: usize, trip_height: usize, extra_line: bool, evict: bool, retain: usize| {
             let mut model = Model::new(4, 24, retain, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let mut text = vec![b'P'; rows * 4];
             text.extend_from_slice(b"AAAABBBBCCCCDDDD\r\n");
             if extra_line {
@@ -3776,11 +3768,9 @@ mod tests {
             let visits = model.history.row_visits.get();
             let expected = if extra_line { "" } else { "+\r\nZZZZ" };
             assert_eq!(model.terminal_log.bytes, utf16le(expected), "height {trip_height}, extra line {extra_line}, evict {evict}, retain {retain}");
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             assert_eq!(row_text(&mut model, 0).len(), 4);
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
             visits
         };
         for trip_height in [0, 23, 26] { assert_eq!(work(100, trip_height, false, false, 550), work(500, trip_height, false, false, 1750)); }
@@ -3795,7 +3785,7 @@ mod tests {
         let visits = |rows: usize, height: usize, margins: &[u8], operations: &[(&[u8], &[u8])], pending: &[u8], edit_a: bool, heights_after_insert: &[usize]| {
             let mut model = Model::new(4, 24, rows + 240, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let mut text = vec![b'P'; rows * 4];
             text.extend_from_slice(b"AAAABBBBCCCCDDDD\r\n");
             model.feed(0, &text, 1).unwrap();
@@ -3877,7 +3867,7 @@ mod tests {
     fn returning_unrestored_recording_edits_preserves_the_resize_quota() {
         let mut model = Model::new(80, 72, 216, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         let mut text = vec![b'A'; 2_800];
         text.extend_from_slice(b"\r\n");
         model.feed(0, &text, 1).unwrap();
@@ -3893,11 +3883,9 @@ mod tests {
         model.resize(80, 72).unwrap();
         assert!(model.quota_bytes() <= required);
         model.set_limit(u64::MAX).unwrap();
-        model.cutoff_recording(1, 2, false).unwrap();
+        assert!(model.end_part(1, 1, 2, false).unwrap());
         assert_eq!(model.terminal_log.bytes, utf16le(&"+".repeat(33)));
         assert_eq!(row_text(&mut model, 0), "+".repeat(33) + &"A".repeat(47));
-        model.flush(0).unwrap();
-        assert!(model.terminal_log.bytes.is_empty());
     }
 
     #[test]
@@ -3905,7 +3893,7 @@ mod tests {
         let rows = 499;
         let mut model = Model::new(4, rows + 3, 2 * rows, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         let input = b"A\r\n".repeat(rows);
         model.feed(0, &input, 1).unwrap();
         assert_eq!(model.terminal_log.bytes, utf16le(std::str::from_utf8(&input).unwrap()));
@@ -3918,12 +3906,10 @@ mod tests {
         assert!(model.quota_bytes() <= required);
         // The final two screen slots have not yet been materialized.
         assert_eq!(model.history.terminal_pending().0, (rows - 2) as u64);
-        let cutoff = model.preflight(2, 0, &[], 1).unwrap();
+        let cutoff = model.part_end_required(1, 1).unwrap().unwrap();
         model.set_limit(cutoff).unwrap();
-        model.cutoff_recording(1, 2, false).unwrap();
+        assert!(model.end_part(1, 1, 2, false).unwrap());
         assert_eq!(model.terminal_log.bytes, utf16le(&vec!["B"; rows].join("\r\n")));
-        model.flush(0).unwrap();
-        assert!(model.terminal_log.bytes.is_empty());
     }
 
     #[test]
@@ -3932,7 +3918,7 @@ mod tests {
         let height = owners + 5;
         let mut model = Model::new(4, height, height + 100, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         let runs: Vec<_> = (0..owners + 2).map(|index| [b'A' + (index % 24) as u8; 4]).collect();
         let mut input: Vec<_> = runs.iter().flatten().copied().collect();
         input.extend_from_slice(b"\r\n");
@@ -3955,11 +3941,9 @@ mod tests {
         model.set_limit(u64::MAX).unwrap();
         model.feed(0, edits.as_bytes(), 1).unwrap();
         assert!(model.terminal_log.bytes.is_empty());
-        model.cutoff_recording(1, 2, false).unwrap();
+        assert!(model.end_part(1, 1, 2, false).unwrap());
         let restored: String = runs[2..].iter().map(|run| char::from(run[0])).collect();
         assert_eq!(model.terminal_log.bytes, utf16le(&format!("\r\nA\r\n{restored}")));
-        model.flush(0).unwrap();
-        assert!(model.terminal_log.bytes.is_empty());
     }
 
     #[test]
@@ -3967,7 +3951,7 @@ mod tests {
         let measure = |groups: usize| {
             let mut model = Model::new(4, 24, groups * 5 + 100, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let archive = b"\x1b[HAAAABBBBCCCCDDDD\r\n\x1b[4;1H+\x1b[3;1H+\x1b[2;1H\x1b[L\x1b[3;1HZZZZ\x1b[2;3r\x1b[2S\x1b[r\x1b[5S";
             for index in 0..groups {
                 model.feed(0, archive, 1).unwrap();
@@ -3981,10 +3965,8 @@ mod tests {
             let separator = if groups == 0 { "" } else { "\r\n" };
             let expected = format!("{separator}AAAABBBB\r\n{}", "A\r\nAAAABBBB\r\n".repeat(11));
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("A"));
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
             visits
         };
         let short = measure(0);
@@ -3997,7 +3979,7 @@ mod tests {
         let measure = |archived: usize| {
             let mut model = Model::new(2, 24, archived + 100, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let body = b"BD".repeat(archived + 23);
             for chunk in body.chunks(2048) {
                 model.feed(0, chunk, 1).unwrap();
@@ -4015,7 +3997,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             model.feed(0, b"\x1b[H\r\n", 1).unwrap();
             assert_eq!(model.terminal_log.bytes, utf16le("D\r\n"));
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             visits
         };
@@ -4029,7 +4011,7 @@ mod tests {
         let measure = |archived: usize, tab_row: usize| {
             let mut model = Model::new(4, 24, archived + 80, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let tab = (archived + tab_row - 1) * 4 + 1;
             let body = vec![b'A'; (archived + 23) * 4];
             let input = [&body[..tab], b"\t", &body[tab + 2..], b"\r\n"].concat();
@@ -4044,10 +4026,8 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             let edited = model.history.len() + 16;
             assert_eq!(row_text(&mut model, edited), if tab_row == 17 { "Y  A" } else { "YAAA" }.to_string());
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("YAA"));
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
             visits
         };
         for tab_row in [13, 17] {
@@ -4063,7 +4043,7 @@ mod tests {
             let width = 80;
             let mut model = Model::new(width, 24, archived + 80, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let tab = (archived + 16) * width + 1;
             let body = vec![b'A'; (archived + 23) * width];
             let input = [&body[..tab], b"\t", &body[tab + 7..], b"\r\n"].concat();
@@ -4080,10 +4060,8 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             let edited = model.history.len() + 16;
             assert_eq!(row_text(&mut model, edited), format!("Y       {}", "A".repeat(width - 8)));
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("Y       AA"));
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
             visits
         };
         let short = measure(128);
@@ -4098,7 +4076,7 @@ mod tests {
         let measure = |archived: usize, prefix: &[u8], columns: usize| {
             let mut model = Model::new(4, 24, archived + 80, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let tail = vec![b'A'; (archived + 23) * 4 - columns];
             let original = [prefix, &tail, b"\r\n"].concat();
             let recorded = feed_large_recording_setup(&mut model, &original);
@@ -4112,10 +4090,8 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             let edited = model.history.len() + 16;
             assert_eq!(row_text(&mut model, edited), "YAAA".to_string());
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("YAA"));
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
             visits
         };
         for (prefix, columns) in [(b"A".as_slice(), 1), ("é".as_bytes(), 1), ("界".as_bytes(), 2), (b"\t".as_slice(), 3)] {
@@ -4130,7 +4106,7 @@ mod tests {
         let measure = |archived: usize| {
             let mut model = Model::new(4, 24, archived + 80, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let body = vec![b'A'; (archived + 23) * 4];
             let original = [body.as_slice(), b"\r\n"].concat();
             let recorded = feed_large_recording_setup(&mut model, &original);
@@ -4147,10 +4123,8 @@ mod tests {
             for (screen_row, expected) in [(16, "XAAA"), (17, "XAAA"), (21, "YAAA")] {
                 assert_eq!(row_text(&mut model, top + screen_row), expected);
             }
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("XX\r\nY"));
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
             visits
         };
         let short = measure(128);
@@ -4164,7 +4138,7 @@ mod tests {
             for edits in [0, 1, 2, 3, 4, 15, 16] {
                 let mut model = Model::new(80, 24, 1000, 1);
                 let flags = formats & Model::RECORD_TERMINAL;
-                model.begin_recording(formats, 1);
+                model.begin_part(formats, 1).unwrap();
                 model.feed(0, &b"A\r\n".repeat(23), flags).unwrap();
                 for row in 1..=edits {
                     model.feed(0, format!("\x1b[{row};1HX").as_bytes(), flags).unwrap();
@@ -4203,7 +4177,7 @@ mod tests {
         let measure = |repetitions| {
             let mut model = Model::new(80, 24, 100_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             model.feed(0, original.as_bytes(), 1).unwrap();
             assert_eq!(model.terminal_log.bytes, utf16le(&original));
             model.feed(0, b"\x1b[1;80HX", 1).unwrap();
@@ -4219,10 +4193,8 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             let screen_top = model.history.len();
             assert_eq!(row_text(&mut model, screen_top), lower);
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("X\r\nA"));
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
             visits
         };
         let short = measure(24);
@@ -4237,7 +4209,7 @@ mod tests {
             let count_visits = |repetitions| {
                 let mut model = Model::new(4, 512, 50_000, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1);
+                model.begin_part(1, 1).unwrap();
                 model.feed(0, b"AAAABBBB\r\n", 1).unwrap();
                 assert_eq!(model.terminal_log.bytes, utf16le("AAAABBBB\r\n"));
                 model.feed(0, b"\x1b[H!\x1b[2;1H\x1b[128L\x1b[126S", 1).unwrap();
@@ -4252,10 +4224,8 @@ mod tests {
                 model.feed(0, &batch, 1).unwrap();
                 let visits = model.history.row_visits.get();
                 assert!(model.terminal_log.bytes.is_empty());
-                model.cutoff_recording(1, 2, false).unwrap();
+                assert!(model.end_part(1, 1, 2, false).unwrap());
                 assert_eq!(model.terminal_log.bytes, utf16le("!"));
-                model.flush(0).unwrap();
-                assert!(model.terminal_log.bytes.is_empty());
                 visits
             };
             let short = count_visits(1);
@@ -4336,7 +4306,7 @@ mod tests {
     fn text_preflight_only_revisits_wrapped_history_for_normal_text_work() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         let original = vec![b'X'; 8192];
         model.feed(0, &original, 1).unwrap();
         model.feed(0, b"\x1b[?1049h", 1).unwrap();
@@ -4378,7 +4348,7 @@ mod tests {
     fn full_terminal_recording_grid() -> Model {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, &vec![b'X'; 8192], 1).unwrap();
         assert!(model.terminal_log.bytes.is_empty());
         assert_eq!(model.history.len(), 4056);
@@ -4414,7 +4384,7 @@ mod tests {
     fn text_after_hard_reset_does_not_visit_the_discarded_history() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, &vec![b'X'; 8192], 1).unwrap();
         model.feed(0, b"\x1b[?1049h", 1).unwrap();
         model.history.row_visits.set(0);
@@ -4467,7 +4437,7 @@ mod tests {
     fn text_after_erasing_scrollback_only_reserves_the_surviving_rows() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, &vec![b'X'; 8192], 1).unwrap();
         model.feed(0, b"\x1b[?1049h", 1).unwrap();
         let prior_edit = model.preflight(0, 0, b"\x1b[?1049l\x1b[20;1HZ\r\n", 1).unwrap();
@@ -4494,7 +4464,7 @@ mod tests {
     fn graphics_on_a_new_logical_line_do_not_charge_the_previous_submission() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         let mut submitted = vec![b'X'; 8192];
         model.feed(0, &submitted, 1).unwrap();
         model.feed(0, b"\r\n", 1).unwrap();
@@ -4527,7 +4497,7 @@ mod tests {
             for batches in [vec![b"AB".as_slice()], vec![b"A".as_slice(), b"B".as_slice()]] {
                 let mut model = Model::new(columns, 40, 1024, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1);
+                model.begin_part(1, 1).unwrap();
                 let mut previous = vec![b'X'; 1024 * columns];
                 model.feed(0, &previous, 1).unwrap();
                 model.feed(0, b"\r\n", 1).unwrap();
@@ -4564,7 +4534,7 @@ mod tests {
             for batches in [vec![grouped], split] {
                 let mut model = Model::new(2, 40, 4096, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1);
+                model.begin_part(1, 1).unwrap();
                 model.feed(0, &vec![b'X'; 8192], 1).unwrap();
                 model.feed(0, b"\r\n", 1).unwrap();
                 if !prefix.is_empty() {
@@ -4594,7 +4564,7 @@ mod tests {
     fn first_visible_line_can_be_independent_of_scrollback() {
         let mut model = Model::new(8, 40, 8192, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, &vec![b'X'; 32768], 1).unwrap();
         assert!(model.terminal_log.bytes.is_empty());
         model.feed(0, &b"\x1bE".repeat(40), 1).unwrap();
@@ -4619,7 +4589,7 @@ mod tests {
         for (retained, retires) in [(128, true), (256, false)] {
             let mut model = Model::new(2, 40, retained, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             model.feed(0, &vec![b'X'; 256], 1).unwrap();
             model.feed(0, b"\x1bE", 1).unwrap();
             let outside = if retires { (128 - 40) * 2 } else { 0 };
@@ -4631,7 +4601,9 @@ mod tests {
             model.admit(0, 0, b"ABC", 1).unwrap();
             model.feed(0, b"ABC", 1).unwrap();
             assert!(model.terminal_log.bytes.is_empty());
-            model.cutoff_recording(1, 2, false).unwrap();
+            let cutoff = model.part_end_required(1, 1).unwrap().unwrap();
+            model.set_limit(cutoff).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le(&("X".repeat(256 - outside) + "\r\nABC")));
         }
     }
@@ -4640,7 +4612,7 @@ mod tests {
     fn independent_wrap_reserves_retirement_of_an_earlier_edited_line() {
         let mut model = Model::new(2, 40, 128, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, &vec![b'X'; 256], 1).unwrap();
         model.feed(0, b"\r\n", 1).unwrap();
         model.feed(0, b"\x1b[HZ\x1b[40;1H", 1).unwrap();
@@ -4654,7 +4626,9 @@ mod tests {
         model.admit(0, 0, b"ABC", 1).unwrap();
         model.feed(0, b"ABC", 1).unwrap();
         assert!(model.terminal_log.bytes.is_empty());
-        model.cutoff_recording(1, 2, false).unwrap();
+        let cutoff = model.part_end_required(1, 1).unwrap().unwrap();
+        model.set_limit(cutoff).unwrap();
+        assert!(model.end_part(1, 1, 2, false).unwrap());
         assert_eq!(model.terminal_log.bytes, utf16le("Z\r\nABC"));
     }
 
@@ -4663,7 +4637,7 @@ mod tests {
         for batches in [vec![b"A\r\nB\r\n".as_slice()], vec![b"A\r\n".as_slice(), b"B\r\n".as_slice()]] {
             let mut model = Model::new(80, 40, 2500, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_200]);
             model.feed(0, b"\r\n", 1).unwrap();
             let initial_history = model.history.len();
@@ -4686,7 +4660,7 @@ mod tests {
     fn wrapping_only_reserves_rows_retired_by_that_batch() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, b"Q\r\n", 1).unwrap();
         model.feed(0, &vec![b'X'; 8192 - 4], 1).unwrap();
         model.feed(0, b"\x1bE", 1).unwrap();
@@ -4710,7 +4684,7 @@ mod tests {
         for packets in [vec![b"\x1b[KB".as_slice()], vec![b"\x1b[K".as_slice(), b"B".as_slice()]] {
             let mut model = Model::new(80, 40, 2500, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_200]);
             model.feed(0, b"\r\n", 1).unwrap();
             let limit = model.preflight(0, 0, &[0; 4], 1).unwrap();
@@ -4730,7 +4704,7 @@ mod tests {
     fn submitting_a_screen_local_revision_does_not_walk_an_earlier_logical_line() {
         let mut model = Model::new(80, 40, 2500, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         feed_large_recording_setup(&mut model, &vec![b'X'; 199_200]);
         model.feed(0, b"\r\nhi\r\n", 1).unwrap();
         model.feed(0, b"\x1b[AB", 1).unwrap();
@@ -4748,7 +4722,7 @@ mod tests {
     fn wrapping_an_archive_connected_unsubmitted_line_only_reserves_retirement() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, b"Q\r\n", 1).unwrap();
         let mut expected = vec![b'X'; 8190];
         model.feed(0, &expected, 1).unwrap();
@@ -4769,7 +4743,7 @@ mod tests {
     fn unsubmitted_retiring_prefix_does_not_scan_for_later_revisions() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, b"XX", 1).unwrap();
         // NEL advances without the LF capture, keeping the oldest row unwritten.
         model.feed(0, &b"\x1bE".repeat(4094), 1).unwrap();
@@ -4786,7 +4760,7 @@ mod tests {
         model.admit(0, 0, input, 1).unwrap();
         model.feed(0, input, 1).unwrap();
         assert_eq!(model.terminal_log.bytes, b"X\0X\0");
-        model.cutoff_recording(1, 2, false).unwrap();
+        assert!(model.end_part(1, 1, 2, false).unwrap());
         let remaining: Vec<_> = "\r\nZ\r\nABCDE".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(model.terminal_log.bytes, remaining);
     }
@@ -4796,7 +4770,7 @@ mod tests {
         for packets in [vec![b"B\r\nZ\r\n".as_slice()], vec![b"B\r\n".as_slice(), b"Z\r\n".as_slice()]] {
             let mut model = Model::new(80, 40, 2500, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_200]);
             model.feed(0, b"\r\nhi\r\nok\r\n\x1b[2A", 1).unwrap();
             let output = receive_terminal_body(&mut model, &packets, 80_000_000, 0);
@@ -4812,7 +4786,7 @@ mod tests {
         for packets in [vec![b"B\r\n\x1b[1BZ\r\n".as_slice()], vec![b"B\r\n".as_slice(), b"\x1b[1BZ\r\n".as_slice()]] {
             let mut model = Model::new(80, 40, 2500, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_200]);
             model.feed(0, b"\r\nhi\r\nmm\r\nok\r\n\x1b[3A", 1).unwrap();
             let output = receive_terminal_body(&mut model, &packets, 80_100_000, 0);
@@ -4858,7 +4832,7 @@ mod tests {
     fn recorded_screen_fixture(lines: &[u8]) -> Model {
         let mut model = Model::new(80, 40, 2500, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         let mut history = vec![b'X'; 199_200];
         history.extend_from_slice(b"\r\n");
         let body = feed_large_recording_setup(&mut model, &history);
@@ -4995,7 +4969,7 @@ mod tests {
             for packets in [vec![combined.as_slice()], vec![prefix, suffix]] {
                 let mut model = Model::new(80, 40, retained, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1);
+                model.begin_part(1, 1).unwrap();
                 feed_large_recording_setup(&mut model, &vec![b'X'; (retained - 10) * 80]);
                 model.feed(0, b"\r\n", 1).unwrap();
                 model.feed(0, &lines, 1).unwrap();
@@ -5026,7 +5000,7 @@ mod tests {
                 let expected = if evicts {
                     model = Model::new(80, 40, 2500, 1);
                     model.terminal_threshold = 0;
-                    model.begin_recording(1, 1);
+                    model.begin_part(1, 1).unwrap();
                     model.feed(0, b"\r\n", 1).unwrap();
                     model.feed(0, &b"hh\r\n".repeat(38), 1).unwrap();
                     model.feed(0, b"\x1b[2;1H\x1b[s", 1).unwrap();
@@ -5109,7 +5083,7 @@ mod tests {
         for advance in [b"\x1bE".as_slice(), b"\x1bD", b"\x0b", b"\x0c"] {
             let mut model = Model::new(2, 40, 4096, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             model.feed(0, b"Q\r\n", 1).unwrap();
             model.feed(0, &vec![b'X'; 8190], 1).unwrap();
             let limit = model.preflight(0, 0, &vec![0; advance.len()], 1).unwrap();
@@ -5129,7 +5103,7 @@ mod tests {
     fn a_separate_screen_revision_does_not_expand_a_submitted_retirement() {
         let mut model = Model::new(2, 40, 4096, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, &vec![b'X'; 8188], 1).unwrap();
         model.feed(0, b"\r\nQ\r\n\x1b[39;1HZ\x1b[40;1H", 1).unwrap();
         assert_eq!(model.screen[38].terminal_pending().0, 1);
@@ -5143,7 +5117,7 @@ mod tests {
         model.admit(0, 0, input, 1).unwrap();
         model.feed(0, input, 1).unwrap();
         assert!(model.terminal_log.bytes.is_empty());
-        model.cutoff_recording(1, 2, false).unwrap();
+        assert!(model.end_part(1, 1, 2, false).unwrap());
         assert_eq!(model.terminal_log.bytes, b"Z\0");
     }
 
@@ -5155,7 +5129,7 @@ mod tests {
             for packets in [vec![[scroll, erase, retire].concat()], vec![scroll.to_vec(), erase.to_vec(), retire.to_vec()]] {
                 let mut model = Model::new(2, 40, 256, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1);
+                model.begin_part(1, 1).unwrap();
                 let recorded = format!("A{}", "\u{301}".repeat(255)).repeat(80) + "\r\n";
                 model.feed(0, recorded.as_bytes(), 1).unwrap();
                 let mut following = vec![b'X'; 428];
@@ -5183,7 +5157,7 @@ mod tests {
         let wrapped_rows = 128;
         let mut model = Model::new(80, 24, wrapped_rows + 3, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         for _ in 0..wrapped_rows {
             model.feed(0, &[b'a'; 80], 1).unwrap();
         }
@@ -5201,7 +5175,7 @@ mod tests {
         assert!(model.history.row_visits.get() <= 48);
         let expected = format!("aa!\r\n{}", "a\r\n".repeat(13));
         assert_eq!(model.terminal_log.bytes, utf16le(&expected));
-        model.cutoff_recording(1, 2, false).unwrap();
+        assert!(model.end_part(1, 1, 2, false).unwrap());
         assert!(model.terminal_log.bytes.is_empty());
     }
 
@@ -5209,7 +5183,7 @@ mod tests {
     fn retirement_does_not_walk_a_line_before_a_separate_revision() {
         let mut model = Model::new(2, 40, 100_000, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         feed_large_recording_setup(&mut model, &vec![b'X'; 199_996]);
         model.feed(0, b"\r\nQ\r\n\x1b[39;1HZ\x1b[40;1H", 1).unwrap();
 
@@ -5224,7 +5198,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             assert_eq!(model.history.terminal_pending().0, 1);
         }
-        model.cutoff_recording(1, 2, false).unwrap();
+        assert!(model.end_part(1, 1, 2, false).unwrap());
         assert_eq!(model.terminal_log.bytes, utf16le("Z"));
     }
 
@@ -5240,7 +5214,7 @@ mod tests {
             for grouped in [false, true] {
                 let mut model = Model::new(2, 40, 100_000, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1);
+                model.begin_part(1, 1).unwrap();
                 feed_large_recording_setup(&mut model, &vec![b'X'; count]);
                 model.feed(0, b"\r\n", 1).unwrap();
                 let finish = b"\x1b[40;1H\x1b[40S";
@@ -5253,7 +5227,7 @@ mod tests {
                 }
                 assert!(model.history.row_visits.get() <= 256);
                 assert!(model.terminal_log.bytes.is_empty());
-                model.cutoff_recording(1, 2, false).unwrap();
+                assert!(model.end_part(1, 1, 2, false).unwrap());
                 let restored = if count == 199_998 { "X" } else { "" };
                 assert_eq!(model.terminal_log.bytes, utf16le(restored));
             }
@@ -5270,7 +5244,7 @@ mod tests {
             for packets in [vec![combined.as_slice()], vec![erase, restore]] {
                 let mut model = Model::new(2, 40, 100_000, 1);
                 model.terminal_threshold = 0;
-                model.begin_recording(1, 1);
+                model.begin_part(1, 1).unwrap();
                 feed_large_recording_setup(&mut model, &original);
                 for packet in packets { model.feed(0, packet, 1).unwrap(); }
                 model.set_limit(300_000_000).unwrap();
@@ -5302,7 +5276,7 @@ mod tests {
         ] {
             let mut model = Model::new(columns, 40, retained, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, initial);
             for edit in edits { model.feed(0, edit, 1).unwrap(); }
             let scroll = b"\x1b[40S";
@@ -5328,7 +5302,7 @@ mod tests {
         ] {
             let mut model = Model::new(4, 40, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let mut line = vec![b'X'; 199_993];
             line.extend_from_slice(gap);
             line.extend_from_slice(b"Z\r\n");
@@ -5358,7 +5332,7 @@ mod tests {
         ] {
             let mut model = Model::new(4, 40, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_996]);
             model.feed(0, b"abc\x1b[?1049h\x1b[?1049l", 1).unwrap();
             model.feed(0, &[suffix, b"\x1b[40;1H"].concat(), 1).unwrap();
@@ -5385,7 +5359,7 @@ mod tests {
         ] {
             let mut model = Model::new(4, 40, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_993]);
             model.feed(0, b"Z\r\n\x1b[39;3HZ\x1b[39;2H\x1b[P\x1b[40;1H", 1).unwrap();
             model.feed(0, b"\x1b[S", 1).unwrap();
@@ -5414,7 +5388,7 @@ mod tests {
             ("\u{2764}\u{fe0f}".as_bytes(), 2, 4, b"")] {
             let mut model = Model::new(80, 24, wrapped_rows + 3, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let mut fragment = prefix.to_vec();
             fragment.extend(vec![b'a'; 80 - width]);
             model.feed(0, &fragment.repeat(wrapped_rows), 1).unwrap();
@@ -5451,7 +5425,7 @@ mod tests {
                 assert!(model.terminal_log.bytes.is_empty());
             }
             assert!(model.history.row_visits.get() <= 256, "{prefix:?}, split {split}, control {control:?}");
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             let expected = format!("{}a!", std::str::from_utf8(prefix).unwrap().repeat(14));
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
         }
@@ -5461,7 +5435,7 @@ mod tests {
     fn tab_separated_lines_do_not_reinspect_a_separate_finalized_line() {
         let mut model = Model::new(40, 40, 5_000, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         feed_large_recording_setup(&mut model, &vec![b'X'; 199_921]);
         model.feed(0, b"Z\r\n", 1).unwrap();
         model.feed(0, b"\x1b[39;3HZ\x1b[39;2H\x1b[P\x1b[40;1H\x1b[S", 1).unwrap();
@@ -5482,7 +5456,7 @@ mod tests {
         for erase in ["\x1b[2K", "\x1b[J"] {
             let mut model = Model::new(40, 40, 5_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_921]);
             model.feed(0, b"Z\r\n", 1).unwrap();
             model.feed(0, b"\x1b[39;3HZ\x1b[39;2H\x1b[P\x1b[40;1H\x1b[S", 1).unwrap();
@@ -5503,7 +5477,7 @@ mod tests {
         for erase in [b"\x1b[1J".as_slice(), b"\x1b[2J"] {
             let mut model = Model::new(40, 40, 5_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, &vec![b'X'; 199_921]);
             model.feed(0, b"Z\r\n", 1).unwrap();
             model.feed(0, b"\x1b[39;3HZ\x1b[39;2H\x1b[P\x1b[40;1H\x1b[S", 1).unwrap();
@@ -5514,7 +5488,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             model.feed(0, b"\x1b[S", 1).unwrap();
             assert!(model.terminal_log.bytes.is_empty());
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
         }
     }
@@ -5523,7 +5497,7 @@ mod tests {
     fn partial_scroll_does_not_keep_reading_archived_fragments() {
         let mut model = Model::new(80, 40, 2650, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, b"status\x1b[2;1H", 1).unwrap();
         feed_large_recording_setup(&mut model, &vec![b'X'; 199_999]);
         model.feed(0, b"\r\n\x1b[2;39r\x1b[39;1H\x1b[40S", 1).unwrap();
@@ -5537,7 +5511,7 @@ mod tests {
         model.terminal_threshold = 0;
         // Keep the older rows written and the last screen unwritten at retirement.
         model.feed(0, &vec![b'X'; 997_960], 0).unwrap();
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, &vec![b'X'; 2_000], 1).unwrap();
         assert_eq!(model.history.terminal_pending().0, 0);
         model.feed(0, b"\x1b[1;99r", 1).unwrap();
@@ -5558,19 +5532,17 @@ mod tests {
         for (prefix, resumed) in [(199_200, false), (199_996, true)] {
             let mut model = Model::new(4, 200, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, &vec![b'P'; prefix]);
             model.feed(0, b"\r\n", 1).unwrap();
             if resumed {
-                model.cutoff_recording(1, 2, false).unwrap();
-                model.begin_recording(1, 3);
+                assert!(model.end_part(1, 1, 2, false).unwrap());
+                model.begin_part(1, 3).unwrap();
             }
             model.history.row_visits.set(0);
             model.feed(0, input.as_bytes(), 1).unwrap();
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
             assert!(model.history.row_visits.get() <= 51_000, "read {} rows while scrolling", model.history.row_visits.get());
-            model.flush(1).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
         }
     }
 
@@ -5579,7 +5551,7 @@ mod tests {
         for redraw in ["", "X\x1b[HP"] {
             let mut model = Model::new(4, 200, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             feed_large_recording_setup(&mut model, &vec![b'P'; 199_200]);
             model.feed(0, b"\r\n", 1).unwrap();
             let mut input = String::new();
@@ -5592,10 +5564,6 @@ mod tests {
             model.feed(0, input.as_bytes(), 1).unwrap();
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
             assert!(model.history.row_visits.get() <= 51_000, "read {} rows while deleting", model.history.row_visits.get());
-            model.flush(1).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
-            model.flush(1).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
         }
     }
 
@@ -5604,7 +5572,7 @@ mod tests {
         for submitted_prefix in [false, true] {
             let mut model = Model::new(4, 10, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let pending = vec![b'P'; 199_200];
             if submitted_prefix {
                 model.feed(0, b"AAAA\r\n", 1).unwrap();
@@ -5622,10 +5590,8 @@ mod tests {
             let prefix = if submitted_prefix { "A" } else { "" };
             let expected = format!("{prefix}{}\r\nX\r\n{}", "P".repeat(pending.len()), "P\r\nX\r\n".repeat(97));
             assert_eq!(output, utf16le(&expected));
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("P"));
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
         }
     }
 
@@ -5634,12 +5600,12 @@ mod tests {
         for (appended, erase_screen) in [(384, false), (404, false), (404, true)] {
             let mut model = Model::new(4, 100, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let mut prefix = feed_large_recording_setup(&mut model, &vec![b'P'; 199_616]);
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             prefix.extend_from_slice(&model.terminal_log.bytes);
             assert_eq!(prefix, utf16le(&"P".repeat(199_616)));
-            model.begin_recording(1, 3);
+            model.begin_part(1, 3).unwrap();
             model.feed(0, &vec![b'X'; appended], 1).unwrap();
             if erase_screen {
                 model.feed(0, b"\x1b[2J", 1).unwrap();
@@ -5654,11 +5620,9 @@ mod tests {
             };
             assert_eq!(model.terminal_log.bytes, utf16le(&retired));
             assert!(model.history.row_visits.get() <= 51_000, "read {} rows while scrolling", model.history.row_visits.get());
-            model.cutoff_recording(1, 4, false).unwrap();
+            assert!(model.end_part(1, 3, 4, false).unwrap());
             let remaining = if erase_screen { 4 } else { 0 };
             assert_eq!(model.terminal_log.bytes, utf16le(&"X".repeat(remaining)));
-            model.flush(0).unwrap();
-            assert!(model.terminal_log.bytes.is_empty());
         }
     }
 
@@ -5667,7 +5631,7 @@ mod tests {
         for scroll in [Some(b"\x1b[99S".to_vec()), Some(b"\x1b[?25l\x1b[S\x1b[?25h".repeat(99)), None] {
             let mut model = Model::new(1024, 100, 50_000, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             model.feed(0, &vec![b' '; 99_996], 1).unwrap();
             model.feed(0, b"X\r\n", 1).unwrap();
             assert_eq!(model.terminal_log.bytes, utf16le(&format!("{}X\r\n", " ".repeat(99_996))));
@@ -5703,7 +5667,7 @@ mod tests {
         let width = 320;
         let mut model = Model::new(width, 24, 300, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         let mut text = Vec::new();
         for ch in b"ABCD" { text.extend(std::iter::repeat(*ch).take(width)); }
         text.extend_from_slice(b"\r\n");
@@ -5751,17 +5715,15 @@ mod tests {
         assert!(model.terminal_log.bytes.is_empty());
         let row = "A".repeat(width - 2);
         assert_eq!(row_text(&mut model, 0), format!("{row}  "));
-        model.cutoff_recording(1, 2, false).unwrap();
+        assert!(model.end_part(1, 1, 2, false).unwrap());
         assert_eq!(model.terminal_log.bytes, utf16le(&row));
-        model.flush(0).unwrap();
-        assert!(model.terminal_log.bytes.is_empty());
     }
 
     #[test]
     fn repainting_written_rows_makes_even_restored_cells_unwritten() {
         let mut model = Model::new(512, 40, 100, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         let initial = (vec![b'X'; 512].into_iter().chain(*b"\r\n")).collect::<Vec<_>>().repeat(4);
         model.feed(0, &initial, 1).unwrap();
         assert_eq!(model.terminal_log.bytes, utf16le(std::str::from_utf8(&initial).unwrap()));
@@ -5781,7 +5743,7 @@ mod tests {
         }
         model.feed(0, b"\x1b[H\r\n", 1).unwrap();
         assert_eq!(model.terminal_log.bytes, utf16le(&format!("{}\r\n", "Y".repeat(512)).repeat(4)));
-        model.cutoff_recording(1, 2, false).unwrap();
+        assert!(model.end_part(1, 1, 2, false).unwrap());
         assert!(model.terminal_log.bytes.is_empty());
     }
 
@@ -5789,7 +5751,7 @@ mod tests {
     fn retiring_a_revision_and_an_unchanged_continuation_reads_only_the_prefix() {
         let mut model = Model::new(2, 40, 100_000, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, b"Q\r\n\x1b[HZ\x1b[2;1H", 1).unwrap();
         let mut body = feed_large_recording_setup(&mut model, &vec![b'X'; 199_996]);
         model.feed(0, b"\r\n", 1).unwrap();
@@ -5819,7 +5781,7 @@ mod tests {
             let mut model = Model::new(80, 24, 403, 1);
             model.terminal_threshold = 0;
             model.use_legacy_decoder(932, true).unwrap();
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             model.feed(0, &row.repeat(400), 1).unwrap();
             assert!(model.terminal_log.bytes.is_empty());
             model.feed(0, b"\r\n", 1).unwrap();
@@ -5840,7 +5802,7 @@ mod tests {
             }
             let visits = model.history.row_visits.get();
             assert!(visits <= 128, "escape {prefix:?} {final_byte:02x} visited {visits} history rows");
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             // Both restores return to the default save at home. The mark
             // then replaces the kana instead of extending it in place.
             let restored_home = matches!(final_byte, b'u') || (prefix == b"\x1b[?1049" && final_byte == b'l');
@@ -5853,7 +5815,7 @@ mod tests {
     fn partial_recording_scroll_fixture() -> Model {
         let mut model = Model::new(2, 40, 256, 1);
         model.terminal_threshold = 0;
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         let first_line = format!("A{}", "\u{301}".repeat(255)).repeat(80) + &"X".repeat(356) + "\r\n";
         model.feed(0, first_line.as_bytes(), 1).unwrap();
         let following = String::from("Q\r\n") + &"R\r\n".repeat(36);
@@ -5882,7 +5844,7 @@ mod tests {
             model.admit(0, 0, &input, 1).unwrap();
             model.feed(0, &input, 1).unwrap();
             assert!(model.terminal_log.bytes.is_empty());
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("Z"));
         }
     }
@@ -5903,7 +5865,7 @@ mod tests {
             }
             model.feed(0, b"\r\n", 1).unwrap();
             assert_eq!(model.terminal_log.bytes, utf16le("Z\r\n"));
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
         }
     }
@@ -5936,7 +5898,7 @@ mod tests {
         for written in [false, true] {
             let mut model = Model::new(2, 40, 256, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             model.feed(0, input.as_bytes(), 1).unwrap();
             if written {
                 model.feed(0, b"\r\n\x1b[H", 1).unwrap();
@@ -5957,9 +5919,9 @@ mod tests {
             let retired = if written { String::new() } else { format!("{graphemes}{}", "X".repeat(352)) };
             assert_eq!(model.terminal_log.bytes, utf16le(&retired));
             assert!(model.quota_bytes() <= required);
-            let limit = model.preflight(2, 0, &[], 1).unwrap();
+            let limit = model.part_end_required(1, 1).unwrap().unwrap();
             model.set_limit(limit).unwrap();
-            model.cutoff_recording(1, 2, false).unwrap();
+            assert!(model.end_part(1, 1, 2, false).unwrap());
             let tail = if written { 0 } else { 430 - 352 - 1 };
             assert_eq!(model.terminal_log.bytes, utf16le(&"X".repeat(tail)));
         }
@@ -5974,7 +5936,7 @@ mod tests {
         ] {
             let mut model = Model::new(10, 40, 1024, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             model.feed(0, &vec![b'X'; 10240], 1).unwrap();
             model.feed(0, b"\r\nA", 1).unwrap();
             let limit = model.preflight(0, 0, &vec![0; input.len()], 1).unwrap();
@@ -5994,7 +5956,7 @@ mod tests {
         for in_scrollback in [false, true] {
             let mut model = Model::new(2, 40, 8192, 1);
             model.terminal_threshold = 0;
-            model.begin_recording(1, 1);
+            model.begin_part(1, 1).unwrap();
             let input = if in_scrollback {
                 model.feed(0, &vec![b'a'; 4097], 1).unwrap();
                 b"B".as_slice()
@@ -6087,7 +6049,7 @@ mod tests {
 
         let mut pending = Model::new(2, 40, 40, 1);
         pending.terminal_threshold = 0;
-        pending.begin_recording(1, 1);
+        pending.begin_part(1, 1).unwrap();
         pending.feed(0, &vec![b'Y'; 80], 1).unwrap();
         let input = b"\x1b[S";
         let limit = pending.preflight(0, 0, input, 1).unwrap();
@@ -6116,7 +6078,7 @@ mod tests {
     #[test]
     fn combining_into_an_archived_row_keeps_the_indexed_prefix() {
         let mut model = Model::new(10, 2, 100, 1);
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         let bases = [257, 263];
         model.feed(0, b"earlier\x1bEabcdefghij\x1b[2;1He", 1).unwrap();
         model.resize(3, 2).unwrap();
@@ -6232,7 +6194,7 @@ mod tests {
     #[test]
     fn scrollback_moves_rows_and_charges_together() {
         let mut model = Model::new(4, 4, 6, 1);
-        model.begin_recording(1, 1);
+        model.begin_part(1, 1).unwrap();
         model.feed(0, b"ABCDEFGHIJKLMNOP", 1).unwrap();
         let original: Vec<_> = model.screen.iter().map(|row| row.id).collect();
         let bases = [257, 263];

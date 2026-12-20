@@ -30,6 +30,7 @@ internal static class NativeTerminalContracts
         HeldSnapshotsAndSearchAnchorsSurviveNativeMutation();
         PlainAsciiSnapshotsPreserveOwnedCellFacts();
         SnapshotPositionsPreserveZeroWidthText();
+        SingleGraphemeSnapshotsOwnTheirPositions();
         PastePreviewCarriesStateAcrossBoundedPages();
         ObserversSeeOnlyNewInput();
         LegacyEncodingsUseNativeModels();
@@ -108,10 +109,12 @@ internal static class NativeTerminalContracts
             .Where(import => import?.Value == "tabtty_terminal")
             .Select(import => import!.EntryPoint).ToHashSet(StringComparer.Ordinal);
         foreach (string entry in new[] { "tc_input_key", "tc_input_progress", "tc_transmit_boundaries", "tc_telnet_receive",
+            "tc_decode_legacy_component",
             "tc_receive_plan", "tc_feed", "tc_complete", "tc_part_begin", "tc_part_end_required", "tc_part_end" })
             if (!imports.Contains(entry) || !NativeLibrary.TryGetExport(library, entry, out _))
                 throw new InvalidOperationException($"Missing terminal import or export {entry}.");
         foreach (string entry in new[] { "tc_receive_only", "tc_encode_key", "tc_transmit_cutoff", "tc_negotiation_parse",
+            "tc_legacy_open", "tc_legacy_step", "tc_legacy_destroy", "tc_flush_text",
             "tc_ssh_route_received", "tc_ssh_auth_eligible", "tc_ssh_auth_transition", "tc_ssh_auth_result" })
             if (imports.Contains(entry) || NativeLibrary.TryGetExport(library, entry, out _))
                 throw new InvalidOperationException($"Unexpected terminal import or export {entry}.");
@@ -139,6 +142,25 @@ internal static class NativeTerminalContracts
                 throw new InvalidOperationException("Cell edges lost or included the wrong format characters during selection.");
         }
         finally { terminal.ReleaseNativeState(); }
+    }
+
+    private static void SingleGraphemeSnapshotsOwnTheirPositions()
+    {
+        // No spare rows or long runs of plain cells to hide an undersized copy reservation.
+        foreach (string screen in new[] { "", "\u001b[?1049h" })
+        foreach (string glyph in new[] { "e\u0301", "は\u3099", "界" })
+        {
+            var terminal = new TerminalOutput(4, screenRows: 1);
+            try
+            {
+                Feed(terminal, screen + glyph);
+                var snapshot = terminal.GetRows();
+                if (snapshot[0] != glyph || snapshot.GetCells(0).Span[0].Text != glyph ||
+                    snapshot.StoredSpanAt(0, 0) != (0, glyph.Length))
+                    throw new InvalidOperationException("A short row lost its grapheme or text positions.");
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
     }
 
     private static void PastePreviewCarriesStateAcrossBoundedPages()
@@ -365,8 +387,6 @@ internal static class NativeTerminalContracts
                 display.EchoUtf8("x"u8);
                 if (resize) display.Resize(4, 4);
                 display.Receive(TerminalReceiveSource.Data, "\u001b[6n"u8);
-                display.FlushText();
-                display.FlushText();
                 display.EndPart(1, 2, abort: false);
                 string[] expected = resize ? ["A   ", "   B", "界Cx"] : ["A      B", "界Cx"];
                 if (!display.GetRows().SequenceEqual(expected) || display.TakeReplies().Length != 1 ||

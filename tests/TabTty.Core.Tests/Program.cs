@@ -53,6 +53,11 @@ try
         Console.WriteLine("PASS SSH send progress against independent peer");
         return 0;
     }
+    if (args is ["--sftp-names", var namesPort])
+    {
+        await SftpNameTests.RunAsync(int.Parse(namesPort));
+        return 0;
+    }
     if (args is ["--ssh-session-contracts", var sessionPort])
     {
         int ssh = int.Parse(sessionPort);
@@ -310,6 +315,8 @@ try
     if (args is ["--terminal-contracts"])
     {
         NativeTerminalContracts.Run();
+        await ArchitectureOwnershipContracts.PasteDeliveryPreservesPreviewBoundariesAsync();
+        await ArchitectureOwnershipContracts.FinalUnencodablePageRefusesEveryBroadcastTargetAsync();
         TextRecordingAllocationContracts.Run();
         await TextRecordingAllocationContracts.TextChargesAreIndependentOfRetentionAsync();
         Console.WriteLine("PASS native terminal and recording contracts");
@@ -1177,6 +1184,19 @@ static void CheckSshChannelLayout()
         if (Marshal.OffsetOf<NativeSshMux.Channels>(fields[i]) != i * 4)
             throw new InvalidOperationException($"Wrong SSH Channels offset for {fields[i]}.");
     Console.WriteLine("PASS SSH Channels size and all nine offsets");
+
+    if (Marshal.SizeOf<SshSendProgress.Counts>() != 20 || Marshal.SizeOf<SshSendProgress.Cursor>() != 40 ||
+        Marshal.OffsetOf<SshSendProgress.Counts>(nameof(SshSendProgress.Counts.Confirmed)) != 0 ||
+        Marshal.OffsetOf<SshSendProgress.Counts>(nameof(SshSendProgress.Counts.Pending)) != 4 ||
+        Marshal.OffsetOf<SshSendProgress.Counts>(nameof(SshSendProgress.Counts.Uncertain)) != 8 ||
+        Marshal.OffsetOf<SshSendProgress.Counts>(nameof(SshSendProgress.Counts.Settled)) != 12 ||
+        Marshal.OffsetOf<SshSendProgress.Counts>(nameof(SshSendProgress.Counts.Result)) != 16 ||
+        Marshal.OffsetOf<SshSendProgress.Cursor>(nameof(SshSendProgress.Cursor.Counts)) != 0 ||
+        Marshal.OffsetOf<SshSendProgress.Cursor>(nameof(SshSendProgress.Cursor.Generation)) != 24 ||
+        Marshal.OffsetOf<SshSendProgress.Cursor>(nameof(SshSendProgress.Cursor.Reserved)) != 32 ||
+        Marshal.OffsetOf<SshSendProgress.Cursor>(nameof(SshSendProgress.Cursor.FinalPacket)) != 36)
+        throw new InvalidOperationException("SSH send progress layout differs from the native ABI.");
+    Console.WriteLine("PASS SSH send progress sizes and all nine offsets");
 }
 
 static async Task PreserveApprovedOutputAcrossRekeys(int port, bool duringOpen = false)

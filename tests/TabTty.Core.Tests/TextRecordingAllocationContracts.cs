@@ -54,7 +54,7 @@ internal static class TextRecordingAllocationContracts
 
     internal static void Run()
     {
-        OrdinaryFlushesDoNotAllocateForRetainedRows();
+        TextRecordingContinuesBeyondRetention();
         ReceivedEditsRetainEveryOperation();
         CutoffReservesTheCompleteFragmentBeforeDelivery();
     }
@@ -71,8 +71,6 @@ internal static class TextRecordingAllocationContracts
 
         public void Receive(ReadOnlySpan<byte> bytes) =>
             display.Receive(TerminalReceiveSource.Data, bytes);
-
-        public void FlushText() => display.FlushText();
 
         public void CompleteReceive()
         {
@@ -148,26 +146,13 @@ internal static class TextRecordingAllocationContracts
             throw new InvalidOperationException("Received cursor moves, style changes, or repeated writes were lost.");
     }
 
-    private static void OrdinaryFlushesDoNotAllocateForRetainedRows()
+    private static void TextRecordingContinuesBeyondRetention()
     {
         var recorded = new StringBuilder();
         using var terminal = new TextPart(recorded);
         string line = new('X', 96);
         byte[] row = Encoding.UTF8.GetBytes(line + "\r\n");
-        for (int i = 0; i < 90; i++) terminal.Receive(row);
-        terminal.FlushText();
-        string expected = string.Concat(Enumerable.Repeat(line + "\r\n", 90));
-        if (recorded.ToString() != expected) throw new InvalidOperationException("Initial Text recording changed.");
-
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 100; i++) terminal.FlushText();
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        if (allocated > 100_000)
-            throw new InvalidOperationException($"Unchanged Text rows allocated {allocated} bytes while being revisited.");
-        if (recorded.ToString() != expected) throw new InvalidOperationException("Unchanged Text rows were recorded again.");
-
-        // Continuing beyond the display retention limit must preserve receive order.
-        for (int i = 0; i < 30; i++) terminal.Receive(row);
+        for (int i = 0; i < 120; i++) terminal.Receive(row);
         terminal.CompleteReceive();
         if (recorded.ToString() != string.Concat(Enumerable.Repeat(line + "\r\n", 120)))
             throw new InvalidOperationException("Text recording changed when completed rows retired.");

@@ -8,9 +8,6 @@ use handle::Handle;
 #[path = "support/display.rs"]
 mod display;
 
-#[path = "support/flush.rs"]
-mod flush;
-
 #[path = "support/recording.rs"]
 mod recording;
 use recording::Session;
@@ -21,7 +18,7 @@ fn display_admission_cannot_request_reconstruction_of_text_from_rows() {
         let owner = Handle::create(8, 2, 100, 0, false);
         let display = owner.0;
         for flags in [2, 3] {
-            for operation in [0, 1, 2] {
+            for operation in [0, 1] {
                 let mut charge = 1;
                 assert_eq!(tc_preflight(display, operation, 0, ptr::null(), 0, flags, &mut charge), 1);
                 assert_eq!(charge, 0);
@@ -78,10 +75,9 @@ fn only_begin_can_enable_recording() {
             }
             for flags in [1, 2] {
                 let mut charge = 0;
-                for operation in 0..=2 {
+                for operation in 0..=1 {
                     assert_eq!(tc_preflight(display, operation, 0, ptr::null(), 0, flags, &mut charge), 1);
                 }
-                assert_eq!(tc_flush_text(display, flags, screen.as_mut_ptr()), 1);
             }
             assert_eq!(tc_feed(display, 2, b"X".as_ptr(), 1, 1,
                 screen.as_mut_ptr()), 1);
@@ -119,7 +115,7 @@ fn text_cutoff_admits_capacity_growth_before_consuming_the_fragment() {
         feed(b"A\x1b]");
         for chunk in vec![b'a'; 90_000].chunks(1024) { feed(chunk); }
         let mut required = 0;
-        assert_eq!(tc_preflight(display, 2, 0, ptr::null(), 0, terminal, &mut required), 0);
+        assert_eq!(tc_part_end_required(display, formats, 1, &mut required), 0);
         let before = tc_quota_bytes(display);
         let end = |owner, status| {
             let mut screen = MaybeUninit::uninit();
@@ -195,7 +191,9 @@ fn every_format_selection_shares_a_single_interval() {
             assert_eq!(end(0, PART_INACTIVE), (0, 0));
             assert_eq!(end(1, PART_INACTIVE), (0, 0));
             assert_eq!(tc_part_begin(display, flags, 1), 0);
+            assert_eq!(tc_part_begin(display, flags, 1), 1);
             assert_ne!(tc_part_begin(display, 8, 3), 0);
+            check_raw(display, flags, u32::from(flags & 8 != 0));
             let mut screen = MaybeUninit::uninit();
             assert_eq!(tc_feed(display, 0, b"A!".as_ptr(), 2, flags & 1,
                 screen.as_mut_ptr()), 0);
@@ -225,21 +223,51 @@ fn recording_end_preflight_rejects_stale_owners_and_skips_inactive_parts() {
             assert_eq!(tc_part_begin(display, formats, 1), 0);
             let mut screen = MaybeUninit::uninit();
             assert_eq!(tc_feed(display, 0, b"A!".as_ptr(), 2, formats & 1, screen.as_mut_ptr()), 0);
-            let mut expected = 0;
-            if formats != 8 {
-                assert_eq!(tc_preflight(display, 2, 0, ptr::null(), 0, formats & 1, &mut expected), 0);
-                assert_ne!(expected, 0);
-            }
-            assert_eq!(required(formats, 1), (0, expected));
+            let (status, peak) = required(formats, 1);
+            assert_eq!(status, 0);
+            assert_eq!(peak == 0, formats == 8);
+            let mut unowned = u64::MAX;
+            assert_eq!(tc_preflight(display, 2, 0, ptr::null(), 0, formats & 1, &mut unowned), 1);
+            assert_eq!(unowned, 0);
             assert_eq!(tc_part_end(display, formats, 1, 2, 0, screen.as_mut_ptr()), 0);
             assert_eq!(required(formats, 1), (PART_INACTIVE, 0));
             assert_eq!(tc_part_begin(display, formats, 3), 0);
             assert_eq!(required(formats, 1), (1, 0));
             assert_eq!(required(if formats == 1 { 2 } else { 1 }, 3), (1, 0));
+            assert_eq!(tc_part_end(display, formats, 1, 2, 0, screen.as_mut_ptr()), 1);
             assert_eq!(tc_part_end(display, formats, 1, 2, 1, screen.as_mut_ptr()), 1);
+            check_raw(display, formats, if formats & 8 != 0 { 3 } else { 0 });
+            assert_eq!(tc_feed(display, 0, b"Z!".as_ptr(), 2, formats & 1, screen.as_mut_ptr()), 0);
             assert_eq!(tc_part_end(display, formats, 3, 4, 1, screen.as_mut_ptr()), 0);
+            let aborted = screen.assume_init_ref();
+            assert_eq!((aborted.text_length, aborted.terminal_length), (0, 0));
             assert_eq!(tc_part_end(display, formats, 3, 4, 1, screen.as_mut_ptr()), PART_INACTIVE);
             assert_eq!(required(formats, 3), (PART_INACTIVE, 0));
+        }
+    }
+}
+
+#[test]
+fn only_applied_part_transitions_invalidate_a_prepared_resize() {
+    unsafe {
+        for formats in [8, 11] {
+            for abort in [0, 1] {
+                let display = Handle::create(8, 2, 100, 0, false);
+                let plan = display.prepare_resize(9, 2);
+                assert_eq!(tc_part_begin(display.0, formats, 1), 0);
+                plan.apply(1);
+
+                let plan = display.prepare_resize(9, 2);
+                let mut out = MaybeUninit::uninit();
+                let mut required = 0;
+                assert_eq!(tc_part_end_required(display.0, formats, 1, &mut required), 0);
+                assert_eq!(tc_part_end(display.0, formats, 3, 4, abort, out.as_mut_ptr()), 1);
+                plan.apply(0);
+
+                let plan = display.prepare_resize(8, 2);
+                assert_eq!(tc_part_end(display.0, formats, 1, 2, abort, out.as_mut_ptr()), 0);
+                plan.apply(1);
+            }
         }
     }
 }
@@ -259,7 +287,6 @@ fn direct_flags_cannot_change_the_selected_recording_formats() {
             assert_eq!((plan.raw_interval, raw), (0, [0]));
             assert_eq!(tc_feed(display, 0, b"X".as_ptr(), 1, flags, out.as_mut_ptr()), 1);
             assert_eq!(tc_complete(display, flags, out.as_mut_ptr()), 1);
-            assert_eq!(tc_flush_text(display, flags, out.as_mut_ptr()), 1);
         }
         assert_eq!(tc_part_end(display, 9, 1, 2, 1, out.as_mut_ptr()), 1);
         assert_eq!(tc_feed(display, 0, b"A\n".as_ptr(), 2, 1, out.as_mut_ptr()), 0);
@@ -410,14 +437,8 @@ impl Session {
         assert_eq!(slice::from_raw_parts(out.terminal, out.terminal_length as usize), bytes);
     }
 
-    #[track_caller]
-    fn flush_twice(&self) {
-        self.display.check_repeated_flush(1, "Terminal");
-    }
-
     fn stop(&self, expected: &str) {
         unsafe { Self::check(self.end_interval(), expected); }
-        self.display.check_repeated_flush(0, "after cutoff");
     }
 }
 
@@ -550,7 +571,6 @@ fn pending_input_breaks_crlf_before_another_source_runs() {
             let s = Session::encoded(80, 4, 100, page, false);
             if split != 0 { s.feed(1, 0, &prefix[..split], ""); }
             s.feed(1, 0, &prefix[split..], "");
-            s.flush_twice();
             s.feed(1, 1, b"\n", "\n");
             s.feed(1, 0, completion, "");
             s.stop(expected);
@@ -562,7 +582,6 @@ fn pending_input_breaks_crlf_before_another_source_runs() {
 fn only_adjacent_bytes_in_the_same_recording_part_form_crlf() {
     let s = Session::new();
     s.feed(1, 0, b"\r\n\n\r", "\r\n\n");
-    s.flush_twice();
     s.feed(1, 2, b"\n\r", "\r\n");
     s.feed(1, 1, b"\n", "\r\n");
     s.feed(1, 0, b"\r", "");
@@ -621,7 +640,6 @@ fn s17_outside_zero_width_mark_selects_only_history() {
         session.receive(b"\x1bE", "");
         session.receive(b"ABC", "");
         session.receive(b"D", "\u{feff}");
-        session.flush_twice();
         if right_edge_tab { session.receive(b"\x1b[80G\t", ""); }
         session.receive(b"\x1b[2G", "");
         session.receive(b"X", "\r\nAXCD");
@@ -634,12 +652,10 @@ fn tab_occupancy_survives_until_its_span_is_edited() {
     let session = Session::new();
     session.receive(b"A\tB", "");
     session.receive(b"\n", "A\tB\n");
-    session.flush_twice();
     let session = Session::new();
     session.receive(b"A\tB", "");
     session.receive(b"\x1b[4GX", "");
     session.receive(b"\n", "A  X    B\n");
-    session.flush_twice();
 }
 
 #[test]
@@ -671,7 +687,6 @@ fn s20_keeps_an_internal_gap_across_the_two_capture_scopes() {
     assert_eq!(s.viewed_line(false, 97), "H   ");
     assert_eq!(s.viewed_line(true, 0), "B");
     s.receive("界".as_bytes(), "A\r\nH   B");
-    s.flush_twice();
     s.stop("\r\nC界");
 }
 
@@ -687,7 +702,6 @@ fn s23_retires_an_intact_tab_once_at_either_threshold() {
             s.receive(b"\x1b[100;4HC", "");
             s.resize(4, 99, "");
             s.receive("界".as_bytes(), if marked { "\t\u{feff}" } else { "\t" });
-            s.flush_twice();
             s.stop("\r\nC界");
         }
     }
@@ -728,7 +742,6 @@ fn resize_retires_the_whole_tab_whether_or_not_the_threshold_selects_cd() {
         s.receive(b"\x1b[1;4H\t", "\u{feff}");
         // Reflow retires the first tab cell. Four tab cells and CD survive.
         s.resize(4, 100, if threshold == 4 { "\r\n\t\r\nCD" } else { "\r\n\t" });
-        s.flush_twice();
         s.stop(if threshold == 4 { "" } else { "\r\nCD" });
     }
 }
@@ -740,7 +753,6 @@ fn retiring_only_a_middle_fragment_captures_both_ends_of_the_intact_tab() {
     s.resize(2, 9, "");
     // H is in history. The tab covers four two-column screen rows.
     s.receive(b"\x1b[2;3r\x1b[S", "H\r\n\t");
-    s.flush_twice();
     s.stop("\r\nZ");
 }
 
@@ -906,7 +918,6 @@ fn resize_rechecks_current_allowance_before_retiring_pending_content() {
         }
         assert_eq!(tc_set_limit(handle, u64::MAX), 0);
     }
-    s.flush_twice();
     s.stop(&"A".repeat(320));
 }
 
@@ -940,7 +951,6 @@ fn height_resize_reserves_the_deferred_terminal_output_before_apply() {
         assert!(tc_quota_bytes(s.display.0) <= required);
         assert_eq!(tc_set_limit(s.display.0, u64::MAX), 0);
     }
-    s.flush_twice();
     s.stop("");
 }
 
@@ -1085,7 +1095,6 @@ fn a_threshold_selected_insert_preserves_the_retirement_suffix_join() {
     s.receive(b"ABCDEFG\x1b[1;2H\x1b[X\x1b[4;2HH", "");
     s.receive(b"\x1b[1;2r\x1b[2;2HD", "");
     s.receive("界".as_bytes(), "A CD界EFGH");
-    s.flush_twice();
     s.stop("");
 }
 
@@ -1178,7 +1187,6 @@ fn normal_edits_preserve_the_unwritten_cells_and_received_line_endings() {
         s.receive(b"\r\n", &format!("{saved}\r\n"));
         s.receive(edit.as_bytes(), "");
         s.receive(b"\r\n", &format!("{expected}\r\n"));
-        s.flush_twice();
     }
     // T08, T12–T13, T20–T23.
     for (body, edit, ending, expected) in [
@@ -1194,7 +1202,7 @@ fn normal_edits_preserve_the_unwritten_cells_and_received_line_endings() {
         s.receive(body.as_bytes(), "");
         s.receive(edit.as_bytes(), "");
         if ending.is_empty() { s.stop(expected); }
-        else { s.receive(ending.as_bytes(), expected); s.flush_twice(); }
+        else { s.receive(ending.as_bytes(), expected); }
     }
 }
 
@@ -1234,12 +1242,10 @@ fn changing_screens_and_intervals_captures_only_at_the_specified_boundary() {
     let s = Session::new();
     s.feed(1, 2, b"ABC", "");
     s.feed(1, 2, b"\r\n", "ABC\r\n");
-    s.flush_twice();
     let s = Session::new();
     s.receive("界e\u{301}".as_bytes(), "");
     s.resize(4, 3, "");
     s.receive(b"\n", "界e\u{301}\n");
-    s.flush_twice();
     for (initial, paused, later, expected) in [
         ("A", &b"B"[..], &b"C\r"[..], "C\r\n"),
         ("", b"\xc3", b"\xa9", "é\n"),
@@ -1253,7 +1259,6 @@ fn changing_screens_and_intervals_captures_only_at_the_specified_boundary() {
         s.resume();
         s.receive(later, "");
         s.receive(b"\n", expected);
-        s.flush_twice();
     }
 }
 
@@ -1263,7 +1268,6 @@ fn t01_lf_records_the_surviving_overwrite() {
     session.receive(b"KY", "");
     session.receive(b"\x08X\x08Y\r", "");
     session.receive(b"\n", "KY\r\n");
-    session.flush_twice();
 }
 
 #[test]
@@ -1289,7 +1293,6 @@ fn retirement_keeps_inside_survivors_editable() {
         }
         if after != "near top" { s.receive(body.as_bytes(), ""); }
         s.receive(b"\x1bE", if written_a { "" } else { "A" });
-        s.flush_twice();
         if after.ends_with('\n') {
             s.receive(after.as_bytes(), expected);
             s.stop("");
@@ -1305,7 +1308,6 @@ fn retirement_keeps_inside_survivors_editable() {
     s.receive(b"\x1bE", "A");
     for _ in 1..99 { s.receive(b"\x1bE", ""); }
     s.receive(b"\x1bE", "\r\nB");
-    s.flush_twice();
 }
 
 #[test]
@@ -1353,7 +1355,6 @@ fn wrapped_fragments_share_output_continuity_across_retirement() {
     s.receive(b"\x1bE", "");
     s.receive(b"\x1bE", "ABCD");
     s.receive(b"\n", "EF\n");
-    s.flush_twice();
 }
 
 #[test]
@@ -1367,7 +1368,6 @@ fn splitting_a_saved_wrap_moves_the_written_state_with_each_fragment() {
         s.receive(b"\x1b[2;1H\x1b[L", "");
         s.receive(b"\x1b[1;1H\r\n", if edit { "X\r\n" } else { "\r\n" });
         s.receive(b"\x1b[3;1H\r\n", "\r\n");
-        s.flush_twice();
     }
 }
 
@@ -1378,10 +1378,8 @@ fn threshold_uses_strict_occupied_width_across_history_and_screen() {
     let history = "A".repeat(10240);
     s.receive(history.as_bytes(), "");
     for _ in 0..24 { s.receive(b"\x1bE", ""); }
-    s.flush_twice();
     s.receive(b"B", &history);
     s.receive(b"\n", "\r\nB\n");
-    s.flush_twice();
     // S03–S07, S09–S10 and S16.
     for (input, crossing, expected, stopped) in [
         ("ABC", "\x1b[2GX\x08X", "", "AXC"),
@@ -1404,7 +1402,6 @@ fn threshold_uses_strict_occupied_width_across_history_and_screen() {
     s.receive(b"ABCDE", "");
     s.receive(b"\n", "");
     s.receive(b"\x1b[?1049l", "ABCDE");
-    s.flush_twice();
     // S11. The profile load and reconnect are exercised by ProfileThresholdAsync.
     // These two ABI handles receive the values captured by those connections.
     for limit in [3, 0] {
@@ -1438,7 +1435,6 @@ fn threshold_uses_strict_occupied_width_across_history_and_screen() {
             if erase { s.receive(b"\x1b[2J", ""); s.stop(""); }
             else { s.stop(&format!("\r\n{active}B")); }
         }
-        if length == 2 { s.flush_twice(); }
     }
     // S19. Erasing one cell leaves exactly the configured threshold.
     let s = Session::grid(80, 2);
@@ -1450,5 +1446,4 @@ fn threshold_uses_strict_occupied_width_across_history_and_screen() {
     s.receive(b"D", "\u{feff}");
     s.receive(b"\x1b[2G\x1b[X", "");
     s.receive(b"\n", "\r\nA CD\n");
-    s.flush_twice();
 }

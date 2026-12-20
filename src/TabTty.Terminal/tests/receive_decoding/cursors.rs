@@ -340,7 +340,6 @@ fn mode_1049_restores_the_normal_save_after_entering_via_mode_47() {
         let mut s = Session::new(0, false);
         if let Some(at) = split {
             s.receive(0, &input[..at]);
-            s.flush_twice();
             s.receive(0, &input[at..]);
         } else {
             for byte in input.chunks(1) { s.receive(0, byte); }

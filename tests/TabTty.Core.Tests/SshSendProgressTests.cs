@@ -447,6 +447,7 @@ internal static partial class ArchitectureOwnershipContracts
 
     internal static async Task SshTerminalAndSftpRetainCommittedPacketsAsync(int port)
     {
+        SharedChannelCreditRequiresCommitment();
         await StopAtEmptyWindowDuringRekeyAsync(port);
         await CancelSplitDirectoryCreationAsync(port);
         await IncompleteSshInputStopsTheNextKeyAsync(port);
@@ -510,7 +511,10 @@ internal static partial class ArchitectureOwnershipContracts
         transport = await ConnectAsync();
         try
         {
+            using var startup = packets!.PauseWrite(int.MaxValue);
             using var sftp = await transport.OpenTransferAsync("utf-8", token);
+            if (!sftp.IsOpen || packets.WritesSinceArm != 3)
+                throw new InvalidOperationException("Expected one channel OPEN, one subsystem request and one INIT before VERSION.");
             await QueuedWritesKeepOneFrameAsync(sftp, packets!, token);
             await DelayedConsumersKeepBoundedBlocksAsync(sftp, token);
             await BoundSftpWaitersAsync(sftp, packets!, token);

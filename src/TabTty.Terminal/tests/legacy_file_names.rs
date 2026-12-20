@@ -1,28 +1,54 @@
 #![cfg(windows)]
 
-use std::{mem::MaybeUninit, ptr};
-use tabtty_terminal::{tc_encode_legacy, tc_legacy_destroy, tc_legacy_open, tc_legacy_step};
+use tabtty_terminal::{tc_decode_legacy_component, tc_encode_legacy};
 
-// Decode one isolated component through the same public scalar stream as
-// TerminalEncoding.DecodeFileName, with no terminal parser or kana shifting.
 fn component(page: u32, bytes: &[u8]) -> Option<String> {
-    let mut receiver = ptr::null_mut();
-    let mut name = String::new();
-    let mut partial = false;
-    unsafe {
-        assert_eq!(tc_legacy_open(page, 0, &mut receiver), 0);
-        for &byte in bytes {
-            let mut out = MaybeUninit::uninit();
-            assert_eq!(tc_legacy_step(receiver, byte.into(), 0, 0, out.as_mut_ptr()), 0);
-            let decoded = out.assume_init();
-            partial = decoded.partial != 0;
-            for value in &decoded.scalars[..decoded.length as usize] {
-                name.push(char::from_u32(value.scalar).unwrap());
-            }
+    let mut name = vec![0xcccc; bytes.len()];
+    let mut written = 0;
+    let status = unsafe {
+        tc_decode_legacy_component(page, bytes.as_ptr(), bytes.len() as u32,
+            name.as_mut_ptr(), name.len() as u32, &mut written)
+    };
+    match status {
+        0 => Some(String::from_utf16(&name[..written as usize]).unwrap()),
+        1 => {
+            assert!(name.iter().all(|&unit| unit == 0xcccc));
+            None
         }
-        tc_legacy_destroy(receiver);
+        _ => panic!("unexpected component status {status} for {bytes:?}"),
     }
-    (!partial && !name.contains(char::REPLACEMENT_CHARACTER)).then_some(name)
+}
+
+#[test]
+fn legacy_components_end_atomically_with_fresh_codec_state() {
+    assert_eq!(component(50220, b"valid\x1b("), None);
+    assert_eq!(component(50220, b"\x1b$B$\"").as_deref(), Some("あ"));
+    assert_eq!(component(50220, b"AB").as_deref(), Some("AB"));
+    assert_eq!(component(932, b"valid\x82!"), None);
+    assert_eq!(component(932, b"valid\x82"), None);
+    for page in [932, 50220] {
+        assert_eq!(component(page, b"\x0e!\x0f").as_deref(), Some("\x0e!\x0f"));
+        assert_eq!(component(page, b"\x1b[2Jq").as_deref(), Some("\x1b[2Jq"));
+    }
+}
+
+#[test]
+fn component_buffers_are_bounded_and_never_receive_a_partial_name() {
+    let mut name = [0xcccc; 2];
+    let mut written = 0;
+    unsafe {
+        assert_eq!(tc_decode_legacy_component(932, b"AB".as_ptr(), 2,
+            name.as_mut_ptr(), 1, &mut written), 2);
+        assert_eq!(name, [0xcccc; 2]);
+        assert_eq!(tc_decode_legacy_component(932, std::ptr::null(), 1,
+            name.as_mut_ptr(), 2, &mut written), 1);
+        assert_eq!(tc_decode_legacy_component(932, b"A".as_ptr(), 1,
+            std::ptr::null_mut(), 1, &mut written), 1);
+    }
+    let bytes = vec![b'x'; 32_769];
+    assert_eq!(component(932, &bytes[..32_768]).unwrap().len(), 32_768);
+    assert_eq!(component(932, &bytes), None);
+    assert_eq!(component(50220, b"").as_deref(), Some(""));
 }
 
 #[test]

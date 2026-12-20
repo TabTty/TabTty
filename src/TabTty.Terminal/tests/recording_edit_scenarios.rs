@@ -10,9 +10,6 @@ use handle::Handle;
 #[path = "support/display.rs"]
 mod display;
 
-#[path = "support/flush.rs"]
-mod flush;
-
 #[path = "recording_cases/edits.rs"] mod edits;
 #[path = "recording_cases/receiving.rs"] mod receiving;
 #[path = "recording_cases/reflow.rs"] mod reflow;
@@ -26,7 +23,7 @@ enum Step<'a> {
     SplitReceive(&'a [u8], &'a str, &'a str, &'a str, &'a str),
     Resize(i32, i32, &'a str),
     Cancel(i32, i32),
-    Flush,
+    CheckCutoff,
     Pause(&'a str, &'a str),
     Resume,
     Stop(&'a str, &'a str),
@@ -126,12 +123,18 @@ impl Recording {
     fn check_split(&self, source: u32, input: &[u8], first: (&str, &str), rest: (&str, &str), context: &str) {
         let (prefix, suffix) = input.split_at(1);
         self.feed(source, prefix).check(first.0, first.1, &format!("{context}, first receive"));
-        self.flush(&format!("{context}, intermediate flush"));
         self.feed(source, suffix).check(rest.0, rest.1, &format!("{context}, second receive"));
     }
 
-    fn flush(&self, context: &str) {
-        self.display.check_flush(u32::from(self.active), context);
+    fn check_cutoff(&self, context: &str) {
+        let mut required = 0;
+        let result = unsafe { tc_part_end_required(self.display.0, 3, self.interval, &mut required) };
+        if self.active {
+            assert_eq!(result, 0, "{context}");
+            assert!(required >= unsafe { tc_quota_bytes(self.display.0) }, "{context}");
+        } else {
+            assert_eq!((result, required), (PART_INACTIVE, 0), "{context}");
+        }
     }
 
     fn resize(&self, columns: i32, rows: i32, expected: Option<&str>, context: &str) {
@@ -189,7 +192,7 @@ fn run(steps: &[Step<'_>], variants: &[(i32, i32, i32, &[usize])]) {
                                 &[first_terminal, rest_terminal].concat(), &context);
                         }
                     }
-                    Flush => rec.flush(&context),
+                    CheckCutoff => rec.check_cutoff(&context),
                     Pause(text, terminal) | Stop(text, terminal) => rec.cutoff().check(text, terminal, &context),
                     Resume => rec.begin(),
                     Cancel(w, h) => rec.resize(w, h, None, &context),
@@ -205,7 +208,7 @@ fn run(steps: &[Step<'_>], variants: &[(i32, i32, i32, &[usize])]) {
                 }
             }
             assert!(!rec.active);
-            rec.display.check_repeated_flush(0, "after stop");
+            rec.check_cutoff("after stop");
         }
     }
 }

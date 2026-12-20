@@ -26,9 +26,7 @@ public sealed class TerminalOutput
     internal TerminalReplyQueue Replies { get; } = new();
     private int PendingReplies => Replies.Count;
     private void QueueReply(byte[] reply) => Replies.Enqueue(reply);
-    private uint intervalFlags;
-    // Text and Raw are selected once at part activation.
-    private uint DisplayFlags => intervalFlags & NativeTerminalCore.TerminalRecording;
+    private uint DisplayFlags => recordingSinks.Terminal is null ? 0 : NativeTerminalCore.TerminalRecording;
     private RecordingSinks recordingSinks;
     private bool released;
 
@@ -167,14 +165,15 @@ public sealed class TerminalOutput
 
     internal byte[][] TakeReplies() => Replies.Drain();
 
+    private static uint Formats(RawReceiver? publishRaw, RecordingSinks sinks) =>
+        (publishRaw is null ? 0 : NativeTerminalCore.RawRecording) |
+            (sinks.Text is null ? 0 : NativeTerminalCore.TextRecording) |
+            (sinks.Terminal is null ? 0 : NativeTerminalCore.TerminalRecording);
+
     internal void BeginPart(int interval, RawReceiver? publishRaw,
         RecordingSinks sinks, Action rejected)
     {
-        uint flags = (publishRaw is null ? 0 : NativeTerminalCore.RawRecording) |
-            (sinks.Text is null ? 0 : NativeTerminalCore.TextRecording) |
-            (sinks.Terminal is null ? 0 : NativeTerminalCore.TerminalRecording);
-        native.BeginPart(flags, interval);
-        intervalFlags = flags;
+        native.BeginPart(Formats(publishRaw, sinks), interval);
         native.RawSink = publishRaw;
         recordingSinks = sinks;
         native.RecordingRefused = rejected;
@@ -182,24 +181,18 @@ public sealed class TerminalOutput
 
     internal RecordingEnd EndPart(int owner, int interval, bool abort)
     {
-        if (intervalFlags == 0) return RecordingEnd.Inactive;
-        var result = native.EndPart(intervalFlags, owner, interval, abort, recordingSinks);
+        uint formats = Formats(native.RawSink, recordingSinks);
+        if (formats == 0) return RecordingEnd.Inactive;
+        var result = native.EndPart(formats, owner, interval, abort, recordingSinks);
         DetachPart();
         return result;
     }
 
     private void DetachPart()
     {
-        intervalFlags = 0;
         native.RawSink = null;
         native.RecordingRefused = null;
         recordingSinks = default;
-    }
-
-    internal void FlushText()
-    {
-        if (recordingSinks.Text is not null && !native.TryFlushText(DisplayFlags, recordingSinks))
-            throw new ResourceLimitException();
     }
 
     internal void ReleaseNativeState()

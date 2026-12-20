@@ -40,19 +40,8 @@ internal sealed class TerminalEncoding
     public bool IsUtf8 => NativePage == 0;
     internal uint NativePage { get; }
 
-    internal string DecodeFileName(ReadOnlySpan<byte> bytes)
-    {
-        if (IsUtf8) return StrictUtf8.GetString(bytes);
-        var text = new StringBuilder(bytes.Length);
-        using var decoder = new LegacyReceiver(this, sevenBitKana: false);
-        decoder.Decode(bytes, flush: false, 0, (rune, _) =>
-        {
-            if (rune == Rune.ReplacementChar) throw new DecoderFallbackException();
-            text.Append(rune.ToString());
-        }, () => false);
-        if (decoder.HasIncompleteUnit) throw new DecoderFallbackException();
-        return text.ToString();
-    }
+    internal string DecodeFileName(ReadOnlySpan<byte> bytes) => IsUtf8
+        ? StrictUtf8.GetString(bytes) : NativeTerminalCore.DecodeLegacyComponent(NativePage, bytes);
 
     internal readonly record struct PasteBoundaries(int[] Bytes, int[] Source)
     {

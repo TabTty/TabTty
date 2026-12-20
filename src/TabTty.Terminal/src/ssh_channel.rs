@@ -4,6 +4,7 @@ use super::ssh_transport::put_string;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PTY_SENT: u32 = 3;
+const SUBSYSTEM_SENT: u32 = 4;
 const PTY_ACCEPTED: u32 = 6;
 const SHELL_GRANTED: u32 = 7;
 const SHELL_SENT: u32 = 8;
@@ -141,7 +142,7 @@ impl Startup {
                     put_string(&mut packet, b"subsystem");
                     packet.push(1);
                     put_string(&mut packet, b"sftp");
-                    self.phase = 4;
+                    self.phase = SUBSYSTEM_SENT;
                 }
             }
             (SHELL_GRANTED, 3) => {
@@ -151,7 +152,6 @@ impl Startup {
                 packet.push(1);
                 self.phase = SHELL_SENT;
             }
-            (4, 3) => self.phase = 5,
             _ => return None,
         }
         Some(packet)
@@ -214,6 +214,20 @@ pub struct Window {
 }
 
 impl Window {
+    fn reserve(&mut self, requested: u32) -> i32 {
+        let credit = self.remaining_send - self.reserved_send;
+        let count = requested.min(self.maximum_packet).min(self.peer_maximum).min(credit);
+        self.reserved_send += count;
+        count as i32
+    }
+
+    fn settle(&mut self, count: u32, issued: bool) {
+        self.reserved_send -= count;
+        if issued {
+            self.remaining_send -= count;
+        }
+    }
+
     fn next_grant(&mut self) -> i32 {
         if self.pending != 0
             || self.consumed == 0
@@ -240,18 +254,6 @@ pub extern "C" fn tc_ssh_channel_window(
             s.generation = NEXT.fetch_add(1, Ordering::Relaxed);
             s.remaining_send = amount;
             s.peer_maximum = packet;
-        }
-        1 => {
-            let credit = s.remaining_send - s.reserved_send;
-            let count = amount.min(s.maximum_packet).min(s.peer_maximum).min(credit);
-            s.reserved_send += count;
-            return count as i32;
-        }
-        2 | 3 if amount <= s.reserved_send => {
-            s.reserved_send -= amount;
-            if operation == 2 {
-                s.remaining_send -= amount;
-            }
         }
         4 if amount <= u32::MAX - s.remaining_send => s.remaining_send += amount,
         5 if amount <= s.maximum_packet && amount <= s.peer_receive => s.peer_receive -= amount,
@@ -281,7 +283,7 @@ pub extern "C" fn tc_ssh_channel_window(
     0
 }
 
-use super::session_order::{tc_packet_progress, PacketProgress};
+use super::session_order::{packet_event, tc_packet_progress, PacketProgress};
 
 #[repr(C)]
 #[derive(Default)]
@@ -289,9 +291,17 @@ pub struct ChannelSend {
     progress: PacketProgress,
     generation: u64,
     reserved: i32,
-    outcome: i32,
     final_packet: i32,
 }
+
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<ChannelSend>() == 40);
+    assert!(offset_of!(ChannelSend, progress) == 0);
+    assert!(offset_of!(ChannelSend, generation) == 24);
+    assert!(offset_of!(ChannelSend, reserved) == 32);
+    assert!(offset_of!(ChannelSend, final_packet) == 36);
+};
 
 // Matches SshChannelWindow.SendFlags.
 const SEND_REKEY: u32 = 1;
@@ -313,54 +323,37 @@ pub extern "C" fn tc_ssh_channel_send(
     if window.generation == 0 || (send.generation != 0 && send.generation != window.generation) {
         return -1;
     }
-    let progress = &mut send.progress;
-    if matches!(event, 0 | 1) && flags & SEND_CLOSED != 0 {
-        if send.reserved > 0 {
-            send.final_packet = 0;
-            let count = std::mem::take(&mut send.reserved);
-            if tc_ssh_channel_window(window, 3, count as u32, 0) != 0 { return -1; }
-        }
-        return -3;
+    if send.reserved as u32 > window.reserved_send {
+        return -1;
     }
-    if event == 0 {
-        if send.reserved != 0 || progress.pending != 0 || progress.settled != 0
-            || progress.uncertain != 0 || value <= progress.confirmed || value > total
-        {
+    let progress = &mut send.progress;
+    let closed = matches!(event, packet_event::RESERVE | packet_event::COMMIT) && flags & SEND_CLOSED != 0;
+    if event == packet_event::RESERVE && !closed {
+        if send.reserved != 0 || !progress.can_reserve(total, value) {
             return -1;
         }
         if flags & SEND_REKEY != 0 { return -2; }
         let remaining = (value - progress.confirmed) as u32;
         send.generation = window.generation;
-        send.reserved = tc_ssh_channel_window(window, 1, remaining, 0);
+        send.reserved = window.reserve(remaining);
         send.final_packet = (send.reserved > 0 && send.reserved == total - progress.confirmed) as i32;
         return send.reserved;
     }
-    if send.reserved as u32 > window.reserved_send
-        || (event == 1 && (send.reserved == 0 || value != send.reserved))
-    {
-        return -1;
+    if !closed {
+        if event == packet_event::COMMIT && (send.reserved == 0 || value != send.reserved) {
+            return -1;
+        }
+        if tc_packet_progress(progress, total, event, value) != 0 {
+            return -1;
+        }
     }
-    if tc_packet_progress(progress, total, event, value) != 0 {
-        return -1;
-    }
-    // Mirrors SshSendProgress.Outcome. A stopped partial subsystem frame
-    // cannot be followed by a new frame on the same byte stream.
-    send.outcome = if progress.uncertain != 0 {
-        if progress.confirmed + progress.uncertain == total { 3 } else { 2 }
-    } else if progress.confirmed == total {
-        1
-    } else if progress.settled != 0 && progress.confirmed > 0 {
-        4
-    } else {
-        0
-    };
+    // Once the packet is issued, a later failure cannot return the credit.
     if send.reserved != 0 {
-        send.final_packet = 0;
-        let operation = if event == 1 { 2 } else { 3 };
         let count = std::mem::take(&mut send.reserved);
-        return tc_ssh_channel_window(window, operation, count as u32, 0);
+        send.final_packet = 0;
+        window.settle(count as u32, event == packet_event::COMMIT && !closed);
     }
-    0
+    if closed { -3 } else { 0 }
 }
 
 #[cfg(test)]
@@ -401,11 +394,11 @@ mod send_tests {
             assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 1, 3, 0), 0);
             assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 2, 0, 0), 0);
             if total > 3 {
-                assert_eq!(send.outcome, 0);
+                assert_eq!(send.progress.outcome, 0);
                 assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 0, total, 0), 2);
             }
             assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 4, 0, 0), 0);
-            assert_eq!(send.outcome, outcome);
+            assert_eq!(send.progress.outcome, outcome);
             assert_eq!(window.reserved_send, 0);
             assert_eq!(window.remaining_send, 2);
         }
@@ -425,10 +418,32 @@ mod send_tests {
             assert_eq!(step(3, 0), 0);
             assert_eq!(step(0, total), -1);
             assert_eq!(step(4, 0), 0);
-            assert_eq!((send.progress.confirmed, send.progress.uncertain), (3, 2));
-            assert_eq!(send.outcome, outcome);
-            assert_eq!(window.remaining_send, 0);
+            assert_eq!(send.progress.confirmed, 3);
+            assert_eq!(send.progress.outcome, outcome);
+            let mut next = ChannelSend::default();
+            assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 1, 0, 1, 0), 0);
         }
+    }
+
+    #[test]
+    fn only_the_reserving_send_can_spend_or_release_its_credit() {
+        let mut window = open(3);
+        let mut first = ChannelSend::default();
+        let mut next = ChannelSend::default();
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, 0, 3, 0), 3);
+        // The window interface cannot settle a reservation without its owner.
+        for operation in [2, 3] {
+            assert_eq!(tc_ssh_channel_window(&mut window, operation, 3, 0), -1);
+        }
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, 1, 3, SEND_CLOSED), -3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, 0, 3, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, 3, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, 4, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, 1, 3, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, 3, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, 4, 0, 0), 0);
+        let mut later = ChannelSend::default();
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut later, 3, 0, 3, 0), 0);
     }
 
     #[test]
@@ -439,9 +454,9 @@ mod send_tests {
         assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 0, 4, 0), 3);
         assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 1, 3, 2), -3);
         assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 0, 4, 3), -3);
-        assert_eq!(window.reserved_send, 0);
-        assert_eq!(window.remaining_send, 3);
-        assert_eq!(send.progress.pending, 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 4, 0, 0), 0);
+        let mut next = ChannelSend::default();
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 4, 0, 4, 0), 3);
     }
 
     #[test]
@@ -1034,6 +1049,18 @@ mod shell_tests {
         assert_eq!(packet(&mut state, 0, 0).unwrap()[0], 90);
         assert_eq!(&packet(&mut state, 2, 7).unwrap()[9..17], b"pty-req\x01");
         (state, attempt)
+    }
+
+    #[test]
+    fn sftp_startup_ends_with_the_subsystem_request() {
+        let mut state = Startup::default();
+        assert_eq!(packet(&mut state, 1, 1).unwrap()[0], 90);
+        assert_eq!(
+            packet(&mut state, 2, 11).unwrap(),
+            b"\x62\0\0\0\x0b\0\0\0\x09subsystem\x01\0\0\0\x04sftp"
+        );
+        assert_eq!(packet(&mut state, 2, 11), None);
+        assert_eq!(packet(&mut state, 3, 0), None);
     }
 
     #[test]

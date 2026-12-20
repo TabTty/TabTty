@@ -9,7 +9,7 @@ fn a_blank_after_partial_retirement_has_its_own_newline() {
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 3
         receive(b"\x1b[Hq\r\n", "!![[CUP]]!!q\r\n", "\r\nq\r\n"), // 4
         receive(b"\x1b[H\r\n", "!![[CUP]]!!\r\n", "\r\n"), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", ""), // 7
         receive(b"\x1b[3;1H\x1bD", "!![[CUP:3;1]]!!!![[ESC:\"D\"]]!!", "!"), // 8
         both_record(&["A".repeat(80).as_str(), "B".repeat(80).as_str(), "\r\n"].concat()), // 9
@@ -33,7 +33,7 @@ fn a_blank_below_an_edited_row_submits_independently_after_downward_scroll() {
         receive(b"\x1b[1;3r", "!![[CSI:\"1;3r\"]]!!", ""), // 2
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 3
         receive(b"\x1b[r\x1b[3;1Hq\r\n", "!![[CSI:\"r\"]]!!!![[CUP:3;1]]!!q\r\n", "!\r\nq\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[2;1H\x1b[L\x1b[H!", "!![[CUP:2;1]]!!!![[IL]]!!!![[CUP]]!!", ""), // 7
         SplitReceive(b"\x1b[1;3r", "!", "", "!![[CSI:\"1;3r\"]]!!", ""), // 8
@@ -59,7 +59,7 @@ fn a_blank_between_two_retained_fragments_finalizes_neither_after_downward_scrol
         receive(b"\x1b[1;3r", "!![[CSI:\"1;3r\"]]!!", ""), // 2
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 3
         receive(b"\x1b[r\x1b[3;1Hq\r\n", "!![[CSI:\"r\"]]!!!![[CUP:3;1]]!!q\r\n", "!\r\nq\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[2;1H\x1b[L\x1b[H!", "!![[CUP:2;1]]!!!![[IL]]!!!![[CUP]]!!", ""), // 7
         SplitReceive(b"\x1b[1;3r", "!", "", "!![[CSI:\"1;3r\"]]!!", ""), // 8
@@ -85,7 +85,7 @@ fn a_blank_pulled_back_from_history_keeps_its_newline_after_quota_retirement() {
         receive(b"\x1b[24S\x1b[24S\x1b[24S\x1b[5S", "!![[SU:24]]!!!![[SU:24]]!!!![[SU:24]]!!!![[SU:5]]!!", "!"), // 2
         Resize(3, 100, ""), // 3
         receive(b"\x1b[Hq\r\n", "!![[CUP]]!!q\r\n", "\r\nq\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[2;1H\x1b[L\x1b[H!", "!![[CUP:2;1]]!!!![[IL]]!!!![[CUP]]!!", ""), // 7
         SplitReceive(b"\x1b[24S\x1b[24S\x1b[24S\x1b[5S", "!", "", "!![[SU:24]]!!!![[SU:24]]!!!![[SU:24]]!!!![[SU:5]]!!", "!"), // 8
@@ -105,7 +105,7 @@ fn a_blank_retained_by_downward_scroll_submits_independently() {
         both_record("AAABBBCCC\r\n"), // 0
         receive(b"\x1b[H!\x1b[2;1H\x1b[L\x1b[1;4r\x1b[T\x1b[r", "!![[CUP]]!!!!![[CUP:2;1]]!!!![[IL]]!!!![[CSI:\"1;4r\"]]!!!![[SD]]!!!![[CSI:\"r\"]]!!", ""), // 1
         receive(b"\x1b[3;1Hq\r\n", "!![[CUP:3;1]]!!q\r\n", "!\r\nq\r\n"), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", ""), // 4
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "!\r\n"), // 5
         both_record(&["A".repeat(80).as_str(), "B".repeat(80).as_str(), "C".repeat(80).as_str(), "\r\n"].concat()), // 6
@@ -125,7 +125,7 @@ fn a_cursor_move_keeps_the_archived_split_restoration_due_when_the_row_returns()
         receive("\x1b[1;4HD́".as_bytes(), "!![[CUP:1;4]]!!D́", ""), // 2
         Resize(4, 23, ""), // 3
         Resize(4, 24, ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "D́"), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "D́\r\n"), // 7
         Stop("", ""), // 8
@@ -200,7 +200,7 @@ fn a_partial_scroll_preserves_the_snapshot_before_an_inserted_blank() {
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 3
         receive(b"\x1b[HA", "!![[CUP]]!!A", ""), // 4
         receive(b"\x1b[2;1Hq\r\n", "!![[CUP:2;1]]!!q\r\n", "A\r\nq\r\n"), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", ""), // 7
         receive(b"\x1b[3;24r\x1b[24;1H\x1bD", "!![[CSI:\"3;24r\"]]!!!![[CUP:24;1]]!!!![[ESC:\"D\"]]!!", ""), // 8
         receive(b"\x1b[2;24r\x1b[2;1H\x1b[2S", "!![[CSI:\"2;24r\"]]!!!![[CUP:2;1]]!!!![[SU:2]]!!", ""), // 9
@@ -226,8 +226,8 @@ fn a_received_line_ending_precedes_retirement_caused_by_the_same_lf() {
     run_sequence(4, 6, 1400, &[
         receive(b"\x1b[2;1HA\x1b[3;1HB\x1b[2;3r\x1b[3;1H", "!![[CUP:2;1]]!!A!![[CUP:3;1]]!!B!![[CSI:\"2;3r\"]]!!!![[CUP:3;1]]!!", ""),
         verbatim("\r\n", "A\r\nB\r\n"),
-        Flush,
-        Flush,
+        CheckCutoff,
+        CheckCutoff,
         Stop("", ""),
     ]);
 }
@@ -240,7 +240,7 @@ fn a_replacement_retirement_keeps_each_surviving_recording_scope() {
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 2
         receive(b"\x1b[T", "!![[SD]]!!", "YYYY\r\nX"), // 3
         receive(b"\x1b[r\x1b[3;1HB", "!![[CSI:\"r\"]]!!!![[CUP:3;1]]!!B", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "B"), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "B\r\n"), // 7
         Stop("", ""), // 8
@@ -474,7 +474,7 @@ fn a_shortened_archived_line_records_its_surviving_split_or_displaced_text() {
 }
 
 #[test]
-fn a_zero_byte_flush_preserves_a_displaced_unrecorded_cell() {
+fn cutoff_preflight_preserves_a_displaced_unrecorded_cell() {
     run(&[
         verbatim("abc", ""), // 0
         receive(b"\x1b[?1049h\x1b[?1049l", "!![[SM:?1049]]!!!![[RM:?1049]]!!", "abc"), // 1
@@ -525,7 +525,7 @@ fn after_partial_retirement_an_inserted_blank_submits_neither_neighbor() {
         receive(b"\x1b[1;4r\x1b[S\x1b[r", "!![[CSI:\"1;4r\"]]!!!![[SU]]!!!![[CSI:\"r\"]]!!", "!"), // 2
         receive(b"\x1b[2;1Hq\r\n", "!![[CUP:2;1]]!!q\r\n", "\r\nq\r\n"), // 3
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[3;1H\x1b[L\x1b[H!", "!![[CUP:3;1]]!!!![[IL]]!!!![[CUP]]!!", ""), // 7
         SplitReceive(b"\x1b[1;4r\x1b[S\x1b[r", "!", "", "!![[CSI:\"1;4r\"]]!!!![[SU]]!!!![[CSI:\"r\"]]!!", "!"), // 8
@@ -544,7 +544,7 @@ fn an_archived_blank_still_separates_records_when_its_successor_is_also_archived
         both_record("AAABBBCCC\r\n"), // 0
         receive(b"\x1b[3;1H!\x1b[2;1H\x1b[L\x1b[3S\x1b[HC\x1b[H", "!![[CUP:3;1]]!!!!![[CUP:2;1]]!!!![[IL]]!!!![[SU:3]]!!!![[CUP]]!!C!![[CUP]]!!", ""), // 1
         verbatim("\n", "C\n"), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", ""), // 4
         both_record("Q\r\n"), // 5
     ], &[
@@ -562,7 +562,7 @@ fn an_independent_newline_stays_submitted_when_the_row_moves_or_retires() {
         receive(b"\x1b[1;2r\x1b[S\x1b[r", "!![[CSI:\"1;2r\"]]!!!![[SU]]!!!![[CSI:\"r\"]]!!", ""), // 3
         receive(b"\x1b[1H\r\n", "!![[CUP:1]]!!\r\n", "\r\n"), // 4
         receive(b"\x1b[1Hy\x1b[1H\r\n", "!![[CUP:1]]!!y!![[CUP:1]]!!\r\n", "y\r\n"), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", ""), // 7
         receive(b"\x1b[1;2r\x1b[T\x1b[r", "!![[CSI:\"1;2r\"]]!!!![[SD]]!!!![[CSI:\"r\"]]!!", ""), // 8
     ], &[
@@ -577,7 +577,7 @@ fn an_initial_split_by_retiring_a_blank_preserves_undo_ownership() {
         receive(b"\x1b[6;1HAAAAB", "!![[CUP:6;1]]!!AAAAB", ""), // 0
         receive(b"\x1b[7;1H\r\n", "!![[CUP:7;1]]!!\r\n", "AAAAB\r\n"), // 1
         receive(b"\x1b[6;1Hz\x1b[5;6r\x1b[5;1H\x1b[S\x1b[r", "!![[CUP:6;1]]!!z!![[CSI:\"5;6r\"]]!!!![[CUP:5;1]]!!!![[SU]]!!!![[CSI:\"r\"]]!!", ""), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", "z"), // 4
         receive(b"\x1b[5;1H\r\n", "!![[CUP:5;1]]!!\r\n", "z\r\n"), // 5
         Stop("", ""), // 6
@@ -635,7 +635,7 @@ fn an_unrelated_retired_body_does_not_commit_a_split_revision() {
         receive(b"\x1b[7;1H\r\n", "!![[CUP:7;1]]!!\r\n", "P\r\nAAAAB\r\n"), // 2
         receive(b"\x1b[6;1Hz", "!![[CUP:6;1]]!!z", ""), // 3
         receive(b"\x1b[5;6r\x1b[5;1H\x1b[S\x1b[r", "!![[CSI:\"5;6r\"]]!!!![[CUP:5;1]]!!!![[SU]]!!!![[CSI:\"r\"]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "z"), // 6
         receive(b"\x1b[5;1H\r\n", "!![[CUP:5;1]]!!\r\n", "z\r\n"), // 7
         Stop("", ""), // 8
@@ -728,7 +728,7 @@ fn archived_split_restoration_preserves_each_fragment() {
         receive(b"\x1b[1;4HD", "!![[CUP:1;4]]!!D", ""), // 2
         Resize(4, 22, ""), // 3
         receive(b"\x1b[1;1HZ", "!![[CUP:1;1]]!!Z", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "D\r\nZ"), // 6
         Resize(4, 24, ""), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "D\r\nZ\r\n"), // 8
@@ -769,7 +769,7 @@ fn archived_wrap_continuation_keeps_the_source_of_the_split_edit() {
         receive(b"\x1b[1;4HX\x1b[3;1H\x1b[L", "!![[CUP:1;4]]!!X!![[CUP:3;1]]!!!![[IL]]!!", ""), // 1
         Resize(4, 22, ""), // 2
         receive(b"\x1b[2;1HZ\x1b[2;1HA", "!![[CUP:2;1]]!!Z!![[CUP:2;1]]!!A", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "X\r\nA"), // 5
         Resize(4, 24, ""), // 6
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "X\r\nA\r\n"), // 7
@@ -809,7 +809,7 @@ fn batched_deletion_reopens_the_shortened_prefix_in_history() {
         Resize(2, 5, ""), // 2
         receive(b"\x1b[H", "!![[CUP]]!!", ""), // 3
         receive(b"\x1b[3M", "!![[DL:3]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         both_record("\r\n"), // 7
         receive(b"\x1b[M\x1b[M\x1b[M", "!![[DL]]!!!![[DL]]!!!![[DL]]!!", ""), // 8
@@ -828,7 +828,7 @@ fn batched_retirement_submits_only_the_removed_part_of_the_revised_line() {
         receive(b"\x1b[2;2H+\x1b[4;1H\x1b[L\x1b[2;2HB\x1b[HW\x1b[1;2r", "!![[CUP:2;2]]!!+!![[CUP:4;1]]!!!![[IL]]!!!![[CUP:2;2]]!!B!![[CUP]]!!W!![[CSI:\"1;2r\"]]!!", ""), // 1
         receive(b"\x1b[2T", "!![[SD:2]]!!", "WB"), // 2
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", ""), // 5
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "\r\n"), // 6
         receive(b"\x1b[5;1H\r\n", "!![[CUP:5;1]]!!\r\n", "\r\n"), // 7
@@ -851,7 +851,7 @@ fn counted_and_single_scrolls_preserve_recording_scope() {
         receive(b"\x1b[1T", "!![[SD:1]]!!", ""), // 2
         receive(b"\x1b[1T", "!![[SD:1]]!!", "+\r\nZ\r\nC"), // 3
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[2T", "!![[SD:2]]!!", "+Z\r\nC"), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\n"), // 8
@@ -945,7 +945,7 @@ fn deleting_a_tail_beyond_an_archived_split_keeps_the_earlier_record_separate() 
         both_record("AAABBBCCCDDD\r\n"), // 0
         receive(b"\x1b[3;1H!\x1b[2;1H\x1b[L\x1b[3S", "!![[CUP:3;1]]!!!!![[CUP:2;1]]!!!![[IL]]!!!![[SU:3]]!!", ""), // 1
         receive(b"\x1b[2;1H\x1b[M\x1b[HC", "!![[CUP:2;1]]!!!![[DL]]!!!![[CUP]]!!C", ""), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", "C"), // 4
         receive(b"\x1b[HQ\r\n", "!![[CUP]]!!Q\r\n", "Q\r\n"), // 5
         Stop("", ""), // 6
@@ -969,7 +969,7 @@ fn deleting_after_two_archived_blanks_preserves_both_splits_on_height_growth() {
         receive(b"\x1b[3;1H\x1b[M\x1b[2;1HC", "!![[CUP:3;1]]!!!![[DL]]!!!![[CUP:2;1]]!!C", ""), // 2
         Resize(3, 27, ""), // 3
         receive(b"\x1b[2;1Hq\r\n", "!![[CUP:2;1]]!!q\r\n", "q\r\nC\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[2;1HC\x1b[3;1H\x1b[M", "!![[CUP:2;1]]!!C!![[CUP:3;1]]!!!![[DL]]!!", ""), // 7
         both_record(&["A".repeat(80).as_str(), "B".repeat(80).as_str(), "C".repeat(80).as_str(), "D".repeat(80).as_str(), "\r\n"].concat()), // 8
@@ -989,7 +989,7 @@ fn deleting_below_the_top_keeps_the_shortened_archived_record() {
         receive(b"\x1b[2;3HFG\x1b[3;3HIJ", "!![[CUP:2;3]]!!FG!![[CUP:3;3]]!!IJ", ""), // 1
         Resize(2, 6, ""), // 2
         receive(b"\x1b[2;1H\x1b[3M", "!![[CUP:2;1]]!!!![[DL:3]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", ""), // 5
         Resize(3, 6, ""), // 6
     ], &[
@@ -1006,7 +1006,7 @@ fn deleting_the_middle_of_a_record_keeps_its_archived_prefix_before_crlf() {
         Resize(2, 5, ""),
         receive(b"\x1b[H\x1b[M", "!![[CUP]]!!!![[DL]]!!", ""),
         receive(b"\x1b[H\r\n", "!![[CUP]]!!\r\n", "CG\r\n"),
-        Flush,
+        CheckCutoff,
         Stop("", ""),
     ]);
 }
@@ -1018,7 +1018,7 @@ fn downward_retirement_keeps_the_prefix_due_after_its_edited_tail_leaves() {
         receive(b"\x1b[2;1H!\x1b[2;1H\x1b[L", "!![[CUP:2;1]]!!!!![[CUP:2;1]]!!!![[IL]]!!", ""), // 1
         receive(b"\x1b[1;3r", "!![[CSI:\"1;3r\"]]!!", ""), // 2
         receive(b"\x1b[3T", "!![[SD:3]]!!", "!"), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", ""), // 5
         receive(b"\x1b[T\x1b[T\x1b[T", "!![[SD]]!!!![[SD]]!!!![[SD]]!!", "!"), // 6
         receive(b"\x1b[T", "!![[SD]]!!", "!"), // 7
@@ -1041,7 +1041,7 @@ fn downward_scroll_count_and_receive_boundaries_preserve_the_pending_revision() 
         receive(b"\x1b[H!\x1b[3;1H\x1b[L", "!![[CUP]]!!!!![[CUP:3;1]]!!!![[IL]]!!", ""), // 1
         receive(b"\x1b[2;4r", "!![[CSI:\"2;4r\"]]!!", ""), // 2
         receive(b"\x1b[2T", "!![[SD:2]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "!"), // 5
         receive(b"\x1b[T\x1b[T", "!![[SD]]!!!![[SD]]!!", ""), // 6
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 7
@@ -1063,7 +1063,7 @@ fn editing_a_joined_record_after_lf_includes_its_archived_prefix() {
         receive(b"\x1b[1;9HAB\x1b[2;9HBC\x1b[2;1H\x1b[M", "!![[CUP:1;9]]!!AB!![[CUP:2;9]]!!BC!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         Resize(4, 24, ""), // 2
         receive(b"\x1b[H\n", "!![[CUP]]!!\n", "AC\n"), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         receive(b"\x1b[1;4HQ", "!![[CUP:1;4]]!!Q", ""), // 5
         Stop("", "Q"), // 6
         verbatim("\n", "Q\n"), // 7
@@ -1081,7 +1081,7 @@ fn editing_a_record_does_not_reopen_a_detached_record_in_scrollback() {
         receive(b"\x1b[2;3HFG\x1b[3;3HIJ\x1b[6;3HRS\x1b[7;3HUV\x1b[7;1H\x1b[M\x1b[3;1H\x1b[M", "!![[CUP:2;3]]!!FG!![[CUP:3;3]]!!IJ!![[CUP:6;3]]!!RS!![[CUP:7;3]]!!UV!![[CUP:7;1]]!!!![[DL]]!!!![[CUP:3;1]]!!!![[DL]]!!", ""), // 1
         Resize(2, 12, ""), // 2
         receive(b"\x1b[H!\x1b[2;1H\x1b[L", "!![[CUP]]!!!!![[CUP:2;1]]!!!![[IL]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "FJ!\r\nRV"), // 5
         receive(b"\x1b[HL", "!![[CUP]]!!L", ""), // 6
         Stop("", "FJL\r\nRV"), // 7
@@ -1104,7 +1104,7 @@ fn edits_keep_their_display_row_across_reflow_and_history() {
         Resize(3, 28, ""), // 7
         receive(b"\x1b[2;1HT", "!![[CUP:2;1]]!!T", ""), // 8
         Resize(4, 24, ""), // 9
-        Flush, // 10
+        CheckCutoff, // 10
         Stop("", "T\r\nZ"), // 11
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "T\r\nZ\r\n"), // 12
         Stop("", ""), // 13
@@ -1456,7 +1456,7 @@ fn edits_keep_their_display_row_across_reflow_and_history() {
         (80, 24, 1300, &[31, 32, 2, 164, 4, 33, 114, 155, 33, 34, 10, 10, 119]),
         (80, 24, 1300, &[31, 32, 2, 164, 4, 33, 114, 155, 33, 34, 120, 10, 10, 13]),
         (80, 24, 1300, &[31, 32, 2, 164, 4, 33, 114, 155, 33, 34, 156, 10, 10, 13]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (5, 24, 1300, &[15, 16, 2, 3, 4, 5, 40, 18, 10, 157, 158, 42, 5, 18, 10, 10, 13]),
         (5, 24, 1300, &[15, 16, 2, 3, 4, 5, 40, 18, 10, 157, 158, 42, 5, 18, 44, 10, 10, 13]),
         (5, 24, 1300, &[15, 16, 2, 3, 4, 5, 40, 18, 10, 157, 158, 42, 5, 18, 46, 10, 10, 13]),
@@ -1502,7 +1502,7 @@ fn lf_in_a_joined_record_does_not_reopen_its_archived_prefix() {
         receive(b"\x1b[1;9HAB\x1b[2;9HBC\x1b[2;1H\x1b[M", "!![[CUP:1;9]]!!AB!![[CUP:2;9]]!!BC!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         Resize(4, 24, ""), // 2
         receive(b"\x1b[H\n", "!![[CUP]]!!\n", "AC\n"), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", ""), // 5
         both_record("AAAAAAAAA\r\nBBBBBBBBB\r\nC       X\r\n"), // 6
     ], &[
@@ -1517,7 +1517,7 @@ fn moving_an_inserted_blank_keeps_an_edited_tail_linked_until_it_retires() {
         both_record("AAABBBCCC\r\n"), // 0
         receive(b"\x1b[2;1H!\x1b[3;1H\x1b[L\x1b[2;3r", "!![[CUP:2;1]]!!!!![[CUP:3;1]]!!!![[IL]]!!!![[CSI:\"2;3r\"]]!!", ""), // 1
         receive(b"\x1b[2T", "!![[SD:2]]!!", "!"), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", ""), // 4
         receive(b"\x1b[T\x1b[T", "!![[SD]]!!!![[SD]]!!", "!"), // 5
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 6
@@ -1540,7 +1540,7 @@ fn partial_retirement_keeps_a_continuation_outside_the_scroll_region_due() {
         receive(b"\x1b[H!\x1b[3;1H\x1b[L", "!![[CUP]]!!!!![[CUP:3;1]]!!!![[IL]]!!", ""), // 1
         receive(b"\x1b[1;3r", "!![[CSI:\"1;3r\"]]!!", ""), // 2
         receive(b"\x1b[3S", "!![[SU:3]]!!", "!"), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", ""), // 5
         receive(b"\x1b[S\x1b[S\x1b[S", "!![[SU]]!!!![[SU]]!!!![[SU]]!!", "!"), // 6
         receive(b"\x1b[S", "!![[SU]]!!", "!"), // 7
@@ -1564,7 +1564,7 @@ fn partial_retirement_keeps_the_surviving_body_of_a_shortened_fragment() {
         receive(b"\x1b[3;4r\x1b[T\x1b[r", "!![[CSI:\"3;4r\"]]!!!![[SD]]!!!![[CSI:\"r\"]]!!", ""), // 2
         receive(b"\x1b[HA", "!![[CUP]]!!A", ""), // 3
         receive(b"\x1b[H\r\n", "!![[CUP]]!!\r\n", "A\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[HX\x1b[2;1H\x1b[L\x1b[4;1HYYYY", "!![[CUP]]!!X!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:4;1]]!!YYYY", ""), // 7
         receive(b"\x1b[3;4r\x1b[T\x1b[r", "!![[CSI:\"3;4r\"]]!!!![[SD]]!!!![[CSI:\"r\"]]!!", "X\r\nYYYY"), // 8
@@ -1710,7 +1710,7 @@ fn partial_scroll_recording_keeps_both_surviving_endings() {
         receive(b"\x1b[T", "!![[SD]]!!", "YYYYX"), // 2
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 3
         receive(b"\x1b[r\x1b[5;1HD", "!![[CSI:\"r\"]]!!!![[CUP:5;1]]!!D", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "\r\nD"), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nD\r\n"), // 7
         Stop("", ""), // 8
@@ -1990,7 +1990,7 @@ fn partial_scroll_replays_only_the_revisions_that_survive_restoration() {
         receive(b"\x1b[2S", "!![[SU:2]]!!", "ZZZZ+"), // 2
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 3
         receive(b"\x1b[5;1HD", "!![[CUP:5;1]]!!D", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "\r\nD"), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nD\r\n"), // 7
         Stop("", ""), // 8
@@ -2076,7 +2076,7 @@ fn partial_scroll_submits_the_same_revision_in_bulk_or_one_row_at_a_time() {
         both_record("AAABBB\r\n"), // 0
         receive(b"\x1b[H!\x1b[2;1H\x1b[L\x1b[1;3r", "!![[CUP]]!!!!![[CUP:2;1]]!!!![[IL]]!!!![[CSI:\"1;3r\"]]!!", ""), // 1
         receive(b"\x1b[3S", "!![[SU:3]]!!", "!"), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", ""), // 4
         receive(b"\x1b[S\x1b[S\x1b[S", "!![[SU]]!!!![[SU]]!!!![[SU]]!!", "!"), // 5
         receive(b"\x1b[S", "!![[SU]]!!", "!"), // 6
@@ -2101,7 +2101,7 @@ fn partial_scroll_with_edit_restoration_keeps_each_shortened_body() {
         receive(b"\x1b[T", "!![[SD]]!!", "X\r\nZZZZ"), // 3
         receive(b"\x1b[HA", "!![[CUP]]!!A", ""), // 4
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "\r\nA"), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nA\r\n"), // 8
         Stop("", ""), // 9
@@ -2219,7 +2219,7 @@ fn quota_retirement_emits_the_prefix_of_a_revision_across_an_inserted_blank() {
         both_record("AAABBB\r\n"), // 0
         receive(b"\x1b[2;1H!\x1b[2;1H\x1b[L", "!![[CUP:2;1]]!!!!![[CUP:2;1]]!!!![[IL]]!!", ""), // 1
         receive(b"\x1b[24S\x1b[24S\x1b[24S\x1b[4S", "!![[SU:24]]!!!![[SU:24]]!!!![[SU:24]]!!!![[SU:4]]!!", ""), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", "!"), // 4
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 5
         both_record(&["A".repeat(80).as_str(), "B".repeat(80).as_str(), "\r\n"].concat()), // 6
@@ -2236,7 +2236,7 @@ fn quota_retirement_finds_an_edit_beyond_a_wrapped_prefix_and_an_inserted_blank(
     run(&[
         both_record("AAABBBCCC\r\n"), // 0
         receive(b"\x1b[3;1H!\x1b[3;1H\x1b[L\x1b[24S\x1b[24S\x1b[24S\x1b[4S", "!![[CUP:3;1]]!!!!![[CUP:3;1]]!!!![[IL]]!!!![[SU:24]]!!!![[SU:24]]!!!![[SU:24]]!!!![[SU:4]]!!", ""), // 1
-        Flush, // 2
+        CheckCutoff, // 2
         Stop("", "!"), // 3
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 4
         both_record(&["A".repeat(80).as_str(), "B".repeat(80).as_str(), "C".repeat(80).as_str(), "\r\n"].concat()), // 5
@@ -2254,7 +2254,7 @@ fn quota_retirement_keeps_the_archived_prefix_of_a_visible_edit() {
         both_record("AAABBBCCC\r\n"), // 0
         receive(b"\x1b[3;1H!\x1b[3;1H\x1b[L", "!![[CUP:3;1]]!!!!![[CUP:3;1]]!!!![[IL]]!!", ""), // 1
         receive(b"\x1b[3S", "!![[SU:3]]!!", ""), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", "!"), // 4
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 5
         receive(b"\x1b[4S", "!![[SU:4]]!!", ""), // 6
@@ -2292,7 +2292,7 @@ fn recording_after_partial_scroll_and_split_edit_restoration() {
         receive(b"\x1b[S", "!![[SU]]!!", "+\r\nZZZZYYYY\r\nD"), // 3
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 4
         receive(b"\x1b[HA", "!![[CUP]]!!A", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "\r\nA"), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nA\r\n"), // 8
         Stop("", ""), // 9
@@ -2367,7 +2367,7 @@ fn recording_keeps_a_restored_neighbor_submitted_when_scrolling() {
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 2
         receive(b"\x1b[T", "!![[SD]]!!", "ZYYYY\r\nE"), // 3
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\n"), // 7
         receive(b"\x1b[6;1H\r\n", "!![[CUP:6;1]]!!\r\n", "\r\n"), // 8
@@ -2395,7 +2395,7 @@ fn recording_keeps_archived_prefix_when_a_scroll_retires_text() {
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 5
         Resize(4, 24, ""), // 6
         receive(b"\x1b[3;4r\x1b[HA\x1b[r", "!![[CSI:\"3;4r\"]]!!!![[CUP]]!!A!![[CSI:\"r\"]]!!", ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "A"), // 9
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "A\r\n"), // 10
         Stop("", ""), // 11
@@ -2444,7 +2444,7 @@ fn recording_keeps_split_scope_through_scroll_and_restoration() {
         receive(b"\x1b[2T", "!![[SD:2]]!!", "+\r\nZZZZYYYY"), // 3
         receive(b"\x1b[HA", "!![[CUP]]!!A", ""), // 4
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "\r\nA"), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nA\r\n"), // 8
         Stop("", ""), // 9
@@ -2526,7 +2526,7 @@ fn recording_keeps_submission_ownership_when_edits_are_restored_between_scrolls(
         receive(b"\x1b[S", "!![[SU]]!!", "+\r\nZZZZYYYYXXXX\r\n+"), // 3
         receive(b"\x1b[1;1HA\x1b[6;1HE\x1b[S", "!![[CUP:1;1]]!!A!![[CUP:6;1]]!!E!![[SU]]!!", ""), // 4
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "\r\nA\r\nE"), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nA\r\nE\r\n"), // 8
         Stop("", ""), // 9
@@ -2622,7 +2622,7 @@ fn recording_keeps_the_scope_of_edits_restored_after_scrolling() {
         Resize(3, 28, ""), // 5
         receive(b"\x1b[2;3HB", "!![[CUP:2;3]]!!B", ""), // 6
         Resize(4, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "\r\nB\r\nF"), // 9
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "\r\nB\r\nF\r\n"), // 10
         Stop("", ""), // 11
@@ -2686,7 +2686,7 @@ fn recording_preserves_both_parts_of_an_edit_across_partial_scroll_and_resize() 
         Resize(4, 24, ""), // 6
         receive(b"\x1b[3;4r", "!![[CSI:\"3;4r\"]]!!", ""), // 7
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 8
-        Flush, // 9
+        CheckCutoff, // 9
         Stop("", ""), // 10
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "\r\n"), // 11
         receive(b"\x1b[5;1H\r\n", "!![[CUP:5;1]]!!\r\n", "\r\n"), // 12
@@ -2760,7 +2760,7 @@ fn recording_preserves_scope_after_interleaved_scroll_and_resize() {
         receive(b"\x1b[S", "!![[SU]]!!", "+\r\nZZZZ\r\n+?"), // 3
         receive(b"\x1b[HA\x1b[4;1HC", "!![[CUP]]!!A!![[CUP:4;1]]!!C", ""), // 4
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "\r\nA\r\nC"), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nA\r\nC\r\n"), // 8
         Stop("", ""), // 9
@@ -2871,7 +2871,7 @@ fn recording_reconciles_scroll_edits_across_intermediate_widths() {
         receive(b"\x1b[3;1H+\x1b[3;1H\x1b[2L\x1b[H?\x1b[2;1HZZZZ\x1b[2;4r\x1b[5;1HC\x1b[T", "!![[CUP:3;1]]!!+!![[CUP:3;1]]!!!![[IL:2]]!!!![[CUP]]!!?!![[CUP:2;1]]!!ZZZZ!![[CSI:\"2;4r\"]]!!!![[CUP:5;1]]!!C!![[SD]]!!", ""), // 1
         receive(b"\x1b[2T", "!![[SD:2]]!!", "?\r\nZZZZ\r\nC"), // 2
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", ""), // 5
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\n"), // 6
         receive(b"\x1b[5;1H\r\n", "!![[CUP:5;1]]!!\r\n", "\r\n"), // 7
@@ -2970,7 +2970,7 @@ fn recording_reconciles_scroll_edits_across_intermediate_widths() {
         (80, 24, 100, &[47, 56, 57, 3, 58, 59, 52, 4, 4, 37, 4, 4, 38]),
         (80, 24, 100, &[47, 56, 57, 3, 58, 59, 52, 4, 4, 37, 39, 4, 4, 5]),
         (80, 24, 100, &[47, 56, 57, 3, 58, 59, 52, 4, 4, 37, 40, 4, 4, 5]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (4, 24, 100, &[12, 30, 31, 3, 32, 33, 17, 4, 60, 61, 4, 62, 61, 37, 4, 4, 63]),
         (4, 24, 100, &[12, 30, 31, 3, 32, 33, 17, 4, 60, 61, 4, 62, 61, 37, 64, 4, 4, 5]),
         (4, 24, 100, &[12, 30, 31, 3, 32, 33, 17, 4, 60, 61, 4, 62, 61, 37, 65, 4, 4, 5]),
@@ -2988,7 +2988,7 @@ fn recording_retains_edits_across_batched_scroll_and_partial_restoration() {
         receive(b"\x1b[T", "!![[SD]]!!", "+?\r\nZZZZ"), // 2
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 3
         receive(b"\x1b[HA", "!![[CUP]]!!A", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "\r\nA"), // 6
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "\r\nA\r\n"), // 7
         Stop("", ""), // 8
@@ -3083,7 +3083,7 @@ fn recording_retains_edits_across_batched_scroll_and_partial_restoration() {
         (80, 24, 100, &[48, 53, 54, 3, 32, 55, 13, 5, 5, 37, 56, 5, 5, 39]),
         (80, 24, 100, &[48, 53, 54, 3, 32, 55, 13, 5, 5, 37, 56, 40, 5, 5, 8]),
         (80, 24, 100, &[48, 53, 54, 3, 32, 55, 13, 5, 5, 37, 56, 41, 5, 5, 8]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (4, 24, 100, &[16, 30, 31, 3, 32, 33, 13, 5, 57, 58, 5, 59, 58, 37, 38, 5, 5, 60]),
         (4, 24, 100, &[16, 30, 31, 3, 32, 33, 13, 5, 57, 58, 5, 59, 58, 37, 38, 61, 5, 5, 8]),
         (4, 24, 100, &[16, 30, 31, 3, 32, 33, 13, 5, 57, 58, 5, 59, 58, 37, 38, 62, 5, 5, 8]),
@@ -3102,7 +3102,7 @@ fn recording_tracks_revisions_across_batched_retirement_and_undo() {
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 3
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 4
         receive(b"\x1b[5;1HD", "!![[CUP:5;1]]!!D", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "\r\nD"), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nD\r\n"), // 8
         Stop("", ""), // 9
@@ -3193,7 +3193,7 @@ fn recording_tracks_surviving_edits_when_scrolling_and_reflowing_split_lines() {
         receive(b"\x1b[5;5HF", "!![[CUP:5;5]]!!F", ""), // 6
         receive(b"\x1b[2;5HC", "!![[CUP:2;5]]!!C", ""), // 7
         Resize(4, 24, ""), // 8
-        Flush, // 9
+        CheckCutoff, // 9
         Stop("", "\r\nC\r\nF"), // 10
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "\r\nC\r\nF\r\n"), // 11
         Stop("", ""), // 12
@@ -3255,7 +3255,7 @@ fn reflow_retirement_keeps_independent_records_at_old_row_edges() {
         receive(b"\x1b[1;3HCD\x1b[2;3HFG\x1b[2;1H\x1b[M", "!![[CUP:1;3]]!!CD!![[CUP:2;3]]!!FG!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         receive(b"\x1b[H!", "!![[CUP]]!!", ""), // 2
         Resize(2, 100, "!"), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("!![[FRG:hex=21]]!!", "CG"), // 5
         receive(b"\x1b[2;1H!", "!![[CUP:2;1]]!!", ""), // 6
         Resize(2, 100, ""), // 7
@@ -3275,7 +3275,7 @@ fn reflow_retirement_omits_erased_padding_from_the_last_scope() {
         receive(b"\x1b[1;80HAB\x1b[2;80HBC\x1b[2;1H\x1b[M", "!![[CUP:1;80]]!!AB!![[CUP:2;80]]!!BC!![[CUP:2;1]]!!!![[DL]]!!", ""), // 3
         Resize(159, 100, ""), // 4
         receive(b"\x1b[2;1H\x1b[X", "!![[CUP:2;1]]!!!![[ECH]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Resize(48, 100, "AC"), // 7
         Stop("", ""), // 8
         Pause("", "AC"), // 9
@@ -3283,7 +3283,7 @@ fn reflow_retirement_omits_erased_padding_from_the_last_scope() {
         Resize(48, 100, ""), // 11
     ], &[
         (80, 100, 100, &[0, 1, 2, 3, 4, 5, 6, 7, 6, 8]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 100, 100, &[0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 6, 8]),
     ]);
 }
@@ -3296,7 +3296,7 @@ fn reflow_retirement_reopens_only_the_revised_scope() {
         Resize(4, 100, ""), // 2
         receive(b"\x1b[H!", "!![[CUP]]!!", ""), // 3
         Resize(2, 100, "!"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("!![[FRG:hex=21]]!!", "CG"), // 6
         receive(b"\x1b[1;4H!", "!![[CUP:1;4]]!!", ""), // 7
         Resize(2, 100, ""), // 8
@@ -3315,7 +3315,7 @@ fn repeated_partial_scrolls_preserve_only_the_due_fragments() {
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 2
         receive(b"\x1b[4;1HC", "!![[CUP:4;1]]!!C", ""), // 3
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "C"), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "C\r\n"), // 7
         Stop("", ""), // 8
@@ -3454,7 +3454,7 @@ fn repeated_retirement_keeps_the_internal_gap_and_omits_tail_padding() {
         receive(b"\x1b[1;12HAB\x1b[2;12HBC\x1b[2;1H\x1b[M", "!![[CUP:1;12]]!!AB!![[CUP:2;12]]!!BC!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         Resize(23, 100, ""), // 2
         receive(b"\x1b[2;1H\x1b[X", "!![[CUP:2;1]]!!!![[ECH]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Resize(5, 100, "AC"), // 5
         Resize(2, 100, ""), // 6
         Stop("", ""), // 7
@@ -3463,7 +3463,7 @@ fn repeated_retirement_keeps_the_internal_gap_and_omits_tail_padding() {
         Resize(5, 100, ""), // 10
     ], &[
         (12, 100, 100, &[0, 1, 2, 3, 4, 5, 6, 4, 7]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (12, 100, 100, &[0, 1, 2, 3, 4, 8, 9, 10, 6, 4, 7]),
     ]);
 }
@@ -3475,7 +3475,7 @@ fn repeated_shrinks_do_not_retire_blank_rows_from_an_erased_tail_as_spaces() {
         receive(b"\x1b[1;16HAB\x1b[2;16HBC\x1b[2;1H\x1b[M", "!![[CUP:1;16]]!!AB!![[CUP:2;16]]!!BC!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         Resize(31, 100, ""), // 2
         receive(b"\x1b[2;1H\x1b[X\x1b[1;18H ", "!![[CUP:2;1]]!!!![[ECH]]!!!![[CUP:1;18]]!! ", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Resize(6, 100, "AC "), // 5
         Resize(2, 100, ""), // 6
         Stop("", ""), // 7
@@ -3484,7 +3484,7 @@ fn repeated_shrinks_do_not_retire_blank_rows_from_an_erased_tail_as_spaces() {
         Resize(6, 100, ""), // 10
     ], &[
         (16, 100, 100, &[0, 1, 2, 3, 4, 5, 6, 4, 7]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (16, 100, 100, &[0, 1, 2, 3, 4, 8, 9, 10, 6, 4, 7]),
     ]);
 }
@@ -3493,7 +3493,7 @@ fn repeated_shrinks_do_not_retire_blank_rows_from_an_erased_tail_as_spaces() {
 fn replacement_retirement_credits_only_bytes_from_the_original_revision() {
     run(&[
         receive(b"\x1b[5;1HAAAAKKKKZ\x1b[7;1H\x1b[K", "!![[CUP:5;1]]!!AAAAKKKKZ!![[CUP:7;1]]!!!![[EL]]!!", ""), // 0
-        Flush, // 1
+        CheckCutoff, // 1
         receive(b"\x1b[5;1Hz\x1b[6;1H\x1b[L", "!![[CUP:5;1]]!!z!![[CUP:6;1]]!!!![[IL]]!!", ""), // 2
         receive(b"\x1b[7;1HVVVV\x1b[6;8r", "!![[CUP:7;1]]!!VVVV!![[CSI:\"6;8r\"]]!!", ""), // 3
         receive(b"\x1b[3S", "!![[SU:3]]!!", "zAAA\r\nVVVV"), // 4
@@ -3655,7 +3655,7 @@ fn replacement_retirement_credits_only_bytes_from_the_original_revision() {
         (80, 24, 1400, &[24, 1, 2, 32, 14, 38, 14, 5, 1, 1, 6]),
         (80, 24, 1400, &[24, 1, 2, 32, 14, 38, 14, 5, 7, 1, 1, 8]),
         (80, 24, 1400, &[24, 1, 2, 32, 14, 38, 14, 5, 9, 1, 1, 8]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (4, 24, 1400, &[0, 1, 39, 40, 2, 3, 41, 5, 1, 1, 6]),
         (4, 24, 1400, &[0, 1, 39, 40, 2, 3, 41, 5, 7, 1, 1, 8]),
         (4, 24, 1400, &[0, 1, 39, 40, 2, 3, 41, 5, 9, 1, 1, 8]),
@@ -3766,7 +3766,7 @@ fn resize_after_deleting_the_head_preserves_the_pending_tail_in_history() {
         Resize(4, 24, ""), // 5
         receive(b"\x1b[1;4HZZ\x1b[H\x1b[M", "!![[CUP:1;4]]!!ZZ!![[CUP]]!!!![[DL]]!!", ""), // 6
         Resize(2, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "Z    Q "), // 9
         receive(["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\nC\x1b[78CX\r\n"].concat().as_bytes(), &["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\nC!![[CUF:78]]!!X\r\n"].concat(), &["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\nC", " ".repeat(78).as_str(), "X\r\n"].concat()), // 10
         receive(b"\x1b[1;80HAB\x1b[2;80HBC\x1b[2;1H\x1b[M", "!![[CUP:1;80]]!!AB!![[CUP:2;80]]!!BC!![[CUP:2;1]]!!!![[DL]]!!", ""), // 11
@@ -3804,7 +3804,7 @@ fn resize_retirement_omits_the_erased_tail_of_a_partly_erased_record() {
         both_record(&["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\n", "C".repeat(80).as_str(), "\r\n"].concat()), // 0
         receive(b"\x1b[1;80HAB\x1b[2;80HBC\x1b[2;1H\x1b[M\x1b[1;41H\x1b[80X", "!![[CUP:1;80]]!!AB!![[CUP:2;80]]!!BC!![[CUP:2;1]]!!!![[DL]]!!!![[CUP:1;41]]!!!![[ECH:80]]!!", ""), // 1
         Resize(40, 100, ""), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", "C"), // 4
         Resize(79, 100, ""), // 5
     ], &[
@@ -3821,7 +3821,7 @@ fn restored_split_owners_on_either_side_of_the_scroll_region_keep_their_coverage
         receive(b"\x1b[T", "!![[SD]]!!", "!ZZZZ\r\nx\r\nx\r\nC"), // 2
         receive(b"\x1b[2T", "!![[SD:2]]!!", ""), // 3
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\n"), // 7
         receive(b"\x1b[5;1H\r\n", "!![[CUP:5;1]]!!\r\n", "\r\n"), // 8
@@ -3867,7 +3867,7 @@ fn restoring_a_fragment_after_an_inserted_blank_enters_history_keeps_the_next_lf
         both_record("AAABBB\r\n"), // 0
         receive(b"\x1b[S\x1b[H!\x1b[H\x1b[L\x1b[S\x1b[HB\x1b[H", "!![[SU]]!!!![[CUP]]!!!!![[CUP]]!!!![[IL]]!!!![[SU]]!!!![[CUP]]!!B!![[CUP]]!!", ""), // 1
         both_record("Q\r\n"), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", ""), // 4
         verbatim("\n", "B\n"), // 5
     ], &[
@@ -3883,7 +3883,7 @@ fn restoring_an_archived_accent_keeps_the_edit_between_two_splits() {
         receive("\x1b[3;4HD̈\x1b[3;1H\x1b[L\x1b[HZ\x1b[2;1H\x1b[L\x1b[5;4HD".as_bytes(), "!![[CUP:3;4]]!!D̈!![[CUP:3;1]]!!!![[IL]]!!!![[CUP]]!!Z!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:5;4]]!!D", ""), // 1
         Resize(4, 19, ""), // 2
         verbatim("́", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "Z\r\nD́"), // 5
         Resize(4, 24, ""), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\nD́\r\n"), // 7
@@ -3930,7 +3930,7 @@ fn restoring_an_erased_suffix_after_a_partial_scroll_preserves_its_pending_body(
         both_record("AAAABBBBCCCC\r\n"), // 0
         receive(b"\x1b[2H+\x1b[3H\x1b[2L\x1b[2H\x1b[K\x1b[H\x1b[K", "!![[CUP:2]]!!+!![[CUP:3]]!!!![[IL:2]]!!!![[CUP:2]]!!!![[EL]]!!!![[CUP]]!!!![[EL]]!!", ""), // 1
         receive(b"\x1b[5H\x1b[K\x1b[1;2r\x1b[S\x1b[r\x1b[5HCCCC", "!![[CUP:5]]!!!![[EL]]!!!![[CSI:\"1;2r\"]]!!!![[SU]]!!!![[CSI:\"r\"]]!!!![[CUP:5]]!!CCCC", ""), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", "CCCC"), // 4
         receive(b"\x1b[5;1H\r\n", "!![[CUP:5;1]]!!\r\n", "CCCC\r\n"), // 5
         Stop("", ""), // 6
@@ -3974,7 +3974,7 @@ fn restoring_one_edit_in_an_archived_row_keeps_the_other_edits_scope() {
         receive("\x1b[1;4HD̈\x1b[3;1H\x1b[L\x1b[HZ\x1b[2;1H\x1b[L\x1b[1;4HD".as_bytes(), "!![[CUP:1;4]]!!D̈!![[CUP:3;1]]!!!![[IL]]!!!![[CUP]]!!Z!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:1;4]]!!D", ""), // 1
         Resize(4, 23, ""), // 2
         verbatim("́", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "ZD́"), // 5
         Resize(4, 24, ""), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "ZD́\r\n"), // 7
@@ -4004,7 +4004,7 @@ fn restoring_split_text_preserves_independent_edits_and_retirements() {
         receive(b"\x1b[2;1HX\x1b[2;1H\x1b[L\x1b[2;1Hq", "!![[CUP:2;1]]!!X!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:2;1]]!!q", ""), // 1
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 2
         receive(b"\x1b[2;1HB", "!![[CUP:2;1]]!!B", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "q\r\nB"), // 5
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "q\r\nB\r\n"), // 6
         Stop("", ""), // 7
@@ -4045,7 +4045,7 @@ fn restoring_split_text_preserves_independent_edits_and_retirements() {
 fn retired_bytes_commit_only_their_own_revision() {
     run(&[
         receive(b"\x1b[5;1HAAAAAAAAZ\x1b[5;1H\x1b[K\x1b[6;1H\x1b[K\x1b[7;1H\x1b[K\x1b[5;1Hq", "!![[CUP:5;1]]!!AAAAAAAAZ!![[CUP:5;1]]!!!![[EL]]!!!![[CUP:6;1]]!!!![[EL]]!!!![[CUP:7;1]]!!!![[EL]]!!!![[CUP:5;1]]!!q", ""), // 0
-        Flush, // 1
+        CheckCutoff, // 1
         receive(b"\x1b[5;1Hz", "!![[CUP:5;1]]!!z", ""), // 2
         receive(b"\x1b[6;1H\x1b[L", "!![[CUP:6;1]]!!!![[IL]]!!", ""), // 3
         receive(b"\x1b[6;1HV", "!![[CUP:6;1]]!!V", ""), // 4
@@ -4100,7 +4100,7 @@ fn retired_bytes_commit_only_their_own_revision() {
         (80, 24, 1400, &[17, 21, 2, 3, 4, 5, 6, 8, 1, 1, 9]),
         (80, 24, 1400, &[17, 21, 2, 3, 4, 5, 6, 10, 1, 1, 9]),
         (80, 24, 1400, &[17, 21, 2, 3, 4, 5, 6, 11, 1, 1, 9]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (4, 24, 1400, &[0, 1, 18, 19, 2, 3, 4, 5, 6, 1, 1, 7]),
         (4, 24, 1400, &[0, 1, 18, 19, 2, 3, 4, 5, 6, 8, 1, 1, 9]),
         (4, 24, 1400, &[0, 1, 18, 19, 2, 3, 4, 5, 6, 10, 1, 1, 9]),
@@ -4128,7 +4128,7 @@ fn retirement_commits_a_split_revision_only_when_inherited_body_is_written() {
         receive(b"\x1b[2S", "!![[SU:2]]!!", "YYYY\r\nX"), // 2
         receive(b"\x1b[r\x1b[4;1HC", "!![[CSI:\"r\"]]!!!![[CUP:4;1]]!!C", ""), // 3
         receive(b"\x1b[4;1H\r\n", "!![[CUP:4;1]]!!\r\n", "C\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[S", "!![[SU]]!!", "YYYY\r\nX"), // 7
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 8
@@ -4177,7 +4177,7 @@ fn retirement_distinguishes_archived_edits_from_restored_edits() {
         receive(b"\x1b[4;1H+\x1b[H+\x1b[4;1H\x1b[L\x1b[S\x1b[2;3r\x1b[4;1HD", "!![[CUP:4;1]]!!+!![[CUP]]!!+!![[CUP:4;1]]!!!![[IL]]!!!![[SU]]!!!![[CSI:\"2;3r\"]]!!!![[CUP:4;1]]!!D", ""), // 1
         receive(b"\x1b[1T", "!![[SD:1]]!!", ""), // 2
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "+\r\nD"), // 5
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "+\r\nD\r\n"), // 6
         Stop("", ""), // 7
@@ -4245,7 +4245,7 @@ fn retiring_a_fragment_preserves_each_surviving_edit_owner() {
         Resize(5, 24, ""), // 2
         Resize(4, 24, ""), // 3
         receive(b"\x1b[1;3r\x1b[2T\x1b[r", "!![[CSI:\"1;3r\"]]!!!![[SD:2]]!!!![[CSI:\"r\"]]!!", "+\r\nVVV"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "\r\n"), // 7
         receive(b"\x1b[4;1H\r\n", "!![[CUP:4;1]]!!\r\n", "\r\n"), // 8
@@ -4298,7 +4298,7 @@ fn retiring_a_fully_erased_record_keeps_its_unchanged_neighbor_submitted() {
         receive(b"\x1b[1;3HCD\x1b[2;3HFG\x1b[2;1H\x1b[M", "!![[CUP:1;3]]!!CD!![[CUP:2;3]]!!FG!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         Resize(4, 100, ""), // 2
         receive(b"\x1b[H\x1b[3X\x1b[S", "!![[CUP]]!!!![[ECH:3]]!!!![[SU]]!!", "G"), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", ""), // 5
         Resize(6, 100, ""), // 6
     ], &[
@@ -4315,7 +4315,7 @@ fn retiring_a_record_after_reflow_keeps_spaces_that_replaced_its_tab() {
         Resize(13, 100, ""), // 2
         receive(b"\x1b[1;2H       ", "!![[CUP:1;2]]!!       ", ""), // 3
         receive(b"\x1b[S", "!![[SU]]!!", "       ZC"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         Resize(11, 100, "       "), // 7
         Stop("", "ZC"), // 8
@@ -4359,7 +4359,7 @@ fn retiring_a_replacement_and_empty_gap_preserves_both_surviving_scopes() {
         receive(b"\x1b[1;3r\x1b[2T", "!![[CSI:\"1;3r\"]]!!!![[SD:2]]!!", "+ZZZZ"), // 3
         Resize(4, 24, ""), // 4
         receive(b"\x1b[3;4r\x1b[HA\x1b[r", "!![[CSI:\"3;4r\"]]!!!![[CUP]]!!A!![[CSI:\"r\"]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "A\r\n?"), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "A\r\n?\r\n"), // 8
         Stop("", ""), // 9
@@ -4389,7 +4389,7 @@ fn retiring_a_replacement_and_inserted_row_keeps_the_submitted_neighbor() {
         receive(b"\x1b[2T", "!![[SD:2]]!!", "+?ZZZZ\r\nX"), // 4
         Resize(4, 24, ""), // 5
         receive(b"\x1b[3;4r\x1b[HA\x1b[r", "!![[CSI:\"3;4r\"]]!!!![[CUP]]!!A!![[CSI:\"r\"]]!!", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         Stop("", "\r\nA"), // 8
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nA\r\n"), // 9
         Stop("", ""), // 10
@@ -4409,7 +4409,7 @@ fn retiring_a_replacement_keeps_only_its_own_surviving_fragment_due() {
         receive(b"\x1b[1;2r\x1b[1S\x1b[r", "!![[CSI:\"1;2r\"]]!!!![[SU:1]]!!!![[CSI:\"r\"]]!!", "YYYY\r\nX"), // 2
         receive(b"\x1b[4;1HC", "!![[CUP:4;1]]!!C", ""), // 3
         receive(b"\x1b[4;1H\r\n", "!![[CUP:4;1]]!!\r\n", "C\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[3;1HX\x1b[3;1H\x1b[L\x1b[HYYYA", "!![[CUP:3;1]]!!X!![[CUP:3;1]]!!!![[IL]]!!!![[CUP]]!!YYYA", ""), // 7
         receive(b"\x1b[1;2r\x1b[1S\x1b[r", "!![[CSI:\"1;2r\"]]!!!![[SU:1]]!!!![[CSI:\"r\"]]!!", "YYYA\r\nX"), // 8
@@ -4440,7 +4440,7 @@ fn retiring_a_replacement_keeps_the_surviving_edit_restorable() {
         receive(b"\x1b[3;8r\x1b[3;1H\x1b[S\x1b[r", "!![[CSI:\"3;8r\"]]!!!![[CUP:3;1]]!!!![[SU]]!!!![[CSI:\"r\"]]!!", ""), // 4
         receive(b"\x1b[7;1Hvvvv", "!![[CUP:7;1]]!!vvvv", ""), // 5
         receive(b"\x1b[7;8r\x1b[7;1H\x1b[1S\x1b[r", "!![[CSI:\"7;8r\"]]!!!![[CUP:7;1]]!!!![[SU:1]]!!!![[CSI:\"r\"]]!!", "vvvv\r\nz"), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         Stop("", ""), // 8
         receive(b"\x1b[9;1H\r\n", "!![[CUP:9;1]]!!\r\n", "\r\n"), // 9
         receive(b"\x1b[9;1HC", "!![[CUP:9;1]]!!C", ""), // 10
@@ -4478,7 +4478,7 @@ fn retiring_a_row_preserves_the_unsubmitted_archived_fragment() {
         both_record("AAAABBBBCCCC\r\n"), // 0
         receive(b"\x1b[2H+\x1b[2H\x1b[2L\x1b[4H\x1b[K\x1b[5;4H*\x1b[3S\x1b[2H\x1b[L", "!![[CUP:2]]!!+!![[CUP:2]]!!!![[IL:2]]!!!![[CUP:4]]!!!![[EL]]!!!![[CUP:5;4]]!!*!![[SU:3]]!!!![[CUP:2]]!!!![[IL]]!!", ""), // 1
         receive(b"\x1b[1;2r\x1b[S\x1b[r", "!![[CSI:\"1;2r\"]]!!!![[SU]]!!!![[CSI:\"r\"]]!!", ""), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", "*"), // 4
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "*\r\n"), // 5
         Stop("", ""), // 6
@@ -4517,7 +4517,7 @@ fn retiring_a_surviving_original_byte_commits_the_sibling_revision() {
         receive(b"\x1b[6;1HVVVV\x1b[5;6r", "!![[CUP:6;1]]!!VVVV!![[CSI:\"5;6r\"]]!!", ""), // 3
         receive(b"\x1b[2S", "!![[SU:2]]!!", "VVVV\r\nz"), // 4
         receive(b"\x1b[r\x1b[8;1HB", "!![[CSI:\"r\"]]!!!![[CUP:8;1]]!!B", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "B"), // 7
         receive(b"\x1b[8;1H\r\n", "!![[CUP:8;1]]!!\r\n", "B\r\n"), // 8
         Stop("", ""), // 9
@@ -4568,7 +4568,7 @@ fn retiring_a_tail_after_two_inserted_gaps_keeps_the_middle_fragment_due() {
     run(&[
         both_record("AAABBBCCC\r\n"), // 0
         receive(b"\x1b[H!\x1b[3;1H\x1b[L\x1b[2;1H\x1b[L\x1b[1;5r\x1b[T", "!![[CUP]]!!!!![[CUP:3;1]]!!!![[IL]]!!!![[CUP:2;1]]!!!![[IL]]!!!![[CSI:\"1;5r\"]]!!!![[SD]]!!", ""), // 1
-        Flush, // 2
+        CheckCutoff, // 2
         Stop("", "!"), // 3
         both_record(&["A".repeat(80).as_str(), "B".repeat(80).as_str(), "C".repeat(80).as_str(), "\r\n"].concat()), // 4
     ], &[
@@ -4599,7 +4599,7 @@ fn retiring_an_inserted_gap_keeps_bodies_owned_by_a_live_edit_after_reflow() {
         Resize(5, 24, ""), // 2
         Resize(4, 24, ""), // 3
         receive(b"\x1b[2;4r\x1b[T\x1b[r", "!![[CSI:\"2;4r\"]]!!!![[SD]]!!!![[CSI:\"r\"]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "VVVV\r\n+"), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "VVVV\r\n+\r\n"), // 7
         Stop("", ""), // 8
@@ -4636,7 +4636,7 @@ fn retiring_erased_padding_leaves_the_rest_of_the_revision_pending() {
         receive(b"\x1b[1;3HCD\x1b[2;3HFG\x1b[2;1H\x1b[M", "!![[CUP:1;3]]!!CD!![[CUP:2;3]]!!FG!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         receive(b"\x1b[H\x1b[2X", "!![[CUP]]!!!![[ECH:2]]!!", ""), // 2
         Resize(2, 100, ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "CG"), // 5
         Resize(4, 100, ""), // 6
         receive(b"\x1b[H\x1b[K", "!![[CUP]]!!!![[EL]]!!", ""), // 7
@@ -4654,7 +4654,7 @@ fn retiring_inserted_rows_keeps_the_other_fragments_of_a_live_edit() {
         both_record("AAAABBBBCCCCDDDD\r\n"), // 0
         receive(b"\x1b[H+\x1b[3;4H+\x1b[2;1H\x1b[2L\x1b[5;4HC\x1b[6;1H\x1b[2L", "!![[CUP]]!!+!![[CUP:3;4]]!!+!![[CUP:2;1]]!!!![[IL:2]]!!!![[CUP:5;4]]!!C!![[CUP:6;1]]!!!![[IL:2]]!!", ""), // 1
         receive(b"\x1b[2;3r\x1b[T\x1b[r", "!![[CSI:\"2;3r\"]]!!!![[SD]]!!!![[CSI:\"r\"]]!!", ""), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", "+\r\nC"), // 4
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "+\r\nC\r\n"), // 5
         Stop("", ""), // 6
@@ -4719,7 +4719,7 @@ fn retiring_local_replacements_preserves_a_restored_neighbors_ending() {
         receive(b"\x1b[T", "!![[SD]]!!", "!ZZZZ\r\nx\r\nx"), // 2
         receive(b"\x1b[2T", "!![[SD:2]]!!", ""), // 3
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\n"), // 7
         receive(b"\x1b[5;1H\r\n", "!![[CUP:5;1]]!!\r\n", "\r\n"), // 8
@@ -4775,7 +4775,7 @@ fn retiring_nested_fragments_consumes_only_their_own_revisions() {
         receive(b"\x1b[2;2H+\x1b[5;1H\x1b[L\x1b[1;3H*\x1b[4;1H\x1b[L\x1b[1;3HA\x1b[1;2H!\x1b[2S\x1b[1;2r", "!![[CUP:2;2]]!!+!![[CUP:5;1]]!!!![[IL]]!!!![[CUP:1;3]]!!*!![[CUP:4;1]]!!!![[IL]]!!!![[CUP:1;3]]!!A!![[CUP:1;2]]!!!!![[SU:2]]!!!![[CSI:\"1;2r\"]]!!", ""), // 1
         receive(b"\x1b[2T", "!![[SD:2]]!!", ""), // 2
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "!A+"), // 5
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "!A+\r\n"), // 6
         Stop("", ""), // 7
@@ -4831,7 +4831,7 @@ fn retiring_one_fragment_preserves_edits_across_gaps_history_and_nested_splits()
         Resize(5, 24, ""), // 2
         Resize(4, 24, ""), // 3
         receive(b"\x1b[1;2r\x1b[T\x1b[r", "!![[CSI:\"1;2r\"]]!!!![[SD]]!!!![[CSI:\"r\"]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "+\r\nB"), // 6
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "+\r\nB\r\n"), // 7
         Stop("", ""), // 8
@@ -4883,7 +4883,7 @@ fn retiring_part_of_a_new_revision_compares_the_join_at_the_cut() {
         receive(b"\x1b[1;2H+\x1b[2;1H\x1b[L\x1b[1;2HA\x1b[3;1HV\x1b[2;3r", "!![[CUP:1;2]]!!+!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:1;2]]!!A!![[CUP:3;1]]!!V!![[CSI:\"2;3r\"]]!!", ""), // 1
         receive(b"\x1b[T", "!![[SD]]!!", "A\r\nV"), // 2
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", ""), // 5
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\n"), // 6
         receive(b"\x1b[4;1H\r\n", "!![[CUP:4;1]]!!\r\n", "\r\n"), // 7
@@ -4928,7 +4928,7 @@ fn retiring_two_revised_fragments_keeps_the_surviving_body_and_ending() {
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 2
         receive(b"\x1b[T", "!![[SD]]!!", "V\r\nE"), // 3
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[5;1H\r\n", "!![[CUP:5;1]]!!\r\n", "\r\n"), // 7
         receive(b"\x1b[7;1H\r\n", "!![[CUP:7;1]]!!\r\n", "\r\n"), // 8
@@ -4987,7 +4987,7 @@ fn scroll_replacement_preserves_surviving_edits_and_can_restore_archived_coverag
         receive(b"\x1b[4;1H+\x1b[3;1H+\x1b[2;1H\x1b[L\x1b[3;1HZZZZ\x1b[2;3r", "!![[CUP:4;1]]!!+!![[CUP:3;1]]!!+!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:3;1]]!!ZZZZ!![[CSI:\"2;3r\"]]!!", ""), // 1
         receive(b"\x1b[2S", "!![[SU:2]]!!", "ZZZZ++"), // 2
         receive(b"\x1b[r\x1b[5;1HD", "!![[CSI:\"r\"]]!!!![[CUP:5;1]]!!D", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "\r\nD"), // 5
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nD\r\n"), // 6
         Stop("", ""), // 7
@@ -5061,7 +5061,7 @@ fn scroll_replacements_keep_the_surviving_recording_scopes() {
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 2
         receive(b"\x1b[S", "!![[SU]]!!", "+\r\nZZZZ\r\n?"), // 3
         receive(b"\x1b[r\x1b[HA", "!![[CSI:\"r\"]]!!!![[CUP]]!!A", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "\r\nA"), // 6
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "\r\nA\r\n"), // 7
         Stop("", ""), // 8
@@ -5135,7 +5135,7 @@ fn scroll_retirement_replays_only_the_edited_record() {
         Resize(4, 100, ""), // 2
         receive(b"\x1b[H!", "!![[CUP]]!!", ""), // 3
         SplitReceive(b"\x1b[S", "!", "", "!![[SU]]!!", "!CG"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[1;4H!", "!![[CUP:1;4]]!!", ""), // 7
         SplitReceive(b"\x1b[S", "!", "", "!![[SU]]!!", "C!"), // 8
@@ -5153,7 +5153,7 @@ fn scrolling_down_preserves_the_recording_comparison_of_both_surviving_fragments
         SplitReceive(b"\x1b[2;24r\x1b[2;1H", "!", "", "!![[CSI:\"2;24r\"]]!!!![[CUP:2;1]]!!", ""), // 2
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 3
         receive(b"\x1b[r\x1b[HA", "!![[CSI:\"r\"]]!!!![[CUP]]!!A", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "A"), // 6
         SplitReceive(b"\x1b[2;1H\x1b[L", "!", "", "!![[CUP:2;1]]!!!![[IL]]!!", ""), // 7
         receive(b"\x1b[2;24r\x1b[2;1H", "!![[CSI:\"2;24r\"]]!!!![[CUP:2;1]]!!", ""), // 8
@@ -5177,7 +5177,7 @@ fn scrolling_empty_margins_preserves_unsubmitted_text_on_both_sides() {
         both_record("AAAABBBBCCCC\r\n"), // 0
         receive(b"\x1b[2H+\x1b[2H\x1b[2L\x1b[4H\x1b[K\x1b[5;4H*\x1b[3S\x1b[2H\x1b[L", "!![[CUP:2]]!!+!![[CUP:2]]!!!![[IL:2]]!!!![[CUP:4]]!!!![[EL]]!!!![[CUP:5;4]]!!*!![[SU:3]]!!!![[CUP:2]]!!!![[IL]]!!", ""), // 1
         receive(b"\x1b[1;2r\x1b[2T\x1b[r", "!![[CSI:\"1;2r\"]]!!!![[SD:2]]!!!![[CSI:\"r\"]]!!", ""), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", "*"), // 4
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "*\r\n"), // 5
         Stop("", ""), // 6
@@ -5211,7 +5211,7 @@ fn scrolling_erased_rows_only_submits_received_text() {
         receive(b"\x1b[3;1HX\x1b[3;1H\x1b[L\x1b[H\x1b[2K\x1b[2;1H\x1b[2K\x1b[1;2r", "!![[CUP:3;1]]!!X!![[CUP:3;1]]!!!![[IL]]!!!![[CUP]]!!!![[EL:2]]!!!![[CUP:2;1]]!!!![[EL:2]]!!!![[CSI:\"1;2r\"]]!!", ""), // 1
         receive(b"\x1b[2S", "!![[SU:2]]!!", ""), // 2
         receive(b"\x1b[r\x1b[4;1HC", "!![[CSI:\"r\"]]!!!![[CUP:4;1]]!!C", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "C"), // 5
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "C\r\n"), // 6
         Stop("", ""), // 7
@@ -5271,7 +5271,7 @@ fn scrolling_preserves_only_the_outstanding_split_edits() {
         receive(b"\x1b[3;1H+\x1b[4;1H\x1b[2L\x1b[2;1HZZZZ\x1b[3;1HYYYY\x1b[S\x1b[1;4r", "!![[CUP:3;1]]!!+!![[CUP:4;1]]!!!![[IL:2]]!!!![[CUP:2;1]]!!ZZZZ!![[CUP:3;1]]!!YYYY!![[SU]]!!!![[CSI:\"1;4r\"]]!!", ""), // 1
         receive(b"\x1b[4T", "!![[SD:4]]!!", "ZZZZYYYY"), // 2
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", ""), // 5
         receive(b"\x1b[1T", "!![[SD:1]]!!", ""), // 6
         receive(b"\x1b[3T", "!![[SD:3]]!!", "ZZZZYYYY"), // 7
@@ -6669,7 +6669,7 @@ fn scrolls_and_restoration_keep_the_surviving_text_and_endings() {
         receive(b"\x1b[5;1HD", "!![[CUP:5;1]]!!D", ""), // 3
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 4
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "\r\nD"), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nD\r\n"), // 8
         Stop("", ""), // 9
@@ -6726,7 +6726,7 @@ fn serial_retirement_preserves_the_bodies_due_after_restoration() {
         receive(b"\x1b[S", "!![[SU]]!!", "ZZZZYYYYX"), // 2
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 3
         receive(b"\x1b[r\x1b[5;1HD", "!![[CSI:\"r\"]]!!!![[CUP:5;1]]!!D", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "\r\nD"), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nD\r\n"), // 7
         Stop("", ""), // 8
@@ -6955,7 +6955,7 @@ fn shifting_down_at_the_history_boundary_retains_a_restorable_record() {
         receive(b"\x1b[S\x1b[H!\x1b[H", "!![[SU]]!!!![[CUP]]!!!!![[CUP]]!!", ""), // 1
         receive(b"\x1b[L", "!![[IL]]!!", ""), // 2
         receive(b"\x1b[2;1HB", "!![[CUP:2;1]]!!B", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "B"), // 5
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 6
         receive(b"\x1bM", "!![[ESC:\"M\"]]!!", ""), // 7
@@ -6992,7 +6992,7 @@ fn shortening_at_a_scroll_boundary_keeps_each_surviving_record() {
         receive(b"\x1b[HA", "!![[CUP]]!!A", ""), // 3
         receive(b"\x1b[T", "!![[SD]]!!", "A\r\nZZZZ"), // 4
         receive(b"\x1b[r", "!![[CSI:\"r\"]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", ""), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\n"), // 8
         receive(b"\x1b[4;1H\r\n", "!![[CUP:4;1]]!!\r\n", "\r\n"), // 9
@@ -7072,7 +7072,7 @@ fn shortening_at_a_scroll_boundary_keeps_each_surviving_record() {
 fn split_retirement_uses_emitted_bytes_instead_of_potential_columns() {
     run(&[
         receive("\x1b[5;1HAAAAAAAAZ\x1b[5;1H\x1b[K\x1b[6;1H\x1b[K\x1b[7;1H\x1b[K\x1b[6;1H\u{feff}\x1b[7;1H".as_bytes(), "!![[CUP:5;1]]!!AAAAAAAAZ!![[CUP:5;1]]!!!![[EL]]!!!![[CUP:6;1]]!!!![[EL]]!!!![[CUP:7;1]]!!!![[EL]]!!!![[CUP:6;1]]!!\u{feff}!![[CUP:7;1]]!!", ""), // 0
-        Flush, // 1
+        CheckCutoff, // 1
         receive(b"\x1b[7;1Hz\x1b[7;1H\x1b[L", "!![[CUP:7;1]]!!z!![[CUP:7;1]]!!!![[IL]]!!", ""), // 2
         receive(b"\x1b[5;6r\x1b[S\x1b[r", "!![[CSI:\"5;6r\"]]!!!![[SU]]!!!![[CSI:\"r\"]]!!", ""), // 3
         Stop("", "\u{feff}\r\nz"), // 4
@@ -7145,7 +7145,7 @@ fn split_retirement_uses_emitted_bytes_instead_of_potential_columns() {
         (80, 24, 1400, &[25, 1, 2, 3, 19, 21, 1, 1, 6]),
         (80, 24, 1400, &[25, 1, 2, 3, 19, 22, 1, 1, 6]),
         (80, 24, 1400, &[25, 1, 2, 3, 19, 23, 1, 1, 6]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (4, 24, 1400, &[0, 1, 26, 27, 2, 3, 1, 1, 28]),
         (4, 24, 1400, &[0, 1, 26, 27, 2, 3, 29, 1, 1, 6]),
         (4, 24, 1400, &[0, 1, 26, 27, 2, 3, 30, 1, 1, 6]),
@@ -7189,7 +7189,7 @@ fn successive_replacements_commit_only_if_the_retired_text_includes_original_cel
         receive(b"\x1b[T", "!![[SD]]!!", "ZZZZYYYY\r\nX"), // 2
         receive(b"\x1b[T", "!![[SD]]!!", ""), // 3
         receive(b"\x1b[r\x1b[4;1HC", "!![[CSI:\"r\"]]!!!![[CUP:4;1]]!!C", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "C"), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "C\r\n"), // 7
         Stop("", ""), // 8
@@ -7224,7 +7224,7 @@ fn text_can_be_submitted_before_the_restored_archived_row_returns() {
         receive("\x1b[1;4HD́\x1b[2;1H\x1b[L\x1b[1;4HD".as_bytes(), "!![[CUP:1;4]]!!D́!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:1;4]]!!D", ""), // 1
         Resize(4, 23, ""), // 2
         receive(b"\x1b[HQ", "!![[CUP]]!!Q", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "D\r\nQ"), // 5
         Resize(4, 24, ""), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "D\r\nQ\r\n"), // 7
@@ -7298,7 +7298,7 @@ fn three_row_partial_scroll_preserves_surviving_revisions() {
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 2
         receive(b"\x1b[S", "!![[SU]]!!", "YYYYZZZZ\r\nX"), // 3
         receive(b"\x1b[r\x1b[5;1HD", "!![[CSI:\"r\"]]!!!![[CUP:5;1]]!!D", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "D"), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "D\r\n"), // 7
         Stop("", ""), // 8
@@ -7397,7 +7397,7 @@ fn undo_after_serial_scrolls_keeps_finalized_tail_covered() {
         receive(b"\x1b[T", "!![[SD]]!!", "+\r\nZZZZYYYY"), // 3
         receive(b"\x1b[r\x1b[HA", "!![[CSI:\"r\"]]!!!![[CUP]]!!A", ""), // 4
         Resize(4, 23, ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "\r\nA"), // 7
         Resize(4, 24, ""), // 8
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\nA\r\n"), // 9
@@ -7455,7 +7455,7 @@ fn upward_scroll_count_and_receive_boundaries_record_each_retired_fragment() {
         receive(b"\x1b[H!\x1b[3;1H\x1b[L", "!![[CUP]]!!!!![[CUP:3;1]]!!!![[IL]]!!", ""), // 1
         receive(b"\x1b[2;4r", "!![[CSI:\"2;4r\"]]!!", ""), // 2
         receive(b"\x1b[3S", "!![[SU:3]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "!"), // 5
         receive(b"\x1b[S\x1b[S\x1b[S", "!![[SU]]!!!![[SU]]!!!![[SU]]!!", ""), // 6
         receive(b"\x1b[S", "!![[SU]]!!", ""), // 7
@@ -7478,7 +7478,7 @@ fn wrapped_inserted_text_can_be_finalized_or_retired_without_its_neighbors() {
         Resize(6, 24, ""), // 2
         Resize(4, 24, ""), // 3
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "X\r\nQQQQq\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[2;3r", "!![[CSI:\"2;3r\"]]!!", ""), // 7
         receive(b"\x1b[T", "!![[SD]]!!", "X\r\nQQQQq"), // 8

@@ -90,36 +90,22 @@ struct BlankProvenance(u8);
 
 impl BlankProvenance {
     const DISPLAY_ONLY: u8 = 1;
-    const ERASED: u8 = 2;
-    const TAB_BEFORE_MARK: u8 = 4;
     const BEYOND_WRAP: u8 = 8;
     const AFTER_TAB: u8 = 16;
     const REPLACED_TAB_SLOT: u8 = 32;
-    const WIDE_TAB_TAIL: u8 = 64;
     const ERASED_TAB_FOLLOWER: u8 = 128;
     fn erased_tab_follower(self) -> bool { self.0 & Self::ERASED_TAB_FOLLOWER != 0 }
-    fn remember_erased_tab_follower(&mut self, separated: bool) {
-        self.0 |= Self::ERASED_TAB_FOLLOWER;
-        if separated { self.0 |= Self::WIDE_TAB_TAIL; }
-    }
-    // On the live wide glyph, the pair records a follower beyond a gap.
-    fn separated_tab_follower_erased(self) -> bool { self.erased_tab_follower() && self.wide_tab_tail() }
-    fn wide_tab_tail(self) -> bool { self.0 & Self::WIDE_TAB_TAIL != 0 }
-    fn remember_wide_tab_tail(&mut self) { self.0 |= Self::WIDE_TAB_TAIL; }
+    fn remember_erased_tab_follower(&mut self) { self.0 |= Self::ERASED_TAB_FOLLOWER; }
     fn replaced_tab_slot(self) -> bool { self.0 & Self::REPLACED_TAB_SLOT != 0 }
     fn remember_replaced_tab_slot(&mut self) { self.0 |= Self::REPLACED_TAB_SLOT; }
     fn after_tab(self) -> bool { self.0 & Self::AFTER_TAB != 0 }
     fn remember_tab_tail(&mut self) { self.0 |= Self::AFTER_TAB; }
     fn beyond_wrap(self) -> bool { self.0 & Self::BEYOND_WRAP != 0 }
     fn remember_wrap(&mut self) { self.0 |= Self::BEYOND_WRAP; }
-    fn before_mark(self) -> bool { self.0 & Self::TAB_BEFORE_MARK != 0 }
-    fn remember_mark(&mut self) { self.0 |= Self::TAB_BEFORE_MARK; }
     fn display_only(self) -> bool { self.0 & Self::DISPLAY_ONLY != 0 }
-    fn erased(self) -> bool { self.0 & Self::ERASED != 0 }
     fn set_display_only(&mut self, value: bool) {
         self.0 = (self.0 & !Self::DISPLAY_ONLY) | u8::from(value);
     }
-    fn mark_erased(&mut self) { self.0 |= Self::ERASED; }
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -343,6 +329,42 @@ pub unsafe extern "C" fn tc_encode_mouse(
     })
 }
 
+unsafe fn encode_input(
+    input: *const u16,
+    length: u32,
+    output: *mut u8,
+    capacity: u32,
+    required: *mut u32,
+    encode: impl Fn(&[u16], Option<&mut [u8]>) -> Result<usize, i32>,
+) -> i32 {
+    if !valid(required) || (length != 0 && !valid(input)) {
+        return 1;
+    }
+    run(|| {
+        if length as usize > legacy_encode::LIMIT {
+            return Err(2);
+        }
+        let input = if length == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(input, length as usize)
+        };
+        let total = encode(input, None)?;
+        required.write(total as u32);
+        if output.is_null() || total == 0 {
+            return Ok(());
+        }
+        if (capacity as usize) < total {
+            return Err(2);
+        }
+        let destination = slice::from_raw_parts_mut(output, total);
+        if encode(input, Some(destination))? != total {
+            return Err(1);
+        }
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tc_encode_utf8(
     input: *const u16,
@@ -351,43 +373,20 @@ pub unsafe extern "C" fn tc_encode_utf8(
     capacity: u32,
     required: *mut u32,
 ) -> i32 {
-    const MAX_BYTES: usize = 1024 * 1024;
-    if !valid(required) || (length != 0 && !valid(input)) {
-        return 1;
-    }
-    run(|| {
-        if length as usize > MAX_BYTES {
-            return Err(2);
-        }
-        let input = if length == 0 {
-            &[]
-        } else {
-            slice::from_raw_parts(input, length as usize)
-        };
-        let mut total = 0usize;
-        for scalar in char::decode_utf16(input.iter().copied()) {
-            let scalar = scalar.map_err(|_| 1)?;
-            total += scalar.len_utf8();
-            if total > MAX_BYTES {
-                return Err(2);
-            }
-        }
-        required.write(total as u32);
-        if output.is_null() {
-            return Ok(());
-        }
-        if (capacity as usize) < total {
-            return Err(2);
-        }
-        let destination = slice::from_raw_parts_mut(output, total);
+    encode_input(input, length, output, capacity, required, |input, mut destination| {
         let mut offset = 0;
         for scalar in char::decode_utf16(input.iter().copied()) {
             let scalar = scalar.map_err(|_| 1)?;
             let end = offset + scalar.len_utf8();
-            scalar.encode_utf8(&mut destination[offset..end]);
+            if end > legacy_encode::LIMIT {
+                return Err(2);
+            }
+            if let Some(bytes) = &mut destination {
+                scalar.encode_utf8(&mut bytes[offset..end]);
+            }
             offset = end;
         }
-        Ok(())
+        Ok(offset)
     })
 }
 
@@ -401,31 +400,8 @@ pub unsafe extern "C" fn tc_encode_legacy(
     capacity: u32,
     required: *mut u32,
 ) -> i32 {
-    if !valid(required) || (length != 0 && !valid(input)) {
-        return 1;
-    }
-    run(|| {
-        if length > 1024 * 1024 {
-            return Err(2);
-        }
-        let input = if length == 0 {
-            &[]
-        } else {
-            slice::from_raw_parts(input, length as usize)
-        };
-        let plan = legacy_encode::encode(page, input, flags, None)?;
-        if !output.is_null() {
-            if (capacity as usize) < plan {
-                return Err(2);
-            }
-            let destination = slice::from_raw_parts_mut(output, plan);
-            let applied = legacy_encode::encode(page, input, flags, Some(destination))?;
-            if applied != plan {
-                return Err(1);
-            }
-        }
-        required.write(plan as u32);
-        Ok(())
+    encode_input(input, length, output, capacity, required, |input, destination| {
+        legacy_encode::encode(page, input, flags, destination)
     })
 }
 
@@ -507,43 +483,30 @@ pub unsafe extern "C" fn tc_transmit_closure(
 
 #[cfg(windows)]
 #[no_mangle]
-pub unsafe extern "C" fn tc_legacy_open(page: u32, shift_kana: u32, out: *mut *mut c_void) -> i32 {
-    if shift_kana > 1 || !valid(out) {
-        return 1;
-    }
-    out.write(ptr::null_mut());
-    run(|| {
-        let receiver = legacy_receive::Receiver::new(page, shift_kana != 0)?;
-        out.write(Box::into_raw(Box::new(receiver)) as *mut c_void);
-        Ok(())
-    })
-}
-
-#[cfg(windows)]
-#[no_mangle]
-pub unsafe extern "C" fn tc_legacy_step(
-    handle: *mut c_void,
-    byte: i32,
-    in_vt: u32,
-    interval: u32,
-    out: *mut legacy_receive::Decoded,
+pub unsafe extern "C" fn tc_decode_legacy_component(
+    page: u32,
+    input: *const u8,
+    length: u32,
+    output: *mut u16,
+    capacity: u32,
+    written: *mut u32,
 ) -> i32 {
-    let receiver = handle as *mut legacy_receive::Receiver;
-    if !valid(receiver) || !(-1..=255).contains(&byte) || in_vt > 1 || !valid(out) {
+    if !valid(written) || length as usize > sftp_request::MAX_PATH
+        || (length != 0 && !valid(input)) || (capacity != 0 && !valid(output)) {
         return 1;
     }
     run(|| {
-        out.write((*receiver).step(u8::try_from(byte).ok(), in_vt != 0, interval)?);
+        let bytes = if length == 0 { &[] } else { slice::from_raw_parts(input, length as usize) };
+        let name = legacy_receive::decode_component(page, bytes)?;
+        if name.len() > capacity as usize {
+            return Err(2);
+        }
+        if !name.is_empty() {
+            ptr::copy_nonoverlapping(name.as_ptr(), output, name.len());
+        }
+        written.write(name.len() as u32);
         Ok(())
     })
-}
-
-#[cfg(windows)]
-#[no_mangle]
-pub unsafe extern "C" fn tc_legacy_destroy(handle: *mut c_void) {
-    if valid(handle as *const legacy_receive::Receiver) {
-        drop(Box::from_raw(handle as *mut legacy_receive::Receiver));
-    }
 }
 #[no_mangle]
 pub extern "C" fn tc_live_bytes() -> u64 {
@@ -557,6 +520,20 @@ pub extern "C" fn tc_peak_bytes() -> u64 {
 pub extern "C" fn tc_live_models() -> u64 {
     LIVE_MODELS.load(Ordering::Relaxed)
 }
+fn valid_dimensions(columns: i32, rows: i32) -> bool {
+    (2..=1024).contains(&columns) && (1..=512).contains(&rows)
+}
+
+fn creation_cost(columns: i32, rows: i32, retained: i32, ambiguous: i32, page: u32) -> Result<u64, i32> {
+    if !valid_dimensions(columns, rows) || !(100..=100000).contains(&retained)
+        || rows > retained || !(1..=2).contains(&ambiguous)
+    {
+        return Err(1);
+    }
+    let workspace = decoder_workspace(page)?;
+    Ok(Model::creation_required(columns as usize, rows as usize, retained as usize) + workspace)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tc_create_required(
     columns: i32,
@@ -571,18 +548,7 @@ pub unsafe extern "C" fn tc_create_required(
     }
     out.write(0);
     run(|| {
-        if !(2..=1024).contains(&columns)
-            || !(100..=100000).contains(&retained)
-            || !(1..=512.min(retained)).contains(&rows)
-            || !(1..=2).contains(&ambiguous)
-        {
-            return Err(1);
-        }
-        let workspace = decoder_workspace(page)?;
-        out.write(
-            Model::creation_required(columns as usize, rows as usize, retained as usize)
-                + workspace,
-        );
+        out.write(creation_cost(columns, rows, retained, ambiguous, page)?);
         Ok(())
     })
 }
@@ -602,18 +568,10 @@ pub unsafe extern "C" fn tc_create(
     }
     out.write(ptr::null_mut());
     run(|| {
-        if !(2..=1024).contains(&columns)
-            || !(100..=100000).contains(&retained)
-            || !(1..=512.min(retained)).contains(&rows)
-            || !(1..=2).contains(&ambiguous)
-            || shift_kana > 1
-        {
+        if shift_kana > 1 {
             return Err(1);
         }
-        let workspace = decoder_workspace(page)?;
-        if Model::creation_required(columns as usize, rows as usize, retained as usize) + workspace
-            > allowance
-        {
+        if creation_cost(columns, rows, retained, ambiguous, page)? > allowance {
             return Err(2);
         }
         let mut terminal = Box::new(Model::new(
@@ -756,21 +714,6 @@ pub unsafe extern "C" fn tc_set_terminal_threshold(handle: *mut c_void, cells: u
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tc_flush_text(handle: *mut c_void, flags: u32, out: *mut Effects) -> i32 {
-    if !valid(out) {
-        return 1;
-    }
-    ptr::write_bytes(out, 0, 1);
-    run(|| {
-        let t = model(handle)?;
-        t.admit(2, 0, &[], flags)?;
-        t.flush(flags)?;
-        out.write(t.effects());
-        Ok(())
-    })
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn tc_part_begin(handle: *mut c_void, formats: u32, interval: u32) -> i32 {
     run(|| model(handle)?.begin_part(formats, interval))
 }
@@ -823,7 +766,7 @@ pub unsafe extern "C" fn tc_resize_required(
     rows: i32,
     out: *mut u64,
 ) -> i32 {
-    if !valid(out) || !(2..=1024).contains(&columns) || !(1..=512).contains(&rows) {
+    if !valid(out) || !valid_dimensions(columns, rows) {
         return 1;
     }
     run(|| {
@@ -839,7 +782,7 @@ pub unsafe extern "C" fn tc_resize_prepare(
     if !valid(out) { return 1; }
     out.write(ptr::null_mut());
     run(|| {
-        if !(2..=1024).contains(&columns) || !(1..=512).contains(&rows) {
+        if !valid_dimensions(columns, rows) {
             return Err(1);
         }
         let plan = model(handle)?.prepare_resize(columns as usize, rows as usize)?;
@@ -1200,8 +1143,6 @@ mod tests {
                     session.check_recordings(alternate, switch_text, &all[outside..]);
                 }
             }
-            assert!(session.flush().is_empty());
-            assert!(session.flush().is_empty());
         }
 
     }
@@ -1210,18 +1151,6 @@ mod tests {
     fn received_text_keeps_backspaces_in_arrival_order() {
         let mut session = RecordingSession::new(80);
         assert_eq!(session.receive(b"KY\x08X\x08Y\r\n"), b"KY!![[BS]]!!X!![[BS]]!!Y\r\n");
-        assert!(session.flush().is_empty());
-        assert!(session.flush().is_empty());
-    }
-
-    #[test]
-    fn received_text_keeps_split_color_across_ordinary_flushes() {
-        let mut session = RecordingSession::new(80);
-        assert!(session.receive(b"\x1b[").is_empty());
-        assert!(session.flush().is_empty());
-        assert_eq!(session.receive(b"31m"), b"!![[SGR:31]]!!");
-        assert!(session.flush().is_empty());
-        assert!(session.flush().is_empty());
     }
 
     const CURSOR_SAVE_RESTORE: [(&[u8], &[u8], &[u8], &[u8]); 3] = [
@@ -1284,14 +1213,6 @@ mod tests {
                 let result = out.assume_init();
                 slice::from_raw_parts(result.text, result.text_length as usize).to_vec()
             }
-        }
-
-        fn flush(&mut self) -> Vec<u8> {
-            let display = &mut self.display as *mut Model as *mut c_void;
-            let mut out = std::mem::MaybeUninit::uninit();
-            assert_eq!(unsafe { tc_flush_text(display, self.formats & Model::RECORD_TERMINAL, out.as_mut_ptr()) }, 0);
-            let result = unsafe { out.assume_init() };
-            unsafe { slice::from_raw_parts(result.text, result.text_length as usize).to_vec() }
         }
 
         fn check_recordings(&mut self, input: &[u8], text: &[u8], terminal: &str) {
@@ -1361,13 +1282,7 @@ mod tests {
         }
 
         fn finish(session: &mut RecordingSession, pending: &str) {
-            assert!(session.flush().is_empty());
             session.end_formats(2, b"", pending);
-            for _ in 0..2 {
-                assert!(session.flush().is_empty());
-                session.display.flush(0).unwrap();
-                assert!(super::effects(&session.display).1.is_empty());
-            }
         }
 
         #[test]
@@ -1570,39 +1485,32 @@ mod tests {
     }
 
     #[test]
-    fn recording_keeps_display_coordinates_after_ind_flush_and_resize() {
+    fn recording_keeps_display_coordinates_after_ind_and_resize() {
         for (width, wider, narrower, suffix) in [(9, 13, 10, 1), (80, 84, 81, 72)] {
-            for flush_before_ind in [true, false] {
-                let mut session = RecordingSession::with_height(width, 100);
-                let (a, b, x) = ("A".repeat(width), "B".repeat(width), "X".repeat(suffix));
-                let source = format!("{a}\r\n{b}\r\nC\x1b[7C{x}\r\n");
-                let expected = format!("{a}\r\n{b}\r\nC       {x}\r\n");
-                let received = format!("{a}\r\n{b}\r\nC!![[CUF:7]]!!{x}\r\n");
-                session.check_recordings(source.as_bytes(), received.as_bytes(), &expected);
-                let join = format!("\x1b[1;{width}HAB\x1b[2;{width}HBC\x1b[2;1H\x1b[M\x1b[2;2H\t");
-                let text = format!("!![[CUP:1;{width}]]!!AB!![[CUP:2;{width}]]!!BC!![[CUP:2;1]]!!!![[DL]]!!!![[CUP:2;2]]!!\t");
-                session.check_recordings(join.as_bytes(), text.as_bytes(), "");
-                assert!(session.resize(wider, true).is_empty());
-                if flush_before_ind { assert!(session.flush().is_empty()); }
-                session.check_recordings(b"\x1b[H\x1bD", br#"!![[CUP]]!!!![[ESC:"D"]]!!"#, "");
-                if !flush_before_ind { assert!(session.flush().is_empty()); }
-                assert!(session.resize(narrower, true).is_empty());
-                assert!(session.flush().is_empty());
+            let mut session = RecordingSession::with_height(width, 100);
+            let (a, b, x) = ("A".repeat(width), "B".repeat(width), "X".repeat(suffix));
+            let source = format!("{a}\r\n{b}\r\nC\x1b[7C{x}\r\n");
+            let expected = format!("{a}\r\n{b}\r\nC       {x}\r\n");
+            let received = format!("{a}\r\n{b}\r\nC!![[CUF:7]]!!{x}\r\n");
+            session.check_recordings(source.as_bytes(), received.as_bytes(), &expected);
+            let join = format!("\x1b[1;{width}HAB\x1b[2;{width}HBC\x1b[2;1H\x1b[M\x1b[2;2H\t");
+            let text = format!("!![[CUP:1;{width}]]!!AB!![[CUP:2;{width}]]!!BC!![[CUP:2;1]]!!!![[DL]]!!!![[CUP:2;2]]!!\t");
+            session.check_recordings(join.as_bytes(), text.as_bytes(), "");
+            assert!(session.resize(wider, true).is_empty());
+            session.check_recordings(b"\x1b[H\x1bD", br#"!![[CUP]]!!!![[ESC:"D"]]!!"#, "");
+            assert!(session.resize(narrower, true).is_empty());
 
-                let visible = RecordingSession::visible_cell(&mut session.display, 1, 4);
-                assert_eq!(visible, [b'X' as u16]);
+            let visible = RecordingSession::visible_cell(&mut session.display, 1, 4);
+            assert_eq!(visible, [b'X' as u16]);
 
-                session.check_recordings(b"\x1b[2;5HX", b"!![[CUP:2;5]]!!X", "");
-                assert_eq!(session.flush(), b"", "width {width}, flushed before IND {flush_before_ind}");
-                assert!(session.flush().is_empty());
-                assert_eq!(RecordingSession::visible_cell(&mut session.display, 1, 4), visible);
-                session.display.cutoff_recording(1, 2, false).unwrap();
-                // All original Xs were captured on LF. Only the X overwritten
-                // at the addressed cell is eligible after the two resizes.
-                let body = effects(&session.display).1;
-                assert!(body.ends_with(b"X\0"));
-                assert_eq!(body.chunks_exact(2).filter(|unit| *unit == b"X\0").count(), 1);
-            }
+            session.check_recordings(b"\x1b[2;5HX", b"!![[CUP:2;5]]!!X", "");
+            assert_eq!(RecordingSession::visible_cell(&mut session.display, 1, 4), visible);
+            assert!(session.display.end_part(session.formats, session.owner, 2, false).unwrap());
+            // All original Xs were captured on LF. Only the X overwritten
+            // at the addressed cell is eligible after the two resizes.
+            let body = effects(&session.display).1;
+            assert!(body.ends_with(b"X\0"));
+            assert_eq!(body.chunks_exact(2).filter(|unit| *unit == b"X\0").count(), 1);
         }
     }
 
@@ -1722,7 +1630,6 @@ mod tests {
             let mut session = RecordingSession::new(4);
             let prefix = "abcd\u{feff}";
             session.check_recordings(prefix.as_bytes(), prefix.as_bytes(), "");
-            assert!(session.flush().is_empty());
             session.check_recordings(b"ef", b"ef", "");
             assert!(session.resize(8, true).is_empty());
             let input = [b"\x1b[8G".as_slice(), erase, b"\r\n"].concat();
@@ -1828,7 +1735,6 @@ mod tests {
         assert!(session.resize(10, true).is_empty());
         assert!(session.receive(b"\xcc").is_empty());
         session.display.snapshot().unwrap();
-        assert!(session.flush().is_empty());
         session.rows = 2;
         assert!(session.resize(10, true).is_empty());
         assert_eq!(session.receive(b"\x81Y"), "\u{301}Y".as_bytes());
@@ -1950,8 +1856,6 @@ mod tests {
         assert!(session.resize(10, true).is_empty());
         assert_eq!(session.receive(b"X\r\n"), b"X\r\n");
         assert_eq!(row_text(&mut session.display, 0), "a      X");
-        assert!(session.flush().is_empty());
-        assert!(session.flush().is_empty());
     }
 
     #[test]
@@ -2441,7 +2345,7 @@ mod tests {
         t.feed(0, &[0xe2, 0x82], 1).unwrap();
         t.complete(1).unwrap();
         assert!(effects(&t).1.is_empty());
-        t.cutoff_recording(1, 2, false).unwrap();
+        assert!(t.end_part(1, 1, 2, false).unwrap());
         assert_eq!(effects(&t).1, utf16le("x界�"));
     }
     #[test]
@@ -2461,12 +2365,12 @@ mod tests {
         assert_eq!(row_text(&mut terminal, 0), "e\u{301}界e\u{301}e\u{301}");
         terminal.feed(1, b"\x1b[1b", 1).unwrap();
         assert_eq!(row_text(&mut terminal, 0), "e\u{301}界e\u{301}e\u{301}界");
-        terminal.cutoff_recording(1, 2, false).unwrap();
+        assert!(terminal.end_part(1, 1, 2, false).unwrap());
         assert_eq!(effects(&terminal).1, utf16le("e\u{301}界e\u{301}e\u{301}界"));
     }
 
     #[test]
-    fn retention_wrap_and_repeat_flush() {
+    fn retention_bounds_wrapped_output() {
         let mut session = RecordingSession::with_height(8, 4);
         for _ in 0..160 {
             assert_eq!(session.receive(b"abcdefghijkl\r\n"), b"abcdefghijkl\r\n");
@@ -2474,8 +2378,6 @@ mod tests {
         let snap = session.display.snapshot().unwrap();
         assert_eq!(snap.row_count, 100);
         assert!(snap.screen_start > 0);
-        assert!(session.flush().is_empty());
-        assert!(session.flush().is_empty());
     }
     #[test]
     fn alternate_screen_keeps_normal_output_and_records_its_own_text() {
@@ -2518,7 +2420,7 @@ mod tests {
         assert_eq!(session.receive_both(b"1m", 1), b"!![[FRG:hex=316D]]!!");
         assert_eq!(session.receive_both(b"\x1b[1b", 0), b"!![[REP:1]]!!");
         assert_eq!(row_text(&mut session.display, 0), "B界界");
-        session.display.cutoff_recording(1, 2, false).unwrap();
+        assert!(session.display.end_part(session.formats, session.owner, 2, false).unwrap());
         assert_eq!(effects(&session.display).1, utf16le("B界界"));
     }
     #[test]
@@ -2578,7 +2480,7 @@ mod tests {
         t.feed(0, b"\x18after", 1).unwrap();
         assert_eq!(row_text(&mut t, 0), "beforeafter");
         assert!(effects(&t).1.is_empty());
-        t.cutoff_recording(1, 2, false).unwrap();
+        assert!(t.end_part(1, 1, 2, false).unwrap());
         assert_eq!(effects(&t).1, utf16le("beforeafter"));
     }
     #[test]
@@ -2597,11 +2499,9 @@ mod tests {
         for _ in 0..3000 {
             assert_eq!(session.receive(b"A\tB\r\n"), b"A\tB\r\n");
         }
-        assert!(session.flush().is_empty());
         let mut session = RecordingSession::with_height(32, 4);
         assert_eq!(session.receive(b"A\tB\r\n"), b"A\tB\r\n");
         assert_eq!(session.receive(b"ZZ"), b"ZZ");
-        assert!(session.flush().is_empty());
         assert_eq!(session.receive(b"\x1b[1;1H\n"), b"!![[CUP:1;1]]!!\n");
         assert_eq!(session.receive(b"\x1b[1;10H\t\r\n"), b"!![[CUP:1;10]]!!\t\r\n");
     }

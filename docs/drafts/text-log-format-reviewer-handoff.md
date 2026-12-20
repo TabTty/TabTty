@@ -23,7 +23,7 @@ not authorize executing their external effects.
 
 1. **Compare all three formats on the same input.** Start on an empty normal screen with room to avoid wrapping and no intermediate capture. Receive `KY<BS>X<BS>Y<CR><LF>`. Raw contains `4B 59 08 58 08 59 0D 0A`, Text contains `KY!![[BS]]!!X!![[BS]]!!Y\r\n`, and the Terminal payload is `KY\r\n`. Here `\r\n` denotes the actual line ending. Check the Terminal file BOM separately.
 2. **Hold the operation fixed and vary placement.** Compare T45/T46 for retirement and S10/S16 for threshold capture. Use the shared session grid at the latest position both for deciding when to emit everything and for identifying the inside content to defer. S20 checks that content selected both before retirement and after the threshold update appears once.
-3. **Check each operation's bytes at the ABI.** Cover all [Text examples](../specification/text-log-format.md#exact-acceptance-examples), including the character set and cursor cases, plus 57 basic and 42 additional Terminal examples. Derive expected bytes independently from the specification and compare every step from the first setup output through two final ordinary flushes. Check the BOM, failure on the first payload write and later write failures at the file boundary. [Desktop acceptance item 13](../specification/desktop-acceptance-inventory.md)
+3. **Check terminal output at the ABI and file flushes at the writer.** Cover all [Text examples](../specification/text-log-format.md#exact-acceptance-examples), including the character set and cursor cases, plus 57 basic and 42 additional Terminal examples. Derive expected bytes independently from the specification and compare every step from setup through cutoff. Check two ordinary flushes without new input, the BOM, failure on the first payload write and later write failures at the file boundary. [Desktop acceptance item 13](../specification/desktop-acceptance-inventory.md)
 4. **Report the first mismatch.** In the findings table, identify the specification case, initial state, operations, and expected and actual bytes at the first divergent step. In a separate matrix, vary the surrounding conditions and show where the same rule applies and where the expected output changes. Distinguish observed facts from hypotheses about recurring failures or ambiguities in the specification.
 
 ## Text in receive order
@@ -226,12 +226,15 @@ and the base and threshold tables in the [Terminal contract](../specification/te
 as minimum documented oracles, then cross surrounding conditions.
 
 1. Assert every operation's exact output: setup, write, erase, move, resize,
-   retirement, screen switch, pause/resume, LF, and two final ordinary flushes.
+   retirement, screen switch, pause/resume and LF. Check two ordinary flushes
+   through the C# writer before closing the part. Even when no output is
+   due, check for pending payloads before comparing the file bytes.
    A final zero can follow both lost content and an earlier duplicate; it is
    insufficient on its own. Encode Terminal payloads as UTF-16 LE and check
    BOM separately; Text uses UTF-8 without a writer-added BOM.
-2. For Text, split input at every byte boundary and insert ordinary flushes;
-   test literal delimiters, quoted strings, color/style, exact parameters,
+2. For Text, split input at every byte boundary. Flush through the C# writer
+   and check the file after the first fragment before sending the second.
+   Test literal delimiters, quoted strings, color/style, exact parameters,
    REP, unknown/invalid/partial input, source interleaving and interval cutoffs.
    Verify complete byte ownership and ordering, without executing external effects.
 3. For Terminal normal content, pair never-captured edits with already-captured

@@ -149,9 +149,59 @@ pub unsafe extern "C" fn tc_order_release(state: &mut Admission, tickets: *mut u
 #[derive(Default)]
 pub struct PacketProgress {
     pub(super) confirmed: i32,
-    pub(super) pending: i32,
-    pub(super) uncertain: i32,
-    pub(super) settled: i32,
+    pending: i32,
+    uncertain: i32,
+    settled: i32,
+    pub(super) outcome: i32,
+}
+
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<PacketProgress>() == 20);
+    assert!(offset_of!(PacketProgress, confirmed) == 0);
+    assert!(offset_of!(PacketProgress, pending) == 4);
+    assert!(offset_of!(PacketProgress, uncertain) == 8);
+    assert!(offset_of!(PacketProgress, settled) == 12);
+    assert!(offset_of!(PacketProgress, outcome) == 16);
+};
+
+// Matches SshSendProgress.PacketEvent at both packet and channel entry points.
+pub(super) mod packet_event {
+    pub const RESERVE: i32 = 0;
+    pub const COMMIT: i32 = 1;
+    pub const SUBMITTED: i32 = 2;
+    pub const FAILED: i32 = 3;
+    pub const SETTLE: i32 = 4;
+}
+
+impl PacketProgress {
+    // Shared with SshSendProgress.Outcome and the SFTP reply decision.
+    pub(super) const RESUME: i32 = 0;
+    pub(super) const COMPLETE: i32 = 1;
+    const UNCERTAIN: i32 = 2;
+    pub(super) const FINAL_UNCERTAIN: i32 = 3;
+    const INTERRUPTED: i32 = 4;
+
+    pub(super) fn can_reserve(&self, total: i32, end: i32) -> bool {
+        self.pending == 0 && self.uncertain == 0 && self.settled == 0
+            && self.confirmed < end && end <= total
+    }
+
+    fn classify(&self, total: i32) -> i32 {
+        if self.uncertain != 0 {
+            if self.confirmed + self.uncertain == total {
+                Self::FINAL_UNCERTAIN
+            } else {
+                Self::UNCERTAIN
+            }
+        } else if self.confirmed == total {
+            Self::COMPLETE
+        } else if self.settled != 0 && self.confirmed > 0 {
+            Self::INTERRUPTED
+        } else {
+            Self::RESUME
+        }
+    }
 }
 
 // A failed SSH packet cannot be split into a known prefix and a retry.
@@ -163,25 +213,21 @@ pub extern "C" fn tc_packet_progress(
     event: i32,
     count: i32,
 ) -> i32 {
-    if event == 4 && send.pending == 0 {
-        send.settled = 1;
-        return 0;
-    }
-    if send.settled != 0 || send.uncertain != 0 {
-        return -1;
-    }
     match event {
-        1 if count > 0
+        packet_event::SETTLE if send.pending == 0 => send.settled = 1,
+        _ if send.settled != 0 || send.uncertain != 0 => return -1,
+        packet_event::COMMIT if count > 0
             && send.pending == 0
             && total >= send.confirmed
             && count <= total - send.confirmed =>
         {
             send.pending = count
         }
-        2 if send.pending > 0 => send.confirmed += std::mem::take(&mut send.pending),
-        3 => send.uncertain = std::mem::take(&mut send.pending),
+        packet_event::SUBMITTED if send.pending > 0 => send.confirmed += std::mem::take(&mut send.pending),
+        packet_event::FAILED => send.uncertain = std::mem::take(&mut send.pending),
         _ => return -1,
     }
+    send.outcome = send.classify(total);
     0
 }
 

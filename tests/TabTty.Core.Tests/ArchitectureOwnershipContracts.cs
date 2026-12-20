@@ -35,6 +35,7 @@ internal static partial class ArchitectureOwnershipContracts
         await PreparedPasteRetainsSourceAndCapacityUntilSendReturnsAsync();
         await ReservedPasteEchoSurvivesPressureThenEnforcesLaterAdmissionAsync();
         await FinalUnencodablePageRefusesEveryBroadcastTargetAsync();
+        await PasteDeliveryPreservesPreviewBoundariesAsync();
         await BoundedPasteAndReceiveHaveIndependentLifetimesAsync();
         await PartialPasteStopsAtACompleteUnitAsync("utf-8", "😀\r\nx", 2, "😀"u8.ToArray(), "😀");
         await PartialPasteStopsAtACompleteUnitAsync("utf-8", "\r\nx", 1, "\r\n"u8.ToArray(), "");
@@ -904,7 +905,7 @@ internal static partial class ArchitectureOwnershipContracts
         order.Release();
     }
 
-    private static async Task FinalUnencodablePageRefusesEveryBroadcastTargetAsync()
+    internal static async Task FinalUnencodablePageRefusesEveryBroadcastTargetAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var token = deadline.Token;
@@ -2627,9 +2628,19 @@ internal static partial class ArchitectureOwnershipContracts
     {
         var window = new SshChannelWindow(capacity: 16, maximumPacket: 4);
         window.Open(window: 7, packet: 3);
-        if (window.ReserveSend(10) != 3 || window.ReserveSend(10) != 3 || window.ReserveSend(10) != 1 ||
-            window.ReserveSend(10) != 0)
-            throw new InvalidOperationException("Channel packet or send window was exceeded.");
+        var send = new SshSendProgress(10);
+        foreach (int expected in new[] { 3, 3, 1, 0 })
+        {
+            int count = send.Reserve(window, window, 10, () => true, rekey: false);
+            if (count != expected)
+                throw new InvalidOperationException("Channel packet or send window was exceeded.");
+            if (count == 0) break;
+            send.Commit(count, () => { });
+            send.Submitted();
+        }
+        send.Settle();
+        if (send.Result != SshSendProgress.Outcome.Interrupted || send.State.DefiniteBytes != 7)
+            throw new InvalidOperationException("The stopped send lost its submitted prefix.");
         for (int i = 0; i < 4; i++) window.AcceptReceive(4);
         int grant = window.Consume(4);
         if (grant != 4 || window.Consume(4) != 0)
@@ -2838,6 +2849,30 @@ internal static partial class ArchitectureOwnershipContracts
             commit.TrySetResult(false);
             firstWire.ReleaseWrite.TrySetResult();
             secondWire.ReleaseWrite.TrySetResult();
+        }
+    }
+
+    internal static async Task PasteDeliveryPreservesPreviewBoundariesAsync()
+    {
+        string text = new string('x', 1023) + "\r\ne" + new string('\u0301', 3000) + "😀";
+        using var paste = TerminalPaste.Create(text);
+        var paced = paste.GetChunks(characterDelay: 1, lineDelay: 2).ToArray();
+        if (paced.Sum(chunk => chunk.CompletedGraphemes) != 1026 ||
+            paced.Count(chunk => chunk.Delay == 1) != 1025 ||
+            paced.Single(chunk => chunk.Delay == 3).Length != 2 ||
+            paced.Any(chunk => chunk.CompletedGraphemes == 0 && chunk.Delay != 0))
+            throw new InvalidOperationException("Paste pacing split CRLF or waited inside a continued grapheme.");
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        foreach (int lineDelay in new[] { 0, 1 })
+        {
+            using var wire = new HeldWriteWire([]);
+            wire.ReleaseWrite.SetResult();
+            var profile = ConnectionProfile.CreateTelnet("Paste pages", "127.0.0.1");
+            await using var session = new TerminalSession(wire, profile, null, 100);
+            if (!await session.SendPasteAsync(paste, 0, lineDelay, cancellationToken: deadline.Token) ||
+                !wire.Written.ToArray().AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(text)))
+                throw new InvalidOperationException("Paste delivery changed a continued grapheme or a CRLF.");
         }
     }
 

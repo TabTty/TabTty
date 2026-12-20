@@ -78,15 +78,42 @@ Run the Windows Release Core test executable and the App test executable with
 
 ## Byte-level checks
 
-The [Text ABI tests](../../src/TabTty.Terminal/tests/received_text.rs) exercise the 21 base examples, including ordinary flushes, interleaved sources, interval changes and EOF. Additional cases exercise every byte split of representative operations, Shift-JIS fragments, JIS designations and independently interrupted control strings.
+The [Text ABI tests](../../src/TabTty.Terminal/tests/received_text.rs) exercise the 21 base examples, including interleaved sources, interval changes and EOF. The [receive tests](../../src/TabTty.Terminal/tests/receive_decoding.rs) split a UTF-8 character and a CSI sequence across pauses for all seven format selections. Additional cases exercise every byte split of representative operations, Shift-JIS fragments, JIS designations and independently interrupted control strings.
 
 For acceptance, also verify the [character set and cursor cases](../specification/text-log-format.md#character-set-and-cursor-acceptance-cases)
 at the ABI. Compare each step with and without Text enabled. The terminal
 display, replies and Terminal output must agree across both runs.
 
-The [Terminal ABI tests](../../src/TabTty.Terminal/tests/terminal_recording.rs) exercise UTF-16 LE output for display operations. Review them against T01–T57 and S01–S42 in the specification. They include reflow retirement, a TAB split by reflow and reads of different rows from the same shared grid. In S20 the write emits `A\r\nH\r\nB`, stop emits `\r\nC界`, and both final ordinary flushes emit zero bytes. The view cases read native snapshots at the requested positions.
+The [Terminal ABI tests](../../src/TabTty.Terminal/tests/terminal_recording.rs) exercise UTF-16 LE output for display operations. Review them against T01–T57 and S01–S42 in the specification. They include reflow retirement, a TAB split by reflow and reads of different rows from the same shared grid. In S20 the write emits `A\r\nH\r\nB`, and stop emits `\r\nC界`. The view cases read native snapshots at the requested positions.
 
-The [managed file tests](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.cs) exercise the disabled configuration and all seven nonempty selections, append and overwrite, local echo, profile changes across a reconnect, and first and subsequent payload failures. Windows byte-range locks exercise both a failure writing the BOM to an empty file and payload failures after successful preparation. The [session ownership tests](../../tests/TabTty.Core.Tests/ArchitectureOwnershipContracts.cs) also exercise overlapping EOF, pause and close.
+The [Text writer tests](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.Text.cs)
+replay all 21 base examples and seven character set and cursor examples
+through real files. They split each input operation at every byte boundary,
+including empty fragments. Before sending the second fragment, they flush
+and compare the bytes due from the first. For example, splitting `KY` after
+`K` must put `4B` on disk before `Y` arrives. Incomplete UTF-8 characters,
+control sequences and delimiter prefixes stay pending as specified.
+
+The [Terminal writer tests](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.Terminal.cs)
+cover the file output of T01–T57 and S01–S42. In S17 the file contains the
+UTF-16 LE preamble and one U+FEFF from history (`FF FE FF FE`). S18 then
+overwrites B and checks that only `\r\nAXCD` is appended. View variants read
+the shared grid or skip the snapshot for a hidden tab. The ABI tests also
+check S35 rejection and memory accounting before a successful resize.
+
+The [shared writer checks](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.Writer.cs)
+request two ordinary flushes without intervening input at every recorded
+step. For each selected format, the tests track how many bytes the file
+writer has successfully flushed, including the preamble. An earlier flush
+cannot satisfy a later write or a write to another file. After each request
+the tests check that the writer has no queued or in-flight payload before
+comparing the complete file. For T11, neither `ABC` nor the following CR may queue
+any bytes. Only stop submits the six UTF-16 LE bytes for `ABC`.
+A clean tail can coalesce the second request and
+must add zero bytes. The tests drain each part and compare it again after
+close to catch late writes.
+
+The [managed file tests](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.cs) exercise the disabled configuration and all seven nonempty selections, append and overwrite, local echo, profile changes across a reconnect, and first and subsequent payload failures. They check each file during a split SGR sequence, after the color change, after LF submits the Terminal line, and after pause submits the remaining character. Canceling Terminal preparation must release both the earlier Text file and the unfinished Terminal file for immediate exclusive access. Windows byte-range locks exercise both a failure writing the BOM to an empty file and payload failures after successful preparation. The [session ownership tests](../../tests/TabTty.Core.Tests/ArchitectureOwnershipContracts.cs) also exercise overlapping EOF, pause and close.
 
 Run the ABI tests with `cargo test --manifest-path src/TabTty.Terminal/Cargo.toml --test received_text --test terminal_recording` in the Windows build environment. Build the native bundle and run `TabTty.Core.Tests` with `--recording-formats` for the file group, or without arguments for the full managed suite.
 
@@ -94,7 +121,7 @@ Run the ABI tests with `cargo test --manifest-path src/TabTty.Terminal/Cargo.tom
 
 | What the test protects | How to verify it |
 | --- | --- |
-| Text bytes, source or interval boundaries | Derive expected bytes for each receive, ordinary flush and cutoff from the Text specification. Match the case to an acceptance example or retain a focused test for the additional input or boundary. |
+| Text bytes, source or interval boundaries | Derive expected bytes for each receive and cutoff from the Text specification. Match the case to an acceptance example or retain a focused test for the additional input or boundary. |
 | Display content, cursor position or reflow | Use a display snapshot after the operation. If the same input also exercises Text, check its UTF-8 effects independently. |
 | Terminal retirement, threshold or alternate screen | Check UTF-16 LE bytes at the operation that publishes them and at stop. Preserve cases with distinct combinations of operations, including S20. |
 | History limits, admission or bounded work | Construct the pending content in the model that owns it. Check the setup and retain the original admission or traversal bound. |
@@ -104,7 +131,7 @@ The [scenario index](recording-test-index.csv) covers the 527 named
 Each `input_paths` count includes all grid sizes, choices of source,
 ordered operations and cutoffs in the test. The suite runs each of the
 14,005 paths twice, once as written and once with snapshots and split
-receives. Each run ends with two flushes after stop. Use `abi_test`
+receives. Each run verifies that cutoff preflight reports an inactive part after stop. Use `abi_test`
 to select a case.
 
 ```powershell
@@ -120,12 +147,10 @@ Use the [Text](../specification/text-log-format.md#exact-acceptance-examples)
 and [Terminal](../specification/terminal-log-format.md#exact-output-acceptance-examples)
 examples for independent byte-level acceptance.
 
-Exercise the distinction between a normal flush and an orderly pause in
+Compare cutoff preflight with an orderly pause in
 `accepted_tab_edits_survive_independent_retirement_and_temporary_changes`.
-Pause submits `	 q`. Subsequent retirement emits `BBBBBBB`. With an ordinary
-flush instead, retirement emits `BBBBBBB
-
-	q`. On the alternate screen,
+Pause submits `\t q`. Subsequent retirement emits `BBBBBBB`. With only a
+cutoff estimate, retirement emits `BBBBBBB\r\n\tq`. On the alternate screen,
 vary width and height independently. Include clipping through a TAB,
 combining at the right margin and cursor restoration across resize.
 

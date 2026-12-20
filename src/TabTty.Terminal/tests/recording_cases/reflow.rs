@@ -8,7 +8,7 @@ fn a_finalized_gap_does_not_emit_another_lf_after_reflow() {
         receive(b"\x1b[4;1H\n", "!![[CUP:4;1]]!!\n", "A               Z\n"), // 2
         receive(b"\x1b[1;2H", "!![[CUP:1;2]]!!", ""), // 3
         both_record("\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         Resize(4, 24, ""), // 7
     ], &[
@@ -30,7 +30,7 @@ fn a_followup_edit_uses_the_spacing_preserved_at_the_restored_width() {
         Resize(12, 24, ""), // 7
         Resize(3, 28, ""), // 8
         receive(b"\x1b[1;11H\x1b[K", "!![[CUP:1;11]]!!!![[EL]]!!", ""), // 9
-        Flush, // 10
+        CheckCutoff, // 10
         Stop("", "Z"), // 11
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\n"), // 12
         Stop("", ""), // 13
@@ -67,7 +67,7 @@ fn a_followup_edit_uses_the_spacing_preserved_at_the_restored_width() {
         (80, 24, 1400, &[22, 23, 2, 36, 4, 24, 25, 26, 10, 27, 28, 26, 10, 10, 29]),
         (80, 24, 1400, &[22, 23, 2, 36, 4, 24, 25, 26, 10, 27, 28, 26, 30, 10, 10, 13]),
         (80, 24, 1400, &[22, 23, 2, 36, 4, 24, 25, 26, 10, 27, 28, 26, 31, 10, 10, 13]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[22, 23, 2, 36, 4, 24, 25, 26, 10, 32, 33, 27, 28, 26, 10, 10, 13]),
         (80, 24, 1400, &[22, 23, 2, 36, 4, 24, 25, 26, 10, 32, 33, 27, 28, 26, 34, 10, 10, 13]),
         (80, 24, 1400, &[22, 23, 2, 36, 4, 24, 25, 26, 10, 32, 33, 27, 28, 26, 35, 10, 10, 13]),
@@ -104,7 +104,7 @@ fn a_leading_received_space_keeps_its_own_anchor_across_reflow() {
         Resize(79, 28, ""), // 7
         receive(b"\x1b[H\x1b[2K", "!![[CUP]]!!!![[EL:2]]!!", ""), // 8
         Resize(80, 24, ""), // 9
-        Flush, // 10
+        CheckCutoff, // 10
         Stop("", " TT\r\nZ"), // 11
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", " TT\r\nZ\r\n"), // 12
         Stop("", ""), // 13
@@ -155,7 +155,7 @@ fn a_leading_received_space_keeps_its_own_anchor_across_reflow() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 17, 10, 16, 5, 8, 9, 19, 10, 10, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 17, 10, 16, 5, 8, 9, 20, 10, 10, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 17, 10, 16, 5, 8, 9, 21, 10, 10, 13]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 10, 22, 23, 7, 5, 8, 9, 10, 10, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 10, 22, 23, 7, 5, 8, 9, 24, 10, 10, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 10, 22, 23, 7, 5, 8, 9, 25, 10, 10, 13]),
@@ -198,7 +198,7 @@ fn a_reflowed_format_only_neighbor_keeps_its_own_newline() {
         receive(b"\x1b[1;3HCD", "!![[CUP:1;3]]!!CD", ""), // 1
         Resize(4, 10, ""), // 2
         receive(b"\x1b[2;1H\x1b[M", "!![[CUP:2;1]]!!!![[DL]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         receive("\x1b[2;1H\x1b[K\u{feff}\r\n".as_bytes(), "!![[CUP:2;1]]!!!![[EL]]!!\u{feff}\r\n", "CD\u{feff}\r\n"), // 5
         Resize(2, 10, ""), // 6
         receive(b"\x1b[H\r\n", "!![[CUP]]!!\r\n", "\r\n"), // 7
@@ -208,7 +208,7 @@ fn a_reflowed_format_only_neighbor_keeps_its_own_newline() {
         receive("\x1b[2;1H\x1b[K\u{feff}\r\n".as_bytes(), "!![[CUP:2;1]]!!!![[EL]]!!\u{feff}\r\n", "\u{feff}\r\n"), // 11
     ], &[
         (3, 10, 100, &[0, 1, 2, 3, 4, 5, 6, 2, 7, 7, 8]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (3, 10, 100, &[0, 1, 2, 3, 4, 9, 10, 11, 6, 2, 7, 7, 8]),
     ]);
 }
@@ -223,7 +223,7 @@ fn a_reflowed_gap_tracks_the_live_suffix_and_its_receipt() {
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         Resize(40, 28, ""), // 5
         receive(b"\x1b[2;28HK\x1b[3;1HY", "!![[CUP:2;28]]!!K!![[CUP:3;1]]!!Y", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         Resize(66, 28, ""), // 8
         receive(b"\x1b[2;26H~", "!![[CUP:2;26]]!!~", ""), // 9
         receive(b"\x1b[2;26H\x1b[X", "!![[CUP:2;26]]!!!![[ECH]]!!", ""), // 10
@@ -699,7 +699,7 @@ fn a_reflowed_gap_tracks_the_live_suffix_and_its_receipt() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 48, 7, 11, 66, 7, 11, 54, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 48, 7, 11, 66, 7, 11, 55, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 48, 7, 11, 66, 7, 11, 56, 7, 7, 14]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 68, 69, 8, 9, 10, 11, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 68, 69, 8, 9, 10, 11, 70, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 68, 69, 8, 9, 10, 11, 71, 7, 7, 14]),
@@ -1113,7 +1113,7 @@ fn a_reflowed_prefix_does_not_own_its_unpositioned_suffix_gap() {
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         Resize(40, 28, ""), // 5
         receive(b"\x1b[2;28HK\x1b[3;1HX", "!![[CUP:2;28]]!!K!![[CUP:3;1]]!!X", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         receive(b"\x1b[3;12HA", "!![[CUP:3;12]]!!A", ""), // 8
         Resize(66, 28, ""), // 9
         receive(b"\x1b[2;26H\x1b[X", "!![[CUP:2;26]]!!!![[ECH]]!!", ""), // 10
@@ -1282,7 +1282,7 @@ fn a_reflowed_prefix_does_not_own_its_unpositioned_suffix_gap() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 27, 7, 8, 25, 7, 11, 33, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 27, 7, 8, 25, 7, 11, 34, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 27, 7, 8, 25, 7, 11, 35, 7, 7, 14]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 36, 37, 8, 9, 10, 11, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 36, 37, 8, 9, 10, 11, 38, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 36, 37, 8, 9, 10, 11, 39, 7, 7, 14]),
@@ -1426,7 +1426,7 @@ fn a_restored_recording_split_survives_an_edit_on_either_side_or_a_reflow() {
         SplitReceive(b"\x1b[H\x1bD", "!", "", "!![[CUP]]!!!![[ESC:\"D\"]]!!", ""), // 6
         receive(b"\x1b[2;1H\x1b[X\n", "!![[CUP:2;1]]!!!![[ECH]]!!\n", "A\n"), // 7
         Resize(4, 24, ""), // 8
-        Flush, // 9
+        CheckCutoff, // 9
         receive(b"\x1b[2;1Hz\r\n", "!![[CUP:2;1]]!!z\r\n", "A\r\nz\r\n"), // 10
         Pause("", "A"), // 11
         Resume, // 12
@@ -1435,7 +1435,7 @@ fn a_restored_recording_split_survives_an_edit_on_either_side_or_a_reflow() {
         (3, 24, 100, &[0, 1, 2, 3, 4, 5]),
         (3, 24, 100, &[0, 1, 6, 3, 7, 5]),
         (3, 24, 100, &[0, 1, 2, 3, 8, 9, 10, 5]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (3, 24, 100, &[0, 1, 2, 3, 8, 9, 11, 12, 13, 5]),
     ]);
 }
@@ -1450,7 +1450,7 @@ fn a_surviving_addressed_suffix_keeps_its_gap_and_receipt_across_resize() {
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         Resize(4, 28, ""), // 5
         receive(b"\x1b[2;2HK\x1b[3;1HY", "!![[CUP:2;2]]!!K!![[CUP:3;1]]!!Y", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         Resize(10, 26, ""), // 8
         receive(b"\x1b[1;10H~", "!![[CUP:1;10]]!!~", ""), // 9
         receive(b"\x1b[1;10H\x1b[X", "!![[CUP:1;10]]!!!![[ECH]]!!", ""), // 10
@@ -1525,7 +1525,7 @@ fn a_surviving_addressed_suffix_keeps_its_gap_and_receipt_across_resize() {
         (80, 24, 100, &[21, 22, 2, 39, 4, 23, 24, 7, 25, 26, 7, 28, 45, 7, 7, 7, 14]),
         (80, 24, 100, &[21, 22, 2, 39, 4, 23, 24, 7, 25, 26, 7, 28, 46, 7, 7, 7, 14]),
         (80, 24, 100, &[21, 22, 2, 39, 4, 23, 24, 7, 25, 26, 7, 28, 47, 7, 7, 7, 14]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (8, 24, 100, &[0, 1, 2, 3, 4, 5, 6, 7, 29, 30, 8, 9, 10, 11, 7, 7, 7, 14]),
         (8, 24, 100, &[0, 1, 2, 3, 4, 5, 6, 7, 29, 30, 8, 9, 10, 11, 31, 7, 7, 7, 14]),
         (8, 24, 100, &[0, 1, 2, 3, 4, 5, 6, 7, 29, 30, 8, 9, 10, 11, 32, 7, 7, 7, 14]),
@@ -1562,7 +1562,7 @@ fn a_surviving_addressed_suffix_keeps_its_gap_and_receipt_across_resize() {
 }
 
 #[test]
-fn a_zero_byte_flush_preserves_a_finalized_row_and_pending_wrap_spaces() {
+fn cutoff_preflight_preserves_a_finalized_row_and_pending_wrap_spaces() {
     run(&[
         both_record("abc\r\n"), // 0
         receive(b"\x1b", "", ""), // 1
@@ -1676,7 +1676,7 @@ fn cell_shifts_and_reflow_preserve_addressed_rows_and_submitted_spaces() {
         Resize(20, 24, ""), // 7
         receive(b"\x1b[1;2H\x1b[@", "!![[CUP:1;2]]!!!![[ICH]]!!", ""), // 8
         Resize(2, 28, ""), // 9
-        Flush, // 10
+        CheckCutoff, // 10
         Stop("", "\t T\r\nZ"), // 11
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\t T\r\nZ\r\n"), // 12
         Stop("", ""), // 13
@@ -1762,7 +1762,7 @@ fn cell_shifts_and_reflow_preserve_addressed_rows_and_submitted_spaces() {
         (5, 24, 1400, &[19, 20, 2, 3, 4, 9, 45, 22, 49, 9, 22, 10, 10, 13]),
         (5, 24, 1400, &[19, 20, 2, 3, 4, 9, 45, 22, 49, 9, 22, 28, 10, 10, 13]),
         (5, 24, 1400, &[19, 20, 2, 3, 4, 9, 45, 22, 49, 9, 22, 29, 10, 10, 13]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (5, 24, 1400, &[19, 20, 2, 3, 4, 9, 21, 22, 10, 50, 51, 23, 9, 22, 10, 10, 13]),
         (5, 24, 1400, &[19, 20, 2, 3, 4, 9, 21, 22, 10, 50, 51, 23, 9, 22, 28, 10, 10, 13]),
         (5, 24, 1400, &[19, 20, 2, 3, 4, 9, 21, 22, 10, 50, 51, 23, 9, 22, 29, 10, 10, 13]),
@@ -1779,7 +1779,7 @@ fn closing_a_recording_wrap_keeps_new_spaces_and_separates_split_tabs() {
         receive(b"\x1b[1;3HAB\x1b[2;3HBC\x1b[2;1H\x1b[M", "!![[CUP:1;3]]!!AB!![[CUP:2;3]]!!BC!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         Resize(5, 100, ""), // 2
         receive(b"\x1b[H\n\x1b[1;5H ", "!![[CUP]]!!\n!![[CUP:1;5]]!! ", "AC\n"), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", " "), // 5
         receive(b"\x1b[1;5H\n", "!![[CUP:1;5]]!!\n", " \n"), // 6
         Stop("", ""), // 7
@@ -1802,7 +1802,7 @@ fn column_edits_preserve_adjacent_saved_records_before_and_after_reflow() {
         receive(b"\x1b[1;3HCD\x1b[2;3HFG\x1b[3;3HIJ\x1b[4;3HLM\x1b[4;1H\x1b[M\x1b[2;1H\x1b[M", "!![[CUP:1;3]]!!CD!![[CUP:2;3]]!!FG!![[CUP:3;3]]!!IJ!![[CUP:4;3]]!!LM!![[CUP:4;1]]!!!![[DL]]!!!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         Resize(8, 24, ""), // 2
         receive(b"\x1b[1;5H\x1b[@", "!![[CUP:1;5]]!!!![[ICH]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "CG IM"), // 5
         Resize(7, 24, ""), // 6
         receive(b"\x1b[1;6H\x1b[2P", "!![[CUP:1;6]]!!!![[DCH:2]]!!", ""), // 7
@@ -1828,7 +1828,7 @@ fn column_edits_preserve_the_boundary_and_its_zero_width_text() {
         Resize(6, 24, ""), // 3
         receive(b"\x1b[H\x1b[2P", "!![[CUP]]!!!![[DCH:2]]!!", ""), // 4
         receive(b"\x1b[H\n", "!![[CUP]]!!\n", "AC\n"), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", ""), // 7
         both_record("ABC\r\nDEF\r\nGHI\r\n"), // 8
         receive(b"\x1b[1;3HCD\x1b[2;3HFG", "!![[CUP:1;3]]!!CD!![[CUP:2;3]]!!FG", ""), // 9
@@ -1858,7 +1858,7 @@ fn column_insertion_keeps_clipped_baselines_with_their_records_during_reflow() {
         Resize(5, 24, ""), // 10
         receive(b"\x1b[1;2H\x1b[2@", "!![[CUP:1;2]]!!!![[ICH:2]]!!", ""), // 11
         Resize(4, 24, ""), // 12
-        Flush, // 13
+        CheckCutoff, // 13
         Stop("", "CIM"), // 14
         both_record(&["A".repeat(80).as_str(), "\r\n"].concat()), // 15
         both_record(&["B".repeat(80).as_str(), "\r\n"].concat()), // 16
@@ -1886,7 +1886,7 @@ fn compound_width_changes_preserve_received_position_anchors() {
         receive(b"\x1b[HQ\x1b[2;2H\r\n\x1b[4;1HZ", "!![[CUP]]!!Q!![[CUP:2;2]]!!\r\n!![[CUP:4;1]]!!Z", &format!("Q{}Y\r\n", " ".repeat(79))), // 2
         Resize(40, 28, ""), // 3
         receive(b"\x1b[2;35H \x1b[3;2HX", "!![[CUP:2;35]]!! !![[CUP:3;2]]!!X", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Resize(39, 28, ""), // 6
         receive(b"\x1b[H\r\n", "!![[CUP]]!!\r\n", "      X\r\nZ\r\n"), // 7
         Stop("", ""), // 8
@@ -1899,7 +1899,7 @@ fn compound_width_changes_preserve_received_position_anchors() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 3, 5, 7, 5, 8]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 9, 3, 5, 7, 5, 8]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 9, 3, 5, 7, 5, 8]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 10, 11, 6, 3, 5, 12, 11, 13, 5, 8]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 10, 11, 9, 3, 5, 12, 11, 13, 5, 8]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 10, 11, 6, 9, 3, 5, 12, 11, 13, 5, 8]),
@@ -1912,7 +1912,7 @@ fn crlf_after_reflow_submits_pending_text_before_its_ending() {
         both_record("AAAABBBB\r\n"), // 0
         receive(b"\x1b[H\x1b[K\x1b[2;1H\x1b[L\x1b[1;4HXY\x1b[1;2H\x1b[@\x1b[3;1H\x1b[M", "!![[CUP]]!!!![[EL]]!!!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:1;4]]!!XY!![[CUP:1;2]]!!!![[ICH]]!!!![[CUP:3;1]]!!!![[DL]]!!", ""), // 1
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "Y\r\n"), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", ""), // 4
         Resize(3, 24, ""), // 5
         Resize(4, 24, ""), // 6
@@ -1929,7 +1929,7 @@ fn crlf_after_reflow_submits_pending_text_before_its_ending() {
 }
 
 #[test]
-fn deleting_a_joined_row_preserves_the_previous_submission_after_flush_or_reflow() {
+fn deleting_a_joined_row_preserves_the_previous_submission_after_capture_or_reflow() {
     run(&[
         verbatim("ABC", ""), // 0
         receive(b"\x1b[?1049h\x1b[?1049l", "!![[SM:?1049]]!!!![[RM:?1049]]!!", "ABC"), // 1
@@ -1951,7 +1951,7 @@ fn deleting_a_joined_row_preserves_the_previous_submission_after_flush_or_reflow
 }
 
 #[test]
-fn deleting_a_recorded_suffix_after_reflow_keeps_the_flushed_prefix() {
+fn deleting_a_recorded_suffix_after_reflow_keeps_the_captured_prefix() {
     run(&[
         verbatim("ABC", ""), // 0
         receive(b"\x1b[?1049h\x1b[?1049l", "!![[SM:?1049]]!!!![[RM:?1049]]!!", "ABC"), // 1
@@ -2053,7 +2053,7 @@ fn editing_a_reflowed_trimmed_wrap_preserves_each_recording_ending() {
         receive(b"\x1b[2;2H\r\n", "!![[CUP:2;2]]!!\r\n", "\t Y\r\n"), // 3
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         receive(b"\x1b[1;1H\x1b[P", "!![[CUP:1;1]]!!!![[DCH]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "Z"), // 7
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\n"), // 8
         Stop("", ""), // 9
@@ -2165,7 +2165,7 @@ fn editing_at_an_intermediate_width_preserves_trimmed_recording_wrap() {
         receive(b"\x1b[1;2H\x1b[@", "!![[CUP:1;2]]!!!![[ICH]]!!", ""), // 5
         Resize(5, 24, ""), // 6
         Resize(4, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "界\r\nZ"), // 9
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "界\r\nZ\r\n"), // 10
         Stop("", ""), // 11
@@ -2241,7 +2241,7 @@ fn editing_the_end_of_a_closed_wrap_keeps_its_gap() {
         receive(b"\x1b[1;10H\n", "!![[CUP:1;10]]!!\n", "AC\n"), // 3
         receive(b"\x1b[1;10H ", "!![[CUP:1;10]]!! ", ""), // 4
         receive(b"\x1b[1;15HQ", "!![[CUP:1;15]]!!Q", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "     Q"), // 7
         receive(b"\x1b[1;10H\n", "!![[CUP:1;10]]!!\n", "     Q\n"), // 8
         Stop("", ""), // 9
@@ -2308,7 +2308,7 @@ fn erasing_after_rewrap_preserves_anchored_spaces_and_submission_state() {
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         Resize(40, 28, ""), // 5
         receive("\x1b[2;40H界".as_bytes(), "!![[CUP:2;40]]!!界", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         Resize(39, 28, ""), // 8
         receive(b"\x1b[2;40H\x1b[1K", "!![[CUP:2;40]]!!!![[EL:1]]!!", ""), // 9
         Resize(80, 24, ""), // 10
@@ -2353,7 +2353,7 @@ fn erasing_after_rewrap_preserves_anchored_spaces_and_submission_state() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 26, 7, 27, 5, 28, 10, 7, 7, 29]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 26, 7, 27, 5, 28, 10, 30, 7, 7, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 26, 7, 27, 5, 28, 10, 31, 7, 7, 13]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 32, 33, 8, 5, 9, 10, 7, 7, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 32, 33, 8, 5, 9, 10, 34, 7, 7, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 32, 33, 8, 5, 9, 10, 35, 7, 7, 13]),
@@ -2411,7 +2411,7 @@ fn erasing_unused_margin_preserves_submitted_text_across_another_resize() {
         Resize(4, 28, ""), // 5
         receive("\x1b[3;1HT\x1b[2;1H\u{feff}".as_bytes(), "!![[CUP:3;1]]!!T!![[CUP:2;1]]!!\u{feff}", ""), // 6
         Resize(12, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         receive(b"\x1b[1;12H\x1b[X", "!![[CUP:1;12]]!!!![[ECH]]!!", ""), // 9
         Stop("", "\u{feff}    T\r\nZ"), // 10
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\u{feff}    T\r\nZ\r\n"), // 11
@@ -2429,7 +2429,7 @@ fn erasing_unused_margin_preserves_submitted_text_across_another_resize() {
         (12, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 5, 7, 14, 9, 5, 7, 8, 8, 12]),
         (12, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 5, 7, 14, 9, 5, 7, 15, 8, 8, 12]),
         (12, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 5, 7, 14, 9, 5, 7, 16, 8, 8, 12]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (12, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 5, 7, 8, 17, 18, 9, 5, 7, 8, 8, 12]),
         (12, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 5, 7, 8, 17, 18, 9, 5, 7, 15, 8, 8, 12]),
         (12, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 5, 7, 8, 17, 18, 9, 5, 7, 16, 8, 8, 12]),
@@ -2445,7 +2445,7 @@ fn erasing_wrap_gaps_keeps_the_surviving_logical_columns() {
         Resize(40, 28, ""), // 3
         receive(b"\x1b[2;36H ", "!![[CUP:2;36]]!! ", ""), // 4
         receive(b"\x1b[3;1HX V", "!![[CUP:3;1]]!!X V", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         receive(b"\x1b[2;37H\x1b[4X", "!![[CUP:2;37]]!!!![[ECH:4]]!!", ""), // 7
         receive(b"\x1b[3;2H\x1b[X", "!![[CUP:3;2]]!!!![[ECH]]!!", ""), // 8
         Resize(80, 24, ""), // 9
@@ -2515,7 +2515,7 @@ fn erasing_wrap_gaps_keeps_the_surviving_logical_columns() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 26, 6, 9, 31, 6, 6, 28]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 26, 6, 9, 31, 29, 6, 6, 12]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 26, 6, 9, 31, 30, 6, 6, 12]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 32, 33, 7, 8, 9, 6, 6, 12]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 32, 33, 7, 8, 9, 34, 6, 6, 12]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 32, 33, 7, 8, 9, 35, 6, 6, 12]),
@@ -2564,7 +2564,7 @@ fn finalizing_a_wrapped_record_with_an_internal_gap_records_it_once() {
         receive(b"\x1b[1;5H\x1b[X", "!![[CUP:1;5]]!!!![[ECH]]!!", ""), // 3
         receive(b"\x1b[1;4H", "!![[CUP:1;4]]!!", ""), // 4
         verbatim("\n", "AC\n"), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", ""), // 7
         receive(b"\x1b[2;1H", "!![[CUP:2;1]]!!", ""), // 8
     ], &[
@@ -2583,7 +2583,7 @@ fn interior_survivors_keep_their_columns_when_an_erase_crosses_a_resize() {
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         Resize(40, 28, ""), // 5
         receive(b"\x1b[2;32HJ\x1b[2;36H \x1b[2;39HK\x1b[3;1HY", "!![[CUP:2;32]]!!J!![[CUP:2;36]]!! !![[CUP:2;39]]!!K!![[CUP:3;1]]!!Y", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         receive(b"\x1b[2;32H\x1b[X", "!![[CUP:2;32]]!!!![[ECH]]!!", ""), // 8
         receive(b"\x1b[2;33H\x1b[X", "!![[CUP:2;33]]!!!![[ECH]]!!", ""), // 9
         Resize(77, 26, ""), // 10
@@ -2622,7 +2622,7 @@ fn interior_survivors_keep_their_columns_when_an_erase_crosses_a_resize() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 23, 7, 19, 20, 24, 11, 21, 22, 14, 7, 7, 25]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 23, 7, 19, 20, 24, 11, 21, 22, 14, 26, 7, 7, 17]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 23, 7, 19, 20, 24, 11, 21, 22, 14, 27, 7, 7, 17]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 28, 29, 8, 9, 10, 11, 12, 13, 14, 7, 7, 17]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 28, 29, 8, 9, 10, 11, 12, 13, 14, 30, 7, 7, 17]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 28, 29, 8, 9, 10, 11, 12, 13, 14, 31, 7, 7, 17]),
@@ -2650,7 +2650,7 @@ fn intermediate_width_edits_preserve_received_columns_and_record_endings() {
         Resize(3, 28, ""), // 6
         receive(b"\x1b[1;3H\x1b[X", "!![[CUP:1;3]]!!!![[ECH]]!!", ""), // 7
         Resize(4, 24, ""), // 8
-        Flush, // 9
+        CheckCutoff, // 9
         Stop("", "Z"), // 10
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\n"), // 11
         Stop("", ""), // 12
@@ -2746,7 +2746,7 @@ fn inverse_cell_shifts_transport_the_recording_extent_through_reflow() {
         receive(b"\x1b[H\x1b[2@", "!![[CUP]]!!!![[ICH:2]]!!", ""), // 2
         Resize(4, 24, ""), // 3
         receive(b"\x1b[H\x1b[2P", "!![[CUP]]!!!![[DCH:2]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "A   \u{feff}"), // 6
         receive(["A".repeat(80).as_str(), "Z\x1b[1;2H\x1b[K\x1b[2;1H\x1b[2K\u{feff}"].concat().as_bytes(), &["A".repeat(80).as_str(), "Z!![[CUP:1;2]]!!!![[EL]]!!!![[CUP:2;1]]!!!![[EL:2]]!!\u{feff}"].concat(), ""), // 7
         Resize(79, 24, ""), // 8
@@ -2763,7 +2763,7 @@ fn inverse_cell_shifts_transport_the_recording_extent_through_reflow() {
         (4, 24, 100, &[0, 5, 1, 2, 3, 1, 4, 3, 5, 5, 6]),
         (80, 24, 100, &[7, 8, 9, 10, 8, 11, 10, 5, 5, 12]),
         (80, 24, 100, &[7, 5, 8, 9, 10, 8, 11, 10, 5, 5, 12]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (4, 24, 100, &[0, 5, 13, 14, 1, 2, 3, 1, 4, 3, 5, 5, 15]),
         (80, 24, 100, &[7, 5, 16, 14, 8, 9, 10, 8, 11, 10, 5, 5, 15]),
     ]);
@@ -2775,7 +2775,7 @@ fn later_cells_and_reflow_keep_the_extent_of_each_split_edit() {
         both_record("AAAABBBBCCCC\r\n"), // 0
         receive(b"\x1b[HX\x1b[3;1H\x1b[L\x1b[1;2HY\x1b[2;1H\x1b[L\x1b[HA", "!![[CUP]]!!X!![[CUP:3;1]]!!!![[IL]]!!!![[CUP:1;2]]!!Y!![[CUP:2;1]]!!!![[IL]]!!!![[CUP]]!!A", ""), // 1
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "AY\r\n"), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", ""), // 4
         both_record("AAAABBBBCCCCDDDD\r\n"), // 5
         receive(b"\x1b[3;1HX\x1b[3;1H\x1b[L\x1b[5;1HY\x1b[2;1H\x1b[L", "!![[CUP:3;1]]!!X!![[CUP:3;1]]!!!![[IL]]!!!![[CUP:5;1]]!!Y!![[CUP:2;1]]!!!![[IL]]!!", ""), // 6
@@ -2796,13 +2796,13 @@ fn later_cells_and_reflow_keep_the_extent_of_each_split_edit() {
 }
 
 #[test]
-fn lf_and_flush_finish_the_wrap_without_reopening_the_neighbor() {
+fn lf_finishes_the_wrap_without_reopening_the_neighbor() {
     run(&[
         receive(b"AAA\r\nBBB\r\nC\x1b[CX\r\n", "AAA\r\nBBB\r\nC!![[CUF]]!!X\r\n", "AAA\r\nBBB\r\nC X\r\n"), // 0
         receive(b"\x1b[1;3HAB\x1b[2;3HBC\x1b[2;1H\x1b[M", "!![[CUP:1;3]]!!AB!![[CUP:2;3]]!!BC!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         Resize(5, 100, ""), // 2
         receive(b"\x1b[1;4H!\x1b[H\n", "!![[CUP:1;4]]!!!!![[CUP]]!!\n", "A!\n"), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         receive(b"\x1b[2;1HZ\r\n", "!![[CUP:2;1]]!!Z\r\n", "Z\r\n"), // 5
         Stop("", ""), // 6
         receive(b"\x1b[H!\x1b[H\n", "!![[CUP]]!!!!![[CUP]]!!\n", "!AC\n"), // 7
@@ -2825,7 +2825,7 @@ fn lf_breaks_the_scope_at_the_cursor_and_resize_omits_recorded_padding() {
         receive(b"\x1b[1;3HAB\x1b[2;3HBC\x1b[2;1H\x1b[M", "!![[CUP:1;3]]!!AB!![[CUP:2;3]]!!BC!![[CUP:2;1]]!!!![[DL]]!!", ""), // 2
         Resize(5, 100, ""), // 3
         receive(b"\x1b[1;4H\n", "!![[CUP:1;4]]!!\n", "AC\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         receive(b"\x1b[2;1HZ\r\n", "!![[CUP:2;1]]!!Z\r\n", "Z\r\n"), // 6
         Stop("", ""), // 7
         receive(b"C\x1b[CX\r\n", "C!![[CUF]]!!X\r\n", "C X\r\n"), // 8
@@ -2843,7 +2843,7 @@ fn lf_breaks_the_scope_at_the_cursor_and_resize_omits_recorded_padding() {
         (3, 100, 100, &[0, 8, 2, 3, 4, 5, 9, 5, 7]),
         (3, 100, 100, &[0, 8, 2, 3, 10, 11, 5, 9, 5, 7]),
         (3, 100, 100, &[12, 13, 3, 14, 5, 9, 5, 15]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (3, 100, 100, &[12, 13, 3, 14, 5, 17, 16, 9, 5, 7]),
     ]);
 }
@@ -2854,7 +2854,7 @@ fn lf_inside_a_reflowed_cursor_gap_does_not_reopen_the_recorded_prefix() {
         receive(b"AB\x1b[4CC", "AB!![[CUF:4]]!!C", ""), // 0
         Resize(3, 24, ""), // 1
         receive(b"\x1b[2;1H\n", "!![[CUP:2;1]]!!\n", "AB    C\n"), // 2
-        Flush, // 3
+        CheckCutoff, // 3
         Stop("", ""), // 4
         receive("AB\u{feff}\x1b[4CC".as_bytes(), "AB\u{feff}!![[CUF:4]]!!C", ""), // 5
         receive(b"\x1b[2;1H\n", "!![[CUP:2;1]]!!\n", "AB\u{feff}    C\n"), // 6
@@ -2875,7 +2875,7 @@ fn narrowing_preserves_a_revision_when_a_received_space_crosses_the_wrap() {
         Resize(82, 24, ""), // 2
         receive(b"\x1b[2;1H\x1b[L\x1b[2;1H\n", "!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:2;1]]!!\n", "AC\n"), // 3
         receive(b"\x1b[2;82HQ ", "!![[CUP:2;82]]!!Q ", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "Q "), // 6
         Resize(45, 24, ""), // 7
         receive(b"\x1b[2;82HQZ", "!![[CUP:2;82]]!!QZ", ""), // 8
@@ -2958,7 +2958,7 @@ fn pending_inserted_row_splits_survive_restoration_order_and_width_changes() {
         Resize(3, 24, ""), // 9
         receive(b"\x1b[1;3H\x1b[X", "!![[CUP:1;3]]!!!![[ECH]]!!", ""), // 10
         receive(b"\x1b[2;1Hq\r\n", "!![[CUP:2;1]]!!q\r\n", "q\r\n"), // 11
-        Flush, // 12
+        CheckCutoff, // 12
     ], &[
         (3, 24, 100, &[0, 1, 2, 3, 4]),
         (3, 24, 100, &[0, 1, 5, 3, 4]),
@@ -2977,7 +2977,7 @@ fn projected_continuations_keep_their_spacing_after_repeated_width_changes() {
         Resize(80, 24, ""), // 5
         Resize(81, 28, ""), // 6
         receive(b"\x1b[1;79H\x1b[1K\x1b[1;80H\x1b[X", "!![[CUP:1;79]]!!!![[EL:1]]!!!![[CUP:1;80]]!!!![[ECH]]!!", ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "Z"), // 9
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\n"), // 10
         Stop("", ""), // 11
@@ -3025,7 +3025,7 @@ fn recording_after_cell_edits_in_and_after_a_narrow_wrap() {
         receive(b"\x1b[2;1HT\x1b[2;1H\x1b[X", "!![[CUP:2;1]]!!T!![[CUP:2;1]]!!!![[ECH]]!!", ""), // 6
         Resize(4, 24, ""), // 7
         both_record(""), // 8
-        Flush, // 9
+        CheckCutoff, // 9
         Stop("", "Z"), // 10
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\n"), // 11
         Stop("", ""), // 12
@@ -3103,7 +3103,7 @@ fn recording_distinguishes_interior_erases_from_projected_wrap_padding() {
         Resize(4, 28, ""), // 7
         receive(b"\x1b[1;4H\x1b[X", "!![[CUP:1;4]]!!!![[ECH]]!!", ""), // 8
         Resize(4, 24, ""), // 9
-        Flush, // 10
+        CheckCutoff, // 10
         Stop("", "T U\r\nZ"), // 11
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "T U\r\nZ\r\n"), // 12
         Stop("", ""), // 13
@@ -3178,7 +3178,7 @@ fn recording_keeps_blank_provenance_when_erasing_reflowed_cells() {
         Resize(3, 28, ""), // 5
         receive(b"\x1b[1;2H ", "!![[CUP:1;2]]!! ", ""), // 6
         Resize(4, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", " \r\nZ"), // 9
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", " \r\nZ\r\n"), // 10
         Stop("", ""), // 11
@@ -3260,7 +3260,7 @@ fn recording_keeps_covered_text_when_reflow_projects_a_gap() {
         Resize(4, 28, ""), // 7
         Resize(3, 28, ""), // 8
         Resize(4, 24, ""), // 9
-        Flush, // 10
+        CheckCutoff, // 10
         Resize(5, 28, ""), // 11
         Stop("", "T\r\nZ"), // 12
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "T\r\nZ\r\n"), // 13
@@ -3289,7 +3289,7 @@ fn recording_keeps_covered_text_when_reflow_projects_a_gap() {
         (80, 24, 100, &[16, 17, 2, 31, 4, 18, 19, 20, 18, 21, 10, 22, 21, 10, 10, 23]),
         (80, 24, 100, &[16, 17, 2, 31, 4, 18, 19, 20, 18, 21, 10, 22, 21, 24, 10, 10, 14]),
         (80, 24, 100, &[16, 17, 2, 31, 4, 18, 19, 20, 18, 21, 10, 22, 21, 25, 10, 10, 14]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (4, 24, 100, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 26, 27, 11, 9, 10, 10, 14]),
         (4, 24, 100, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 26, 27, 11, 9, 28, 10, 10, 14]),
         (4, 24, 100, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 26, 27, 11, 9, 29, 10, 10, 14]),
@@ -3313,7 +3313,7 @@ fn recording_keeps_pending_wraps_through_width_round_trips() {
         receive(b"\x1b[1;4H\x1b[X", "!![[CUP:1;4]]!!!![[ECH]]!!", ""), // 8
         Resize(4, 24, ""), // 9
         both_record(""), // 10
-        Flush, // 11
+        CheckCutoff, // 11
         Stop("", "T界\r\nZ"), // 12
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "T界\r\nZ\r\n"), // 13
         Stop("", ""), // 14
@@ -3418,7 +3418,7 @@ fn recording_keeps_spelling_and_endings_after_resized_wrap_edits() {
         Resize(3, 28, ""), // 7
         receive(b"\x1b[1;3H\x1b[X", "!![[CUP:1;3]]!!!![[ECH]]!!", ""), // 8
         Resize(4, 24, ""), // 9
-        Flush, // 10
+        CheckCutoff, // 10
         Stop("", "Z"), // 11
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\n"), // 12
         Stop("", ""), // 13
@@ -3497,7 +3497,7 @@ fn recording_preserves_body_and_line_endings_through_intermediate_widths() {
         Resize(2, 28, ""), // 5
         receive("\x1b[2;1H界\x1b[1;2H界".as_bytes(), "!![[CUP:2;1]]!!界!![[CUP:1;2]]!!界", ""), // 6
         Resize(4, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "界\r\nZ"), // 9
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "界\r\nZ\r\n"), // 10
         Stop("", ""), // 11
@@ -3583,7 +3583,7 @@ fn recording_preserves_body_and_line_endings_through_intermediate_widths() {
         (80, 24, 100, &[27, 28, 2, 3, 4, 29, 41, 31, 8, 42, 31, 8, 8, 43]),
         (80, 24, 100, &[27, 28, 2, 3, 4, 29, 41, 31, 8, 42, 31, 44, 8, 8, 11]),
         (80, 24, 100, &[27, 28, 2, 3, 4, 29, 41, 31, 8, 42, 31, 45, 8, 8, 11]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (4, 24, 100, &[0, 1, 2, 52, 4, 5, 13, 7, 8, 46, 47, 5, 18, 7, 8, 8, 11]),
         (4, 24, 100, &[0, 1, 2, 52, 4, 5, 13, 7, 8, 46, 47, 5, 18, 7, 48, 8, 8, 11]),
         (4, 24, 100, &[0, 1, 2, 52, 4, 5, 13, 7, 8, 46, 47, 5, 18, 7, 49, 8, 8, 11]),
@@ -3615,7 +3615,7 @@ fn recording_preserves_cell_edit_scope_at_intermediate_widths() {
         Resize(4, 28, ""), // 7
         receive(b"\x1b[1;2H\x1b[3P", "!![[CUP:1;2]]!!!![[DCH:3]]!!", ""), // 8
         Resize(4, 24, ""), // 9
-        Flush, // 10
+        CheckCutoff, // 10
         Stop("", "Z"), // 11
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\n"), // 12
         Stop("", ""), // 13
@@ -3703,7 +3703,7 @@ fn recording_preserves_gaps_around_surviving_cells_after_reflow() {
         Resize(4, 28, ""), // 7
         receive(b"\x1b[1;4H\x1b[X", "!![[CUP:1;4]]!!!![[ECH]]!!", ""), // 8
         Resize(4, 24, ""), // 9
-        Flush, // 10
+        CheckCutoff, // 10
         Stop("", "T\r\nZ"), // 11
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "T\r\nZ\r\n"), // 12
         Stop("", ""), // 13
@@ -3788,7 +3788,7 @@ fn recording_preserves_wrap_columns_across_shrink_and_expand() {
         receive("\x1b[2;1HT界".as_bytes(), "!![[CUP:2;1]]!!T界", ""), // 6
         Resize(4, 24, ""), // 7
         both_record(""), // 8
-        Flush, // 9
+        CheckCutoff, // 9
         Stop("", "T界\r\nZ"), // 10
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "T界\r\nZ\r\n"), // 11
         Stop("", ""), // 12
@@ -3912,7 +3912,7 @@ fn reflow_after_a_wrap_space_and_an_edge_overwrite_keeps_both_ends() {
         receive(b"\x1b[2;6HQ ", "!![[CUP:2;6]]!!Q ", ""), // 4
         Resize(4, 24, ""), // 5
         receive(b"\x1b[1;4HZZ", "!![[CUP:1;4]]!!ZZ", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         Stop("", "ZZ    Q "), // 8
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "ZZ    Q \r\n"), // 9
         Stop("", ""), // 10
@@ -3948,7 +3948,7 @@ fn reflow_after_deleting_the_start_of_an_edge_revision_keeps_its_tail() {
         receive(b"\x1b[2;6HQ ", "!![[CUP:2;6]]!!Q ", ""), // 4
         Resize(4, 24, ""), // 5
         receive(b"\x1b[1;4HZZ\x1b[H\x1b[M", "!![[CUP:1;4]]!!ZZ!![[CUP]]!!!![[DL]]!!", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         Stop("", "Z    Q "), // 8
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "Z    Q \r\n"), // 9
         Stop("", ""), // 10
@@ -4003,7 +4003,7 @@ fn reflow_after_erasing_and_deleting_by_an_edge_write_keeps_the_submitted_prefix
         receive(b"\x1b[2;1H\x1b[L\x1b[2;1H\n", "!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:2;1]]!!\n", "AC\n"), // 3
         Resize(4, 24, ""), // 4
         receive(b"\x1b[1;4HZZ\x1b[2;1H\x1b[X\x1b[3;1H\x1b[M", "!![[CUP:1;4]]!!ZZ!![[CUP:2;1]]!!!![[ECH]]!!!![[CUP:3;1]]!!!![[DL]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "Z"), // 7
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "Z\r\n"), // 8
         Stop("", ""), // 9
@@ -4042,7 +4042,7 @@ fn reflow_after_submission_preserves_covered_and_revised_columns() {
         receive("\x1b[3;4H\u{feff}".as_bytes(), "!![[CUP:3;4]]!!\u{feff}", ""), // 6
         Resize(12, 24, ""), // 7
         receive(b"\x1b[1;6H\x1b[7P", "!![[CUP:1;6]]!!!![[DCH:7]]!!", ""), // 8
-        Flush, // 9
+        CheckCutoff, // 9
         Resize(5, 28, ""), // 10
         Stop("", "Z"), // 11
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\n"), // 12
@@ -4106,7 +4106,7 @@ fn reflow_after_submission_preserves_covered_and_revised_columns() {
         (12, 24, 1400, &[0, 1, 2, 49, 4, 36, 37, 7, 9, 38, 7, 9, 9, 39]),
         (12, 24, 1400, &[0, 1, 2, 49, 4, 36, 37, 7, 9, 38, 7, 40, 9, 9, 13]),
         (12, 24, 1400, &[0, 1, 2, 49, 4, 36, 37, 7, 9, 38, 7, 41, 9, 9, 13]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (12, 24, 1400, &[0, 1, 2, 49, 4, 5, 6, 7, 8, 9, 42, 43, 10, 7, 9, 9, 13]),
         (12, 24, 1400, &[0, 1, 2, 49, 4, 5, 6, 7, 8, 9, 42, 43, 10, 7, 44, 9, 9, 13]),
         (12, 24, 1400, &[0, 1, 2, 49, 4, 5, 6, 7, 8, 9, 42, 43, 10, 7, 45, 9, 9, 13]),
@@ -4138,7 +4138,7 @@ fn reflow_does_not_change_which_spans_are_pending_after_edge_edits() {
         Resize(4, 24, ""), // 4
         receive(b"\x1b[1;4HZZ\x1b[2;1H\x1b[X\x1b[3;1H\x1b[M\x1b[2;1H!", "!![[CUP:1;4]]!!ZZ!![[CUP:2;1]]!!!![[ECH]]!!!![[CUP:3;1]]!!!![[DL]]!!!![[CUP:2;1]]!!", ""), // 5
         SplitReceive(b"\x1b[2;1H\x1b[X", "!", "", "!![[CUP:2;1]]!!!![[ECH]]!!", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         Stop("", "Z"), // 8
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "Z\r\n"), // 9
         Stop("", ""), // 10
@@ -4214,7 +4214,7 @@ fn reflow_does_not_extend_an_anchor_across_omitted_padding() {
         Resize(41, 28, ""), // 7
         receive(b"\x1b[2;36H\x1b[3X", "!![[CUP:2;36]]!!!![[ECH:3]]!!", ""), // 8
         Resize(80, 24, ""), // 9
-        Flush, // 10
+        CheckCutoff, // 10
         Stop("", "\u{feff}K Y\r\nZ"), // 11
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\u{feff}K Y\r\nZ\r\n"), // 12
         Stop("", ""), // 13
@@ -4253,7 +4253,7 @@ fn reflow_does_not_extend_an_anchor_across_omitted_padding() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 10, 7, 5, 18, 17, 16, 9, 12, 10, 10, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 10, 7, 5, 18, 17, 16, 9, 14, 10, 10, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 10, 7, 5, 18, 17, 16, 9, 15, 10, 10, 13]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 10, 19, 20, 7, 5, 8, 9, 10, 10, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 10, 19, 20, 7, 5, 8, 9, 21, 10, 10, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 10, 19, 20, 7, 5, 8, 9, 22, 10, 10, 13]),
@@ -4270,7 +4270,7 @@ fn reflow_does_not_extend_an_anchor_across_omitted_padding() {
 }
 
 #[test]
-fn reflow_does_not_reopen_a_body_already_submitted_by_flush() {
+fn reflow_does_not_reopen_a_body_already_submitted_by_lf() {
     run(&[
         verbatim("\r\nBBBB", "\r\n"), // 0
         Resize(6, 24, ""), // 1
@@ -4279,7 +4279,7 @@ fn reflow_does_not_reopen_a_body_already_submitted_by_flush() {
         Resize(4, 24, ""), // 4
         receive(b"\x1b[2;1H\x1b[M\x1b[1;3H!", "!![[CUP:2;1]]!!!![[DL]]!!!![[CUP:1;3]]!!", ""), // 5
         Resize(5, 24, ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         Stop("!![[FRG:hex=21]]!!", "!"), // 8
         Resize(2, 24, ""), // 9
         verbatim(&["\r\n", "B".repeat(80).as_str()].concat(), "\r\n"), // 10
@@ -4298,7 +4298,7 @@ fn reflow_does_not_reopen_a_body_already_submitted_by_flush() {
         (4, 24, 100, &[0, 1, 2, 3, 4, 5, 6, 7, 9, 6, 7, 7, 8]),
         (80, 24, 100, &[10, 11, 12, 13, 14, 15, 16, 7, 7, 7, 8]),
         (80, 24, 100, &[10, 11, 12, 13, 14, 15, 16, 7, 17, 16, 7, 7, 8]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (4, 24, 100, &[0, 1, 2, 3, 4, 5, 6, 7, 18, 19, 9, 6, 7, 7, 20]),
         (80, 24, 100, &[10, 11, 12, 13, 14, 15, 16, 7, 18, 19, 17, 16, 7, 7, 20]),
     ]);
@@ -4312,7 +4312,7 @@ fn reflow_does_not_reopen_a_submitted_neighbor_after_an_edge_overwrite() {
         Resize(6, 24, ""), // 2
         receive(b"\x1b[2;1H\x1b[L\x1b[2;1H\n", "!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:2;1]]!!\n", "AC\n"), // 3
         receive(b"\x1b[2;6HQ \x1b[1;6HFF\x1b[H\n\x1b[1;6HZZ\x1b[3;1H\x1b[L", "!![[CUP:2;6]]!!Q !![[CUP:1;6]]!!FF!![[CUP]]!!\n!![[CUP:1;6]]!!ZZ!![[CUP:3;1]]!!!![[IL]]!!", "FF    Q \n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "ZZ"), // 6
         Resize(3, 24, ""), // 7
         receive(["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\nC\x1b[78CX\r\n"].concat().as_bytes(), &["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\nC!![[CUF:78]]!!X\r\n"].concat(), &["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\nC", " ".repeat(78).as_str(), "X\r\n"].concat()), // 8
@@ -4331,7 +4331,7 @@ fn reflow_does_not_reopen_a_submitted_neighbor_after_an_edge_overwrite() {
 }
 
 #[test]
-fn reflow_does_not_turn_a_midline_flush_into_an_independent_line() {
+fn reflow_does_not_turn_a_midline_capture_into_an_independent_line() {
     run(&[
         verbatim("ABC", ""), // 0
         receive(b"\x1b[?1049h\x1b[?1049l", "!![[SM:?1049]]!!!![[RM:?1049]]!!", "ABC"), // 1
@@ -4361,7 +4361,7 @@ fn reflow_keeps_a_column_insertion_that_extends_a_recorded_tab() {
 }
 
 #[test]
-fn reflow_keeps_a_flushed_neighbor_unfinalized() {
+fn reflow_keeps_a_captured_neighbor_unfinalized() {
     run(&[
         verbatim("ABC\r\nDEF", "ABC\r\n"), // 0
         receive(b"\x1b[?1049h\x1b[?1049l", "!![[SM:?1049]]!!!![[RM:?1049]]!!", "DEF"), // 1
@@ -4381,13 +4381,13 @@ fn reflow_keeps_a_flushed_neighbor_unfinalized() {
 }
 
 #[test]
-fn reflow_keeps_an_edited_prefix_when_a_flushed_end_meets_a_newline() {
+fn reflow_keeps_an_edited_prefix_when_a_captured_end_meets_a_newline() {
     run(&[
         receive(b"ABC\x1b[?1049h\x1b[?1049l", "ABC!![[SM:?1049]]!!!![[RM:?1049]]!!", "ABC"), // 0
         receive(b"FG\x1b[2M\x1b[H\r\n", "FG!![[DL:2]]!!!![[CUP]]!!\r\n", "\r\n"), // 1
         Resize(7, 10, ""), // 2
         receive(b"Q\x1b[1;7HZZ", "Q!![[CUP:1;7]]!!ZZ", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "ZZ"), // 5
         Resize(8, 10, ""), // 6
     ], &[
@@ -4405,7 +4405,7 @@ fn reflow_keeps_column_edit_boundaries_even_when_one_record_is_empty() {
         Resize(6, 24, ""), // 2
         receive(b"\x1b[H\x1b[2P", "!![[CUP]]!!!![[DCH:2]]!!", ""), // 3
         Resize(5, 24, ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "CGI  M"), // 6
         both_record("ABC\r\nDEF\r\nGHI\r\n"), // 7
         receive(b"\x1b[1;3HCD\x1b[2;3HFG\x1b[2;1H\x1b[M", "!![[CUP:1;3]]!!CD!![[CUP:2;3]]!!FG!![[CUP:2;1]]!!!![[DL]]!!", ""), // 8
@@ -4429,7 +4429,7 @@ fn reflow_keeps_display_addresses_and_the_spelling_of_edited_gaps() {
         receive("\x1b[2;4H界\x1b[H\x1b[@".as_bytes(), "!![[CUP:2;4]]!!界!![[CUP]]!!!![[ICH]]!!", ""), // 6
         Resize(12, 28, ""), // 7
         Resize(12, 24, ""), // 8
-        Flush, // 9
+        CheckCutoff, // 9
         Stop("", "界\r\nZ"), // 10
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "界\r\nZ\r\n"), // 11
         Stop("", ""), // 12
@@ -4537,7 +4537,7 @@ fn reflow_keeps_edits_local_to_a_surviving_record() {
         receive(b"\x1b[1;3HCD\x1b[2;3HFG\x1b[2;1H\x1b[M", "!![[CUP:1;3]]!!CD!![[CUP:2;3]]!!FG!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         Resize(4, 10, ""), // 2
         receive(b"\x1b[H!", "!![[CUP]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("!![[FRG:hex=21]]!!", "!CG"), // 5
         receive(b"\x1b[1;4H!", "!![[CUP:1;4]]!!", ""), // 6
         Stop("!![[FRG:hex=21]]!!", "C!"), // 7
@@ -4556,7 +4556,7 @@ fn reflow_keeps_shortened_records_after_a_grouped_delete() {
         receive(b"\x1b[H", "!![[CUP]]!!", ""), // 3
         receive(b"\x1b[3M", "!![[DL:3]]!!", ""), // 4
         Resize(3, 5, ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", ""), // 7
         receive(b"\x1b[M\x1b[M\x1b[M", "!![[DL]]!!!![[DL]]!!!![[DL]]!!", ""), // 8
     ], &[
@@ -4576,7 +4576,7 @@ fn reflow_keeps_the_empty_ending_with_its_addressed_fragment() {
         receive(b"\x1b[4H\r\n", "!![[CUP:4]]!!\r\n", "\r\n"), // 5
         receive(b"\x1b[5H\r\n", "!![[CUP:5]]!!\r\n", "\r\n"), // 6
         receive(b"\x1b[5;1H\r\n", "!![[CUP:5;1]]!!\r\n", "\r\n"), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", ""), // 9
         Resize(5, 24, ""), // 10
         both_record(&["A".repeat(80).as_str(), "B".repeat(80).as_str(), "C".repeat(80).as_str(), "\r\n"].concat()), // 11
@@ -4599,7 +4599,7 @@ fn reflow_keeps_the_pending_edge_text_and_the_line_that_owns_crlf() {
         Resize(6, 24, ""), // 2
         receive(b"\x1b[1;6HFF\x1b[2;1H\x1b[L\x1b[1;6H\x1b[X\x1b[H\x1b[P", "!![[CUP:1;6]]!!FF!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:1;6]]!!!![[ECH]]!!!![[CUP]]!!!![[DCH]]!!", ""), // 3
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "AC\r\nF\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         Resize(4, 24, ""), // 7
         Resize(5, 24, ""), // 8
@@ -4655,7 +4655,7 @@ fn reflow_keeps_the_space_and_the_body_on_either_side_of_an_inserted_row() {
         Resize(6, 24, ""), // 2
         receive(b"\x1b[1;6HFF\x1b[2;1H\x1b[L\x1b[1;6H\x1b[X", "!![[CUP:1;6]]!!FF!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:1;6]]!!!![[ECH]]!!", ""), // 3
         receive(b"\x1b[3;1H\r\n", "!![[CUP:3;1]]!!\r\n", "AC\r\nF\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         Resize(8, 24, ""), // 7
         Resize(5, 24, ""), // 8
@@ -4703,7 +4703,7 @@ fn reflow_maps_each_displayed_ending_and_preserves_interior_spaces() {
         Resize(3, 28, ""), // 5
         receive(b"\x1b[3;3HT\x1b[2;1H\t\x1b[2;2H\x1b[P", "!![[CUP:3;3]]!!T!![[CUP:2;1]]!!\t!![[CUP:2;2]]!!!![[DCH]]!!", ""), // 6
         Resize(8, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "     T\r\nZ"), // 9
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "     T\r\nZ\r\n"), // 10
         Stop("", ""), // 11
@@ -4830,7 +4830,7 @@ fn reflow_maps_each_displayed_ending_and_preserves_interior_spaces() {
         (80, 24, 1400, &[31, 32, 2, 76, 4, 33, 62, 35, 67, 63, 35, 8, 8, 11]),
         (80, 24, 1400, &[31, 32, 2, 76, 4, 33, 62, 35, 67, 63, 35, 44, 8, 8, 11]),
         (80, 24, 1400, &[31, 32, 2, 76, 4, 33, 62, 35, 67, 63, 35, 45, 8, 8, 11]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (5, 24, 1400, &[13, 14, 2, 3, 4, 15, 39, 17, 8, 68, 69, 24, 17, 8, 8, 11]),
         (5, 24, 1400, &[13, 14, 2, 3, 4, 15, 39, 17, 8, 68, 69, 24, 17, 44, 8, 8, 11]),
         (5, 24, 1400, &[13, 14, 2, 3, 4, 15, 39, 17, 8, 68, 69, 24, 17, 45, 8, 8, 11]),
@@ -4857,7 +4857,7 @@ fn reflow_of_two_edge_writes_keeps_the_unchanged_submitted_span() {
         Resize(6, 24, ""), // 2
         receive(b"\x1b[2;1H\x1b[L\x1b[2;1H\n", "!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:2;1]]!!\n", "AC\n"), // 3
         receive(b"\x1b[2;6HQ \x1b[1;6HFF", "!![[CUP:2;6]]!!Q !![[CUP:1;6]]!!FF", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "FF    Q "), // 6
         receive(b"\x1b[2;1H\r\n", "!![[CUP:2;1]]!!\r\n", "FF    Q \r\n"), // 7
         Stop("", ""), // 8
@@ -4897,7 +4897,7 @@ fn reflow_preserves_a_finalized_format_after_an_erased_wrap() {
         receive("\u{feff}\x1b[2H\r\n".as_bytes(), "\u{feff}!![[CUP:2]]!!\r\n", "A   \u{feff}\r\n"), // 2
         Resize(3, 24, ""), // 3
         Resize(4, 24, ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "\r\n"), // 7
         Resize(5, 24, ""), // 8
@@ -4947,7 +4947,7 @@ fn reflow_preserves_display_addresses_and_edits_to_submitted_padding() {
         Resize(40, 28, ""), // 5
         receive("\x1b[1;40HT界\x1b[H\x1b[P".as_bytes(), "!![[CUP:1;40]]!!T界!![[CUP]]!!!![[DCH]]!!", ""), // 6
         Resize(80, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "T 界\r\nZ"), // 9
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "T 界\r\nZ\r\n"), // 10
         Stop("", ""), // 11
@@ -5049,7 +5049,7 @@ fn reflow_preserves_display_addresses_and_edits_to_submitted_padding() {
         (12, 24, 1400, &[17, 18, 2, 71, 4, 60, 61, 22, 8, 8, 62]),
         (12, 24, 1400, &[17, 18, 2, 71, 4, 60, 61, 22, 63, 8, 8, 11]),
         (12, 24, 1400, &[17, 18, 2, 71, 4, 60, 61, 22, 64, 8, 8, 11]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (8, 24, 1400, &[26, 27, 2, 72, 4, 28, 29, 30, 8, 65, 66, 31, 30, 32, 8, 8, 11]),
         (8, 24, 1400, &[26, 27, 2, 72, 4, 28, 29, 30, 8, 65, 66, 31, 30, 32, 67, 8, 8, 11]),
         (8, 24, 1400, &[26, 27, 2, 72, 4, 28, 29, 30, 8, 65, 66, 31, 30, 32, 68, 8, 8, 11]),
@@ -5080,7 +5080,7 @@ fn reflow_preserves_pending_text_after_an_erased_split_prefix() {
         Resize(4, 24, ""), // 3
         receive(b"\x1b[1;2r\x1b[S\x1b[r", "!![[CSI:\"1;2r\"]]!!!![[SU]]!!!![[CSI:\"r\"]]!!", ""), // 4
         receive(b"\x1b[4;1H\r\n", "!![[CUP:4;1]]!!\r\n", "\r\n"), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", ""), // 7
         receive(b"\x1b[1;2r\x1b[2T\x1b[r", "!![[CSI:\"1;2r\"]]!!!![[SD:2]]!!!![[CSI:\"r\"]]!!", ""), // 8
         receive(b"\x1b[4H$\x1b[4HC", "!![[CUP:4]]!!$!![[CUP:4]]!!C", ""), // 9
@@ -5114,7 +5114,7 @@ fn reflow_preserves_the_body_of_a_shortened_edge_at_each_width() {
         receive(b"\x1b[1;6HFF\x1b[2;1H\x1b[L\x1b[1;6H", "!![[CUP:1;6]]!!FF!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:1;6]]!!", ""), // 3
         receive(b"\x1b[X\x1b[H\x1b[P", "!![[ECH]]!!!![[CUP]]!!!![[DCH]]!!", ""), // 4
         Resize(5, 24, ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", "AC\r\nF"), // 7
         verbatim("XY", ""), // 8
         receive(b"\x1b[3;6H\n", "!![[CUP:3;6]]!!\n", "ACXY\r\nF\n"), // 9
@@ -5148,7 +5148,7 @@ fn reflow_preserves_the_recording_boundaries_of_a_trimmed_wrap() {
         receive(b"\x1b[2;2H\r\n", "!![[CUP:2;2]]!!\r\n", "Y\r\n"), // 2
         receive(b"\x1b[4;1HZ\x1b[H!", "!![[CUP:4;1]]!!Z!![[CUP]]!!", ""), // 3
         SplitReceive(b"\x1b[1;2H\x1b[1K", "!", "", "!![[CUP:1;2]]!!!![[EL:1]]!!", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "Z"), // 6
         SplitReceive(b"\x1b[H\x1b[P", "!", "", "!![[CUP]]!!!![[DCH]]!!", ""), // 7
         SplitReceive(b"\x1b[H\x1b[@\r\n", "!", "", "!![[CUP]]!!!![[ICH]]!!\r\n", "!\r\nZ\r\n"), // 8
@@ -5202,7 +5202,7 @@ fn reflow_preserves_the_text_of_a_restored_or_shortened_prefix() {
         Resize(5, 24, ""), // 5
         receive("\x1b[1;3H\x1b[X\x1b[1;2H界".as_bytes(), "!![[CUP:1;3]]!!!![[ECH]]!!!![[CUP:1;2]]!!界", ""), // 6
         Resize(4, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "界\r\nZ"), // 9
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "界\r\nZ\r\n"), // 10
         Stop("", ""), // 11
@@ -5263,7 +5263,7 @@ fn reflow_retains_original_positions_but_releases_temporary_projections() {
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         Resize(40, 28, ""), // 5
         receive(b"\x1b[2;31HK\x1b[3;1HX", "!![[CUP:2;31]]!!K!![[CUP:3;1]]!!X", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         receive(b"\x1b[3;12HA", "!![[CUP:3;12]]!!A", ""), // 8
         Resize(79, 28, ""), // 9
         receive(b"\x1b[2;13H\x1b[X", "!![[CUP:2;13]]!!!![[ECH]]!!", ""), // 10
@@ -5355,7 +5355,7 @@ fn reflow_retains_original_positions_but_releases_temporary_projections() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 22, 7, 8, 7, 20, 21, 11, 24, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 22, 7, 8, 7, 20, 21, 11, 25, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 22, 7, 8, 7, 20, 21, 11, 26, 7, 7, 14]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 27, 28, 8, 9, 10, 11, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 27, 28, 8, 9, 10, 11, 29, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 27, 28, 8, 9, 10, 11, 30, 7, 7, 14]),
@@ -5432,7 +5432,7 @@ fn reflow_round_trip_keeps_a_pending_survivor_separate() {
         receive(b"\x1b[2;1H\x1b[M", "!![[CUP:2;1]]!!!![[DL]]!!", ""), // 3
         both_record("\r\n"), // 4
         Resize(3, 10, ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", ""), // 7
         receive(b"\x1b[1;2H\x1b[K", "!![[CUP:1;2]]!!!![[EL]]!!", ""), // 8
     ], &[
@@ -5453,7 +5453,7 @@ fn reflowed_edge_edits_keep_the_next_record_and_its_ending() {
         Resize(5, 24, ""), // 5
         Resize(4, 24, ""), // 6
         receive(b"\x1b[1;4H\x1b[X", "!![[CUP:1;4]]!!!![[ECH]]!!", ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "Z"), // 9
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\n"), // 10
         Stop("", ""), // 11
@@ -5531,7 +5531,7 @@ fn repeated_reflow_during_an_edit_keeps_its_omitted_intervals() {
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         Resize(40, 28, ""), // 5
         receive(b"\x1b[2;31HK\x1b[3;1HY", "!![[CUP:2;31]]!!K!![[CUP:3;1]]!!Y", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         receive(b"\x1b[3;12HA", "!![[CUP:3;12]]!!A", ""), // 8
         Resize(81, 26, ""), // 9
         receive(b"\x1b[2;11H\x1b[X", "!![[CUP:2;11]]!!!![[ECH]]!!", ""), // 10
@@ -5567,7 +5567,7 @@ fn repeated_reflow_during_an_edit_keeps_its_omitted_intervals() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 17, 7, 18, 19, 21, 19, 20, 11, 7, 7, 27]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 17, 7, 18, 19, 21, 19, 20, 11, 28, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 17, 7, 18, 19, 21, 19, 20, 11, 29, 7, 7, 14]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 22, 23, 8, 9, 10, 11, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 22, 23, 8, 9, 10, 11, 24, 7, 7, 14]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 22, 23, 8, 9, 10, 11, 25, 7, 7, 14]),
@@ -5592,7 +5592,7 @@ fn resize_after_editing_a_shortened_row_keeps_its_pending_prefix() {
         receive(b"\x1b[2;1H\x1b[L\x1b[2;1H\n", "!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:2;1]]!!\n", "AC\n"), // 3
         Resize(4, 24, ""), // 4
         receive(b"\x1b[1;4HZZ\x1b[2;1H\x1b[X\x1b[3;1H\x1b[M\x1b[2;1H!", "!![[CUP:1;4]]!!ZZ!![[CUP:2;1]]!!!![[ECH]]!!!![[CUP:3;1]]!!!![[DL]]!!!![[CUP:2;1]]!!", ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("!![[FRG:hex=21]]!!", "Z!"), // 7
         SplitReceive(b"\x1b[2;1H\r\n", "!", "", "!![[CUP:2;1]]!!\r\n", "Z!\r\n"), // 8
         Stop("", ""), // 9
@@ -5628,7 +5628,7 @@ fn resize_after_revisiting_a_submitted_edge_keeps_the_pending_middle() {
         receive(b"\x1b[2;1H\x1b[L\x1b[2;1H\n", "!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:2;1]]!!\n", "AC\n"), // 3
         receive(b"\x1b[2;6HQ \x1b[1;6HFF\x1b[H\n", "!![[CUP:2;6]]!!Q !![[CUP:1;6]]!!FF!![[CUP]]!!\n", "FF    Q \n"), // 4
         Resize(4, 24, ""), // 5
-        Flush, // 6
+        CheckCutoff, // 6
         Stop("", ""), // 7
         Resize(7, 24, ""), // 8
         receive(["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\nC\x1b[78CX\r\n"].concat().as_bytes(), &["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\nC!![[CUF:78]]!!X\r\n"].concat(), &["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\nC", " ".repeat(78).as_str(), "X\r\n"].concat()), // 9
@@ -5657,7 +5657,7 @@ fn resize_preserves_a_submitted_inserted_row_and_pending_lower_body() {
         both_record(""), // 2
         Resize(6, 24, ""), // 3
         receive(b"\x1b[H\r\n", "!![[CUP]]!!\r\n", "\r\n"), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", ""), // 6
         both_record("QQQ\r\n"), // 7
         Resize(2, 24, ""), // 8
@@ -5687,7 +5687,7 @@ fn resizing_keeps_internal_padding_before_a_format_at_the_wrap_boundary() {
         both_record(&["A".repeat(80).as_str(), "\r\n", "B".repeat(80).as_str(), "\r\n", "C".repeat(80).as_str(), "\r\n"].concat()),
         receive("\x1b[1;80HAB\x1b[2;80HBC\x1b[2;1H\x1b[M\x1b[1;2H\x1b[79X\x1b[1;80H\u{feff}".as_bytes(), "!![[CUP:1;80]]!!AB!![[CUP:2;80]]!!BC!![[CUP:2;1]]!!!![[DL]]!!!![[CUP:1;2]]!!!![[ECH:79]]!!!![[CUP:1;80]]!!\u{feff}", ""),
         Resize(79, 100, ""),
-        Flush,
+        CheckCutoff,
         Stop("", "\u{feff} C"),
     ]);
 }
@@ -5700,7 +5700,7 @@ fn resplitting_a_received_wrap_retains_both_pending_fragments() {
         receive(b"\x1b[Hxxxx\x1b[H\r\n", "!![[CUP]]!!xxxx!![[CUP]]!!\r\n", "xxxx\r\n*\r\n"), // 2
         receive(b"\x1b[1;4HxYZ\x1b[2H\x1b[L", "!![[CUP:1;4]]!!xYZ!![[CUP:2]]!!!![[IL]]!!", ""), // 3
         both_record(""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Stop("", "x\r\nYZ"), // 6
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "x\r\nYZ\r\n"), // 7
         Stop("", ""), // 8
@@ -5764,7 +5764,7 @@ fn restoring_a_saved_wrap_after_ind_leaves_no_pending_recording() {
     run_sequence(3, 7, 100, &[
         both_record("AAABBB\r\n"),
         receive(b"\x1b[H!\x1b[H\x1bD\x1b[HA\x1b[1;3HAB", "!![[CUP]]!!!!![[CUP]]!!!![[ESC:\"D\"]]!!!![[CUP]]!!A!![[CUP:1;3]]!!AB", ""),
-        Flush,
+        CheckCutoff,
         Stop("", "AAB"),
     ]);
 }
@@ -5844,7 +5844,7 @@ fn returning_to_original_width_keeps_the_revision_after_ind_and_an_inserted_blan
         receive(b"\x1b[1;4HAB\x1b[2;4HBC\x1b[2;1H\x1b[M", "!![[CUP:1;4]]!!AB!![[CUP:2;4]]!!BC!![[CUP:2;1]]!!!![[DL]]!!", ""), // 1
         Resize(5, 24, ""), // 2
         receive(b"\x1b[2;2H?", "!![[CUP:2;2]]!!?", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         receive(b"\x1b[3;1H\n", "!![[CUP:3;1]]!!\n", "AC ?\n"), // 5
         receive(b"\x1b[2;5HFF", "!![[CUP:2;5]]!!FF", ""), // 6
         receive(b"\x1b[2;1H\x1bD\x1b[2;1H\x1b[L", "!![[CUP:2;1]]!!!![[ESC:\"D\"]]!!!![[CUP:2;1]]!!!![[IL]]!!", ""), // 7
@@ -5873,7 +5873,7 @@ fn returning_to_original_width_keeps_the_revision_after_ind_and_an_inserted_blan
         (80, 24, 100, &[12, 13, 14, 3, 4, 5, 15, 7, 16, 9, 4, 10]),
         (80, 24, 100, &[12, 13, 14, 3, 4, 5, 15, 7, 16, 14, 4, 4, 8]),
         (80, 24, 100, &[12, 13, 14, 3, 4, 5, 15, 7, 16, 14, 9, 4, 10]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (4, 24, 100, &[0, 1, 2, 3, 4, 17, 18, 19, 6, 7, 4, 4, 8]),
         (4, 24, 100, &[0, 1, 2, 3, 4, 17, 18, 19, 6, 7, 9, 4, 10]),
         (4, 24, 100, &[0, 1, 2, 3, 4, 17, 18, 19, 6, 7, 11, 4, 4, 8]),
@@ -5940,7 +5940,7 @@ fn surviving_columns_keep_received_spaces_when_an_erase_crosses_reflow() {
         receive(b"\x1b[2;32HJ\x1b[2;36H \x1b[2;38HK\x1b[3;1HY", "!![[CUP:2;32]]!!J!![[CUP:2;36]]!! !![[CUP:2;38]]!!K!![[CUP:3;1]]!!Y", ""), // 6
         receive(b"\x1b[2;32H\x1b[5X", "!![[CUP:2;32]]!!!![[ECH:5]]!!", ""), // 7
         Resize(80, 24, ""), // 8
-        Flush, // 9
+        CheckCutoff, // 9
         Stop("", "K  Y\r\nZ"), // 10
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "K  Y\r\nZ\r\n"), // 11
         Stop("", ""), // 12
@@ -6115,7 +6115,7 @@ fn surviving_columns_keep_received_spaces_when_an_erase_crosses_reflow() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 28, 9, 27, 26, 25, 24, 23, 22, 8, 30, 9, 9, 12]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 28, 9, 27, 26, 25, 24, 23, 22, 8, 31, 9, 9, 12]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 28, 9, 27, 26, 25, 24, 23, 22, 8, 32, 9, 9, 12]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 9, 33, 34, 7, 8, 9, 9, 12]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 9, 33, 34, 7, 8, 35, 9, 9, 12]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 9, 33, 34, 7, 8, 36, 9, 9, 12]),
@@ -6201,7 +6201,7 @@ fn surviving_positions_do_not_depend_on_glyph_width_or_initial_write_order() {
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         Resize(40, 28, ""), // 5
         receive("\x1b[2;31HK\x1b[3;1H界".as_bytes(), "!![[CUP:2;31]]!!K!![[CUP:3;1]]!!界", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         receive(b"\x1b[3;5HA\x1b[3;5H\x1b[X", "!![[CUP:3;5]]!!A!![[CUP:3;5]]!!!![[ECH]]!!", ""), // 8
         Resize(80, 24, ""), // 9
         Stop("", "K         界\r\nZ"), // 10
@@ -6255,7 +6255,7 @@ fn surviving_positions_do_not_depend_on_glyph_width_or_initial_write_order() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 16, 7, 17, 9, 32, 7, 7, 24]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 19, 7, 20, 9, 33, 7, 7, 24]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 22, 7, 20, 9, 33, 7, 7, 24]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 34, 35, 8, 9, 7, 7, 24]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 11, 7, 36, 35, 8, 9, 7, 7, 24]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 13, 7, 37, 35, 14, 9, 7, 7, 24]),
@@ -6284,7 +6284,7 @@ fn undoing_a_multirow_extension_keeps_submission_and_wrap_positions() {
         receive(b"\x1b[1;4HxyyyyZ\x1b[2H\x1b[L", "!![[CUP:1;4]]!!xyyyyZ!![[CUP:2]]!!!![[IL]]!!", ""), // 1
         receive(b"\x1b[3H\x1b[K", "!![[CUP:3]]!!!![[EL]]!!", ""), // 2
         receive(b"\x1b[4H\x1b[K", "!![[CUP:4]]!!!![[EL]]!!", ""), // 3
-        Flush, // 4
+        CheckCutoff, // 4
         Stop("", "x"), // 5
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "x\r\n"), // 6
         Stop("", ""), // 7
@@ -6417,7 +6417,7 @@ fn undoing_a_temporary_glyph_after_reflow_releases_only_its_new_gap() {
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         Resize(40, 28, ""), // 5
         receive(b"\x1b[2;31HK\x1b[3;1HY", "!![[CUP:2;31]]!!K!![[CUP:3;1]]!!Y", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         receive(b"\x1b[3;12HA", "!![[CUP:3;12]]!!A", ""), // 8
         Resize(80, 24, ""), // 9
         receive(b"\x1b[2;12H\x1b[X", "!![[CUP:2;12]]!!!![[ECH]]!!", ""), // 10
@@ -6436,7 +6436,7 @@ fn undoing_a_temporary_glyph_after_reflow_releases_only_its_new_gap() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 7, 7, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 7, 7, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 7, 7, 13]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 8, 9, 10, 7, 7, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 8, 9, 10, 18, 7, 7, 13]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 8, 9, 10, 19, 7, 7, 13]),
@@ -6452,7 +6452,7 @@ fn width_roundtrips_keep_the_gap_required_by_a_later_graphic() {
         receive(b"\x1b[HQ\x1b[2;2H\r\n\x1b[4;1HZ", "!![[CUP]]!!Q!![[CUP:2;2]]!!\r\n!![[CUP:4;1]]!!Z", &format!("Q{}Y\r\n", " ".repeat(79))), // 2
         Resize(40, 28, ""), // 3
         receive(b"\x1b[2;36H \x1b[3;1HX", "!![[CUP:2;36]]!! !![[CUP:3;1]]!!X", ""), // 4
-        Flush, // 5
+        CheckCutoff, // 5
         Resize(39, 28, ""), // 6
         Stop("", "     X\r\nZ"), // 7
         Resize(41, 28, ""), // 8
@@ -6462,7 +6462,7 @@ fn width_roundtrips_keep_the_gap_required_by_a_later_graphic() {
     ], &[
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 3, 5, 5, 7]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 8, 3, 5, 5, 7]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 9, 10, 6, 3, 5, 5, 11]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 9, 10, 8, 3, 5, 5, 11]),
     ]);
@@ -6479,7 +6479,7 @@ fn wrap_boundary_edits_keep_interior_spacing_and_the_targeted_record() {
         Resize(3, 28, ""), // 5
         receive(b"\x1b[1;3H\x1b[X", "!![[CUP:1;3]]!!!![[ECH]]!!", ""), // 6
         Resize(4, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         Stop("", "Z"), // 9
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "Z\r\n"), // 10
         Stop("", ""), // 11
@@ -6584,7 +6584,7 @@ fn writing_a_submitted_interior_space_preserves_the_rest_of_the_wrap() {
         Resize(10, 28, ""), // 5
         receive("\x1b[3;1HT\x1b[2;1H\u{feff}".as_bytes(), "!![[CUP:3;1]]!!T!![[CUP:2;1]]!!\u{feff}", ""), // 6
         Resize(20, 24, ""), // 7
-        Flush, // 8
+        CheckCutoff, // 8
         receive(b"\x1b[1;2H ", "!![[CUP:1;2]]!! ", ""), // 9
         Stop("", "         \u{feff}          T\r\nZ"), // 10
         receive(b"\x1b[1;1H\r\n", "!![[CUP:1;1]]!!\r\n", "         \u{feff}          T\r\nZ\r\n"), // 11
@@ -6609,7 +6609,7 @@ fn writing_a_submitted_interior_space_preserves_the_rest_of_the_wrap() {
         (20, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 8, 8, 15]),
         (20, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 16, 8, 8, 12]),
         (20, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 17, 8, 8, 12]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (20, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 19, 9, 8, 8, 20]),
         (20, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 19, 9, 21, 8, 8, 12]),
         (20, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 19, 9, 22, 8, 8, 12]),
@@ -6629,7 +6629,7 @@ fn writing_beyond_a_reflowed_head_does_not_promote_its_leading_gap() {
         receive(b"\x1b[4;1HZ", "!![[CUP:4;1]]!!Z", ""), // 4
         Resize(40, 28, ""), // 5
         receive(b"\x1b[2;31HK\x1b[3;1HX", "!![[CUP:2;31]]!!K!![[CUP:3;1]]!!X", ""), // 6
-        Flush, // 7
+        CheckCutoff, // 7
         receive(b"\x1b[3;12HA", "!![[CUP:3;12]]!!A", ""), // 8
         Resize(79, 28, ""), // 9
         receive(b"\x1b[2;15HB", "!![[CUP:2;15]]!!B", ""), // 10
@@ -6765,7 +6765,7 @@ fn writing_beyond_a_reflowed_head_does_not_promote_its_leading_gap() {
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 26, 7, 8, 9, 10, 7, 18, 12, 32, 7, 7, 15]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 26, 7, 8, 9, 10, 7, 18, 12, 33, 7, 7, 15]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 26, 7, 8, 9, 10, 7, 18, 12, 34, 7, 7, 15]),
-        // These paths pause and resume after the intermediate flushes.
+        // These paths pause and resume after cutoff preflight.
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 35, 36, 8, 9, 10, 11, 12, 7, 7, 15]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 35, 36, 8, 9, 10, 11, 12, 37, 7, 7, 15]),
         (80, 24, 1400, &[0, 1, 2, 3, 4, 5, 6, 7, 35, 36, 8, 9, 10, 11, 12, 38, 7, 7, 15]),

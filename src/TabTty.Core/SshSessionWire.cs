@@ -508,7 +508,7 @@ internal sealed partial class SshSessionWire : ISessionWire
                     stop.IsCancellationRequested || token.IsCancellationRequested))
                 {
                     case NativeSshChannelStartup.Decision.RequestShell:
-                        return terminalStartup.Accepted();
+                        return terminalStartup.RequestShell();
                     case NativeSshChannelStartup.Decision.FlushEof:
                         StartupEofPending = true;
                         return default;

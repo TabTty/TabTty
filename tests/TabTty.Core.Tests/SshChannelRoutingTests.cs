@@ -17,10 +17,10 @@ internal static class SshChannelRoutingTests
         wire.CommitTerminalOpen();
         await wire.ProcessAsync(Frame(91, 0, TerminalPeer), token);
 
-        var original = await BeginTransferAsync();
+        var original = await BeginTransferAsync(token);
         await RefuseSubsystemAsync(original);
 
-        var replacement = await BeginTransferAsync();
+        var replacement = await BeginTransferAsync(token);
         if (replacement.Id <= original.Id) throw new InvalidOperationException("Reused a retired SSH recipient.");
         for (byte kind = 91; kind <= 100; kind++)
         {
@@ -38,13 +38,39 @@ internal static class SshChannelRoutingTests
         await CheckReceiveCreditAsync(replacement.Id, TransferPeer);
         await RefuseSubsystemAsync(replacement);
 
-        async Task<(uint Id, Task<SftpClient> Client)> BeginTransferAsync()
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var cancelled = await BeginTransferAsync(stop.Token);
+        stop.Cancel();
+        try
         {
-            var opening = wire.OpenTransferAsync("utf-8", token);
+            using var client = await cancelled.Client.WaitAsync(token);
+            throw new InvalidOperationException("A cancelled subsystem request opened.");
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+        await packets.NextAsync(97, token);
+        await wire.ProcessAsync(Frame(99, cancelled.Id), token);
+        await wire.ProcessAsync(Frame(97, cancelled.Id), token);
+
+        var ended = await BeginTransferAsync(token);
+        await wire.ProcessAsync(Frame(96, ended.Id), token);
+        await packets.NextAsync(97, token);
+        await wire.ProcessAsync(Frame(97, ended.Id), token);
+        try
+        {
+            using var client = await ended.Client.WaitAsync(token);
+            throw new InvalidOperationException("SFTP opened after EOF during the subsystem request.");
+        }
+        catch (SftpException error) when (error.Failure == SftpFailure.Disconnected) { }
+
+        async Task<(uint Id, Task<SftpClient> Client)> BeginTransferAsync(CancellationToken cancellation)
+        {
+            var opening = wire.OpenTransferAsync("utf-8", cancellation);
             var packet = await packets.NextAsync(90, token);
             uint id = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(^12));
             await wire.ProcessAsync(Frame(91, id, TransferPeer), token);
-            await packets.NextAsync(98, token);
+            var request = await packets.NextAsync(98, token);
+            if (!request.AsSpan().SequenceEqual("\x62\0\0\0\x0b\0\0\0\x09subsystem\x01\0\0\0\x04sftp"u8))
+                throw new InvalidOperationException("Expected the SFTP subsystem request with want-reply.");
             return (id, opening);
         }
 

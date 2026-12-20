@@ -35,8 +35,25 @@ internal static class SftpNameTests
             await using var session = await TerminalSession.ConnectAsync(path, token, interaction);
             using var client = await session.OpenFileTransferAsync(token);
             CheckNames(client, encoding);
+            if (encoding == "jis") await UndecodableEntryKeepsItsWireNameAsync(client, token);
         }
         Console.WriteLine("PASS strict SFTP name and path conversion in JIS, CP932, EUC-JP and UTF-8");
+    }
+
+    private static async Task UndecodableEntryKeepsItsWireNameAsync(SftpClient client, CancellationToken token)
+    {
+        byte[] directory = await client.ResolveAsync("."u8.ToArray(), token);
+        byte[] component = "x\u001b("u8.ToArray();
+        byte[] path = SftpClient.Child(directory, component);
+        byte[] handle = await client.OpenAsync(path, true, token);
+        await client.CloseAsync(handle, token);
+        var entries = await client.ListAsync(directory, token);
+        byte[] listed = entries.Single(entry => entry.Name.AsSpan().SequenceEqual(component)).Name;
+        if (client.DisplayPath(listed) != "<bytes:781B28>")
+            throw new InvalidOperationException("A partial JIS designation exposed a truncated filename.");
+        await client.RemoveAsync(SftpClient.Child(directory, listed), false, token);
+        if (await client.StatAsync(path, token) is not null)
+            throw new InvalidOperationException("The remote operation did not use the original bytes.");
     }
 
     private static void CheckNames(SftpClient client, string encoding)

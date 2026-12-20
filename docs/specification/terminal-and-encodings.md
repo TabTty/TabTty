@@ -34,7 +34,22 @@ cursor. Default tab stops are columns 9, 17, 25, and so on (one-based).
 | Input modes | Mouse ?9/1000/1002/1003, coordinate format ?1006, bracketed paste ?2004 |
 | Reset | CSI `!p` DECSTR resets rendition, insert, origin, wrap, LNM, margins, cursor and application keypad modes. RIS additionally clears both screens and history, resets tabs and input modes and returns to the normal screen. See [character set and saved cursor resets](#terminal-character-sets-and-saved-cursors). |
 
-Apply private/parameter/intermediate/final spelling as a unit; an unknown command
+Read CSI numbers in decimal. Leading zeros count toward the parser byte
+limit and keep their spelling in Raw and Text. They do not change the value
+or turn an explicit zero into an omitted parameter. For example, `?0001h`
+enables application cursor keys and `?01049l` restores the normal screen
+and saved cursor. Apply known modes in order, skipping unknown numbers.
+A misplaced private prefix invalidates the entire mode list. An overflowing
+number never selects a mode, report or color by wrapping.
+
+DSR accepts one parameter, 5 or 6, with the private prefix allowed only
+for 6. Primary DA accepts an omitted parameter or a single zero. Count each
+accepted request once, including `005n`, `?006n` and `000c`. If it would
+exceed the 128 pending replies, reject the entire display operation before
+any edit or reply. The Raw recording retains accepted input. Automatic
+replies are outbound and do not appear in received recordings.
+
+Apply private/parameter/intermediate/final spelling as a unit. An unknown command
 does not execute a known-looking suffix. Ignore unsupported well-framed controls
 within parser limits. OSC terminates with BEL or ST; DCS/SOS/PM/APC terminate with
 ST, with CAN/SUB cancellation. Embedded eligible C0 controls execute once; an
@@ -126,6 +141,14 @@ colon forms with omitted/zero color-space slot. Unsupported blink/double-
 underline/color-space variants are ignored, without changing stored text.
 Conceal affects rendering, not secret redaction. Highlight styling is visual
 only and follows selection > search > first matching rule > terminal rendition.
+
+For both foreground and background, decimal selectors determine how many
+arguments to consume and which color to apply. For example, `38;05;196m`
+selects foreground index 196 and `48:02:00:1:2:3m` sets background RGB
+(1, 2, 3). The optional RGB color-space field may be empty or numerically
+zero. A palette index and each required RGB component must be present
+and in 0–255. Invalid colors leave the previous color intact. Continue
+with the next attribute after the color arguments.
 
 The 16 palette entries, in index order, are
 `000000 CD0000 00CD00 CDCD00 0000EE CD00CD 00CDCD E5E5E5`

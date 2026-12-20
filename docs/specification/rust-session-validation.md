@@ -37,7 +37,7 @@ in [reproduction](wpf-rendering-validation.md#reproduction). The script supplies
 the port and other arguments required by its selected scenarios.
 
 ```powershell
-./eng/Test-SessionProfiles.ps1 -Scenario ssh-profile-dialogs,ssh-session-contracts,ssh-directional-eof
+./eng/Test-SessionProfiles.ps1 -Scenario ssh-profile-dialogs,ssh-session-contracts,ssh-send-progress,ssh-directional-eof
 ./eng/Test-SessionProfiles.ps1 -Scenario ssh-trust-cancel,ssh-prompt-cancel,ssh-prompt-disconnect,ssh-rekey-prompts
 ./eng/Test-SessionProfiles.ps1 -Scenario mixed-network-profiles,transfer-window-close,sftp-batch,transfer-followups
 ```
@@ -90,10 +90,21 @@ unknown or premature IDs, empty or oversized DATA, invalid fields and
 trailing bytes. Accept STATUS OK only for operations expecting STATUS and
 EOF only for READ or READDIR. Verify that a malformed reply cannot complete
 another request. Deliver READDIR and a four-byte READ reply in reverse
-request order. Reject five bytes of DATA for that READ. For NAME replies,
+request order at every byte split. Cancel the READ after the final fragment
+and register a replacement before completion. The late reply must fail and
+the replacement must still complete once. A matching header retires its
+request even when the body fails validation. Reject five bytes of DATA for
+that READ. For NAME replies,
 require exactly one path for REALPATH and reject `/` in a READDIR entry.
 
 ### SSH channel routing
+
+On a connection with enough credit, count one channel OPEN, one SFTP
+subsystem request and one INIT before VERSION. Refusal or cancellation
+while waiting for subsystem acceptance must close that channel without
+INIT. Verify that the terminal still carries input and output. For terminal
+startup, withhold the shell request until the PTY reply and delivery of
+all earlier payload.
 
 Exercise recipient checks through the Rust multiplexer. It resolves the
 local ID once and passes the identified channel to message validation.
@@ -111,6 +122,12 @@ ID, ignore only EOF, CLOSE, CHANNEL_SUCCESS and CHANNEL_FAILURE. Reject
 DATA and WINDOW_ADJUST for that ID and all messages for never-issued IDs.
 Check that stale replies change neither outstanding requests nor credit
 on the replacement or the terminal.
+
+Close a channel after reservation but before issue. Its send returns the
+credit once. A rekey wait reserves nothing. After issue, a failed packet
+retains its spent credit and uncertain byte range. Compare direct packet
+progress with channel progress. For an uncertain final SFTP packet, drain
+accepted input before deciding the outcome and retain a matching reply.
 
 ### SSH authentication progress
 

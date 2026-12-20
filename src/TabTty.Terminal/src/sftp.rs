@@ -124,18 +124,15 @@ pub extern "C" fn tc_sftp_retire(s: &mut Session, id: u32) {
     }
 }
 
-fn possible_reply(request: &Slot, low: u32, high: u32, kind: Option<u8>) -> bool {
-    let op = match operation(i32::from(request.command)) {
-        Some(op) => op,
-        None => return false,
-    };
+fn possible_reply(request: &Slot, low: u32, high: u32, kind: Option<u8>) -> Option<Response> {
+    let op = operation(i32::from(request.command))?;
     let fits = |min, max| low <= max && high >= min;
     // STATUS includes the status code and two length-prefixed strings.
     if (kind.is_none() || kind == Some(STATUS)) && fits(17, if op.file_data { 4096 } else { MAX_BODY }) {
-        return true;
+        return Some(op.response);
     }
     let (wire, valid_size) = match op.response {
-        Response::Status => return false,
+        Response::Status => return None,
         Response::Handle => (102, fits(9, 9 + MAX_HANDLE as u32)),
         Response::Data => (103, fits(10, 9 + u32::from(request.read_limit))),
         // Count, one nonempty name, a long-name length and attribute flags.
@@ -144,16 +141,29 @@ fn possible_reply(request: &Slot, low: u32, high: u32, kind: Option<u8>) -> bool
         // A variable-length extension needs a count and two string lengths.
         Response::Attributes => (105, fits(9, 9) || fits(13, 13) || fits(17, 17) || fits(21, MAX_BODY)),
     };
-    valid_size && (kind.is_none() || kind == Some(wire))
+    (valid_size && (kind.is_none() || kind == Some(wire))).then_some(op.response)
 }
 
-fn accepts(s: &Session, kind: u8, id: u32, size: u32) -> bool {
-    if s.phase != 2 {
-        return s.phase == 1 && kind == 2 && s.start >= s.version_floor;
+enum Reply<'a> {
+    Version,
+    Request(&'a mut Slot, Response),
+}
+
+impl Session {
+    // The adapter may cancel a request between the last feed and completion.
+    // Borrow the matching slot only for the duration of the current call.
+    fn match_reply(&mut self, kind: u8, id: u32, size: u32) -> Option<Reply<'_>> {
+        if self.phase != 2 {
+            return (self.phase == 1 && kind == 2 && self.start >= self.version_floor)
+                .then_some(Reply::Version);
+        }
+        if id == 0 {
+            return None;
+        }
+        let slot = self.slots.iter_mut().find(|r| r.id == id && r.floor <= self.start)?;
+        let response = possible_reply(slot, size, size, Some(kind))?;
+        Some(Reply::Request(slot, response))
     }
-    s.slots.iter().any(|r| {
-        r.id == id && id != 0 && s.start >= r.floor && possible_reply(r, size, size, Some(kind))
-    })
 }
 
 fn feed(s: &mut Session, input: &[u8], out: &mut Step) -> bool {
@@ -189,11 +199,10 @@ fn feed(s: &mut Session, input: &[u8], out: &mut Step) -> bool {
             }
         }
         if out.offset + out.consumed >= 5 {
-            if !accepts(s, s.kind as u8, s.id, s.size) {
-                return false;
-            }
-            if s.phase == 2 {
-                out.id = s.id;
+            match s.match_reply(s.kind as u8, s.id, s.size) {
+                Some(Reply::Version) => (),
+                Some(Reply::Request(slot, _)) => out.id = slot.id,
+                None => return false,
             }
         }
     }
@@ -208,7 +217,7 @@ fn feed(s: &mut Session, input: &[u8], out: &mut Step) -> bool {
         let mut candidates = s.slots.iter().filter(|r| {
             r.id != 0
                 && r.floor <= s.start
-                && possible_reply(r, low, high, (s.used >= 5).then_some(s.kind as u8))
+                && possible_reply(r, low, high, (s.used >= 5).then_some(s.kind as u8)).is_some()
                 && (s.used <= 5 || r.id >> (8 * (9 - s.used)) == s.id)
         });
         if let Some(only) = candidates.next() {
@@ -232,11 +241,11 @@ fn finish(s: &mut Session, frame: &[u8]) -> i32 {
         return INVALID;
     }
     let id = u32::from_be_bytes(frame[1..5].try_into().unwrap());
-    if !accepts(s, frame[0], id, frame.len() as u32) {
+    let Some(reply) = s.match_reply(frame[0], id, frame.len() as u32) else {
         return INVALID;
-    }
+    };
     let mut fields = &frame[5..];
-    if frame[0] == 2 {
+    let Reply::Request(slot, response) = reply else {
         if id != 3 {
             return WRONG_VERSION;
         }
@@ -250,14 +259,9 @@ fn finish(s: &mut Session, frame: &[u8]) -> i32 {
         }
         s.phase = 2;
         return result;
-    }
-    let slot = s.slots.iter().find(|r| r.id == id).unwrap();
-    let response = match operation(i32::from(slot.command)) {
-        Some(op) => op.response,
-        None => return INVALID,
     };
-    let read_limit = slot.read_limit;
-    tc_sftp_retire(s, id);
+    // A valid header consumes the request even if the body proves malformed.
+    let read_limit = std::mem::take(slot).read_limit;
     match frame[0] {
         STATUS if fields.len() >= 4 => {
             let status = u32::from_be_bytes(fields[..4].try_into().unwrap());
@@ -361,6 +365,12 @@ mod tests {
         }
         assert_eq!(finish(&mut s, data), PAYLOAD);
         assert_eq!(finish(&mut s, data), INVALID);
+        // The header fits this READ, so even a bad inner length retires it.
+        let next = tc_sftp_begin(&mut s, READ, 4);
+        assert_eq!(next, 3);
+        assert_eq!(tc_sftp_commit(&mut s, next, 0), 1);
+        assert_eq!(finish(&mut s, b"g\0\0\0\x03\0\0\0\x03data"), INVALID);
+        assert_eq!(finish(&mut s, b"g\0\0\0\x03\0\0\0\x04data"), INVALID);
         let mut eof = [0; 17];
         eof[0] = STATUS;
         eof[4] = 1;
@@ -383,9 +393,51 @@ mod tests {
     }
 
     #[test]
-    fn readdir_and_read_complete_in_reverse_order_at_any_fragment_size() {
+    fn version_must_follow_init_and_never_matches_a_numbered_request() {
+        let mut session = Session::default();
+        let complete = |s: &mut Session, bytes: &[u8]| unsafe {
+            tc_sftp_finish(s, bytes.as_ptr(), bytes.len())
+        };
+        let version = b"\x02\0\0\0\x03\0\0\0\x18posix-rename@openssh.com\0\0\0\x011";
+        assert_eq!(complete(&mut session, version), INVALID);
+        assert_eq!(tc_sftp_commit(&mut session, 0, 0), 1);
+        assert_eq!(complete(&mut session, &[2, 0, 0, 0, 4]), WRONG_VERSION);
+        assert_eq!(complete(&mut session, &version[..version.len() - 1]), INVALID);
+        assert_eq!(complete(&mut session, version), REPLACE);
+        assert_eq!(complete(&mut session, version), INVALID);
+    }
+
+    #[test]
+    fn cancellation_after_the_last_fragment_cannot_retire_the_replacement_read() {
+        let mut session = ready();
+        let cancelled = tc_sftp_begin(&mut session, READ, 4);
+        assert_eq!(cancelled, 1);
+        assert_eq!(tc_sftp_commit(&mut session, cancelled, 0), 1);
+        let mut body = *b"g\0\0\0\x01\0\0\0\x04data";
+        let mut step = Step::default();
+        for bytes in [&[0, 0, 0, 13][..], &body] {
+            assert_eq!(unsafe {
+                tc_sftp_feed(&mut session, bytes.as_ptr(), bytes.len(), &mut step)
+            }, 1);
+        }
+        assert_eq!((step.id, step.complete), (cancelled, 1));
+        tc_sftp_retire(&mut session, cancelled);
+        let replacement = tc_sftp_begin(&mut session, READ, 4);
+        assert_eq!(replacement, 2);
+        assert_eq!(tc_sftp_commit(&mut session, replacement, 0), 1);
+        let mut complete = |bytes: &[u8]| unsafe {
+            tc_sftp_finish(&mut session, bytes.as_ptr(), bytes.len())
+        };
+        assert_eq!(complete(&body), INVALID);
+        body[4] = replacement as u8;
+        assert_eq!(complete(&body), PAYLOAD);
+        assert_eq!(complete(&body), INVALID);
+    }
+
+    #[test]
+    fn readdir_and_read_complete_in_reverse_order_at_every_split() {
         let frames = b"\0\0\0\x0dg\0\0\0\x02\0\0\0\x04data\0\0\0\x16h\0\0\0\x01\0\0\0\x01\0\0\0\x01z\0\0\0\0\0\0\0\0";
-        for width in 1..=frames.len() {
+        for split in 0..=frames.len() {
             let mut session = ready();
             for (command, limit, id) in [(READ_DIRECTORY, 0, 1), (READ, 4, 2)] {
                 assert_eq!(tc_sftp_begin(&mut session, command, limit), id);
@@ -393,7 +445,7 @@ mod tests {
             }
             let mut results = Vec::new();
             let mut body = Vec::new();
-            for mut bytes in frames.chunks(width) {
+            for mut bytes in [&frames[..split], &frames[split..]] {
                 while !bytes.is_empty() {
                     let mut step = Step::default();
                     assert_eq!(unsafe {
@@ -405,6 +457,7 @@ mod tests {
                         body.extend_from_slice(part);
                     }
                     if step.complete != 0 {
+                        assert_eq!(body, if results.is_empty() { &frames[4..17] } else { &frames[21..] });
                         let result = unsafe { tc_sftp_finish(&mut session, body.as_ptr(), body.len()) };
                         results.push((step.id, result));
                         body.clear();

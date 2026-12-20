@@ -1,7 +1,7 @@
 #[cfg(windows)]
 use crate::windows_icu;
 
-const LIMIT: usize = 1024 * 1024;
+pub(crate) const LIMIT: usize = 1024 * 1024;
 pub(crate) const SHIFT_KANA: u32 = 8;
 pub(crate) const JOIN_CRLF: u32 = 16;
 

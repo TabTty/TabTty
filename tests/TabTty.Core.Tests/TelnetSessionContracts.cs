@@ -822,7 +822,7 @@ internal static class TelnetSessionContracts
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var token = deadline.Token;
-        var wire = new QueuedWritePeer { Incoming = "\u001b[?2004h\u001b[5n"u8.ToArray() };
+        var wire = new QueuedWritePeer { Incoming = "\u001b[?02004h\u001b[005n"u8.ToArray() };
         await using var session = new TerminalSession(wire, ConnectionProfile.CreateTelnet("Paste", "localhost"), null, 100);
         using var paste = TerminalPaste.Create("paste");
         Task typing = session.DeliverInputAsync(new(TerminalInputKind.Text, "A"), token);
@@ -839,6 +839,10 @@ internal static class TelnetSessionContracts
             await Task.WhenAll(typing, second);
             if (!await pasting) throw new InvalidOperationException("Paste was interrupted.");
             ExpectBytes(wire.Payload.ToArray(), "AB\u001b[0n\u001b[200~paste\u001b[201~"u8.ToArray());
+            await session.ProcessPayloadAsync(TerminalReceiveSource.Data, "\u001b[?02004l"u8.ToArray(), token);
+            if (!await session.SendPasteAsync(paste, 0, 0, cancellationToken: token))
+                throw new InvalidOperationException("Unbracketed paste was interrupted.");
+            ExpectBytes(wire.Payload.ToArray(), "AB\u001b[0n\u001b[200~paste\u001b[201~paste"u8.ToArray());
         }
         finally { wire.Resume(); }
     }

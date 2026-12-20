@@ -157,6 +157,12 @@ even when the alternate screen is active. Preserve row anchors, wide clusters
 and recording state through reflow. Switching screens, attaching an observer
 or pausing recording leaves the Rust session in place.
 
+Creation and resize accept 2–1,024 columns and 1–512 rows. Creation rejects
+a height above the retained row limit. Resize uses the lesser of the requested
+height and that limit for both the estimate and the prepared plan. The
+creation estimate includes the receive decoder's workspace. An allowance
+below the estimate leaves the caller without a terminal handle.
+
 Consume unsupported well-formed controls according to the terminal contract.
 The [resource policy](resources-and-validation.md) defines the scope of each
 failure. Report missing or incompatible terminal binaries explicitly.
@@ -194,6 +200,13 @@ consume these results without reconstructing mutable terminal state.
 
 ### Key input and transmit progress
 
+`tc_encode_utf8` and `tc_encode_legacy` validate UTF-16 and measure the full
+encoded input, including the final JIS shift, within the 1 MiB output limit.
+After successful measurement, `required` gives the exact byte count. A null
+destination measures only (status 0). A shorter buffer remains untouched
+(status 2). A sufficient buffer receives all the bytes (status 0). If
+measurement fails, callers cannot rely on `required`.
+
 [`tc_input_key`](../../src/TabTty.Terminal/src/input.rs) determines the wire
 bytes and possible local echo together from the terminal modes. For ordinary
 input, `tc_input_progress` uses confirmed and outstanding bytes to determine
@@ -221,13 +234,15 @@ with charged storage. The ordinary caller requests complete analysis, sending
 or observation; it does not drive a scalar loop, cursor protocol, internal page
 iterator or a native-reservation recipe. The managed adapter hides those steps.
 
-Use the same bounded Rust scan for paste confirmation with or without
-cancellation. In one pass over each page, validate UTF-16 and allowed controls,
-count completed graphemes and line breaks, and carry the context into the next
-page. The C# adapter checks for cancellation between pages and before publishing
-the completed result. This removes the second pass over the same page for line
-counts and validation. Each target still checks the complete input against its
-transmit encoding before sending.
+Paste preview and sending use the same Rust scan of up to 1,024 UTF-16 units.
+Each page ends on a scalar boundary and keeps CRLF together. For example,
+1,023 ASCII letters followed by CRLF leave both control characters for the
+next page. The scan counts completed graphemes and line breaks and carries an
+unfinished grapheme into the next page. Preview also validates UTF-16 and
+allowed controls. The C# adapter checks for cancellation between pages and
+before publishing the result. Each target checks the complete input against
+its transmit encoding before sending. Pacing can end a page early only after
+a complete grapheme.
 
 Verify that a CRLF at a page boundary counts as one line break and that an
 `e` followed by combining accents spanning several pages counts as one grapheme.
@@ -349,6 +364,14 @@ to bound resource needs. Execute applies it to the current screen state. For
 scrolling region. Text retains the request as `!![[IL:3]]!!`. Terminal
 reflects the actual display edit at its applicable capture boundary.
 
+Each walk classifies a complete CSI once. Text uses the received spelling
+and command identity, even when a parameter rules out the display action.
+For example, `CSI 003 C` moves three columns and records `!![[CUF:003]]!!`,
+while `CSI 9 J` records `!![[ED:9]]!!` without erasing the screen. The
+interpreter distinguishes an omitted field from zero and numeric overflow.
+It preserves colon groups within semicolon-separated SGR arguments and
+applies movement limits only when interpreting an edit.
+
 ### Shared admission and execution walks
 
 Use one private interpretation interface with Estimate and Execute consumers.
@@ -430,6 +453,15 @@ derives eligibility from that interval. `tc_receive_plan` delivers Raw bytes
 with their part number before display and Text admission. Local echo
 produces no Raw bytes or Text markers. Select Text at Begin. Setting the
 Text bit (value 2) on a direct display feed fails before mutation.
+
+The active part owns the selection for all three formats. Raw alone is
+an active part with no pending cutoff output. Across pauses, a pending CSI
+retains the identifier of the interval in which it began. For an incomplete
+character, the decoder counts the leading bytes excluded from the next
+part. Only eligible bytes contribute to that part's Text fragments.
+An ordinary file flush belongs to the C# writer. It writes already-produced
+bytes without calling the terminal, consuming a partial unit or capturing
+the display. Only a matching part can request a cutoff estimate.
 
 | Operation | Native entry | Effect |
 | --- | --- | --- |
@@ -527,8 +559,13 @@ the terminal gate or raw validation callbacks. MCP/permission policy stays in C#
 
 [Macro receive observers](../drafts/future-macro-design.md) consume decoded
 received characters in order before DEC graphics substitution. A received
-`q` still matches `q` when the display shows `─`. SFTP filenames have their
-own strict decoding rules.
+`q` still matches `q` when the display shows `─`.
+
+For each non-UTF-8 [SFTP filename component](file-transfer.md#paths-names-and-trees),
+`tc_decode_legacy_component` starts a fresh decoder and checks the end of the
+component before returning any UTF-16 text. An incomplete JIS designation such
+as `ESC (` rejects the entire name. Terminal controls such as `ESC ( 0 q` stay
+literal. The caller retains the original bytes for remote operations.
 
 ## Windows x64 terminal distribution
 

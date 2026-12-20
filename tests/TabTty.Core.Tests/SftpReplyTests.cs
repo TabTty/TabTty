@@ -5,6 +5,7 @@ internal static class SftpReplyTests
 {
     public static void Run()
     {
+        FinalPacketFailureRetainsAnAcceptedReply();
         byte[] data = [103, 0, 0, 0, 2, 0, 0, 0, 4, 1, 2, 3, 4];
         foreach (int width in new[] { 1, 2, 4, 7, 32 })
         {
@@ -17,6 +18,28 @@ internal static class SftpReplyTests
             Check("trailing field", [103, 0, 0, 0, 2, 0, 0, 0, 3, 1, 2, 3, 4], width);
             Check("STATUS OK", [101, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], width);
             Check("STATUS EOF", [101, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], width, NativeSftp.Result.Eof);
+        }
+    }
+
+    private static void FinalPacketFailureRetainsAnAcceptedReply()
+    {
+        foreach (bool withWindow in new[] { false, true })
+        {
+            var progress = new SshSendProgress(4);
+            if (withWindow)
+            {
+                var window = new SshChannelWindow(4, 4);
+                window.Open(4, 4);
+                if (progress.Reserve(window, window, 4, () => true, rekey: false, isTransfer: true) != 4)
+                    throw new InvalidOperationException("The final packet could not reserve its credit.");
+            }
+            progress.Commit(4, () => { });
+            progress.Failed();
+            progress.Settle();
+            if (progress.State != new SshSendState(4, 0, null, new(0, 4), true) ||
+                NativeSftp.Decide(progress, mutation: true, failed: false, replied: true, drained: false) != NativeSftp.Decision.Drain ||
+                NativeSftp.Decide(progress, mutation: true, failed: false, replied: true, drained: true) != NativeSftp.Decision.Resolved)
+                throw new InvalidOperationException("An uncertain final packet discarded an accepted reply.");
         }
     }
 

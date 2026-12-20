@@ -5,7 +5,7 @@ namespace TabTty.Core;
 internal sealed class TerminalRecordings
 {
     private readonly TerminalOutput terminal;
-    private readonly bool raw, text, recordTerminal;
+    private readonly ConnectionProfile profile;
     private readonly Action refuse;
     private int fileInterval;
 
@@ -13,10 +13,8 @@ internal sealed class TerminalRecordings
     {
         this.terminal = terminal;
         this.refuse = refuse;
-        raw = profile.RecordRaw;
-        text = profile.RecordText;
-        recordTerminal = profile.RecordTerminal;
-        if (recordTerminal) terminal.SetRecordingThreshold(profile.TerminalUnwrittenCellThreshold);
+        this.profile = profile;
+        if (profile.RecordTerminal) terminal.SetRecordingThreshold(profile.TerminalUnwrittenCellThreshold);
     }
 
     public void Start(SessionRecording recording, int interval)
@@ -24,10 +22,10 @@ internal sealed class TerminalRecordings
         if (fileInterval != 0) throw new InvalidDataException("A recording interval is already active.");
         var sinks = new RecordingSinks
         {
-            Text = text ? value => recording.Enqueue(RecordingFormat.Text, value) : null,
-            Terminal = recordTerminal ? value => recording.Enqueue(RecordingFormat.Terminal, value) : null
+            Text = profile.RecordText ? value => recording.Enqueue(RecordingFormat.Text, value) : null,
+            Terminal = profile.RecordTerminal ? value => recording.Enqueue(RecordingFormat.Terminal, value) : null
         };
-        terminal.BeginPart(interval, raw ? PublishRaw : null, sinks,
+        terminal.BeginPart(interval, profile.RecordRaw ? PublishRaw : null, sinks,
             () => recording.MarkIncomplete(RecordingFailure.ResourceLimit));
         fileInterval = interval;
 

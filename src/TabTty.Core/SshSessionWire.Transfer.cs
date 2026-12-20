@@ -58,12 +58,10 @@ internal sealed partial class SshSessionWire
             channel.BindParser(sftp);
             var startup = new NativeSshChannelStartup();
             await OpenAsync(startup.Open(channel.Id, ReceiveWindow, MaxChunk, sftp: true)).ConfigureAwait(false);
-            var request = startup.Confirm(channel.PeerId);
-            while (!request.IsEmpty)
-            {
-                await RequestAsync(request).ConfigureAwait(false);
-                request = startup.Accepted();
-            }
+            var subsystem = startup.Confirm(channel.PeerId);
+            var reply = await channel.Requests.RequestAsync(commit => SendTransferPacketAsync(subsystem, deadline.Token,
+                () => channel.IsUsable, commit), deadline.Token).ConfigureAwait(false);
+            if (!reply.Success) throw new SftpException(SftpFailure.SubsystemRefused);
             await sftp.InitializeAsync(deadline).ConfigureAwait(false);
             return sftp;
 
@@ -75,13 +73,6 @@ internal sealed partial class SshSessionWire
                     sent = true;
                 }).ConfigureAwait(false);
                 await channel.Opened.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
-            }
-
-            async Task RequestAsync(ReadOnlyMemory<byte> packet)
-            {
-                var requested = await channel.Requests.RequestAsync(commit => SendTransferPacketAsync(packet, deadline.Token,
-                    () => channel.IsUsable, commit), deadline.Token).ConfigureAwait(false);
-                if (!requested.Success) throw new SftpException(SftpFailure.SubsystemRefused);
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && !stop.IsCancellationRequested)

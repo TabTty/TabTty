@@ -27,7 +27,7 @@ internal sealed class SessionRecording
     private readonly Task writer;
     private int pendingBytes;
     private int pendingItems;
-    private bool stopped, protectClose, receiveFlushQueued, settled;
+    private bool stopped, protectClose, flushRequestedForTail, settled;
     private readonly record struct Work(RecordingFormat Format, byte[]? Payload, bool Flush = false);
     private RecordingFailure? failure;
     private readonly TaskCompletionSource<string> startFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -329,6 +329,8 @@ internal sealed class SessionRecording
             try
             {
                 if (!queue.Writer.TryWrite(new(format, owned ?? payload.ToArray()))) return;
+                // A queued flush covers only work that preceded it.
+                flushRequestedForTail = false;
                 pendingBytes += payload.Length;
                 pendingItems++;
             }
@@ -343,8 +345,8 @@ internal sealed class SessionRecording
     {
         lock (gate)
         {
-            if (stopped || receiveFlushQueued) return;
-            receiveFlushQueued = true;
+            if (stopped || flushRequestedForTail) return;
+            flushRequestedForTail = true;
             queue.Writer.TryWrite(new(default, null, Flush: true));
         }
     }

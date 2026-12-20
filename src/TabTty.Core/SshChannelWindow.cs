@@ -12,12 +12,11 @@ internal sealed class SshChannelWindow(int capacity, int maximumPacket)
         public uint GrantIssued;
     }
     private Window window = new() { Capacity = (uint)capacity, MaximumPacket = (uint)maximumPacket, PeerReceive = (uint)capacity };
-    private enum Operation { Open, Reserve, CommitSend, CancelSend, AddSend, Receive, Consume, CommitGrant, CompleteGrant }
+    private enum Operation { Open, AddSend = 4, Receive, Consume, CommitGrant, CompleteGrant }
     [Flags]
     private enum SendFlags { Rekey = 1, Closed = 2 }
 
     internal void Open(uint window, uint packet) => Apply(Operation.Open, window, packet);
-    internal int ReserveSend(int requested) => Apply(Operation.Reserve, checked((uint)requested));
     internal int Send(ref SshSendProgress.Cursor cursor, int total, SshSendProgress.PacketEvent action,
         int value, bool closed, bool rekey = false) =>
         ChangeSend(ref window, ref cursor, total, action, value,

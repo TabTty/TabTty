@@ -151,8 +151,6 @@ fn preparing_or_rejecting_a_resize_does_not_consume_received_data() {
     model.begin_part(2, 1).unwrap();
     model.feed(0, b"abcdefgh", 0).unwrap();
     assert_eq!(model.text_log.bytes, b"abcdefgh");
-    model.flush(0).unwrap();
-    assert!(model.text_log.bytes.is_empty());
     model.feed(0, b"ijklmnopqrstuvwx\x1b[", 0).unwrap();
     assert_eq!(model.text_log.bytes, b"ijklmnopqrstuvwx");
     let pending = model.prepare_resize(4, 2).unwrap();
@@ -171,8 +169,6 @@ fn reflow_preserves_the_received_format_character_without_reemission() {
     model.begin_part(2, 1).unwrap();
     model.feed(0, "abcd\u{feff}".as_bytes(), 0).unwrap();
     assert_eq!(model.text_log.bytes, "abcd\u{feff}".as_bytes());
-    model.flush(0).unwrap();
-    assert!(model.text_log.bytes.is_empty());
     model.feed(0, b"efghi", 0).unwrap();
     assert_eq!(model.text_log.bytes, b"efghi");
     model.resize(8, 1).unwrap();
@@ -190,10 +186,13 @@ fn assert_probe_equal(left: &Probe, right: &Probe) {
         left.parameters[..left.parameter_count],
         right.parameters[..right.parameter_count]
     );
-    assert_eq!(left.source_was_graphic, right.source_was_graphic);
+    let (mut lhs, mut rhs) = (left.previous, right.previous);
+    lhs.push(&left.model.unicode, 0x301);
+    rhs.push(&right.model.unicode, 0x301);
+    assert_eq!(lhs.spelling(), rhs.spelling());
     assert_eq!(
-        left.source_graphic[..left.source_count],
-        right.source_graphic[..right.source_count]
+        left.previous.spelling(),
+        right.previous.spelling()
     );
     assert_eq!(left.reply_count, right.reply_count);
     assert_eq!(left.row_moves, right.row_moves);

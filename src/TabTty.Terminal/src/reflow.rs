@@ -177,13 +177,13 @@ impl<'a> Builder<'a> {
         if soft {
             // Keep the gap before later content for as long as this row wraps.
             self.current.display_wrap_columns = self.next as u16;
-            let trimmed_glyph_fills_row = self.current.cells.first().map_or(false, |head| head.width as usize == self.columns)
-                && self.current.cells.get(self.columns - 1).map_or(false, |tail| tail.trimmed_wide_wrap());
             // Preserve the display extent of a partially erased wrap.
             // Trailing padding stays outside history until more text follows.
-            self.current.wrapped_columns = if trimmed_glyph_fills_row { 0 }
-                else if self.erased_wrap_end && self.current.has_text_content() { self.next as u16 }
-                else { self.content_columns as u16 };
+            self.current.wrapped_columns = if self.erased_wrap_end && self.current.has_text_content() {
+                self.next as u16
+            } else {
+                self.content_columns as u16
+            };
         }
         self.current.soft = soft;
         // Only the line identity is known until wrap padding is classified.
@@ -225,10 +225,7 @@ impl<'a> Builder<'a> {
         recording_work::visit(&recording_work::REFLOW);
         let mut recorded_wrap_padding = row.omitted_wrap_padding();
         let projects_promoted_suffix = row.promoted_wrap_padding();
-        let stable_projection = row.wrap_padding_flags & STABLE_WRAP_PROJECTION != 0
-            || row.soft && projects_promoted_suffix && self.source_columns == usize::from(row.reflow_padding_width)
-                && row.reflow_padding_width != 0;
-        if projects_promoted_suffix && !stable_projection {
+        if projects_promoted_suffix {
             // A wider row can put the temporary insertion between two parts
             // of its projected gap. Only the part before the insertion
             // contributes spaces when the row wraps again.
@@ -242,16 +239,11 @@ impl<'a> Builder<'a> {
                 .filter(|&column| column >= padding.start && column <= padding.end).max();
             // A zero-width mark anchors a gap only if the gap is trailing.
             // A glyph that promoted an interior gap still anchors it after reflow.
-            // A leading mark cannot terminate an interior gap spanning
-            // this fragment and the retained columns of its continuation.
-            let gap_continues = padding.start == 0 && row.soft && row.wrapped_columns == padding.end
-                && following.map_or(false, |next| next.trimmed_wrap_padding()
-                    && (!next.cells.is_empty() || next.soft && next.wrapped_columns != 0));
             let positioned_mark = row.format_views().iter().enumerate()
                 .filter(|&(index, mark)| row.format_flags(index) & POSITIONED_FORMAT != 0
                     && mark.column >= u32::from(padding.start) && mark.column <= u32::from(padding.end))
                 .map(|(_, mark)| mark.column as u16).max();
-            let trailing_mark = positioned_mark.filter(|&mark| mark != 0 || !gap_continues)
+            let trailing_mark = positioned_mark
                 .filter(|_| last_cell_end.is_some() || last_tab_end.is_some()
                 || !row.cells.iter().skip(usize::from(padding.end)).any(|c| c.width > 0)
                     && !following.map_or(false, |next| row.soft && (next.promoted_wrap_padding() && next.recorded_wrap_padding.start == 0
@@ -276,13 +268,6 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        // On the next wrap a promoted run can straddle the last body
-        // column. Its suffix is display geometry even when the prefix is due.
-        let only_promoted_spaces = projects_promoted_suffix && recorded_wrap_padding.is_empty()
-            && usize::from(row.reflow_padding_width) == self.source_columns
-            && row.cells.iter().skip(usize::from(row.recorded_wrap_padding.start)).all(|cell| cell.width == 0);
-        let projected_padding = row.reflow_padding_width != 0 && !recorded_wrap_padding.is_empty();
-        let original_width = projected_padding && usize::from(row.reflow_padding_width) == self.columns;
         let live_end = row.recording_end(false);
         let content_end = if row.soft && !display_before_format {
             live_end.max(usize::from(row.wrapped_columns))
@@ -293,19 +278,6 @@ impl<'a> Builder<'a> {
             else { row.graphics.extent() };
         let last_input_space = projects_promoted_suffix && live_end > 0 && row.cells.get(live_end - 1)
             .map_or(false, |cell| cell.width == 1 && row.text(*cell) == [32]);
-        // An erased narrowed prefix can precede padding carried by the
-        // following row. Keep its display columns without recording them.
-        let erased_before_padding = row.soft && continues && row.trimmed_wrap_padding() && live_end == 0
-            && !row.cells.is_empty()
-            && row.recorded_wrap_padding.is_empty()
-            && following.map_or(false, |next| next.trimmed_wrap_padding()
-                && next.recorded_wrap_padding.start == 0 && !next.recorded_wrap_padding.is_empty()
-                && next.format_views().is_empty()
-                && !next.cells.iter().find(|cell| cell.width > 0)
-                    .map_or(false, |cell| cell.width == 1 && next.text(*cell) == [32]));
-        let omitted_padding = if erased_before_padding {
-            0..usize::from(row.wrapped_columns)
-        } else { 0..0 };
         let mut marks = row.format_views().iter().enumerate().peekable();
         // An addressed glyph beyond a shortened tab uses the physical
         // interval after it. A graphic beyond a clipped tab anchors that
@@ -323,7 +295,7 @@ impl<'a> Builder<'a> {
         let logical_columns = if row.soft && !continues {
             row.reflow_columns().max(usize::from(row.recorded_wrap_padding.end))
         } else if row.soft {
-            content_end.max(if projected_padding || row.promoted_wrap_padding() {
+            content_end.max(if row.promoted_wrap_padding() {
                 usize::from(row.recorded_wrap_padding.end.max(recorded_wrap_padding.end))
             } else { 0 })
         } else { row.cells.len().max(content_end) };
@@ -375,9 +347,6 @@ impl<'a> Builder<'a> {
                 }) {
                     self.copy_format(self.next, mark, row.format_flags(index))?;
                 }
-                if self.preview.is_none() && width == 2 && row.cells[column + 1].trimmed_wide_wrap() && self.next + 1 == self.columns {
-                    self.current.promote_wrap_padding(self.columns, true);
-                }
                 self.finish(true);
             }
             self.erased_wrap_end = origin == CellOrigin::ErasedWrapEnd;
@@ -401,40 +370,21 @@ impl<'a> Builder<'a> {
                 self.next = next_column;
                 continue;
             }
-            if stable_projection { self.current.wrap_padding_flags |= STABLE_WRAP_PROJECTION; }
-            if row.trimmed_wrap_padding() { self.current.wrap_padding_flags |= TRIMMED_PADDING; }
-            if row.trimmed_wrap_padding() && self.current.reflow_padding_width == 0 {
-                self.current.reflow_padding_width = if row.reflow_padding_width != 0 {
-                    row.reflow_padding_width
-                } else {
-                    self.source_columns as u16
-                };
-            }
             // Keep physical padding at its own column. Extending an earlier
             // omitted range could swallow a separate run of received spaces.
             while tabs.first().map_or(false, |tab| usize::from(tab.end) <= column) {
                 tabs = &tabs[1..];
             }
-            let tab_column = tabs.first().map_or(false, |tab| usize::from(tab.start) <= column);
             let display_only = cell.blank.display_only() || column >= logical_columns
                 || display_before_format && column >= content_end
-                || stable_projection && row.soft && column >= content_end && !tab_column
                 || projects_promoted_suffix && row.soft && column >= content_end && column >= live_end
                     && last_input_space && row.recorded_wrap_padding.contains(&(column as u16));
-            let keeps_trimmed_padding = row.trimmed_wrap_padding() && recorded_wrap_padding.contains(&(column as u16))
-                || omitted_padding.contains(&column);
             if cell.width == 0 {
                 // Promoted columns take part in the current spelling but
                 // can become padding again if the continuation is restored.
                 let reprojects_suffix = row.soft && row.promoted_wrap_padding()
                     && column >= content_end;
                 if reprojects_suffix && row.recorded_wrap_padding.contains(&(column as u16)) {
-                    if self.current.promoted_wrap_padding() && only_promoted_spaces
-                        && usize::from(row.recorded_wrap_padding.start) < content_end {
-                        // Keep the preceding body columns and omit only the tail.
-                        self.current.set_promoted_wrap_padding(false);
-                        self.current.recorded_wrap_padding = self.next as u16..self.next as u16;
-                    }
                     // The tail still occupies screen columns, but it comes
                     // after the inserted text and was never received.
                     if self.current.recorded_wrap_padding.is_empty() {
@@ -460,16 +410,12 @@ impl<'a> Builder<'a> {
                 // but must not extend an earlier omitted range across the mark.
                 let past_mark = row.soft && !continues && column >= content_end && !row.format_views().is_empty()
                     && !self.current.recorded_wrap_padding.is_empty() && usize::from(self.current.recorded_wrap_padding.end) < self.next;
-                if !display_only && !past_mark && (keeps_trimmed_padding || !original_width
-                    && recorded_wrap_padding.contains(&(column as u16)))
+                if !display_only && !past_mark && recorded_wrap_padding.contains(&(column as u16))
                 {
                     if self.current.recorded_wrap_padding.is_empty() {
                         self.current.recorded_wrap_padding.start = self.next as u16;
                     }
                     self.current.recorded_wrap_padding.end = self.next as u16 + 1;
-                    if projected_padding {
-                        self.current.reflow_padding_width = row.reflow_padding_width;
-                    }
                 }
                 for &tab in tabs.iter().take_while(|tab| usize::from(tab.start) <= column) {
                     if column < usize::from(tab.end) {
@@ -480,8 +426,7 @@ impl<'a> Builder<'a> {
             if self.source_cluster == Some(CellAnchor { row: source_row, column }) {
                 self.result.cluster = Some(CellAnchor { row: self.placed, column: self.next });
             }
-            let past_wrap = cell.blank.beyond_wrap() || row.soft && row.trimmed_wrap_padding()
-                && column >= usize::from(row.wrapped_columns) && column < usize::from(row.display_wrap_columns);
+            let past_wrap = cell.blank.beyond_wrap();
             if cell.width > 0 {
                 self.current.write(
                     self.next,
@@ -496,10 +441,8 @@ impl<'a> Builder<'a> {
                     target.origin = source.origin;
                     target.blank = source.blank;
                     target.glyph_flags = source.glyph_flags;
-                    if row.soft && row.trimmed_wrap_padding()
-                        && row.wrapped_columns == 0 && column == 0 && width == self.source_columns { target.mark_trimmed_wide_wrap(); }
                 }
-            } else if origin != CellOrigin::Ordinary || display_only || past_wrap || cell.blank.erased() || cell.style() != Style::default() || cell.revision != 0 {
+            } else if origin != CellOrigin::Ordinary || display_only || past_wrap || cell.style() != Style::default() || cell.revision != 0 {
                 if self.current.cells.len() <= self.next {
                     self.current
                         .cells
@@ -516,12 +459,8 @@ impl<'a> Builder<'a> {
                 }
                 if past_wrap { target.blank.remember_wrap(); }
                 target.blank.set_display_only(display_only);
-                if cell.width == 0 && cell.blank.wide_tab_tail() {
-                    self.current.wrap_padding_flags |= HAS_ERASED_WIDE_TAB_TAIL;
-                    if cell.blank.before_mark() { self.current.graphics.remember_erase_at_mark(); }
-                }
                 if cell.width == 0 && !row.promoted_wrap_padding()
-                    && (recorded_wrap_padding.contains(&(column as u16)) || omitted_padding.contains(&column)) {
+                    && recorded_wrap_padding.contains(&(column as u16)) {
                     received_space_before = false;
                 }
                 // A visible item moved past received spaces still owns that
@@ -548,18 +487,13 @@ impl<'a> Builder<'a> {
                 // previous fragment's gap. Keep that distinction after reflow.
                 received_space_before |= !leading_input_spaces && !cell.local_leading_space() && cell.width > 0
                     && !cell.anchors_wrap_padding && row.text(cell) == [32];
-                if row.positioned_wrap_anchors.promotes_previous() && cell.width > 0
-                    && cell.anchors_wrap_padding && row.text(cell) == [32]
-                {
-                    self.current.positioned_wrap_anchors.set_promotes_previous(true);
-                }
             }
             self.next = next_column;
             // Erased wrap boundaries preserve cursor geometry only.
             // They must not extend the logical line with synthetic spaces.
             if !continues && column >= history_end && (keep_end || row.erased_wrap() && column >= live_end || self.erased_wrap_end) {
                 self.current.state |= ERASED_WRAP;
-            } else if column < history_end || !display_only && (cell.width != 0 || !keeps_trimmed_padding) && column < content_end {
+            } else if column < history_end || !display_only && column < content_end {
                 self.content_columns = self.next;
             }
         }

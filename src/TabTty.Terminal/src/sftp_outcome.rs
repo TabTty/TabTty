@@ -1,5 +1,7 @@
 //! Interpret the settled SSH send cursor together with the ordered reply.
 //! A packet failure cannot disprove a reply already accepted by the channel.
+use super::session_order::PacketProgress;
+
 const MUTATION: u32 = 1;
 const FAILED: u32 = 2;
 const REPLY: u32 = 4;
@@ -16,12 +18,12 @@ const UNKNOWN: i32 = 5;
 pub extern "C" fn tc_sftp_outcome(send: i32, flags: u32) -> i32 {
     // The transfer writer settles each cursor exactly once before calling.
     // An uncertain non-final packet or interrupted prefix cannot form a request.
-    match send {
-        0 => return UNISSUED,
-        1 | 3 => (),
+    let failed = match send {
+        PacketProgress::RESUME => return UNISSUED,
+        PacketProgress::COMPLETE => flags & FAILED != 0,
+        PacketProgress::FINAL_UNCERTAIN => true,
         _ => return CLOSE,
-    }
-    let failed = flags & FAILED != 0 || send == 3;
+    };
     if failed && flags & DRAINED == 0 {
         DRAIN
     } else if flags & REPLY != 0 {

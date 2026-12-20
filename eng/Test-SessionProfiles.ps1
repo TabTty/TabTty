@@ -1,6 +1,6 @@
 #Requires -Version 7.4
 param(
-    [ValidateSet('ssh-profile-dialogs', 'mixed-network-profiles', 'transfer-window-close', 'sftp-batch', 'transfer-followups', 'ssh-session-contracts', 'ssh-send-progress',
+    [ValidateSet('ssh-profile-dialogs', 'mixed-network-profiles', 'transfer-window-close', 'sftp-batch', 'sftp-names', 'transfer-followups', 'ssh-session-contracts', 'ssh-send-progress',
         'ssh-directional-eof', 'ssh-trust-cancel', 'ssh-prompt-cancel', 'ssh-prompt-disconnect', 'ssh-rekey-prompts', 'ssh-signing-failure', 'full-core')]
     [string[]]$Scenario = @('ssh-profile-dialogs', 'mixed-network-profiles', 'transfer-window-close',
         'ssh-session-contracts', 'ssh-directional-eof', 'ssh-trust-cancel', 'ssh-prompt-cancel', 'ssh-prompt-disconnect', 'ssh-rekey-prompts'),

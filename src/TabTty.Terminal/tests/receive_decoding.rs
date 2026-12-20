@@ -1,4 +1,4 @@
-use std::{mem::MaybeUninit, ptr, slice};
+use std::{mem::MaybeUninit, slice};
 use tabtty_terminal::*;
 
 #[path = "support/handle.rs"]
@@ -7,9 +7,6 @@ use handle::Handle;
 
 #[path = "support/display.rs"]
 mod display;
-
-#[path = "support/flush.rs"]
-mod flush;
 
 #[path = "receive_decoding/cursors.rs"]
 mod cursors;
@@ -117,11 +114,6 @@ impl Session {
 
     fn row(&self) -> String { self.line(0).0 }
 
-    #[track_caller]
-    fn flush_twice(&self) {
-        self.display.check_repeated_flush(self.terminal_flag(), "receive");
-    }
-
     #[cfg(windows)]
     fn reject_with_status_request(&self, payload: &[u8]) {
         self.expect_rejection(&[payload, b"\x1b[6n"].concat(), 128, 4);
@@ -161,12 +153,34 @@ impl Session {
 }
 
 #[test]
-fn a_paused_recording_can_flush_and_complete_unrecorded_input() {
+fn pauses_inside_a_character_and_csi_keep_each_parts_eligible_bytes() {
+    for formats in RECORDING_MASKS.into_iter().filter(|&formats| formats != 0) {
+        let mut s = Session::recording(0, false, formats);
+        let check = |part: Output, raw: &[u8], text: &[u8], terminal: &[u8]| {
+            assert_eq!(part.raw, if formats & RAW != 0 { raw } else { &[] });
+            assert_eq!(part.text, if formats & TEXT != 0 { text } else { &[] });
+            assert_eq!(part.terminal, if formats & TERMINAL != 0 { terminal } else { &[] });
+        };
+        s.receive(0, b"\xe3");
+        check(s.cutoff(), b"\xe3", b"!![[FRG:hex=E3]]!!", b"");
+        s.receive(0, b"\x81");
+        s.begin(3);
+        s.receive(0, b"\x82\x1b[");
+        check(s.cutoff(), b"\x82\x1b[", b"!![[FRG:hex=82]]!!!![[FRG:hex=1B5B]]!!", b"\x42\x30");
+        s.receive(0, b"3");
+        s.begin(5);
+        s.receive(0, b"1mB");
+        check(s.cutoff(), b"1mB", b"!![[FRG:hex=316D]]!!B", b"B\0");
+        assert_eq!(s.row(), "あB");
+    }
+}
+
+#[test]
+fn a_paused_recording_can_complete_unrecorded_input() {
     let mut s = Session::new(0, false);
     s.receive(0, b"A");
     s.cutoff();
     s.receive(0, b"\xe3");
-    s.flush_twice();
     s.eof();
     assert_eq!(s.row(), "A�");
     assert!(s.output.raw.is_empty());
@@ -197,7 +211,6 @@ fn ris_resets_graphics_for_text_and_display_but_raw_and_observations_keep_the_in
         } else {
             s.receive(0, &input[..split]);
             if split == 4 { assert_eq!(s.row(), "─"); }
-            s.flush_twice();
             s.receive(0, &input[split..]);
         }
         assert_eq!(s.row(), "q");
@@ -268,7 +281,11 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
             assert_eq!((stats.feed_batches, stats.feed_bytes), (1, bytes.len() as u64));
             assert!(stats.peak_owned_bytes + u64::from(delivered.text_length) <= plan.display_bytes);
             let mut cutoff = 0;
-            assert_eq!(tc_preflight(raw, 2, 0, ptr::null(), 0, 0, &mut cutoff), 0);
+            assert_eq!(tc_part_end_required(raw, formats, 1, &mut cutoff), 0);
+            if formats == RAW {
+                assert_eq!(cutoff, 0);
+                cutoff = tc_quota_bytes(raw);
+            }
             assert_eq!(tc_set_limit(raw, cutoff), 0);
             assert_eq!(tc_part_end(raw, formats, 1, 2, 0, effect.as_mut_ptr()), 0);
             let tail = effect.assume_init_ref();
@@ -304,7 +321,6 @@ fn overwrite_records_original_raw_received_text_and_only_surviving_display() {
         assert_eq!(session.output.text, text.as_bytes());
         let expected = if input[i] == b'\n' { "AC\n" } else { "" };
         assert_eq!(session.output.terminal, expected.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-        session.flush_twice();
     }
     let out = session.cutoff();
     assert_eq!(out.raw, input);
@@ -316,9 +332,7 @@ fn check_splits(page: u32, kana: bool, input: &[u8], row: &str, text: &str, obse
     for split in 0..=input.len() {
         let mut session = Session::new(page, kana);
         session.receive(0, &input[..split]);
-        session.flush_twice();
         session.receive(0, &input[split..]);
-        session.flush_twice();
         assert_eq!(session.row(), row, "split {split}");
         let out = session.cutoff();
         assert_eq!(out.raw, input);
@@ -348,7 +362,6 @@ fn check_interrupted_jis_lead(
     for split in 0..=input.len() {
         let mut s = Session::new(50220, kana);
         s.receive(0, &input[..split]);
-        s.flush_twice();
         s.reject_with_status_request(&input[split..]);
         s.receive(0, &input[split..]);
         assert_eq!(s.row(), row, "split {split}, kana {kana}");
@@ -665,9 +678,7 @@ fn a_pending_jis_escape_and_the_csi_it_cancelled_are_separate_fragments() {
         for split in 0..=prefix.len() {
             let mut s = Session::new(50220, kana);
             s.receive(0, &prefix[..split]);
-            s.flush_twice();
             s.receive(0, &prefix[split..]);
-            s.flush_twice();
             let first = s.cutoff();
             assert_eq!(first.raw, prefix);
             assert_eq!(first.text, fragments);
@@ -699,7 +710,7 @@ fn jis_cutoff_admits_both_fragment_markers_before_releasing_the_interval() {
         s.receive(0, input);
         let mut required = 0;
         unsafe {
-            assert_eq!(tc_preflight(s.display.0, 2, 0, ptr::null(), 0, s.terminal_flag(), &mut required), 0);
+            assert_eq!(tc_part_end_required(s.display.0, s.formats, s.part, &mut required), 0);
             let growth = required - tc_quota_bytes(s.display.0);
             (s, required, growth)
         }
@@ -755,7 +766,6 @@ fn jis_g2_round_trips_the_strict_encoder_output() {
                 let mut s = Session::new(50220, kana);
                 if let Some(at) = split {
                     s.receive(0, &encoded[..at]);
-                    s.flush_twice();
                     s.reject_with_status_request(&encoded[at..]);
                     s.receive(0, &encoded[at..]);
                 } else {
@@ -862,7 +872,6 @@ fn jis_g2_eof_never_invents_a_character_for_an_unused_shift() {
         ] {
             let mut s = Session::new(50220, kana);
             s.receive(0, input);
-            s.flush_twice();
             s.eof();
             s.eof();
             let out = s.cutoff();
@@ -904,48 +913,34 @@ fn del_interrupts_the_jis_ascii_return_without_ending_it() {
 
 #[test]
 #[cfg(windows)]
-fn a_retried_cp932_byte_keeps_its_interval_and_kana_mapping() {
-    let mut receiver = ptr::null_mut();
-    let mut out = MaybeUninit::uninit();
-    unsafe {
-        assert_eq!(tc_legacy_open(932, 1, &mut receiver), 0);
-        for (index, &byte) in b"\x0e\x1b[3\x82".iter().enumerate() {
-            let in_vt = u32::from(index >= 2);
-            assert_eq!(tc_legacy_step(receiver, byte.into(), in_vt, 1, out.as_mut_ptr()), 0);
-        }
-        assert_eq!(tc_legacy_step(receiver, 0x21, 1, 3, out.as_mut_ptr()), 0);
-        tc_legacy_destroy(receiver);
-        let result = out.assume_init();
-        assert_eq!(result.length, 2);
-        let first = result.scalars[0];
-        let next = result.scalars[1];
-        assert_eq!((first.scalar, first.interval), ('�' as u32, 1));
-        assert_eq!((next.scalar, next.interval), ('｡' as u32, 3));
-    }
+fn a_retried_cp932_byte_records_its_kana_only_in_the_resumed_part() {
+    let mut session = Session::new(932, true);
+    session.receive(0, b"\x0e\x1b[3\x82");
+    let before = session.cutoff();
+    assert_eq!(before.text, b"!![[SO]]!!!![[FRG:hex=1B5B3382]]!!");
+    session.begin(3);
+    session.receive(0, b"!");
+    session.eof();
+    let after = session.cutoff();
+    assert_eq!(after.raw, b"!");
+    assert_eq!(after.text, "｡".as_bytes());
+    assert_eq!(after.observed, "�｡");
+    assert_eq!(session.row(), "�｡");
 }
 
 #[test]
 #[cfg(windows)]
 fn a_vt_sequence_never_bypasses_the_legacy_codec_for_high_bytes() {
     for (page, kana, byte, expected) in [
-        (50220, 0, 0xff, '�'), (50220, 0, 0xb1, 'ｱ'), (50220, 1, 0xb1, '�'),
-        (932, 0, 0xb1, 'ｱ'),
+        (50220, false, 0xff, '�'), (50220, false, 0xb1, 'ｱ'), (50220, true, 0xb1, '�'),
+        (932, false, 0xb1, 'ｱ'),
     ] {
-        let mut receiver = ptr::null_mut();
-        let mut out = MaybeUninit::uninit();
-        unsafe {
-            assert_eq!(tc_legacy_open(page, kana, &mut receiver), 0);
-            // ESC ) has already reached the parser. The next decoded unit
-            // still belongs to the selected codec while the parser waits.
-            for (value, in_vt) in [(27, 0), (i32::from(b')'), 1), (byte, 1)] {
-                assert_eq!(tc_legacy_step(receiver, value, in_vt, 7, out.as_mut_ptr()), 0);
-            }
-            tc_legacy_destroy(receiver);
-            let decoded = out.assume_init();
-            assert_eq!(decoded.length, 1);
-            assert_eq!(decoded.scalars[0].scalar, expected as u32, "page {page}, kana {kana}, byte {byte:02X}");
-            assert_eq!(decoded.scalars[0].interval, 7);
-        }
+        let mut session = Session::new(page, kana);
+        session.receive(0, b"\x1b)");
+        session.receive(0, &[byte]);
+        let out = session.cutoff();
+        assert_eq!(out.decoded.last(), Some(&(expected as u32, 0)), "page {page}, kana {kana}, byte {byte:02X}");
+        assert_eq!(out.raw, [27, b')', byte]);
     }
 }
 
@@ -972,7 +967,6 @@ fn high_bytes_after_pending_jis_designations_use_the_selected_codec() {
                     let mut s = Session::new(50220, kana);
                     s.receive(0, &input[..split]);
                     if representative {
-                        s.flush_twice();
                         s.reject_with_status_request(&input[split..]);
                     }
                     s.receive(0, &input[split..]);
@@ -1093,7 +1087,6 @@ fn a_character_interrupting_csi_restarts_at_its_first_byte_even_across_a_pause()
 
     let mut s = Session::new(0, false);
     s.receive(0, b"\x1b[3\xc3");
-    s.flush_twice();
     let first = s.cutoff();
     assert_eq!(first.text, b"!![[FRG:hex=1B5B33C3]]!!");
     s.begin(3);
@@ -1169,7 +1162,6 @@ fn rejected_estimates_leave_every_split_character_and_eof_tail_available_once() 
             s.receive(0, &input[split..]);
             assert_eq!(s.row(), "あ");
             s.receive(0, tail);
-            s.flush_twice();
             assert_eq!(s.output.text, expected_text.as_bytes());
             s.eof();
             s.eof();

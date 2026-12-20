@@ -1,5 +1,5 @@
 //! SFTP v3 reply bodies. Name bytes are opaque and belong to the original frame.
-use super::sftp_request::{Response, MAX_BLOCK, MAX_BODY, MAX_HANDLE};
+use super::sftp_request::{Response, MAX_BLOCK, MAX_BODY, MAX_HANDLE, MAX_PATH};
 use super::{ssh_channel::number, ssh_transport::field};
 
 fn single_string(mut body: &[u8]) -> Option<&[u8]> {
@@ -59,7 +59,7 @@ fn name_count(fields: &mut &[u8]) -> Option<u32> {
 
 fn name<'a>(fields: &mut &'a [u8]) -> Option<(&'a [u8], Reply)> {
     let value = field(fields)?;
-    if value.is_empty() || value.len() > 32768 || value.contains(&0) {
+    if value.is_empty() || value.len() > MAX_PATH || value.contains(&0) {
         return None;
     }
     field(fields)?; // Ignore the server's display-only long name.

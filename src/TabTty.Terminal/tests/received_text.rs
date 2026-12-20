@@ -5,9 +5,6 @@ use tabtty_terminal::*;
 mod handle;
 use handle::Handle;
 
-#[path = "support/flush.rs"]
-mod flush;
-
 #[path = "support/recording.rs"]
 mod recording;
 use recording::Session;
@@ -47,16 +44,6 @@ impl Session {
         }
     }
 
-    #[track_caller]
-    fn flush(&self) {
-        self.display.check_flush(0, "Text");
-    }
-
-    #[track_caller]
-    fn flush_twice(&self) {
-        self.display.check_repeated_flush(0, "Text");
-    }
-
     unsafe fn check(out: Effects, expected: &[u8]) {
         assert_eq!(out.recording_refused, 0);
         assert_eq!(slice::from_raw_parts(out.text, out.text_length as usize), expected);
@@ -77,10 +64,8 @@ fn legacy_character_bytes_survive_boundaries_and_string_decoding() {
     session.receive(b"\x1b]0;\x82\xa0\x82\x07", b"!![[FRG:hex=1B5D303B82A0]]!!!![[BAD:hex=82]]!!!![[FRG:hex=07]]!!");
     session.receive(b"\x82", b"");
     session.eof(b"!![[FRG:hex=82]]!!");
-    session.flush_twice();
     let session = Session::encoded(50220);
     session.receive(b"\x1b$B\x24\x22\x1b(B", "!![[ESC:\"$B\"]]!!あ!![[ESC:\"(B\"]]!!".as_bytes());
-    session.flush_twice();
 }
 
 #[test]
@@ -89,7 +74,6 @@ fn eof_settles_a_literal_prefix_before_a_later_partial_character() {
     s.receive(b"!\xc3", b"");
     s.eof(b"!![[FRG:hex=21]]!!!![[FRG:hex=C3]]!!");
     s.cutoff(b"");
-    s.flush_twice();
 }
 
 #[test]
@@ -105,7 +89,6 @@ fn incomplete_character_after_string_escape_separates_the_old_string_at_cutoff()
     let expected = b"!![[FRG:hex=1B5D78]]!!!![[FRG:hex=1BC3]]!!";
     let s = Session::new();
     s.receive(b"\x1b]x\x1b\xc3", b"");
-    s.flush();
     s.eof(expected);
     s.eof(b"");
     s.cutoff(b"");
@@ -126,11 +109,10 @@ fn escape_after_unterminated_string_starts_a_new_control() {
     s.receive(b"!\xc3", b"");
     s.from_source(1, b"z", b"!!![[FRG:hex=C3]]!!z");
     s.receive(b"\xa9", b"!![[FRG:hex=A9]]!!");
-    s.flush_twice();
 }
 
 #[test]
-fn ordinary_flushes_at_every_byte_split_preserve_complete_operations() {
+fn every_byte_split_preserves_complete_operations() {
     for (input, expected) in [
         (&b"\x1b[38:2::255:0:0m"[..], &b"!![[SGR:38:2::255:0:0]]!!"[..]),
         (b"\x1b[005b", b"!![[REP:005]]!!"),
@@ -146,9 +128,7 @@ fn ordinary_flushes_at_every_byte_split_preserve_complete_operations() {
         for split in 0..=input.len() {
             let s = Session::new();
             s.receive(&input[..split], if split == input.len() { expected } else { b"" });
-            s.flush();
             s.receive(&input[split..], if split == input.len() { b"" } else { expected });
-            s.flush_twice();
         }
     }
 }
@@ -162,27 +142,22 @@ fn unknown_escapes_invalid_units_and_c1_preserve_order_and_original_bytes() {
     session.receive(b"\x1b]0;\xe3", b"");
     session.from_source(1, b"X", b"!![[FRG:hex=1B5D303BE3]]!!X");
     session.receive(b"\x81\x82\x07", b"!![[FRG:hex=818207]]!!");
-    session.flush_twice();
 }
 
 #[test]
 fn utf8_records_original_invalid_bytes_and_an_interrupted_initial_signature() {
     let session = Session::new();
     session.receive(&[0xef], b"");
-    session.flush();
     session.from_source(1, b"X", b"!![[FRG:hex=EF]]!!X");
     session.receive(&[0xbb, 0xbf], b"!![[FRG:hex=BBBF]]!!");
     session.receive(&[0xff, 0xef, 0xbf, 0xbd], "!![[BAD:hex=FF]]!!�".as_bytes());
-    session.flush_twice();
 }
 
 #[test]
 fn text_quotes_string_controls_without_executing_the_payload() {
     let session = Session::new();
     session.receive(b"\x1b]0;a]]!!b", b"");
-    session.flush();
     session.receive(b"\x07", br#"!![[OSC:0,"a\u005D\u005D!!b",end=BEL]]!!"#);
-    session.flush_twice();
 }
 
 #[test]
@@ -191,20 +166,15 @@ fn interleaved_sources_fragment_a_control_at_the_interruption() {
     session.receive(b"\x1b[", b"");
     session.from_source(1, b"ERROR", b"!![[FRG:hex=1B5B]]!!ERROR");
     session.receive(b"3", b"");
-    session.flush();
     session.receive(b"1m", b"!![[FRG:hex=33316D]]!!");
-    session.flush_twice();
 }
 
 #[test]
 fn literal_marker_prefix_is_escaped_and_a_partial_prefix_finishes_once() {
     let session = Session::new();
     session.receive(b"!!", b"");
-    session.flush();
     session.receive(b"[[BS]]!!", b"!![[!![[]]!!BS]]");
-    session.flush();
     session.cutoff(b"!![[FRG:hex=2121]]!!");
-    session.flush_twice();
 }
 
 #[test]
@@ -219,7 +189,6 @@ fn numeric_controls_preserve_the_received_spelling() {
     ] {
         let session = Session::new();
         session.receive(input, expected);
-        session.flush_twice();
     }
 }
 
@@ -227,7 +196,7 @@ fn numeric_controls_preserve_the_received_spelling() {
 fn text_acceptance_examples_preserve_each_operation_boundary() {
     use Step::*;
     enum Step<'a> {
-        Receive(u32, &'a [u8], &'a [u8]), Flush, Stop(&'a [u8]), Resume, Eof(&'a [u8]),
+        Receive(u32, &'a [u8], &'a [u8]), Stop(&'a [u8]), Resume, Eof(&'a [u8]),
     }
     let cases: &[&[Step]] = &[
         &[Receive(0, b"KY", b"KY"), Receive(0, b"\x08", b"!![[BS]]!!"), Receive(0, b"X", b"X"),
@@ -238,7 +207,7 @@ fn text_acceptance_examples_preserve_each_operation_boundary() {
         &[Receive(0, b"\x1b[;34H", b"!![[CUP:;34]]!!")],
         &[Receive(0, b"!![[BS]]!!X", b"!![[!![[]]!!BS]]!!X")],
         &[Receive(0, b"abc!!", b"abc"), Stop(b"!![[FRG:hex=2121]]!!")],
-        &[Receive(0, b"\x1b[", b""), Flush, Receive(0, b"31m", b"!![[SGR:31]]!!")],
+        &[Receive(0, b"\x1b[", b""), Receive(0, b"31m", b"!![[SGR:31]]!!")],
         &[Receive(0, b"\x1b[", b""), Stop(b"!![[FRG:hex=1B5B]]!!"), Resume, Receive(0, b"31m", b"!![[FRG:hex=33316D]]!!")],
         &[Receive(0, b"\x1b[", b""), Receive(1, b"ERROR", b"!![[FRG:hex=1B5B]]!!ERROR"), Receive(0, b"31m", b"!![[FRG:hex=33316D]]!!")],
         &[Receive(0, b"\x1b[31", b""), Receive(0, b"\x18", b"!![[FRG:hex=1B5B3331]]!!!![[CAN]]!!")],
@@ -246,8 +215,8 @@ fn text_acceptance_examples_preserve_each_operation_boundary() {
         &[Receive(0, b"\x1b]0;a]]!!b\x07", br#"!![[OSC:0,"a\u005D\u005D!!b",end=BEL]]!!"#)],
         &[Receive(0, b"\x1f", b"!![[US]]!!")],
         &[Receive(0, b"\x1b[999z", b"!![[UNK:hex=1B5B3939397A]]!!")],
-        &[Receive(0, b"!![[BS]]!!", b"!![[!![[]]!!BS]]"), Flush, Eof(b"!![[FRG:hex=2121]]!!"), Stop(b"")],
-        &[Receive(0, b"\xef", b""), Flush, Receive(0, b"\xbb\xbf", b"")],
+        &[Receive(0, b"!![[BS]]!!", b"!![[!![[]]!!BS]]"), Eof(b"!![[FRG:hex=2121]]!!"), Stop(b"")],
+        &[Receive(0, b"\xef", b""), Receive(0, b"\xbb\xbf", b"")],
         &[Receive(0, b"\xef", b""), Receive(1, b"X", b"!![[FRG:hex=EF]]!!X"), Receive(0, b"\xbb\xbf", b"!![[FRG:hex=BBBF]]!!")],
         &[Receive(0, b"\x1b[3", b""), Receive(0, "あmZ".as_bytes(), "!![[FRG:hex=1B5B33]]!!あmZ".as_bytes())],
         &[Stop(b""), Receive(0, b"\xc3", b""), Resume, Receive(0, b"\xa9\n", b"!![[FRG:hex=A9]]!!\n"), Stop(b"")],
@@ -258,13 +227,11 @@ fn text_acceptance_examples_preserve_each_operation_boundary() {
         for step in *case {
             match step {
                 Receive(source, input, expected) => session.from_source(*source, input, expected),
-                Flush => session.flush(),
                 Eof(expected) => session.eof(expected),
                 Stop(expected) => session.cutoff(expected),
                 Resume => session.resume(),
             }
         }
-        session.flush_twice();
     }
 }
 
@@ -273,5 +240,4 @@ fn single_controls_preserve_tabs_and_line_endings_and_name_other_controls() {
     let session = Session::new();
     session.receive(b"\t\rX\n\x0c", b"\t\rX\n!![[FF]]!!");
     session.receive(b"\x1f", b"!![[US]]!!");
-    session.flush_twice();
 }

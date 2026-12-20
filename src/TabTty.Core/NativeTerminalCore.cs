@@ -263,27 +263,18 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         return new(new ReadOnlySpan<byte>(output, result[0]).ToArray(), input with { Column = result[1], Row = result[2] });
     }
 
-    internal sealed class LegacyDecoder : SafeHandleZeroOrMinusOneIsInvalid
+    internal static string DecodeLegacyComponent(uint page, ReadOnlySpan<byte> bytes)
     {
-        internal LegacyDecoder(uint page, bool shiftKana) : base(true)
+        // The supported legacy codecs produce at most one UTF-16 unit per byte.
+        Span<char> name = bytes.Length <= 256 ? stackalloc char[bytes.Length] : new char[bytes.Length];
+        fixed (byte* input = bytes)
+        fixed (char* output = name)
         {
-            Check(Native.LegacyOpen(page, shiftKana ? 1U : 0U, out nint receiver), "legacy converter creation");
-            SetHandle(receiver);
-        }
-
-        internal bool Step(int value, bool inVt, int interval, Action<Rune, int> emit)
-        {
-            Check(Native.LegacyStep(this, value, inVt ? 1U : 0U, unchecked((uint)interval), out var decoded),
-                "legacy reception");
-            for (int index = 0; index < decoded.Length; index++)
-                emit(new Rune(checked((int)decoded.Scalars[index * 2])), unchecked((int)decoded.Scalars[index * 2 + 1]));
-            return decoded.Partial != 0;
-        }
-
-        protected override bool ReleaseHandle()
-        {
-            Native.LegacyDestroy(handle);
-            return true;
+            int status = Native.DecodeLegacyComponent(page, input, (uint)bytes.Length, output, (uint)name.Length,
+                out uint written);
+            if (status == 1) throw new DecoderFallbackException();
+            Check(status, "SFTP filename decoding");
+            return new string(name[..checked((int)written)]);
         }
     }
 
@@ -295,6 +286,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             sizeof(NativeSftp.Session) != 208 || sizeof(NativeSftp.Step) != 20 || sizeof(NativeSftpReply.View) != 40 ||
             sizeof(NativeSftpRequest.Parameters) != 40 || sizeof(NativeSftpRequest.Plan) != 12 ||
             sizeof(NativeSshMux.Channels) != 36 || sizeof(SshAuthProgress.State) != 36 ||
+            sizeof(SshSendProgress.Counts) != 20 || sizeof(SshSendProgress.Cursor) != 40 ||
+            Marshal.OffsetOf<SshSendProgress.Cursor>(nameof(SshSendProgress.Cursor.Generation)) != 24 ||
             sizeof(SshSessionWire.AuthDriver) != 76)
             throw new TerminalEngineException();
     }
@@ -421,17 +414,11 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         return true;
     }
 
-    internal bool TryFlushText(uint flags, RecordingSinks sinks)
-    {
-        ObjectDisposedException.ThrowIf(disposed, this);
-        return TryRunEffects(2, 0, [], flags, sinks);
-    }
-
     private bool TryRunEffects(uint operation, uint source, ReadOnlySpan<byte> payload, uint flags,
         RecordingSinks sinks, CancellationToken token = default,
         Action<byte[]>? replySink = null, Action? bell = null, ResourceReservation? prepaid = null)
     {
-        if (operation <= 1 && ReceiveObserver is not null) flags |= 4;
+        if (ReceiveObserver is not null) flags |= 4;
         if (payload.Length > 1024 * 1024) return false;
         ResourceReservation workspace;
         int workspaceBytes = PreviewWorkspaceBytes + payload.Length;
@@ -469,9 +456,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                             Check(Native.Feed(handle, source, bytes, checked((uint)input.Length), flags, out effects), "receive");
                         Interlocked.Add(ref NativeTerminalCoreDiagnostics.NativeFeedElapsedTicks, Stopwatch.GetTimestamp() - started);
                     }
-                    else if (operation == 1)
-                        Check(Native.Complete(handle, flags, out effects), "complete receive");
-                    else Check(Native.FlushText(handle, flags, out effects), "flush Text recording");
+                    else Check(Native.Complete(handle, flags, out effects), "complete receive");
                     PublishEffects(effects, sinks, replySink, bell);
                     return true;
                 }
@@ -850,13 +835,6 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct DecodedLegacy
-    {
-        public uint Length, Partial;
-        public fixed uint Scalars[32];
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     internal struct EffectsView
     {
         public byte* Text;
@@ -981,12 +959,9 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         [DllImport(Library, EntryPoint = "tc_transmit_closure", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int TransmitClosure(uint page, char* input, uint length, uint flags, byte* prefix,
             uint prefixLength, byte* output, uint capacity, out uint written);
-        [DllImport(Library, EntryPoint = "tc_legacy_open", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int LegacyOpen(uint page, uint shiftKana, out nint receiver);
-        [DllImport(Library, EntryPoint = "tc_legacy_step", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int LegacyStep(LegacyDecoder receiver, int value, uint inVt, uint interval, out DecodedLegacy decoded);
-        [DllImport(Library, EntryPoint = "tc_legacy_destroy", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern void LegacyDestroy(nint receiver);
+        [DllImport(Library, EntryPoint = "tc_decode_legacy_component", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int DecodeLegacyComponent(uint page, byte* input, uint length, char* output,
+            uint capacity, out uint written);
         [DllImport(Library, EntryPoint = "tc_owned_bytes", CallingConvention = CallingConvention.Cdecl)]
         internal static extern ulong OwnedBytes(CoreHandle handle);
         [DllImport(Library, EntryPoint = "tc_quota_bytes", CallingConvention = CallingConvention.Cdecl)]
@@ -1001,8 +976,6 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         internal static extern int Complete(CoreHandle handle, uint flags, out EffectsView effects);
         [DllImport(Library, EntryPoint = "tc_set_terminal_threshold", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int SetTerminalThreshold(CoreHandle handle, ulong cells);
-        [DllImport(Library, EntryPoint = "tc_flush_text", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int FlushText(CoreHandle handle, uint flags, out EffectsView effects);
         [DllImport(Library, EntryPoint = "tc_part_end_required", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int PartEndRequired(CoreHandle handle, uint formats, uint owner, out ulong required);
         [DllImport(Library, EntryPoint = "tc_part_end", CallingConvention = CallingConvention.Cdecl)]
