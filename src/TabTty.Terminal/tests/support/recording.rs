@@ -54,6 +54,7 @@ impl Session {
             self.interval.set(cutoff);
             let effects = out.assume_init();
             Self::check_terminal(&effects, expected);
+            if self.format & 2 == 0 { assert!(Self::text(&effects).is_empty()); }
             effects
         }
     }
