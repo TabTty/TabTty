@@ -9,26 +9,7 @@ internal readonly struct SshChannelReply(TaskCompletionSource<bool> target, bool
     }
 }
 
-internal readonly struct SshChannelDispatch
-{
-    internal SshChannelFrame.Route Route { get; }
-    internal SshChannelReply? Reply { get; }
-
-    internal SshChannelDispatch(SshChannelFrame.Route route, ref TaskCompletionSource<bool>? pending)
-    {
-        Route = route;
-        bool accepted;
-        switch (route)
-        {
-            case SshChannelFrame.Route.Success: accepted = true; break;
-            case SshChannelFrame.Route.Failure: accepted = false; break;
-            default: return;
-        }
-        if (pending is null) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
-        Reply = new SshChannelReply(pending, accepted);
-        pending = null;
-    }
-}
+internal readonly record struct SshChannelDispatch(SshChannelFrame.Route Route, SshChannelReply? Reply);
 
 internal interface ISshChannelRouter
 {
@@ -63,7 +44,26 @@ internal sealed class SshChannelRequests(ISshChannelRouter mux, uint channel = 0
     {
         // Dispatch consumes the protocol slot. Capture its observer before a writer
         // can register the next request, even if notification runs later.
-        lock (gate) return new(mux.Route(frame, closure), ref pending);
+        lock (gate)
+        {
+            var route = mux.Route(frame, closure);
+            bool accepted;
+            switch (route)
+            {
+                case SshChannelFrame.Route.Success: accepted = true; break;
+                case SshChannelFrame.Route.Failure: accepted = false; break;
+                default: return new(route, null);
+            }
+            var target = TakePending() ?? throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
+            return new(route, new SshChannelReply(target, accepted));
+        }
+    }
+
+    private TaskCompletionSource<bool>? TakePending()
+    {
+        var target = pending;
+        pending = null;
+        return target;
     }
 
     internal void End(Exception failure)
@@ -71,8 +71,7 @@ internal sealed class SshChannelRequests(ISshChannelRouter mux, uint channel = 0
         lock (gate)
         {
             closed ??= failure;
-            if (pending is not { } request) return;
-            pending = null;
+            if (TakePending() is not { } request) return;
             request.TrySetException(failure);
             _ = request.Task.Exception;
         }
