@@ -1,0 +1,45 @@
+name: Verify Unicode data
+
+on:
+  push:
+    paths:
+      - .github/workflows/unicode-data.yml
+      - eng/UnicodeInputs.json
+      - eng/TerminalBundle.ps1
+      - eng/Generate-*Data.py
+      - eng/unicode_data.py
+      - src/TabTty.Terminal/src/*.bin
+  pull_request:
+    paths:
+      - .github/workflows/unicode-data.yml
+      - eng/UnicodeInputs.json
+      - eng/TerminalBundle.ps1
+      - eng/Generate-*Data.py
+      - eng/unicode_data.py
+      - src/TabTty.Terminal/src/*.bin
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch the Unicode sources from the validated inventory
+        shell: pwsh
+        run: |
+          . ./eng/TerminalBundle.ps1
+          $pins = Get-TerminalUnicodeInputs | ConvertFrom-Json -AsHashtable
+          $source = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'unicode')
+          foreach ($file in $pins.inputs.GetEnumerator()) {
+              $path = Join-Path $source.FullName $file.Key
+              Invoke-WebRequest -Uri $file.Value.url -OutFile $path -MaximumRedirection 0 -MaximumRetryCount 2
+          }
+      - name: Verify Unicode properties
+        run: python3 eng/Generate-UnicodeData.py "$RUNNER_TEMP/unicode" --check
+      - name: Verify Emoji sequences
+        run: python3 eng/Generate-EmojiData.py "$RUNNER_TEMP/unicode" --check
