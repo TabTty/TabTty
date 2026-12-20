@@ -222,7 +222,9 @@ impl Session {
         }
     }
 
-    fn row(&self) -> String { self.line(0).0 }
+    fn row(&self) -> String {
+        unsafe { cursors::snapshot_line(&self.display.snapshot(), 0) }.0
+    }
 
     #[track_caller]
     fn check_single_row(&self, expected: &str) {
@@ -252,13 +254,16 @@ impl Session {
         if plan.raw_interval != 0 { assert_eq!(raw, rejected); }
     }
 
+    #[track_caller]
     fn cutoff(&mut self) -> Output {
+        let replies = self.output.replies.len();
         let mut display = MaybeUninit::uninit();
         unsafe {
             assert_eq!(tc_part_end(self.display.0, self.formats, self.part, self.part + 1, 0,
                 display.as_mut_ptr()), 0);
             self.collect(display.assume_init());
         }
+        assert_eq!(self.output.replies.len(), replies, "unexpected reply at recording stop");
         self.part = 0;
         std::mem::take(&mut self.output)
     }
@@ -397,13 +402,15 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
             assert_eq!(tc_set_limit(raw, cutoff), 0);
             assert_eq!(tc_part_end(raw, formats, 1, 2, 0, effect.as_mut_ptr()), 0);
             let tail = effect.assume_init_ref();
+            assert_eq!(tail.reply_length, 0, "unexpected reply at recording stop");
             assert_eq!(tail.recording_refused, 0);
             let expected = if formats & TEXT != 0 { &b"!![[FRG:hex=1B5B33]]!!"[..] } else { b"" };
             assert_eq!(slice::from_raw_parts(tail.text, tail.text_length as usize), expected);
             let stopped = tc_quota_bytes(raw);
             assert!(stopped + u64::from(tail.text_length) <= cutoff);
             assert_eq!(tc_part_end(raw, formats, 1, 2, 0, effect.as_mut_ptr()), PART_INACTIVE);
-            assert_eq!(effect.assume_init_ref().text_length, 0);
+            let inactive = effect.assume_init_ref();
+            assert_eq!((inactive.text_length, inactive.terminal_length, inactive.reply_length), (0, 0, 0));
             [plan.display_bytes, stats.peak_owned_bytes, cutoff, stopped]
         }
     }
@@ -864,7 +871,7 @@ fn jis_cutoff_admits_both_fragment_markers_before_releasing_the_interval() {
         assert_eq!(tc_part_end(s.display.0, s.formats, s.part, s.part + 1, 0,
             display.as_mut_ptr()), 2);
         let refused = display.assume_init_ref();
-        assert_eq!((refused.text_length, refused.terminal_length), (0, 0));
+        assert_eq!((refused.text_length, refused.terminal_length, refused.reply_length), (0, 0, 0));
         assert_eq!(tc_set_limit(s.display.0, required), 0);
     }
     let out = s.cutoff();

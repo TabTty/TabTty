@@ -108,7 +108,9 @@ impl Recording {
         unsafe {
             assert_eq!(tc_part_end(self.display.0, TERMINAL | TEXT, owner, self.interval, 0,
                 display.as_mut_ptr()), 0);
-            bodies.collect(display.assume_init());
+            let effects = display.assume_init();
+            assert_eq!(effects.reply_length, 0, "unexpected reply at recording stop");
+            bodies.collect(effects);
         }
         bodies
     }

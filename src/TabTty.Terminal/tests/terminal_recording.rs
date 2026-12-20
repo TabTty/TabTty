@@ -119,7 +119,7 @@ fn text_cutoff_admits_capacity_growth_before_consuming_the_fragment() {
                 screen.as_mut_ptr()), status);
             let effect = screen.assume_init();
             if status != 0 {
-                assert_eq!((effect.terminal_length, effect.text_length), (0, 0));
+                assert_eq!((effect.terminal_length, effect.text_length, effect.reply_length), (0, 0, 0));
                 return 0;
             }
             check_selected(&effect, formats, text, terminal);
@@ -164,6 +164,7 @@ fn begin_and_end_reject_the_same_invalid_recording_identity() {
 
 #[track_caller]
 unsafe fn check_selected(out: &Effects, formats: u32, text: &[u8], terminal: &str) {
+    assert_eq!(out.reply_length, 0, "unexpected reply during recording");
     Session::check_recording(out, if formats & TEXT != 0 { text } else { &[] },
         if formats & TERMINAL != 0 { terminal } else { "" });
 }
@@ -187,7 +188,7 @@ fn every_format_selection_shares_a_single_interval() {
                 if expected == 0 {
                     check_selected(&effect, flags, b"!![[FRG:hex=21]]!!", "A!");
                 } else {
-                    assert_eq!((effect.terminal_length, effect.text_length), (0, 0));
+                    assert_eq!((effect.terminal_length, effect.text_length, effect.reply_length), (0, 0, 0));
                 }
             };
             end(0, PART_INACTIVE);

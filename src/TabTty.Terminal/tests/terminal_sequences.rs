@@ -283,6 +283,15 @@ fn decimal_queries_reply_once_and_keep_the_received_spelling_at_every_split() {
     }
 }
 
+// Independent ScreenState ABI values. SnapshotView uses a different flag layout.
+mod screen_flags {
+    pub const CURSOR_VISIBLE: u32 = 1;
+    pub const ALTERNATE_SCREEN: u32 = 2;
+    pub const APPLICATION_CURSOR: u32 = 4;
+    pub const APPLICATION_KEYPAD: u32 = 8;
+    pub const BRACKETED_PASTE: u32 = 16;
+}
+
 fn state(session: &Session) -> ScreenState {
     unsafe {
         let mut out = MaybeUninit::uninit();
@@ -295,7 +304,8 @@ fn up(session: &Session) -> Vec<u8> {
     let mut wire = [0; 32];
     let mut echo = [0; 32];
     let mut lengths = [0; 2];
-    let modes = (state(session).flags >> 2) & 3;
+    let key_modes = screen_flags::APPLICATION_CURSOR | screen_flags::APPLICATION_KEYPAD;
+    let modes = (state(session).flags & key_modes) >> screen_flags::APPLICATION_CURSOR.trailing_zeros();
     assert_eq!(
         unsafe {
             tc_input_key(
@@ -327,10 +337,10 @@ fn decimal_modes_apply_in_order_only_after_validating_the_whole_list() {
     session.receive_text(b"\x1b[?0001l", "!![[RM:?0001]]!!");
     assert_eq!(up(&session), b"\x1b[A");
     session.receive_text(b"\x1b[003C\x1b[?001;09999;01049h", "!![[CUF:003]]!!!![[SM:?001;09999;01049]]!!");
-    assert_ne!(state(&session).flags & 2, 0);
+    assert_ne!(state(&session).flags & screen_flags::ALTERNATE_SCREEN, 0);
     assert_eq!(up(&session), b"\x1bOA");
     session.receive_text(b"\x1b[?01049l", "!![[RM:?01049]]!!");
-    assert_eq!(state(&session).flags & 2, 0);
+    assert_eq!(state(&session).flags & screen_flags::ALTERNATE_SCREEN, 0);
     assert_eq!(state(&session).cursor_column, 3);
     session.receive_text(b"\x1b[s\x1b[3C\x1b[000s\x1b[3C\x1b[000u",
         r#"!![[CSI:"s"]]!!!![[CUF:3]]!!!![[CSI:"000s"]]!!!![[CUF:3]]!!!![[CSI:"000u"]]!!"#);
@@ -381,15 +391,15 @@ fn all_supported_modes_set_and_reset_at_every_split() {
 fn verify_mode(session: &Session, mode: u32, set: bool) {
     let screen = state(session);
     match mode {
-        1 => assert_eq!(screen.flags & 4 != 0, set),
-        25 => assert_eq!(screen.flags & 1 != 0, set),
-        2004 => assert_eq!(screen.flags & 16 != 0, set),
+        1 => assert_eq!(screen.flags & screen_flags::APPLICATION_CURSOR != 0, set),
+        25 => assert_eq!(screen.flags & screen_flags::CURSOR_VISIBLE != 0, set),
+        2004 => assert_eq!(screen.flags & screen_flags::BRACKETED_PASTE != 0, set),
         9 | 1000 | 1002 | 1003 => {
             assert_eq!(screen.mouse_tracking, if set { mode } else { 0 })
         }
         1006 => assert_eq!(screen.mouse_tracking >> 31, u32::from(set)),
         47 | 1047 | 1049 => {
-            assert_eq!(screen.flags & 2 != 0, set);
+            assert_eq!(screen.flags & screen_flags::ALTERNATE_SCREEN != 0, set);
             if mode == 1049 && !set {
                 assert_eq!(screen.cursor_column, 3);
             }
@@ -522,13 +532,14 @@ fn mixed_mode_lists_preserve_the_original_marker_and_primary_cursor_at_every_spl
         ("?4294967297h", "SM:?4294967297", false),
     ] {
         check_positioned_csi_splits(sequence, marker, b"", |session| {
-            assert_eq!(state(session).flags & 6, if applied { 6 } else { 0 });
+            let modes = screen_flags::ALTERNATE_SCREEN | screen_flags::APPLICATION_CURSOR;
+            assert_eq!(state(session).flags & modes, if applied { modes } else { 0 });
             if applied {
                 session.receive_text(b"\x1b[?01049l", "!![[RM:?01049]]!!");
             }
             let primary = state(session);
             assert_eq!(
-                (primary.flags & 2, primary.cursor_row, primary.cursor_column),
+                (primary.flags & screen_flags::ALTERNATE_SCREEN, primary.cursor_row, primary.cursor_column),
                 (0, 2, 6)
             );
         });

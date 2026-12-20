@@ -62,7 +62,9 @@ impl Session {
         unsafe {
             assert_eq!(tc_part_end(self.display.0, self.format, owner, cutoff, 0, out.as_mut_ptr()), 0);
             self.interval.set(cutoff);
-            Self::check_recording(&out.assume_init(), text, terminal);
+            let effects = out.assume_init();
+            assert_eq!(effects.reply_length, 0, "unexpected reply at recording stop");
+            Self::check_recording(&effects, text, terminal);
         }
     }
 }

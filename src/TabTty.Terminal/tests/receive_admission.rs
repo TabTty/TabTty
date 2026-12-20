@@ -164,7 +164,7 @@ fn recording_boundaries_invalidate_a_prepared_feed() {
         assert_eq!(tc_preflight(h, 0, 0, data, 1, TERMINAL, &mut required), 0);
         assert_eq!(tc_part_end(h, TERMINAL, 7, 8, 0, effects.as_mut_ptr()), 0);
         let end = effects.assume_init_ref();
-        assert_eq!((end.recording_refused, end.terminal_length), (0, 0));
+        assert_eq!((end.recording_refused, end.terminal_length, end.reply_length), (0, 0, 0));
         let mut state = MaybeUninit::uninit();
         assert_eq!(tc_feed(h, 0, data, 1, TERMINAL, effects.as_mut_ptr()), 1);
         assert_eq!(tc_feed(h, 0, data, 1, 0, effects.as_mut_ptr()), 0);

@@ -1,6 +1,18 @@
 use super::*;
 
-const ALTERNATE_SCREEN: u32 = 4;
+const SNAPSHOT_ALTERNATE_SCREEN: u32 = 4;
+
+#[track_caller]
+fn check_screen_view(view: &SnapshotView, history: i32, alternate: bool) {
+    assert_eq!(view.screen_start, history);
+    assert_eq!(view.flags & SNAPSHOT_ALTERNATE_SCREEN != 0, alternate, "alternate screen");
+}
+
+#[track_caller]
+fn check_cursor_position(view: &SnapshotView, row: i32, column: i32) {
+    let screen_row = view.cursor_row - view.screen_start + 1;
+    assert_eq!((screen_row, view.cursor_column + 1), (row, column));
+}
 
 #[derive(Clone, Copy)]
 struct CursorExpectation {
@@ -14,21 +26,20 @@ impl CursorExpectation {
     #[track_caller]
     fn check(&self, s: &Session) {
         let view = s.display.snapshot();
-        assert_eq!(view.screen_start, 0);
-        assert_eq!(view.flags & ALTERNATE_SCREEN != 0, self.alternate, "alternate screen");
-        assert_eq!((view.cursor_row + 1, view.cursor_column + 1), (self.row as i32, self.column));
+        check_screen_view(&view, 0, self.alternate);
+        check_cursor_position(&view, self.row as i32, self.column);
         assert_eq!(unsafe { snapshot_line(&view, self.row - 1) }.0, self.line);
     }
 }
 
 /// Read while the owning display is alive and has not performed another operation.
 #[track_caller]
-pub(super) unsafe fn snapshot_line(view: &SnapshotView, index: usize) -> (String, Vec<CellView>) {
+pub(super) unsafe fn snapshot_line(view: &SnapshotView, index: usize) -> (String, &[CellView]) {
     assert!(index < view.row_count as usize, "row {index} of {}", view.row_count);
     let row = *view.rows.add(index);
     let text = slice::from_raw_parts(row.text, row.text_length as usize);
     let cells = slice::from_raw_parts(row.cells, row.cell_count as usize);
-    (String::from_utf16(text).unwrap(), cells.to_vec())
+    (String::from_utf16(text).unwrap(), cells)
 }
 
 impl Session {
@@ -45,27 +56,24 @@ impl Session {
     }
 
     pub(super) fn line(&self, index: usize) -> (String, Vec<CellView>) {
-        unsafe { snapshot_line(&self.display.snapshot(), index) }
+        let view = self.display.snapshot();
+        let (text, cells) = unsafe { snapshot_line(&view, index) };
+        (text, cells.to_vec())
     }
 
+    #[track_caller]
     fn check_screen(&self, history: i32, alternate: bool) {
-        let view = self.display.snapshot();
-        assert_eq!((view.screen_start, view.flags & ALTERNATE_SCREEN != 0), (history, alternate));
+        check_screen_view(&self.display.snapshot(), history, alternate);
     }
 
     #[track_caller]
     fn check_normal_cursor(&self, history: i32, row: i32, column: i32, lines: &[&str]) {
-        unsafe {
-            let view = self.display.snapshot();
-            assert_eq!(view.flags & ALTERNATE_SCREEN, 0);
-            assert_eq!(view.screen_start, history);
-            assert_eq!((view.cursor_row - view.screen_start + 1, view.cursor_column + 1), (row, column));
-            assert_eq!(view.row_count as usize, lines.len());
-            for (i, &expected) in lines.iter().enumerate() {
-                let line = *view.rows.add(i);
-                let text = slice::from_raw_parts(line.text, line.text_length as usize);
-                assert_eq!(String::from_utf16(text).unwrap(), expected, "row {i}");
-            }
+        let view = self.display.snapshot();
+        check_screen_view(&view, history, false);
+        check_cursor_position(&view, row, column);
+        assert_eq!(view.row_count as usize, lines.len());
+        for (i, &expected) in lines.iter().enumerate() {
+            assert_eq!(unsafe { snapshot_line(&view, i) }.0, expected, "row {i}");
         }
     }
 
@@ -104,9 +112,7 @@ impl Session {
 
     #[track_caller]
     fn check_stop(&mut self, terminal: &str) {
-        let replies = self.output.replies.len();
         let out = if self.part == 0 { std::mem::take(&mut self.output) } else { self.cutoff() };
-        assert_eq!(out.replies.len(), replies, "unexpected reply at recording stop");
         out.check_recording(b"", "", if self.formats & TERMINAL != 0 { terminal } else { "" });
     }
 
@@ -205,7 +211,7 @@ fn check_same_display(on: &Session, off: &Session, expected: &str) {
     assert_eq!(text, other_text);
     assert_eq!(cells.len(), other_cells.len());
     let rendition = |c: &CellView| (c.offset, c.length, c.width, c.foreground, c.background, c.flags);
-    for (left, right) in cells.iter().zip(&other_cells) {
+    for (left, right) in cells.iter().zip(other_cells) {
         assert_eq!(rendition(left), rendition(right));
     }
 }
