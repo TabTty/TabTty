@@ -37,6 +37,7 @@ internal static class NativeTerminalContracts
         HeldSnapshotsAndSearchAnchorsSurviveNativeMutation();
         PlainAsciiSnapshotsPreserveOwnedCellFacts();
         SnapshotPositionsPreserveZeroWidthText();
+        DenseSnapshotPositionsSurviveEditingAndRelease();
         SingleGraphemeSnapshotsOwnTheirPositions();
         PastePreviewCarriesStateAcrossBoundedPages();
         ObserversSeeOnlyNewInput();
@@ -149,6 +150,55 @@ internal static class NativeTerminalContracts
                 throw new InvalidOperationException("Cell edges lost or included the wrong format characters during selection.");
         }
         finally { terminal.ReleaseNativeState(); }
+    }
+
+    private static void DenseSnapshotPositionsSurviveEditingAndRelease()
+    {
+        const int columns = 256;
+        const int marksPerColumn = 128;
+        string marks = new('\uFEFF', marksPerColumn);
+        string expected = string.Join(" ", Enumerable.Repeat(marks, columns));
+        foreach (bool alternate in new[] { false, true })
+        {
+            var terminal = new TerminalOutput(columns, retainedRowLimit: 4000, screenRows: 5);
+            TerminalSnapshot snapshot;
+            try
+            {
+                if (alternate)
+                {
+                    Feed(terminal, string.Concat(Enumerable.Repeat("ab\r\n", 2000)));
+                    Feed(terminal, "\u001b[?47h");
+                }
+                for (int column = 1; column <= columns; column++)
+                    Feed(terminal, $"\u001b[{column}G{marks}");
+
+                snapshot = terminal.GetRows();
+                CheckPositions(snapshot, alternate);
+                Feed(terminal, "\u001b[H\u001b[2KX");
+                if (terminal.GetRows()[0] != "X")
+                    throw new InvalidOperationException("The dense row was not replaced.");
+                CheckPositions(snapshot, alternate);
+            }
+            finally { terminal.ReleaseNativeState(); }
+            CheckPositions(snapshot, alternate);
+        }
+
+        void CheckPositions(TerminalSnapshot snapshot, bool alternate)
+        {
+            if (snapshot.IsAlternateScreen != alternate || snapshot.Count != 1 || snapshot[0] != expected ||
+                !snapshot.TryGetRow(snapshot.DisplayIdentity(0).Id, out var row) ||
+                row.Positions is not { Length: 33_023 } positions)
+                throw new InvalidOperationException("The dense snapshot lost its text or positions.");
+
+            for (int offset = 0; offset < positions.Length; offset++)
+            {
+                // Each run of marks is followed by one layout space except at the last column.
+                int column = offset / (marksPerColumn + 1);
+                ushort width = expected[offset] == ' ' ? (ushort)1 : (ushort)0;
+                if (positions[offset] != new TerminalTextPosition(offset, offset + 1, (ushort)column, width))
+                    throw new InvalidOperationException($"Incorrect dense snapshot position at offset {offset} (alternate={alternate}).");
+            }
+        }
     }
 
     private static void SingleGraphemeSnapshotsOwnTheirPositions()
