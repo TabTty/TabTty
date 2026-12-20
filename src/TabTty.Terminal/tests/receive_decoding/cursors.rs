@@ -284,8 +284,7 @@ fn unconfirmed_or_refused_echo_cannot_change_the_character_set() {
                 assert_eq!(tc_set_limit(handle, required - 1), 0);
                 let mut effects = MaybeUninit::uninit();
                 assert_eq!(tc_feed(handle, 2, bytes, length, s.terminal_flag(), effects.as_mut_ptr()), 2);
-                let refused = effects.assume_init_ref();
-                assert_eq!((refused.text_length, refused.terminal_length, refused.reply_length), (0, 0, 0));
+                effects::assert_empty(effects.assume_init_ref());
                 assert_eq!(tc_set_limit(handle, u64::MAX), 0);
             }
         }
@@ -1029,6 +1028,30 @@ fn a_width_round_trip_keeps_a_pending_wrap_distinct_from_the_next_row_start() {
     }
 }
 
+struct RestoreExpectation<'a> {
+    reported: (i32, i32),
+    cursor: (i32, i32),
+    lines: &'a [&'a str],
+    stopped: &'a str,
+}
+
+impl RestoreExpectation<'_> {
+    #[track_caller]
+    fn check(&self, s: &mut Session) {
+        let (row, column) = self.reported;
+        assert_eq!(s.output.replies, format!("\x06\x1b[{row};{column}R").as_bytes());
+        s.check_normal_cursor(0, self.cursor.0, self.cursor.1, self.lines);
+        s.check_stop(self.stopped);
+    }
+
+    #[track_caller]
+    fn restore_and_write(&self, s: &mut Session, edit: &str) {
+        s.receive_checked(0, format!("\x1b[u\x1b[6n{edit}").as_bytes(),
+            &format!(r#"!![[CSI:"u"]]!!!![[DSR:6]]!!{edit}"#), "");
+        self.check(s);
+    }
+}
+
 #[track_caller]
 fn check_wrap_round_trip(
     s: &mut Session, before: &RecordingScript, after: &RecordingScript, playback: Playback,
@@ -1036,9 +1059,9 @@ fn check_wrap_round_trip(
 ) {
     let run = |session: &mut Session, width| {
         session.receive_across_width_round_trip(before, after, width, playback);
-        assert_eq!(session.output.replies, format!("\x06\x1b[{row};{column}R").as_bytes());
-        session.check_normal_cursor(0, row, written_column, &lines);
-        session.check_stop(&lines.concat());
+        RestoreExpectation {
+            reported: (row, column), cursor: (row, written_column), lines: &lines, stopped: &lines.concat(),
+        }.check(session);
     };
     let mut control = Session::with_size(4, 3, 0, false, s.formats);
     run(&mut control, 4);
@@ -1101,10 +1124,9 @@ fn an_empty_continuation_after_a_full_row_survives_multiple_reflows() {
             "ABCD界\r!![[CUF]]!!X!![[CUB]]!!!![[EL]]!!!![[CUP:2;3]]!!!![[CSI:\"s\"]]!!!![[CUP]]!!", "");
         for &width in widths { s.resize_without_output(width, 3); }
         s.resize_without_output(4, 3);
-        s.receive_checked(0, b"\x1b[u\x1b[6n\rX", "!![[CSI:\"u\"]]!!!![[DSR:6]]!!\rX", "");
-        assert_eq!(s.output.replies, b"\x06\x1b[2;3R");
-        s.check_normal_cursor(0, 2, 2, &["ABCD", "X"]);
-        s.cutoff().check_recording(b"", "", "ABCDX");
+        RestoreExpectation {
+            reported: (2, 3), cursor: (2, 2), lines: &["ABCD", "X"], stopped: "ABCDX",
+        }.restore_and_write(&mut s, "\rX");
     }
 }
 
@@ -1138,10 +1160,9 @@ fn a_save_before_the_wide_character_arrives_follows_the_margin_through_history()
     s.resize_without_output(4, 1);
     s.check_screen(1, false);
     s.resize_without_output(4, 3);
-    s.receive_checked(0, b"\x1b[u\x1b[6nX", r#"!![[CSI:"u"]]!!!![[DSR:6]]!!X"#, "");
-    assert_eq!(s.output.replies, b"\x06\x1b[1;4R");
-    s.check_normal_cursor(0, 1, 4, &["ABCX", "界"]);
-    s.cutoff().check_recording(b"", "", "ABCX界");
+    RestoreExpectation {
+        reported: (1, 4), cursor: (1, 4), lines: &["ABCX", "界"], stopped: "ABCX界",
+    }.restore_and_write(&mut s, "X");
 }
 
 #[test]
@@ -1152,10 +1173,9 @@ fn an_erased_wide_wrap_keeps_an_empty_row_before_the_next_hard_line() {
             "ABC界\r!![[EL]]!!!![[CSI:\"s\"]]!!\r\nZ", "ABC\r\n");
         s.resize_without_output(width, 4);
         s.resize_without_output(4, 4);
-        s.receive_checked(0, b"\x1b[u\x1b[6nX", r#"!![[CSI:"u"]]!!!![[DSR:6]]!!X"#, "");
-        assert_eq!(s.output.replies, b"\x06\x1b[2;1R");
-        s.check_normal_cursor(0, 2, 2, &["ABC", "X", "Z"]);
-        s.cutoff().check_recording(b"", "", "X\r\nZ");
+        RestoreExpectation {
+            reported: (2, 1), cursor: (2, 2), lines: &["ABC", "X", "Z"], stopped: "X\r\nZ",
+        }.restore_and_write(&mut s, "X");
     }
 }
 
@@ -1170,11 +1190,10 @@ fn a_wide_margin_survives_a_second_save_while_clipped_with_wrap_off() {
         s.receive_checked(0, b"\x1b[?47l\x1b[u\x1b[s\x1b[H",
             r#"!![[RM:?47]]!!!![[CSI:"u"]]!!!![[CSI:"s"]]!!!![[CUP]]!!"#, "");
         s.width_round_trip(8);
-        s.receive_checked(0, b"\x1b[u\x1b[6nXY", r#"!![[CSI:"u"]]!!!![[DSR:6]]!!XY"#, "");
-        assert_eq!(s.output.replies, b"\x06\x1b[1;4R");
-        s.check_normal_cursor(0, 1, 4, &[&format!("{prefix}Y"), "界"]);
         // Entering the alternate screen already captured the wide glyph.
-        s.cutoff().check_recording(b"", "", "Y");
+        RestoreExpectation {
+            reported: (1, 4), cursor: (1, 4), lines: &[&format!("{prefix}Y"), "界"], stopped: "Y",
+        }.restore_and_write(&mut s, "XY");
     }
 }
 
@@ -1184,10 +1203,9 @@ fn a_saved_middle_row_survives_erasing_the_rest_of_the_display() {
     s.receive_checked(0, b"ABCDEFGHI\x1b[2;1H\x1b[J\x1b[s\x1b[H",
         r#"ABCDEFGHI!![[CUP:2;1]]!!!![[ED]]!!!![[CSI:"s"]]!!!![[CUP]]!!"#, "");
     s.width_round_trip(8);
-    s.receive_checked(0, b"\x1b[u\x1b[6n\rX", "!![[CSI:\"u\"]]!!!![[DSR:6]]!!\rX", "");
-    assert_eq!(s.output.replies, b"\x06\x1b[2;1R");
-    s.check_normal_cursor(0, 2, 2, &["ABCD", "X   ", ""]);
-    s.cutoff().check_recording(b"", "", "ABCDX");
+    RestoreExpectation {
+        reported: (2, 1), cursor: (2, 2), lines: &["ABCD", "X   ", ""], stopped: "ABCDX",
+    }.restore_and_write(&mut s, "\rX");
 }
 
 #[test]
@@ -1198,10 +1216,9 @@ fn a_saved_styled_blank_after_a_wide_wrap_keeps_its_column() {
         s.receive_checked(0, before.as_bytes(),
             &format!("ABC界\r!![[SGR:{color}]]!!!![[EL]]!!!![[CUF]]!!!![[CSI:\"s\"]]!!!![[CUP]]!!"), "");
         s.width_round_trip(8);
-        s.receive_checked(0, b"\x1b[u\x1b[6nX", r#"!![[CSI:"u"]]!!!![[DSR:6]]!!X"#, "");
-        assert_eq!(s.output.replies, b"\x06\x1b[2;2R");
-        s.check_normal_cursor(0, 2, 3, &["ABC", " X"]);
-        s.cutoff().check_recording(b"", "", "ABC X");
+        RestoreExpectation {
+            reported: (2, 2), cursor: (2, 3), lines: &["ABC", " X"], stopped: "ABC X",
+        }.restore_and_write(&mut s, "X");
     }
 }
 
@@ -1213,19 +1230,16 @@ fn the_last_erased_row_survives_a_series_of_width_changes() {
             s.receive_checked(0, format!("{input}\x1b[2;1H{color}\x1b[J\x1b[3;2H\x1b[s\x1b[H").as_bytes(),
                 &format!(r#"{input}!![[CUP:2;1]]!!{marker}!![[ED]]!!!![[CUP:3;2]]!!!![[CSI:"s"]]!!!![[CUP]]!!"#), "");
             for width in [8, 2, 7, 3] { s.resize_without_output(width, 6); }
-            s.receive_checked(0, b"\x1b[u\x1b[6nX", r#"!![[CSI:"u"]]!!!![[DSR:6]]!!X"#, "");
-            assert_eq!(s.output.replies, b"\x06\x1b[3;2R");
-            s.check_normal_cursor(0, 3, 3, &[prefix, "   ", " X"]);
-            s.cutoff().check_recording(b"", "", &format!("{prefix}    X"));
+            RestoreExpectation {
+                reported: (3, 2), cursor: (3, 3), lines: &[prefix, "   ", " X"], stopped: &format!("{prefix}    X"),
+            }.restore_and_write(&mut s, "X");
         }
     }
 }
 
 struct WrapExpectation {
-    column: i32,
-    lines: &'static [&'static str],
     published: &'static str,
-    stopped: &'static str,
+    after: RestoreExpectation<'static>,
 }
 
 #[test]
@@ -1233,10 +1247,16 @@ fn a_narrow_replacement_after_a_wide_wrap_preserves_the_saved_row_and_next_line(
     for (erase, marker) in [("", ""), ("\x1b[K", "!![[EL]]!!")] {
         for (position, move_text, tail, tail_text, expected) in [
             ("", "", "\r\nQ", "\r\nQ", WrapExpectation {
-                column: 2, lines: &["ABC", "ZX", "Q"], published: "ABCZ\r\n", stopped: "X\r\nQ",
+                published: "ABCZ\r\n",
+                after: RestoreExpectation {
+                    reported: (2, 2), cursor: (2, 3), lines: &["ABC", "ZX", "Q"], stopped: "X\r\nQ",
+                },
             }),
             ("\x1b[2;4H", "!![[CUP:2;4]]!!", "\x1b[H", "!![[CUP]]!!", WrapExpectation {
-                column: 4, lines: &["ABC", "Z  X"], published: "", stopped: "ABCZ  X",
+                published: "",
+                after: RestoreExpectation {
+                    reported: (2, 4), cursor: (2, 4), lines: &["ABC", "Z  X"], stopped: "ABCZ  X",
+                },
             }),
         ] {
             let mut s = Session::with_size(4, 3, 0, false, ALL_FORMATS);
@@ -1244,10 +1264,7 @@ fn a_narrow_replacement_after_a_wide_wrap_preserves_the_saved_row_and_next_line(
             s.receive_checked(0, before.as_bytes(),
                 &format!("ABC界\r{marker}Z{move_text}!![[CSI:\"s\"]]!!{tail_text}"), expected.published);
             s.width_round_trip(8);
-            s.receive_checked(0, b"\x1b[u\x1b[6nX", r#"!![[CSI:"u"]]!!!![[DSR:6]]!!X"#, "");
-            assert_eq!(s.output.replies, format!("\x06\x1b[2;{}R", expected.column).as_bytes());
-            s.check_normal_cursor(0, 2, (expected.column + 1).min(4), expected.lines);
-            s.cutoff().check_recording(b"", "", expected.stopped);
+            expected.after.restore_and_write(&mut s, "X");
         }
     }
 }
@@ -1256,23 +1273,25 @@ fn a_narrow_replacement_after_a_wide_wrap_preserves_the_saved_row_and_next_line(
 fn replacing_the_second_cell_of_a_wrapped_glyph_preserves_the_gap_and_pending_wrap() {
     for (replacement, tail, edit, expected) in [
         ("Z", "\x1b[H", "\rX", WrapExpectation {
-            column: 3, lines: &["ABC", "XZ"], published: "", stopped: "ABCXZ",
+            published: "",
+            after: RestoreExpectation {
+                reported: (2, 3), cursor: (2, 2), lines: &["ABC", "XZ"], stopped: "ABCXZ",
+            },
         }),
         ("ZYX", "\r\nQ", "W", WrapExpectation {
-            column: 4, lines: &["ABC", " ZYX", "W"], published: "ABC ZYX\r\n", stopped: "W",
+            published: "ABC ZYX\r\n",
+            after: RestoreExpectation {
+                reported: (2, 4), cursor: (3, 2), lines: &["ABC", " ZYX", "W"], stopped: "W",
+            },
         }),
     ] {
         let mut s = Session::with_size(4, 3, 0, false, ALL_FORMATS);
         let before = format!("ABC界\r\x1b[C{replacement}\x1b[s{tail}");
-        let after = format!("\x1b[u\x1b[6n{edit}");
         let movement = if tail == "\x1b[H" { "!![[CUP]]!!" } else { tail };
         s.receive_checked(0, before.as_bytes(),
             &format!("ABC界\r!![[CUF]]!!{replacement}!![[CSI:\"s\"]]!!{movement}"), expected.published);
         s.width_round_trip(8);
-        s.receive_checked(0, after.as_bytes(), &format!(r#"!![[CSI:"u"]]!!!![[DSR:6]]!!{edit}"#), "");
-        assert_eq!(s.output.replies, format!("\x06\x1b[2;{}R", expected.column).as_bytes());
-        s.check_normal_cursor(0, expected.lines.len() as i32, 2, expected.lines);
-        s.cutoff().check_recording(b"", "", expected.stopped);
+        expected.after.restore_and_write(&mut s, edit);
     }
 }
 
@@ -1299,9 +1318,9 @@ fn saved_empty_continuation_restores_the_partially_erased_prefix() {
         for playback in [Playback::Whole, Playback::Bytewise] {
             let mut session = Session::with_size(4, 3, 0, false, ALL_FORMATS);
             session.receive_across_width_round_trip(&before, &after, 8, playback);
-            assert_eq!(session.output.replies, b"\x06\x1b[2;1R");
-            session.check_normal_cursor(0, 2, 2, &["AB  ", "X"]);
-            session.cutoff().check_recording(b"", "", "AB  X");
+            RestoreExpectation {
+                reported: (2, 1), cursor: (2, 2), lines: &["AB  ", "X"], stopped: "AB  X",
+            }.check(&mut session);
         }
     }
 }
@@ -1312,8 +1331,8 @@ fn erased_margin_is_visible_but_not_recorded_before_the_next_write() {
     for before in erased_margin_inputs() {
         let mut session = Session::with_size(4, 3, 0, false, ALL_FORMATS);
         session.receive_across_width_round_trip(&before, &after, 8, Playback::Whole);
-        assert_eq!(session.output.replies, b"\x06\x1b[2;1R");
-        session.check_normal_cursor(0, 2, 1, &["AB  ", ""]);
-        session.cutoff().check_recording(b"", "", "AB");
+        RestoreExpectation {
+            reported: (2, 1), cursor: (2, 1), lines: &["AB  ", ""], stopped: "AB",
+        }.check(&mut session);
     }
 }
