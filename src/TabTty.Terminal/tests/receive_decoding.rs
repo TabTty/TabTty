@@ -61,61 +61,18 @@ fn utf16le(text: &str) -> Vec<u8> {
 
 #[derive(Clone, Copy, Debug)]
 enum Playback {
+    Whole,
     SplitAt(usize),
     Bytewise,
 }
 
-// A unit publishes its expected output when its final byte arrives.
-struct RecordingScript<'a> {
-    input: Vec<u8>,
-    outputs: Vec<(usize, &'a str, &'a str)>,
-}
+#[path = "support/recording_script.rs"]
+mod recording_script;
+use recording_script::RecordingScript;
 
-impl<'a> RecordingScript<'a> {
-    fn text(units: &[(&[u8], &'a str)]) -> Self {
-        let mut script = Self::new(&[]);
-        script.append_text(units);
-        script
-    }
-
-    fn new(units: &[(&[u8], &'a str, &'a str)]) -> Self {
-        let mut script = Self { input: Vec::new(), outputs: Vec::new() };
-        for &(bytes, text, terminal) in units {
-            script.push(bytes, text, terminal);
-        }
-        script
-    }
-
-    // Return the input boundary at which the unit is complete.
-    fn push(&mut self, bytes: &[u8], text: &'a str, terminal: &'a str) -> usize {
-        self.input.extend_from_slice(bytes);
-        let end = self.input.len();
-        self.outputs.push((end, text, terminal));
-        end
-    }
-
-    // Plain UTF-8 is published one scalar at a time, even across byte splits.
-    fn literal(text: &'a str) -> Self {
-        let mut script = Self::new(&[]);
-        script.append_literal(text);
-        script
-    }
-
-    fn append_literal(&mut self, text: &'a str) {
-        for (start, ch) in text.char_indices() {
-            let unit = &text[start..start + ch.len_utf8()];
-            self.push(unit.as_bytes(), unit, "");
-        }
-    }
-
-    fn append_text(&mut self, units: &[(&[u8], &'a str)]) {
-        for &(bytes, text) in units {
-            self.push(bytes, text, "");
-        }
-    }
-
+impl RecordingScript<'_> {
     fn splits(&self) -> impl Iterator<Item = Playback> {
-        (0..=self.input.len()).map(Playback::SplitAt)
+        (0..=self.input().len()).map(Playback::SplitAt)
     }
 
     fn splits_and_bytewise(&self) -> impl Iterator<Item = Playback> {
@@ -129,7 +86,7 @@ impl<'a> RecordingScript<'a> {
     ) {
         for split in splits {
             let mut session = Session::new(page, kana);
-            self.play_split_with(&mut session, split, &between);
+            self.play_with(&mut session, split, &between);
             assert_eq!(session.row(), row, "split {split:?}");
             let out = session.cutoff();
             out.check_recording(b"", "", row);
@@ -139,48 +96,35 @@ impl<'a> RecordingScript<'a> {
 
     #[track_caller]
     fn receive(&self, session: &mut Session, range: std::ops::Range<usize>) {
-        let mut text = String::new();
-        let mut terminal = String::new();
-        for &(end, marker, published) in &self.outputs {
-            if range.start < end && end <= range.end {
-                text.push_str(marker);
-                terminal.push_str(published);
-            }
-        }
-        session.receive_checked(0, &self.input[range], &text, &terminal);
+        let (input, text, terminal) = self.expected(range);
+        session.receive_checked(0, input, &text, &terminal);
     }
 
     #[cfg(windows)]
     #[track_caller]
     fn play_with_retry(&self, session: &mut Session, split: Playback) {
-        self.play_split_with(session, split, |s, at| s.reject_with_status_request(&self.input[at..]));
+        self.play_with(session, split, |s, at| s.reject_with_status_request(&self.input()[at..]));
     }
 
     #[track_caller]
-    fn play_split(&self, session: &mut Session, split: Playback) {
-        self.play_split_with(session, split, |_, _| {});
+    fn play(&self, session: &mut Session, playback: Playback) {
+        self.play_with(session, playback, |_, _| {});
     }
 
     #[track_caller]
-    fn play_split_with(&self, session: &mut Session, split: Playback, between: impl FnOnce(&Session, usize)) {
-        match split {
+    fn play_with(&self, session: &mut Session, playback: Playback, between: impl FnOnce(&Session, usize)) {
+        match playback {
+            Playback::Whole => self.receive(session, 0..self.input().len()),
             Playback::SplitAt(at) => {
                 self.receive(session, 0..at);
                 between(session, at);
-                self.receive(session, at..self.input.len());
+                self.receive(session, at..self.input().len());
             }
-            Playback::Bytewise => self.play(session, true),
-        }
-    }
-
-    #[track_caller]
-    fn play(&self, session: &mut Session, bytewise: bool) {
-        if bytewise {
-            for i in 0..self.input.len() {
-                self.receive(session, i..i + 1);
+            Playback::Bytewise => {
+                for i in 0..self.input().len() {
+                    self.receive(session, i..i + 1);
+                }
             }
-        } else {
-            self.receive(session, 0..self.input.len());
         }
     }
 }
@@ -542,7 +486,7 @@ fn check_interrupted_jis_lead(
 fn check_string_splits(page: u32, kana: bool, script: &RecordingScript, visible: &str, eof: bool) {
     for split in script.splits_and_bytewise() {
         let mut s = Session::new(page, kana);
-        script.play_split(&mut s, split);
+        script.play(&mut s, split);
         s.check_single_row(visible);
         assert_eq!(s.output.observed, visible);
         if eof { s.check_repeated_eof(""); }
@@ -578,7 +522,7 @@ fn string_boundaries_preserve_each_recording_and_bell_at_every_split() {
             ]);
             for split in script.splits() {
                 let mut s = Session::new(0, false);
-                script.play_split(&mut s, split);
+                script.play(&mut s, split);
                 assert_eq!(s.row(), "Z");
                 let out = s.cutoff();
                 out.check_recording(b"", "", "Z");
@@ -736,8 +680,8 @@ fn a_control_ending_in_invalid_input_resumes_in_the_original_repertoire() {
         s.cutoff().check_recording(b"", fragment, "");
         s.begin(3);
         s.receive_checked(1, b"X", "X", "");
-        s.reject_with_status_request(&tail.input);
-        tail.play(&mut s, true);
+        s.reject_with_status_request(tail.input());
+        tail.play(&mut s, Playback::Bytewise);
         s.check_repeated_eof("");
         let out = s.cutoff();
         out.check_recording(b"", "", row);
@@ -966,7 +910,7 @@ fn jis_g2_round_trips_the_strict_encoder_output() {
             ])),
             ("ｶéｶ", kana_script),
         ] {
-            assert_eq!(encoded_jis(text, kana), script.input);
+            assert_eq!(encoded_jis(text, kana), script.input());
             for split in script.splits_and_bytewise() {
                 let mut s = Session::new(50220, kana);
                 script.play_with_retry(&mut s, split);
@@ -1160,13 +1104,13 @@ fn high_bytes_after_pending_jis_designations_use_the_selected_codec() {
                 let representative = matches!(byte, 0x9b | 0xb1 | 0xff);
                 let marker = format!("!![[FRG:hex={hex}]]!!{text}");
                 let script = RecordingScript::new(&[(prefix, "", ""), (&[byte], &marker, ""), (b"q", "q", "")]);
-                let last = if representative { script.input.len() } else { 0 };
+                let last = if representative { script.input().len() } else { 0 };
                 for split in (0..=last).map(Playback::SplitAt) {
                     let mut s = Session::new(50220, kana);
                     if representative {
                         script.play_with_retry(&mut s, split);
                     } else {
-                        script.play_split(&mut s, split);
+                        script.play(&mut s, split);
                     }
                     s.check_repeated_eof("");
                     let out = s.cutoff();
@@ -1190,7 +1134,7 @@ fn interrupted_jis_designations_survive_recording_and_source_boundaries() {
         RecordingScript::text(&[
             (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"$\"", "あ"),
             (b"\x1b(\x7f", "!![[FRG:hex=1B28]]!!!![[DEL]]!!"),
-        ]).play(&mut s, true);
+        ]).play(&mut s, Playback::Bytewise);
         let first = s.cutoff();
         first.check_recording(b"", "", "あ");
         assert_eq!(first.controls, [127]);

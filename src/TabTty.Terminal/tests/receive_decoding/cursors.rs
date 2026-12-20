@@ -2,6 +2,22 @@ use super::*;
 
 const ALTERNATE_SCREEN: u32 = 4;
 
+struct CursorExpectation {
+    row: usize,
+    column: i32,
+    line: &'static str,
+}
+
+impl CursorExpectation {
+    #[track_caller]
+    fn check(&self, s: &Session) {
+        let view = s.display.snapshot();
+        assert_eq!(view.screen_start, 0);
+        assert_eq!((view.cursor_row + 1, view.cursor_column + 1), (self.row as i32, self.column));
+        assert_eq!(unsafe { snapshot_line(&view, self.row - 1) }.0, self.line);
+    }
+}
+
 /// Read while the owning display is alive and has not performed another operation.
 #[track_caller]
 pub(super) unsafe fn snapshot_line(view: &SnapshotView, index: usize) -> (String, Vec<CellView>) {
@@ -50,12 +66,6 @@ impl Session {
         }
     }
 
-    fn receive_script(&mut self, script: &[u8], bytewise: bool) {
-        for chunk in script.chunks(if bytewise { 1 } else { script.len() }) {
-            self.receive(0, chunk);
-        }
-    }
-
     #[track_caller]
     fn resize_without_output(&mut self, columns: i32, rows: i32) {
         let lengths = |out: &Output| (out.raw.len(), out.text.len(), out.replies.len());
@@ -74,11 +84,19 @@ impl Session {
 
     #[track_caller]
     fn receive_across_width_round_trip(
-        &mut self, before: &RecordingScript, after: &RecordingScript, width: i32, bytewise: bool,
+        &mut self, before: &RecordingScript, after: &RecordingScript, width: i32, playback: Playback,
     ) {
-        before.play(self, bytewise);
+        before.play(self, playback);
         self.width_round_trip(width);
-        after.play(self, bytewise);
+        after.play(self, playback);
+    }
+
+    #[track_caller]
+    fn check_stop_at(&mut self, terminal: &str, cursor: &CursorExpectation) {
+        cursor.check(self);
+        let recording = self.part != 0;
+        self.check_stop(terminal);
+        if recording { cursor.check(self); }
     }
 
     #[track_caller]
@@ -486,11 +504,11 @@ fn cursor_modes_before_and_after_a_screen_change_run_in_wire_order() {
         (b"\x1b8", r#"!![[ESC:"8"]]!!"#, ""),
         (b"q", "─", ""),
     ]);
-    for bytewise in [false, true] {
+    for playback in [Playback::Whole, Playback::Bytewise] {
         let mut s = Session::new(0, false);
-        normal.play(&mut s, bytewise);
+        normal.play(&mut s, playback);
         assert_eq!(s.row(), "A─");
-        alternate.play(&mut s, bytewise);
+        alternate.play(&mut s, playback);
         assert_eq!(s.row(), "─");
         s.cutoff().check_recording(b"", "", "\r\n─");
     }
@@ -516,7 +534,7 @@ fn mode_1049_restores_the_normal_save_after_entering_via_mode_47() {
     ]);
     for split in script.splits_and_bytewise() {
         let mut s = Session::new(0, false);
-        script.play_split(&mut s, split);
+        script.play(&mut s, split);
         assert_eq!(s.row(), "A─", "split {split:?}");
         s.cutoff().check_recording(b"", "", "\r\n─");
     }
@@ -627,35 +645,36 @@ fn ris_clears_both_screens_history_and_all_sets_and_saves_but_keeps_the_cp932_pr
     s.cutoff().check_recording(b"", "", "");
 }
 
-const REPORTS: &[u8] = b"\x1b[6n\x1b[?6n";
+const REPORTS: [TextUnit; 2] = [(b"\x1b[6n", "!![[DSR:6]]!!"), (b"\x1b[?6n", "!![[DSR:?6]]!!")];
 const FIRST_ROW: &[u8] = b"\x06\x1b[1;1R\x07\x1b[?1;1R";
-
-fn screen_script(columns: i32, formats: u32, bytewise: bool, script: &[u8]) -> (Session, Output) {
-    let mut s = Session::with_size(columns, 5, 0, false, formats);
-    s.receive_script(script, bytewise);
-    let out = if formats == 0 { std::mem::take(&mut s.output) } else { s.cutoff() };
-    assert_eq!(out.raw, if formats & RAW != 0 { script } else { &[] });
-    assert_eq!(out.text.is_empty(), formats & TEXT == 0);
-    assert_eq!(out.terminal.is_empty(), formats & TERMINAL == 0);
-    (s, out)
-}
+const ORIGIN: TextUnit = (b"\x1b[?6h", "!![[SM:?6]]!!");
+const REGION: TextUnit = (b"\x1b[3;5r", r#"!![[CSI:"3;5r"]]!!"#);
+const ENTER: TextUnit = (b"\x1b[?47h", "!![[SM:?47]]!!");
+const ENTER_1047: TextUnit = (b"\x1b[?1047h", "!![[SM:?1047]]!!");
+const ENTER_1049: TextUnit = (b"\x1b[?1049h", "!![[SM:?1049]]!!");
+const LEAVE: TextUnit = (b"\x1b[?47l", "!![[RM:?47]]!!");
+const LEAVE_1047: TextUnit = (b"\x1b[?1047l", "!![[RM:?1047]]!!");
 
 fn check_restored_mode(
-    initial: &[u8], set: &[u8], unset: &[u8], write: &[u8],
-    check: impl Fn(&Session, &Output),
+    initial: &str, set: &[TextUnit], unset: TextUnit, write: &[TextUnit], stopped: &str,
+    replies: &[u8], cursor: CursorExpectation,
 ) {
-    for mode in [47, 1047] {
-        let enter = format!("\x1b[?{mode}h");
-        let leave = format!("\x1b[?{mode}l");
-        for &(save, _) in SAVES {
-            for &(restore, _) in RESTORES {
-                for control in [&b""[..], b"\x1b7\x1b8"] {
-                    let input = [initial, enter.as_bytes(), set, save, unset, restore,
-                        leave.as_bytes(), control, write].concat();
+    for (enter, leave) in [(ENTER, LEAVE), (ENTER_1047, LEAVE_1047)] {
+        for &save in SAVES {
+            for &restore in RESTORES {
+                for extra_save_restore in [false, true] {
+                    let mut input = RecordingScript::literal(initial);
+                    input.push(enter.0, enter.1, initial);
+                    input.append_text(set);
+                    input.append_text(&[save, unset, restore, leave]);
+                    if extra_save_restore { input.append_text(&[DECSC, DECRC]); }
+                    input.append_text(write);
                     for formats in RECORDING_MASKS {
-                        for bytewise in [false, true] {
-                            let (s, out) = screen_script(4, formats, bytewise, &input);
-                            check(&s, &out);
+                        for playback in [Playback::Whole, Playback::Bytewise] {
+                            let mut s = Session::with_size(4, 5, 0, false, formats);
+                            input.play(&mut s, playback);
+                            assert_eq!(s.output.replies, replies);
+                            s.check_stop_at(stopped, &cursor);
                         }
                     }
                 }
@@ -666,46 +685,53 @@ fn check_restored_mode(
 
 #[test]
 fn switching_screens_clamps_the_cursor_to_the_restored_origin_for_both_reports_and_writes() {
-    check_restored_mode(b"", b"\x1b[3;5r\x1b[?6h", b"\x1b[?6l", b"\x1b[6n\x1b[?6nX", |s, out| {
-        assert_eq!(out.replies, FIRST_ROW);
-        assert_eq!(s.line(2).0, "X");
-    });
+    check_restored_mode("", &[REGION, ORIGIN], (b"\x1b[?6l", "!![[RM:?6]]!!"),
+        &[REPORTS[0], REPORTS[1], (b"X", "X")], "X", FIRST_ROW,
+        CursorExpectation { row: 3, column: 2, line: "X" });
 }
 
 #[test]
 fn switching_to_a_page_with_pending_wrap_honors_restored_autowrap_off() {
-    check_restored_mode(b"ABCD", b"\x1b[?7l", b"\x1b[?7h", b"XY", |s, out| {
-        assert!(out.replies.is_empty());
-        assert_eq!(s.row(), "ABCY");
-    });
+    check_restored_mode("ABCD", &[(b"\x1b[?7l", "!![[RM:?7]]!!")], (b"\x1b[?7h", "!![[SM:?7]]!!"),
+        &[(b"X", "X"), (b"Y", "Y")], "Y", b"",
+        CursorExpectation { row: 1, column: 4, line: "ABCY" });
 }
 
 #[test]
 fn screen_entry_and_return_clamp_both_ends_of_the_origin_region_before_any_restore() {
-    let cases: &[(&[u8], usize, &[u8])] = &[
-        (b"\x1b[3;5r\x1b[?6h\x1b[?47h", 3, FIRST_ROW),
-        (b"\x1b[3;5r\x1b[?6h\x1b[?1047h", 3, FIRST_ROW),
-        (b"\x1b[3;5r\x1b[?6h\x1b[?1049h", 3, FIRST_ROW),
-        (b"\x1b[?47h\x1b[3;5r\x1b[?6h\x1b[?47l", 3, FIRST_ROW),
-        (b"\x1b[?47h\x1b[3;5r\x1b[?6h\x1b[?1047l", 3, FIRST_ROW),
-        (b"\x1b[3;5r\x1b[?6h\x1b[?1049h\x1b[?1049l", 3, FIRST_ROW),
-        (b"\x1b[?47h\x1b[5;1H\x1b[?47l\x1b[2;3r\x1b[?6h\x1b[?47h", 3,
-            b"\x06\x1b[2;1R\x07\x1b[?2;1R"),
-        (b"\x1b[2;5r\x1b[?6h\x1b[?1049h", 2, FIRST_ROW),
-        (b"\x1b[3;5r\x1b[?1049h", 1, FIRST_ROW),
-        (b"\x1b[3;5r\x1b[?6h", 3, FIRST_ROW),
-        (b"\x1b[1;5r\x1b[?6h\x1b[?1049h", 1, FIRST_ROW),
+    let cases: &[(&[TextUnit], usize, &[u8])] = &[
+        (&[REGION, ORIGIN, ENTER], 3, FIRST_ROW),
+        (&[REGION, ORIGIN, ENTER_1047], 3, FIRST_ROW),
+        (&[REGION, ORIGIN, ENTER_1049], 3, FIRST_ROW),
+        (&[ENTER, REGION, ORIGIN, LEAVE], 3, FIRST_ROW),
+        (&[ENTER, REGION, ORIGIN, LEAVE_1047], 3, FIRST_ROW),
+        (&[REGION, ORIGIN, ENTER_1049, (b"\x1b[?1049l", "!![[RM:?1049]]!!")], 3, FIRST_ROW),
+        (&[ENTER, (b"\x1b[5;1H", "!![[CUP:5;1]]!!"), LEAVE, (b"\x1b[2;3r", r#"!![[CSI:"2;3r"]]!!"#),
+            ORIGIN, ENTER], 3, b"\x06\x1b[2;1R\x07\x1b[?2;1R"),
+        (&[(b"\x1b[2;5r", r#"!![[CSI:"2;5r"]]!!"#), ORIGIN, ENTER_1049], 2, FIRST_ROW),
+        (&[REGION, ENTER_1049], 1, FIRST_ROW),
+        (&[REGION, ORIGIN], 3, FIRST_ROW),
+        (&[(b"\x1b[1;5r", r#"!![[CSI:"1;5r"]]!!"#), ORIGIN, ENTER_1049], 1, FIRST_ROW),
     ];
     for &(setup, physical_row, reports) in cases {
-        let (before, _) = screen_script(10, 0, false, &[setup, b"Y"].concat());
-        assert_eq!(before.line(physical_row - 1).0, "Y");
-        for (&(save, _), &(restore, _)) in SAVES.iter().zip(RESTORES) {
-            let input = [setup, REPORTS, save, restore, REPORTS, b"X"].concat();
+        let mut before = Session::with_size(10, 5, 0, false, 0);
+        let mut control = RecordingScript::text(setup);
+        control.append_literal("Y");
+        control.play(&mut before, Playback::Whole);
+        let cursor = CursorExpectation { row: physical_row, column: 2, line: "X" };
+        CursorExpectation { line: "Y", ..cursor }.check(&before);
+        for (&save, &restore) in SAVES.iter().zip(RESTORES) {
+            let mut input = RecordingScript::text(setup);
+            input.append_text(&REPORTS);
+            input.append_text(&[save, restore]);
+            input.append_text(&REPORTS);
+            input.append_literal("X");
             for formats in [0, ALL_FORMATS] {
-                for bytewise in [false, true] {
-                    let (s, out) = screen_script(10, formats, bytewise, &input);
-                    assert_eq!(out.replies, reports.repeat(2));
-                    assert_eq!(s.line(physical_row - 1).0, "X");
+                for playback in [Playback::Whole, Playback::Bytewise] {
+                    let mut s = Session::with_size(10, 5, 0, false, formats);
+                    input.play(&mut s, playback);
+                    assert_eq!(s.output.replies, reports.repeat(2));
+                    s.check_stop_at("X", &cursor);
                 }
             }
         }
@@ -888,13 +914,13 @@ fn capacity_is_charged_only_to_the_screen_and_rows_that_can_receive_the_mark() {
     s.check_stop(&format!("\r\n{mark}"));
 }
 
-fn check_resize_pairs(rows: i32, run: impl Fn(&mut Session, (&[u8], &str), (&[u8], &str), bool)) {
+fn check_resize_pairs(rows: i32, run: impl Fn(&mut Session, TextUnit, TextUnit, Playback)) {
     for &save in SAVES {
         for &restore in RESTORES {
             for formats in RECORDING_MASKS {
-                for bytewise in [false, true] {
+                for playback in [Playback::Whole, Playback::Bytewise] {
                     let mut s = Session::with_size(4, rows, 0, false, formats);
-                    run(&mut s, save, restore, bytewise);
+                    run(&mut s, save, restore, playback);
                     assert_eq!(s.part, 0);
                 }
             }
@@ -902,9 +928,7 @@ fn check_resize_pairs(rows: i32, run: impl Fn(&mut Session, (&[u8], &str), (&[u8
     }
 }
 
-const RETURN_MODES: [(&[u8], &str); 2] = [
-    (b"\x1b[?47l", "!![[RM:?47]]!!"), (b"\x1b[?1047l", "!![[RM:?1047]]!!"),
-];
+const RETURN_MODES: [TextUnit; 2] = [LEAVE, LEAVE_1047];
 
 #[test]
 fn saving_after_origin_clamps_the_cursor_captures_the_visible_row() {
@@ -922,19 +946,19 @@ fn saving_after_origin_clamps_the_cursor_captures_the_visible_row() {
         start.push(b"\x1b[?47h", "!![[SM:?47]]!!", "D");
         for leave in RETURN_MODES {
             for explicit_home in [true, false] {
-                check_resize_pairs(rows, |s, save, restore, bytewise| {
-                    start.play(s, bytewise);
+                check_resize_pairs(rows, |s, save, restore, playback| {
+                    start.play(s, playback);
                     s.resize_without_output(columns, 3);
                     RecordingScript::text(&[
                         (b"\x1b[2;3r", r#"!![[CSI:"2;3r"]]!!"#), (b"\x1b[?6h", "!![[SM:?6]]!!"), leave,
-                    ]).play(s, bytewise);
+                    ]).play(s, playback);
                     if explicit_home {
-                        RecordingScript::text(&[(b"\x1b[1;1H", "!![[CUP:1;1]]!!")]).play(s, bytewise);
+                        RecordingScript::text(&[(b"\x1b[1;1H", "!![[CUP:1;1]]!!")]).play(s, playback);
                     }
                     s.check_normal_cursor(1, 2, 1, &[first, second, "C", "D"]);
                     RecordingScript::text(&[
                         save, (b"\x1b[1;3r", r#"!![[CSI:"1;3r"]]!!"#), restore, (b"\x1b[6n", "!![[DSR:6]]!!"),
-                    ]).play(s, bytewise);
+                    ]).play(s, playback);
                     assert_eq!(s.output.replies, b"\x06\x1b[2;1R");
                     s.check_normal_cursor(1, 2, 1, &[first, second, "C", "D"]);
                     s.receive_checked(0, b"X", "X", "");
@@ -951,20 +975,20 @@ fn a_height_change_while_parked_cannot_reinstate_a_cancelled_wrap_in_the_next_sa
     for height in [2, 3, 4] {
         for leave in RETURN_MODES {
             for parked in [false, true] {
-                check_resize_pairs(3, |s, save, restore, bytewise| {
+                check_resize_pairs(3, |s, save, restore, playback| {
                     let mut setup = RecordingScript::literal("ABCD");
                     setup.push(b"\x1b[?47h", "!![[SM:?47]]!!", "ABCD");
                     setup.append_text(&[
                         (b"\x1b[?7l", "!![[RM:?7]]!!"), save, (b"\x1b[?7h", "!![[SM:?7]]!!"), restore,
                     ]);
-                    setup.play(s, bytewise);
+                    setup.play(s, playback);
                     if parked { s.resize_without_output(4, height); }
-                    RecordingScript::text(&[leave]).play(s, bytewise);
+                    RecordingScript::text(&[leave]).play(s, playback);
                     if !parked { s.resize_without_output(4, height); }
                     s.check_normal_cursor(0, 1, 4, &["ABCD"]);
-                    RecordingScript::text(&[save, (b"\x1b[H", "!![[CUP]]!!")]).play(s, bytewise);
+                    RecordingScript::text(&[save, (b"\x1b[H", "!![[CUP]]!!")]).play(s, playback);
                     s.resize_without_output(7, height);
-                    RecordingScript::text(&[restore]).play(s, bytewise);
+                    RecordingScript::text(&[restore]).play(s, playback);
                     s.check_normal_cursor(0, 1, 4, &["ABCD"]);
                     s.receive_checked(0, b"X", "X", "");
                     s.check_normal_cursor(0, 1, 5, &["ABCX"]);
@@ -979,14 +1003,14 @@ fn a_height_change_while_parked_cannot_reinstate_a_cancelled_wrap_in_the_next_sa
 fn a_width_round_trip_keeps_a_pending_wrap_distinct_from_the_next_row_start() {
     for intermediate in [2, 4, 8] {
         for pending in [false, true] {
-            check_resize_pairs(3, |s, save, restore, bytewise| {
+            check_resize_pairs(3, |s, save, restore, playback| {
                 let mut input = RecordingScript::literal(if pending { "ABCD" } else { "ABCDE\r" });
                 input.append_text(&[save]);
                 if pending { input.append_literal("E"); }
-                s.receive_across_width_round_trip(&input, &RecordingScript::text(&[restore]), intermediate, bytewise);
+                s.receive_across_width_round_trip(&input, &RecordingScript::text(&[restore]), intermediate, playback);
                 let (row, column) = if pending { (1, 4) } else { (2, 1) };
                 s.check_normal_cursor(0, row, column, &["ABCD", "E"]);
-                RecordingScript::literal("\rX").play(s, bytewise);
+                RecordingScript::literal("\rX").play(s, playback);
                 let expected = if pending { ["XBCD", "E"] } else { ["ABCD", "X"] };
                 s.check_normal_cursor(0, row, 2, &expected);
                 s.check_stop(&expected.concat());
@@ -997,11 +1021,11 @@ fn a_width_round_trip_keeps_a_pending_wrap_distinct_from_the_next_row_start() {
 
 #[track_caller]
 fn check_wrap_round_trip(
-    s: &mut Session, before: &RecordingScript, after: &RecordingScript, bytewise: bool,
+    s: &mut Session, before: &RecordingScript, after: &RecordingScript, playback: Playback,
     (row, column): (i32, i32), written_column: i32, lines: [&str; 2],
 ) {
     let run = |session: &mut Session, width| {
-        session.receive_across_width_round_trip(before, after, width, bytewise);
+        session.receive_across_width_round_trip(before, after, width, playback);
         assert_eq!(session.output.replies, format!("\x06\x1b[{row};{column}R").as_bytes());
         session.check_normal_cursor(0, row, written_column, &lines);
         session.check_stop(&lines.concat());
@@ -1018,13 +1042,13 @@ fn a_saved_empty_margin_before_a_wide_character_stays_on_the_preceding_row() {
             (b"\x1b[1;4H", (1, 4), ["ABCX", glyph]),
             (b"\x1b[2;1H", (2, 1), ["ABC", "X"]),
         ] {
-            check_resize_pairs(3, |s, (save, save_text), (restore, restore_text), bytewise| {
+            check_resize_pairs(3, |s, (save, save_text), (restore, restore_text), playback| {
                 let (row, column) = position;
                 let movement = format!("!![[CUP:{row};{column}]]!!");
                 let mut before = RecordingScript::literal("ABC");
                 before.append_text(&[(glyph.as_bytes(), glyph), (address, &movement), (save, save_text)]);
                 let after = RecordingScript::text(&[(restore, restore_text), (b"\x1b[6n", "!![[DSR:6]]!!"), (b"X", "X")]);
-                check_wrap_round_trip(s, &before, &after, bytewise, position, (column + 1).min(4), lines);
+                check_wrap_round_trip(s, &before, &after, playback, position, (column + 1).min(4), lines);
             });
         }
     }
@@ -1042,7 +1066,7 @@ fn erasing_a_replaced_wide_glyph_keeps_both_sides_of_the_saved_wrap() {
             ("ABCD", 2, 3, ["ABCD", "X"]),
             ("ABCD", 2, 4, ["ABCD", "X"]),
         ] {
-            check_resize_pairs(3, |s, (save, save_text), (restore, restore_text), bytewise| {
+            check_resize_pairs(3, |s, (save, save_text), (restore, restore_text), playback| {
                 let movement = format!("!![[CUP:{row};{column}]]!!");
                 let mut before = RecordingScript::literal(prefix);
                 before.append_text(&[
@@ -1053,7 +1077,7 @@ fn erasing_a_replaced_wide_glyph_keeps_both_sides_of_the_saved_wrap() {
                 let after = RecordingScript::text(&[
                     (restore, restore_text), (b"\x1b[6n", "!![[DSR:6]]!!"), (b"\r", "\r"), (b"X", "X"),
                 ]);
-                check_wrap_round_trip(s, &before, &after, bytewise, (row, column), 2, lines);
+                check_wrap_round_trip(s, &before, &after, playback, (row, column), 2, lines);
             });
         }
     }
@@ -1082,14 +1106,14 @@ fn a_saved_column_on_an_erased_continuation_survives_a_width_round_trip() {
         (3, b"\x1b[2C", "!![[CUF:2]]!!", "X", "  X"),
         (4, b"\x1b[3C", "!![[CUF:3]]!!", "X", "   X"),
     ] {
-        check_resize_pairs(3, |s, (save, save_text), (restore, restore_text), bytewise| {
+        check_resize_pairs(3, |s, (save, save_text), (restore, restore_text), playback| {
             let mut before = RecordingScript::literal("ABCDE\r");
             before.append_text(&[
                 (b"\x1b[K", "!![[EL]]!!"), (move_right, marker), (save, save_text), (b"\x1b[H", "!![[CUP]]!!"),
             ]);
             let mut after = RecordingScript::text(&[(restore, restore_text), (b"\x1b[6n", "!![[DSR:6]]!!")]);
             after.append_literal(edit);
-            check_wrap_round_trip(s, &before, &after, bytewise, (2, column), (column + 1).min(4), ["ABCD", line]);
+            check_wrap_round_trip(s, &before, &after, playback, (2, column), (column + 1).min(4), ["ABCD", line]);
         });
     }
 }
@@ -1262,9 +1286,9 @@ fn saved_empty_continuation_restores_the_partially_erased_prefix() {
     let mut after = RecordingScript::text(&[(b"\x1b[u", r#"!![[CSI:"u"]]!!"#), (b"\x1b[6n", "!![[DSR:6]]!!")]);
     after.append_literal("\rX");
     for before in erased_margin_inputs() {
-        for bytewise in [false, true] {
+        for playback in [Playback::Whole, Playback::Bytewise] {
             let mut session = Session::with_size(4, 3, 0, false, ALL_FORMATS);
-            session.receive_across_width_round_trip(&before, &after, 8, bytewise);
+            session.receive_across_width_round_trip(&before, &after, 8, playback);
             assert_eq!(session.output.replies, b"\x06\x1b[2;1R");
             session.check_normal_cursor(0, 2, 2, &["AB  ", "X"]);
             session.cutoff().check_recording(b"", "", "AB  X");
@@ -1277,7 +1301,7 @@ fn erased_margin_is_visible_but_not_recorded_before_the_next_write() {
     let after = RecordingScript::text(&[(b"\x1b[u", r#"!![[CSI:"u"]]!!"#), (b"\x1b[6n", "!![[DSR:6]]!!")]);
     for before in erased_margin_inputs() {
         let mut session = Session::with_size(4, 3, 0, false, ALL_FORMATS);
-        session.receive_across_width_round_trip(&before, &after, 8, false);
+        session.receive_across_width_round_trip(&before, &after, 8, Playback::Whole);
         assert_eq!(session.output.replies, b"\x06\x1b[2;1R");
         session.check_normal_cursor(0, 2, 1, &["AB  ", ""]);
         session.cutoff().check_recording(b"", "", "AB");
