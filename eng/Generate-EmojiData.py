@@ -2,17 +2,12 @@
 """Generate or verify the terminal's pinned Emoji 17 sequence table."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import re
 import struct
 
-EXPECTED = {
-    "emoji-sequences.txt": "12cc8267dc33cbd11ed32bcf6fc5dc2ad9c7a77bae1bdfba2f41b1b9b3ead8dd",
-    "emoji-zwj-sequences.txt": "5b25441daed2322b068c5e70cda522946a4f0274df864445a1965a92e5fc5cad",
-    "emoji-test.txt": "1d8a944f88d7952f7ef7c5167fef3c67995bcae24543949710231b03a201acda",
-    "emoji-variation-sequences.txt": "bb3d09ef03f206012c7532dd52dc0a21c9efddba0135ea4cf0d9201b8b9bba7e",
-    "PropList.txt": "130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd",
-}
+INPUTS = json.loads(Path(__file__).with_name("UnicodeInputs.json").read_text(encoding="utf-8"))["inputs"]
 RGI = {
     "Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Emoji_Flag_Sequence",
     "RGI_Emoji_Tag_Sequence", "RGI_Emoji_Modifier_Sequence", "RGI_Emoji_ZWJ_Sequence",
@@ -20,7 +15,7 @@ RGI = {
 
 def records(directory, filename):
     data = (directory / filename).read_bytes()
-    if hashlib.sha256(data).hexdigest() != EXPECTED[filename]:
+    if hashlib.sha256(data).hexdigest() != INPUTS[filename]["sha256"]:
         raise ValueError(f"{filename}: pinned source hash mismatch")
     for line in data.decode("utf-8").splitlines():
         line = line.partition("#")[0].strip()
@@ -47,10 +42,8 @@ def bounds(value):
 
 def generate(directory):
     sequences = set()
-    for name in EXPECTED:
+    for name in ("emoji-sequences.txt", "emoji-zwj-sequences.txt", "emoji-test.txt", "emoji-variation-sequences.txt"):
         for spelling, kind in records(directory, name):
-            if name == "PropList.txt":
-                continue
             if kind in RGI:
                 if ".." in spelling:
                     low, high = bounds(spelling)

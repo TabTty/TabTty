@@ -3,17 +3,12 @@
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import re
 import struct
 
-INPUTS = {
-    "EastAsianWidth.txt": "ea7ce50f3444a050333448dffef1cadd9325af55cbb764b4a2280faf52170a33",
-    "GraphemeBreakProperty.txt": "d6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89",
-    "DerivedCoreProperties.txt": "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08",
-    "DerivedGeneralCategory.txt": "d62e5bab70ca74f099343f71224fa051cb1fdd61a1ab45c0488c44cfc0b6102e",
-    "emoji-data.txt": "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b",
-}
+INPUTS = json.loads(Path(__file__).with_name("UnicodeInputs.json").read_text(encoding="utf-8"))["inputs"]
 GCB = {name: index for index, name in enumerate(
     ("Other", "CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator",
      "Prepend", "SpacingMark", "L", "V", "T", "LV", "LVT")
@@ -22,7 +17,7 @@ GCB = {name: index for index, name in enumerate(
 
 def records(directory, name, default=None):
     data = (directory / name).read_bytes()
-    if hashlib.sha256(data).hexdigest() != INPUTS[name]:
+    if hashlib.sha256(data).hexdigest() != INPUTS[name]["sha256"]:
         raise ValueError(f"{name}: pinned source hash mismatch")
     source = data.decode("utf-8")
     if default is not None and f"# @missing: 0000..10FFFF; {default}" not in source:
