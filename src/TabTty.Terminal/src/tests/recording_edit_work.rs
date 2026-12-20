@@ -7,9 +7,21 @@ fn work_grid(columns: usize, rows: usize, retained: usize) -> RecordingSession {
 }
 
 impl RecordingSession {
-    fn edit(&mut self, input: &[u8]) {
-        self.receive_both(input, 0);
-        assert_eq!(self.display.effects().recording_refused, 0);
+    #[track_caller]
+    fn edit(&mut self, input: &str, text: &str) {
+        self.check_recordings(input.as_bytes(), text.as_bytes(), "");
+    }
+
+    #[track_caller]
+    fn repeat_edit(&mut self, count: usize, input: &str, text: &str) {
+        self.edit(&input.repeat(count), &text.repeat(count));
+    }
+
+    fn erase_column(&mut self, row: usize, column: usize) {
+        self.edit(
+            &format!("\x1b[{row};{column}H\x1b[X"),
+            &format!("!![[CUP:{row};{column}]]!!!![[ECH]]!!"),
+        );
     }
 }
 
@@ -18,7 +30,13 @@ fn trimmed_grid(width: usize, retained: usize) -> RecordingSession {
     let original = format!("{}{}\r\n", "A".repeat(width), "B".repeat(width));
     session.check_recordings(original.as_bytes(), original.as_bytes(), &original);
     let edit = format!("\x1b[H\x1b[K\x1b[2;1H\x1b[L\x1b[1;{width}HXY\x1b[1;2H\x1b[@");
-    session.edit(edit.as_bytes());
+    session.edit(&edit, &format!("!![[CUP]]!!!![[EL]]!!!![[CUP:2;1]]!!!![[IL]]!!!![[CUP:1;{width}]]!!XY!![[CUP:1;2]]!!!![[ICH]]!!"));
+    session.check_recordings(
+        b"\x1b[HQ\x1b[2;2H\r\n\x1b[4;1HZ",
+        b"!![[CUP]]!!Q!![[CUP:2;2]]!!\r\n!![[CUP:4;1]]!!Z",
+        &format!("Q{}Y\r\n", " ".repeat(width - 1)),
+    );
+    session.rows = 28;
     session
 }
 
@@ -27,10 +45,17 @@ fn bounded_edit_queries_do_not_rescan_survivors_or_unrelated_spaces() {
     for width in [40, 80, 240] {
         let mut session = work_grid(width, 12, 100);
         let column = width / 2;
-        session.edit(format!("\x1b[1;{column}HA").as_bytes());
+        session.edit(
+            &format!("\x1b[1;{column}HA"),
+            &format!("!![[CUP:1;{column}]]!!A"),
+        );
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(0));
         let step = format!("\x1b[1;{width}HV\x1b[1;{}H\x1b[@", column + 1);
-        session.edit(step.repeat(32).as_bytes());
+        let text = format!(
+            "!![[CUP:1;{width}]]!!V!![[CUP:1;{}]]!!!![[ICH]]!!",
+            column + 1
+        );
+        session.repeat_edit(32, &step, &text);
         model::TEXT_CONTENT_COLUMN_VISITS
             .with(|n| assert!(n.get() <= 128, "clip {width}: {}", n.get()));
     }
@@ -40,33 +65,42 @@ fn bounded_edit_queries_do_not_rescan_survivors_or_unrelated_spaces() {
 fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
     for width in [40, 80, 240] {
         let mut session = work_grid(width, 12, 100);
-        session.edit(format!("A\x1b[1;{width}H\x1b[41m\x1b[X\x1b[0m").as_bytes());
+        session.edit(
+            &format!("A\x1b[1;{width}H\x1b[41m\x1b[X\x1b[0m"),
+            &format!("A!![[CUP:1;{width}]]!!!![[SGR:41]]!!!![[ECH]]!!!![[SGR:0]]!!"),
+        );
         let step = format!("\x1b[1;{width}HV\x1b[1;2H\x1b[@");
-        session.edit(step.as_bytes());
+        let text = format!("!![[CUP:1;{width}]]!!V!![[CUP:1;2]]!!!![[ICH]]!!");
+        session.edit(&step, &text);
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(0));
-        session.edit(step.repeat(32).as_bytes());
+        session.repeat_edit(32, &step, &text);
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| assert!(n.get() <= 256, "{width}: {}", n.get()));
 
         // The opposite placement must not turn the fast tail search into
         // a full-width prefix walk when the sole survivor is on the right.
         let mut session = work_grid(width, 12, 100);
-        session.edit(format!("\x1b[1;{}HA\x1b[1;{width}HV", width - 2).as_bytes());
+        session.edit(
+            &format!("\x1b[1;{}HA\x1b[1;{width}HV", width - 2),
+            &format!("!![[CUP:1;{}]]!!A!![[CUP:1;{width}]]!!V", width - 2),
+        );
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(0));
-        session.edit(b"\x1b[1;2H\x1b[@");
+        session.edit("\x1b[1;2H\x1b[@", "!![[CUP:1;2]]!!!![[ICH]]!!");
         model::TEXT_CONTENT_COLUMN_VISITS.with(|n| assert!(n.get() <= 16, "{width}: {}", n.get()));
 
         for pause in [false, true] {
             let mut session = trimmed_grid(2 * width, 1400);
-            session.edit(b"\x1b[HQ\x1b[2;2H\r\n\x1b[4;1HZ");
-            session.rows = 28;
             session.resize(width as i32, "");
             session.edit(
-                format!(
+                &format!(
                     "\x1b[2;{}H \t\x1b[2;{}H界\x1b[3;2H\u{feff}",
                     width - 4,
                     width - 2
-                )
-                .as_bytes(),
+                ),
+                &format!(
+                    "!![[CUP:2;{}]]!! \t!![[CUP:2;{}]]!!界!![[CUP:3;2]]!!\u{feff}",
+                    width - 4,
+                    width - 2
+                ),
             );
             if pause {
                 session.end_formats(2, b"", "  界 \u{feff}\r\nZ");
@@ -74,7 +108,7 @@ fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
             }
             model::TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(0));
             for column in 2..width - 4 {
-                session.edit(format!("\x1b[2;{column}H\x1b[X").as_bytes());
+                session.erase_column(2, column);
             }
             model::TEXT_CONTENT_COLUMN_VISITS
                 .with(|n| assert!(n.get() <= width * 2, "{width}: {}", n.get()));
@@ -86,18 +120,21 @@ fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
 fn rewriting_a_tab_tail_visits_only_the_newly_addressed_columns() {
     for width in [40, 80, 320, 640] {
         let mut session = trimmed_grid(width, 1400);
-        session.edit(b"\x1b[HQ\x1b[2;2H\r\n\x1b[4;1HZ");
-        session.rows = 28;
         session.resize(width as i32 / 2, "");
-        session.edit(b"\x1b[2;1HT\x1b[2;1H\t");
+        session.edit("\x1b[2;1HT\x1b[2;1H\t", "!![[CUP:2;1]]!!T!![[CUP:2;1]]!!\t");
         session.rows = 24;
         for columns in [width, width + 1, width] {
             session.resize(columns as i32, "");
         }
         let cursor = format!("\x1b[1;{width}H");
-        session.edit(format!("{cursor}X").as_bytes());
+        let marker = format!("!![[CUP:1;{width}]]!!");
+        session.edit(&format!("{cursor}X"), &format!("{marker}X"));
         model::TAB_TAIL_VISITS.with(|visits| visits.set(0));
-        session.edit(format!("{cursor}V{cursor}X").repeat(64).as_bytes());
+        session.repeat_edit(
+            64,
+            &format!("{cursor}V{cursor}X"),
+            &format!("{marker}V{marker}X"),
+        );
         assert!(model::TAB_TAIL_VISITS.with(|visits| visits.get()) <= 256);
     }
 }
@@ -107,10 +144,11 @@ fn clearing_the_endpoints_first_does_not_rescan_the_projection_per_cell() {
     for width in [20, 80, 320, 640] {
         for pause in [false, true] {
             let mut session = trimmed_grid(width, 1400);
-            session.edit(b"\x1b[HQ\x1b[2;2H\r\n\x1b[4;1HZ");
-            session.rows = 28;
             session.resize(width as i32 / 2, "");
-            session.edit("\x1b[2;1H\t\u{feff}\x1b[2;1H ".as_bytes());
+            session.edit(
+                "\x1b[2;1H\t\u{feff}\x1b[2;1H ",
+                "!![[CUP:2;1]]!!\t\u{feff}!![[CUP:2;1]]!! ",
+            );
             session.rows = 24;
             session.resize(width as i32, "");
             if pause {
@@ -122,24 +160,38 @@ fn clearing_the_endpoints_first_does_not_rescan_the_projection_per_cell() {
             session.rows = 24;
             session.resize(width as i32, "");
             for col in [1, width].into_iter().chain(2..width) {
-                session.edit(format!("\x1b[1;{col}H\x1b[X").as_bytes());
+                session.erase_column(1, col);
             }
-            session.edit(format!("\x1b[1;{}H{}", width / 2, "\x1b[X".repeat(128)).as_bytes());
+            session.edit(
+                &format!("\x1b[1;{}H{}", width / 2, "\x1b[X".repeat(128)),
+                &format!("!![[CUP:1;{}]]!!{}", width / 2, "!![[ECH]]!!".repeat(128)),
+            );
             for addressed in [2, width - 2] {
                 let repaint = format!("\x1b[1;{addressed}H!\x1b[1;{addressed}H\x1b[X");
                 model::TEXT_CONTENT_COLUMN_VISITS.with(|visits| visits.set(0));
-                session.edit(repaint.repeat(128).as_bytes());
+                let cursor = format!("!![[CUP:1;{addressed}]]!!");
+                let text = format!("{cursor}!{cursor}!![[ECH]]!!");
+                session.repeat_edit(128, &repaint, &text);
                 assert_eq!(
                     model::TEXT_CONTENT_COLUMN_VISITS.with(|visits| visits.get()),
                     0
                 );
             }
             let mark = format!("\x1b[1;{}H\u{feff}\x1b[X", width - 2);
-            session.edit(mark.repeat(128).as_bytes());
+            session.repeat_edit(
+                128,
+                &mark,
+                &format!("!![[CUP:1;{}]]!!\u{feff}!![[ECH]]!!", width - 2),
+            );
             let far = width - 2;
             let cycle = format!("\x1b[1;2H!\x1b[1;{far}H!\x1b[1;2H\x1b[X\x1b[1;{far}H\x1b[X");
             model::TEXT_CONTENT_COLUMN_VISITS.with(|visits| visits.set(0));
-            session.edit(cycle.repeat(128).as_bytes());
+            let near_cursor = "!![[CUP:1;2]]!!";
+            let far_cursor = format!("!![[CUP:1;{far}]]!!");
+            let text = format!(
+                "{near_cursor}!{far_cursor}!{near_cursor}!![[ECH]]!!{far_cursor}!![[ECH]]!!"
+            );
+            session.repeat_edit(128, &cycle, &text);
             assert_eq!(
                 model::TEXT_CONTENT_COLUMN_VISITS.with(|visits| visits.get()),
                 0

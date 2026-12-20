@@ -519,7 +519,10 @@ fn string_boundaries_preserve_each_recording_and_bell_at_every_split() {
             for split in script.splits() {
                 let mut s = Session::new(0, false);
                 script.play(&mut s, split);
-                assert_eq!(s.row(), "Z");
+                let (line, cells) = s.line(0);
+                assert_eq!(line, "Z");
+                let foreground = if rest == b"31m" { 0x01cd0000 } else { 0 };
+                assert_eq!(cells[0].foreground, foreground, "{family}, tail {tail:?}, {split:?}");
                 let out = s.cutoff();
                 out.check_recording(b"", "", "Z");
                 assert_eq!(out.bells, 1);

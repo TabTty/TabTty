@@ -1000,6 +1000,12 @@ pub unsafe extern "C" fn tc_quota_bytes(handle: *mut c_void) -> u64 {
 #[cfg(test)]
 #[path = "../tests/support/effects.rs"]
 mod test_effects;
+#[cfg(test)]
+#[path = "../tests/support/resize.rs"]
+mod test_resize;
+#[cfg(test)]
+#[path = "../tests/support/recording_script.rs"]
+mod test_recording_script;
 
 #[cfg(test)]
 mod tests {
@@ -1021,6 +1027,8 @@ mod tests {
     }
     use super::*;
     use std::mem::size_of;
+    use test_recording_script::RecordingScript;
+    use test_resize::Resize;
     fn effects(t: &Model) -> (&[u8], &[u8]) {
         let e = t.effects();
         unsafe {
@@ -1152,6 +1160,7 @@ mod tests {
     #[test]
     fn received_text_keeps_backspaces_in_arrival_order() {
         let mut session = RecordingSession::new(80);
+        session.begin_part(Model::RECORD_TEXT, 1);
         assert_eq!(session.receive(b"KY\x08X\x08Y\r\n"), b"KY!![[BS]]!!X!![[BS]]!!Y\r\n");
     }
 
@@ -1182,27 +1191,16 @@ mod tests {
         }
 
         fn receive(&mut self, bytes: &[u8]) -> Vec<u8> {
-            if self.owner == 0 { self.begin_part(Model::RECORD_TEXT, 1); }
+            assert_eq!(self.formats, Model::RECORD_TEXT);
             self.feed(bytes, 0)
         }
 
-        fn receive_both(&mut self, bytes: &[u8], source: u32) -> Vec<u8> {
-            unsafe { Self::copy_text(self.receive_both_effects(bytes, source)) }
-        }
-
-        fn receive_both_effects(&mut self, bytes: &[u8], source: u32) -> Effects {
-            if self.owner == 0 { self.begin_formats(1); }
-            self.feed_effects(bytes, source)
-        }
-
         fn feed(&mut self, bytes: &[u8], source: u32) -> Vec<u8> {
-            unsafe { Self::copy_text(self.feed_effects(bytes, source)) }
-        }
-
-        unsafe fn copy_text(result: Effects) -> Vec<u8> {
+            let result = self.feed_effects(bytes, source);
             assert_eq!(result.recording_refused, 0);
+            assert_eq!(result.terminal_length, 0);
             assert!(!result.text.is_null());
-            slice::from_raw_parts(result.text, result.text_length as usize).to_vec()
+            unsafe { slice::from_raw_parts(result.text, result.text_length as usize).to_vec() }
         }
 
         fn feed_effects(&mut self, bytes: &[u8], source: u32) -> Effects {
@@ -1213,43 +1211,40 @@ mod tests {
             })
         }
 
-        fn prepare_resize(&mut self, columns: i32) -> *mut c_void {
+        fn prepare_resize(&mut self, columns: i32) -> Resize<'_> {
             let display = &mut self.display as *mut Model as *mut c_void;
-            let mut plan = ptr::null_mut();
-            assert_eq!(unsafe { tc_resize_prepare(display, columns, self.rows, &mut plan) }, 0);
-            assert!(!plan.is_null());
-            plan
+            unsafe { Resize::prepare(display, columns, self.rows) }
         }
 
         fn cancel_resize(&mut self, columns: i32) {
-            unsafe { tc_resize_drop(self.prepare_resize(columns)); }
+            drop(self.prepare_resize(columns));
         }
 
         #[track_caller]
         fn resize(&mut self, columns: i32, expected_terminal: &str) {
-            let plan = self.prepare_resize(columns);
-            let display = &mut self.display as *mut Model as *mut c_void;
-            unsafe {
-                let result = test_effects::expect_recording_only(0, |out| {
-                    let status = tc_resize_apply(display, plan, out);
-                    tc_resize_drop(plan);
-                    status
-                });
-                test_effects::assert_recording(&result, b"", expected_terminal);
-            }
+            let result = self.prepare_resize(columns).apply(0);
+            unsafe { test_effects::assert_recording(&result, b"", expected_terminal); }
         }
 
         #[track_caller]
         fn check_recordings(&mut self, input: &[u8], text: &[u8], terminal: &str) {
-            self.check_outputs(input, text, terminal, b"");
+            self.check_outputs(0, input, text, terminal, b"");
         }
 
         #[track_caller]
-        fn check_outputs(&mut self, input: &[u8], text: &[u8], terminal: &str, replies: &[u8]) {
-            let out = self.receive_both_effects(input, 0);
+        fn check_outputs(&mut self, source: u32, input: &[u8], text: &[u8], terminal: &str, replies: &[u8]) {
+            assert_eq!(self.formats, Model::RECORD_TERMINAL | Model::RECORD_TEXT);
+            let out = self.feed_effects(input, source);
             unsafe {
                 test_effects::assert_recording(&out, text, terminal);
                 test_effects::assert_replies(&out, replies);
+            }
+        }
+
+        fn check_bytewise(&mut self, script: &RecordingScript) {
+            for index in 0..script.input().len() {
+                let (input, text, terminal) = script.expected(index..index + 1);
+                self.check_recordings(input, text.as_bytes(), &terminal);
             }
         }
 
@@ -1518,6 +1513,7 @@ mod tests {
     fn recording_keeps_display_coordinates_after_ind_and_resize() {
         for (width, wider, narrower, suffix) in [(9, 13, 10, 1), (80, 84, 81, 72)] {
             let mut session = RecordingSession::with_height(width, 100);
+            session.begin_formats(1);
             let (a, b, x) = ("A".repeat(width), "B".repeat(width), "X".repeat(suffix));
             let source = format!("{a}\r\n{b}\r\nC\x1b[7C{x}\r\n");
             let expected = format!("{a}\r\n{b}\r\nC       {x}\r\n");
@@ -1535,12 +1531,9 @@ mod tests {
 
             session.check_recordings(b"\x1b[2;5HX", b"!![[CUP:2;5]]!!X", "");
             assert_eq!(RecordingSession::visible_cell(&mut session.display, 1, 4), visible);
-            assert!(session.display.end_part(session.formats, session.owner, 2, false).unwrap());
-            // All original Xs were captured on LF. Only the X overwritten
-            // at the addressed cell is eligible after the two resizes.
-            let body = effects(&session.display).1;
-            assert!(body.ends_with(b"X\0"));
-            assert_eq!(body.chunks_exact(2).filter(|unit| *unit == b"X\0").count(), 1);
+            // The split TAB leaves three spaces above and four before the
+            // overwritten X. The original Xs were already captured on LF.
+            session.end_formats(2, b"", "   \r\n    X");
         }
     }
 
@@ -1657,6 +1650,7 @@ mod tests {
         for (erase, erase_text) in [(b"\x1b[K".as_slice(), b"!![[EL]]!!".as_slice()),
             (b"\x1b[41m\x1b[K", b"!![[SGR:41]]!!!![[EL]]!!")] {
             let mut session = RecordingSession::new(4);
+            session.begin_formats(1);
             let prefix = "abcd\u{feff}";
             session.check_recordings(prefix.as_bytes(), prefix.as_bytes(), "");
             session.check_recordings(b"ef", b"ef", "");
@@ -1671,6 +1665,7 @@ mod tests {
     fn reflow_restores_a_tab_split_by_an_intermediate_width() {
         for narrow in [12, 16] {
             let mut session = RecordingSession::new(32);
+            session.begin_formats(1);
             session.check_recordings(b"abcdefghijk\tX", b"abcdefghijk\tX", "");
             session.resize(narrow, "");
             if narrow == 12 {
@@ -1690,6 +1685,7 @@ mod tests {
     #[test]
     fn replacing_a_partly_erased_tab_does_not_accumulate_fragments() {
         let mut session = RecordingSession::new(32);
+        session.begin_formats(1);
         session.check_recordings(b"A", b"A", "");
         let edit = b"\x1b[2G\t\x1b[3G\x1b[X";
         let text = b"!![[CHA:2]]!!\t!![[CHA:3]]!!!![[ECH]]!!";
@@ -1716,19 +1712,20 @@ mod tests {
         let second = b"\x1b[3G\x1b[@c";
         let first_text = b"c!![[CHA:3]]!!!![[DCH]]!!\rZ\ra";
         let second_text = b"!![[CHA:3]]!!!![[ICH]]!!c";
-        let combined = [first.as_slice(), second].concat();
         for finish in [TextSubmission::LineFeed, TextSubmission::AlternateScreen] {
-            for packets in [vec![combined.as_slice()], vec![first.as_slice(), second.as_slice()]] {
+            for split in [false, true] {
                 let mut session = RecordingSession::with_height(12, 40);
                 session.display.set_limit(2_000_000).unwrap();
+                session.begin_formats(1);
                 session.check_recordings(b"abc", b"abc", "");
                 session.check_recordings(b"\x1b[?1049h\x1b[?1049l", b"!![[SM:?1049]]!!!![[RM:?1049]]!!", "abc");
-                let mut text = Vec::new();
-                for packet in packets {
-                    text.extend(session.receive_both(packet, 0));
-                    assert!(effects(&session.display).1.is_empty());
+                if split {
+                    session.check_recordings(first, first_text, "");
+                    session.check_recordings(second, second_text, "");
+                } else {
+                    session.check_recordings(&[first.as_slice(), second].concat(),
+                        &[first_text.as_slice(), second_text].concat(), "");
                 }
-                assert_eq!(text, [first_text.as_slice(), second_text].concat());
                 assert_eq!(row_text(&mut session.display, 0), "abcc");
                 finish.check_cursor_capture(&mut session, "acc");
             }
@@ -1741,6 +1738,7 @@ mod tests {
         let alternate = b"\x1b[?1049h\x1b[?1049l";
         for path in TextSubmission::with_resize(2) {
             let mut session = RecordingSession::with_height(10, 2);
+            session.begin_formats(1);
             session.check_recordings(b"abcdefghij", b"abcdefghij", "");
             session.check_recordings(alternate, b"!![[SM:?1049]]!!!![[RM:?1049]]!!", "abcdefghij");
             session.check_recordings(b"\re", b"\re", "");
@@ -1757,6 +1755,7 @@ mod tests {
     #[test]
     fn height_changes_keep_the_grapheme_anchor_while_utf8_is_incomplete() {
         let mut session = RecordingSession::with_height(10, 2);
+        session.begin_part(Model::RECORD_TEXT, 1);
         assert_eq!(session.receive(b"abcdefghij\x1bEklm"), b"abcdefghij!![[ESC:\"E\"]]!!klm");
         assert_eq!(session.receive(b"\x1b[?1049h\x1b[?1049l"), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
         assert_eq!(session.receive(b"\x1b[1;1He"), b"!![[CUP:1;1]]!!e");
@@ -1775,6 +1774,7 @@ mod tests {
         for height_only in [false, true] {
             for path in TextSubmission::with_resize(2) {
                 let mut session = RecordingSession::with_height(10, 4);
+                session.begin_formats(1);
                 session.check_recordings(b"head\x1b[3;2H", b"head!![[CUP:3;2]]!!", "");
                 if height_only {
                     session.rows = 5;
@@ -1783,7 +1783,7 @@ mod tests {
                     session.resize(8, "");
                     session.resize(10, "");
                 }
-                session.check_outputs(b"\x1b[6n", b"!![[DSR:6]]!!", "", b"\x06\x1b[3;2R");
+                session.check_outputs(0, b"\x1b[6n", b"!![[DSR:6]]!!", "", b"\x06\x1b[3;2R");
                 session.check_recordings(b"X", b"X", "");
                 assert_eq!(row_text(&mut session.display, 0), "head");
                 assert_eq!(row_text(&mut session.display, 2), " X");
@@ -1803,6 +1803,7 @@ mod tests {
         ] {
             for path in TextSubmission::with_resize(2) {
                 let mut session = RecordingSession::with_height(10, 2);
+                session.begin_formats(1);
                 session.check_recordings(b"abcdefghij", b"abcdefghij", "");
                 session.check_recordings(alternate, b"!![[SM:?1049]]!!!![[RM:?1049]]!!", "abcdefghij");
                 session.check_recordings(b"\re", b"\re", "");
@@ -1821,6 +1822,7 @@ mod tests {
         let alternate = b"\x1b[?1049h\x1b[?1049l";
         for (position, received, expected) in [("\x1b[3G❤", "!![[CHA:3]]!!❤", "ab❤️Yghij"), ("\x1b[6G❤", "!![[CHA:6]]!!❤", "abcde❤️Yj")] {
             let mut session = RecordingSession::with_height(10, 2);
+            session.begin_part(Model::RECORD_TEXT, 1);
             assert_eq!(session.receive(b"abcdefghij"), b"abcdefghij");
             assert_eq!(session.receive(alternate), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
             assert_eq!(session.receive(position.as_bytes()), received.as_bytes());
@@ -1843,6 +1845,7 @@ mod tests {
         ] {
             for path in TextSubmission::with_resize(2) {
                 let mut session = RecordingSession::with_height(10, if before.is_empty() { 4 } else { 2 });
+                session.begin_formats(1);
                 session.check_recordings(prefix.as_bytes(), prefix_text.as_bytes(), "");
                 if !before.is_empty() {
                     session.check_recordings(alternate, b"!![[SM:?1049]]!!!![[RM:?1049]]!!", prefix);
@@ -1852,7 +1855,7 @@ mod tests {
                 session.check_recordings(between.as_bytes(), between_text.as_bytes(), "");
                 session.resize(10, "");
                 let expected_reply = format!("\x06\x1b[{};{}R", cursor.0, cursor.1);
-                session.check_outputs(b"\x1b[6n", b"!![[DSR:6]]!!", "", expected_reply.as_bytes());
+                session.check_outputs(0, b"\x1b[6n", b"!![[DSR:6]]!!", "", expected_reply.as_bytes());
                 session.check_recordings(edit.as_bytes(), edit.as_bytes(), "");
                 assert_eq!(row_text(&mut session.display, cursor.0 - 1), row);
                 path.check_cursor_capture(&mut session, pending);
@@ -1863,6 +1866,7 @@ mod tests {
     #[test]
     fn an_archived_saved_cursor_can_be_restored_after_reflow() {
         let mut session = RecordingSession::with_height(10, 2);
+        session.begin_part(Model::RECORD_TEXT, 1);
         assert_eq!(session.receive(b"abcdefghij"), b"abcdefghij");
         assert_eq!(session.receive(b"\x1b[?1049h\x1b[?1049l"), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
         assert_eq!(session.receive(b"\re"), b"\re");
@@ -1876,6 +1880,7 @@ mod tests {
     #[test]
     fn reflow_keeps_the_cursor_in_the_unused_tail_of_a_nonempty_row() {
         let mut session = RecordingSession::with_height(10, 4);
+        session.begin_part(Model::RECORD_TEXT, 1);
         assert_eq!(session.receive(b"a\x1b[1;8H"), b"a!![[CUP:1;8]]!!");
         session.resize(3, "");
         session.resize(10, "");
@@ -1888,6 +1893,7 @@ mod tests {
         let alternate = b"\x1b[?1049h\x1b[?1049l";
         for (save, save_text, restore, restore_text) in CURSOR_SAVE_RESTORE {
             let mut session = RecordingSession::with_height(10, 6);
+            session.begin_part(Model::RECORD_TEXT, 1);
             assert_eq!(session.receive(b"abcdefghij"), b"abcdefghij");
             assert_eq!(session.receive(alternate), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
             assert_eq!(session.receive(b"\x1b[1;6H"), b"!![[CUP:1;6]]!!");
@@ -1899,6 +1905,7 @@ mod tests {
             session.check_completed_line(b"\r\n", b"\r\n", "abcdeXghij");
 
             let mut session = RecordingSession::with_height(10, 2);
+            session.begin_part(Model::RECORD_TEXT, 1);
             assert_eq!(session.receive(b"abcdefghij"), b"abcdefghij");
             assert_eq!(session.receive(alternate), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
             assert_eq!(session.receive(b"\re"), b"\re");
@@ -1914,6 +1921,7 @@ mod tests {
     fn a_saved_position_after_text_survives_a_narrow_right_edge() {
         for auto_wrap in [true, false] {
             let mut session = RecordingSession::with_height(10, 4);
+            session.begin_part(Model::RECORD_TEXT, 1);
             if !auto_wrap { assert_eq!(session.receive(b"\x1b[?7l"), b"!![[RM:?7]]!!"); }
             assert_eq!(session.receive(b"abc\x1b[s\r"), b"abc!![[CSI:\"s\"]]!!\r");
             session.resize(3, "");
@@ -1928,6 +1936,7 @@ mod tests {
         for (save, save_text, restore, restore_text) in CURSOR_SAVE_RESTORE {
             for height_only in [false, true] {
                 let mut session = RecordingSession::with_height(10, 3);
+                session.begin_part(Model::RECORD_TEXT, 1);
                 assert_eq!(session.receive(b"AAA\x1b\x45BBB\x1b\x45CCC"), b"AAA!![[ESC:\"E\"]]!!BBB!![[ESC:\"E\"]]!!CCC");
                 assert_eq!(session.receive(b"\x1b[?1049h\x1b[?1049l"), b"!![[SM:?1049]]!!!![[RM:?1049]]!!");
                 assert_eq!(session.receive(b"\x1b[2;2H"), b"!![[CUP:2;2]]!!");
@@ -1948,6 +1957,7 @@ mod tests {
     fn changing_live_autowrap_does_not_move_a_saved_column() {
         for restore_before_widen in [false, true] {
             let mut session = RecordingSession::with_height(10, 4);
+            session.begin_part(Model::RECORD_TEXT, 1);
             assert_eq!(session.receive(b"abc\x1b[s\r"), b"abc!![[CSI:\"s\"]]!!\r");
             session.resize(3, "");
             assert_eq!(session.receive(b"\x1b[?7l"), b"!![[RM:?7]]!!");
@@ -1966,6 +1976,7 @@ mod tests {
     fn restoring_a_saved_insertion_position_can_wrap_before_widening() {
         for path in TextSubmission::with_resize(2) {
             let mut session = RecordingSession::with_height(10, 4);
+            session.begin_formats(1);
             session.check_recordings(b"abc", b"abc", "");
             session.check_recordings(b"\x1b[?1049h\x1b[?1049l", b"!![[SM:?1049]]!!!![[RM:?1049]]!!", "abc");
             session.check_recordings(b"\x1b[s", br#"!![[CSI:"s"]]!!"#, "");
@@ -1981,6 +1992,7 @@ mod tests {
     fn clearing_scrollback_preserves_a_surviving_cursor_past_the_right_edge() {
         for prefix in [&b""[..], &b"old\x1b\x45"[..]] {
             let mut session = RecordingSession::with_height(10, 2);
+            session.begin_part(Model::RECORD_TEXT, 1);
             let prefix_text: &[u8] = if prefix.is_empty() { b"" } else { br#"old!![[ESC:"E"]]!!"# };
             assert_eq!(session.receive(prefix), prefix_text);
             assert_eq!(session.receive(b"a\x1b\x45b"), b"a!![[ESC:\"E\"]]!!b");
@@ -1999,6 +2011,7 @@ mod tests {
     fn a_restored_cursor_without_its_archived_row_stays_visible_when_height_grows() {
         for (save, save_text, restore, restore_text) in CURSOR_SAVE_RESTORE {
             let mut session = RecordingSession::with_height(8, 6);
+            session.begin_part(Model::RECORD_TEXT, 1);
             assert_eq!(session.receive(b"a\r\nb\r\nc\r\nd\r\ne\r\ntail\x1b[3;1H"),
                 b"a\r\nb\r\nc\r\nd\r\ne\r\ntail!![[CUP:3;1]]!!");
             assert_eq!(session.receive(save), save_text);
@@ -2016,6 +2029,7 @@ mod tests {
     fn cursor_restore_distinguishes_an_unwritten_row_from_a_discarded_archive_anchor() {
         for (save, save_text, restore, restore_text) in CURSOR_SAVE_RESTORE {
             let mut session = RecordingSession::with_height(8, 6);
+            session.begin_part(Model::RECORD_TEXT, 1);
             assert_eq!(session.receive(b"x\r\ny\x1b[5;3H"), b"x\r\ny!![[CUP:5;3]]!!");
             assert_eq!(session.receive(&[save, b"\x1b[H"].concat()), [save_text, b"!![[CUP]]!!"].concat());
             session.rows = 2;
@@ -2026,6 +2040,7 @@ mod tests {
             session.check_completed_line(b"Z\r\n", b"Z\r\n", "  Z");
 
             let mut session = RecordingSession::with_height(8, 6);
+            session.begin_part(Model::RECORD_TEXT, 1);
             assert_eq!(session.receive(b"x\r\ny\x1b[5;7H"), b"x\r\ny!![[CUP:5;7]]!!");
             assert_eq!(session.receive(save), save_text);
             session.rows = 2;
@@ -2036,6 +2051,7 @@ mod tests {
             session.check_completed_line(b"Z\r\n", b"Z\r\n", "      Z");
 
             let mut session = RecordingSession::with_height(8, 6);
+            session.begin_part(Model::RECORD_TEXT, 1);
             assert_eq!(session.receive(b"a\r\nb\r\nc\r\nd\r\ne\r\ntail\x1b[3;7H"),
                 b"a\r\nb\r\nc\r\nd\r\ne\r\ntail!![[CUP:3;7]]!!");
             assert_eq!(session.receive(save), save_text);
@@ -2049,31 +2065,43 @@ mod tests {
         }
     }
 
+    impl RecordingSession {
+        #[track_caller]
+        fn check_restore_within_limit(&mut self, direct: &[u8], split: bool,
+            rest: &[u8], rest_text: &[u8], terminal: &str) {
+            let limit = self.display.preflight(0, 0, direct, 1).unwrap();
+            self.display.set_limit(limit).unwrap();
+            let mut check = |packet: &[u8], text: &[u8], published: &str| {
+                let required = self.display.preflight(0, 0, packet, 1).unwrap();
+                assert!(required <= limit, "packet {packet:?} needs {required} bytes, limit {limit}");
+                self.check_recordings(packet, text, published);
+            };
+            let save = b"\x1b[s".as_slice();
+            let save_text = br#"!![[CSI:"s"]]!!"#.as_slice();
+            if split {
+                check(save, save_text, "");
+                check(rest, rest_text, terminal);
+            } else {
+                check(&[save, rest].concat(), &[save_text, rest_text].concat(), terminal);
+            }
+        }
+    }
+
     #[test]
     fn saving_below_the_viewport_preserves_the_visible_column_in_preflight() {
         let line = format!("Y{}", "\u{301}".repeat(32)).repeat(8);
         let input = [line.as_bytes(), b"\r\ny\x1b[9;3H"].concat();
-        for packets in [
-            vec![b"\x1b[s\x1b[uZ\r\n".as_slice()],
-            vec![b"\x1b[s".as_slice(), b"\x1b[uZ\r\n".as_slice()],
-        ] {
+        for split in [false, true] {
             let mut session = RecordingSession::with_height(8, 10);
             session.begin_formats(1);
-            assert_eq!(session.receive_both(&input, 0), [line.as_bytes(), b"\r\ny!![[CUP:9;3]]!!"].concat());
+            session.check_recordings(&input, &[line.as_bytes(), b"\r\ny!![[CUP:9;3]]!!"].concat(),
+                &format!("{line}\r\n"));
             session.rows = 2;
             session.resize(8, "");
             // Match the equal-length direct address on this test build,
             // which also accounts for the test-only history counters.
-            let limit = session.display.preflight(0, 0, b"\x1b[2;3HZ\r\n", 1).unwrap();
-            session.display.set_limit(limit).unwrap();
-            let mut text = Vec::new();
-            for packet in packets {
-                let required = session.display.preflight(0, 0, packet, 1).unwrap();
-                assert!(required <= limit, "packet {packet:?} needs {required} bytes, limit {limit}");
-                text.extend(session.receive_both(packet, 0));
-            }
-            assert_eq!(text, b"!![[CSI:\"s\"]]!!!![[CSI:\"u\"]]!!Z\r\n");
-            assert_eq!(effects(&session.display).1, utf16le("y Z\r\n"));
+            session.check_restore_within_limit(b"\x1b[2;3HZ\r\n", split,
+                b"\x1b[uZ\r\n", b"!![[CSI:\"u\"]]!!Z\r\n", "y Z\r\n");
             assert_eq!(row_text(&mut session.display, 1), "y Z");
         }
     }
@@ -2086,57 +2114,48 @@ mod tests {
                 (b"\x1b[4;1H", b"!![[CUP:4;1]]!!", b"\x1b[2;3r", br#"!![[CSI:"2;3r"]]!!"#, b"\x06\x1b[2;1R\x07\x1b[?2;1R"),
             ] {
                 let mut session = RecordingSession::with_height(8, 6);
+                session.begin_formats(1);
                 let initial = b"aa\r\nbb\r\ncc\r\ndd\r\nee\r\n";
                 let input = [initial.as_slice(), b"ff\x1b[3;6r\x1b[?6h", position, save].concat();
-                assert_eq!(session.receive(&input),
-                    [initial.as_slice(), br#"ff!![[CSI:"3;6r"]]!!!![[SM:?6]]!!"#, position_text, save_text].concat());
+                let text = [initial.as_slice(), br#"ff!![[CSI:"3;6r"]]!!!![[SM:?6]]!!"#, position_text, save_text].concat();
+                session.check_recordings(&input, &text, "aa\r\nbb\r\ncc\r\ndd\r\nee\r\n");
                 session.rows = 4;
                 session.resize(8, "");
                 let input = [margins, restore, b"\x1b[6n\x1b[?6nZ\r\n"].concat();
-                assert_eq!(session.receive(&input),
-                    [margins_text, restore_text, b"!![[DSR:6]]!!!![[DSR:?6]]!!Z\r\n"].concat());
-                let effects = session.display.effects();
-                assert_eq!(unsafe { std::slice::from_raw_parts(effects.replies, effects.reply_length as usize) }, reply);
+                let text = [margins_text, restore_text, b"!![[DSR:6]]!!!![[DSR:?6]]!!Z\r\n"].concat();
+                session.check_outputs(0, &input, &text, "Z\r\nff\r\n", reply);
                 let previous = session.display.snapshot().unwrap().cursor_row - 1;
                 assert_eq!(row_text(&mut session.display, previous as usize), "Ze");
+                session.end_formats(2, b"", "");
             }
         }
     }
 
     #[test]
     fn resaving_an_origin_corrected_cursor_uses_the_visible_row_in_preflight() {
-        let save = b"\x1b[s";
-        let rest = b"\x1b[3;4r\x1b[u\x1bMZ\r\n";
-        let grouped = [save.as_slice(), rest].concat();
-        for packets in [vec![grouped.as_slice()], vec![save.as_slice(), rest]] {
+        for split in [false, true] {
             let mut session = RecordingSession::with_height(8, 6);
             session.begin_formats(1);
-            assert_eq!(session.receive_both(b"a\r\nb\r\nc\r\nd\x1b[?6h\x1b[5;1H\x1b7", 0), b"a\r\nb\r\nc\r\nd!![[SM:?6]]!!!![[CUP:5;1]]!!!![[ESC:\"7\"]]!!");
+            session.check_recordings(b"a\r\nb\r\nc\r\nd\x1b[?6h\x1b[5;1H\x1b7",
+                b"a\r\nb\r\nc\r\nd!![[SM:?6]]!!!![[CUP:5;1]]!!!![[ESC:\"7\"]]!!", "a\r\nb\r\nc\r\n");
             session.rows = 4;
             session.resize(8, "");
-            assert_eq!(session.receive_both(b"\x1b[1;2r\x1b8", 0), br#"!![[CSI:"1;2r"]]!!!![[ESC:"8"]]!!"#);
+            session.check_recordings(b"\x1b[1;2r\x1b8", br#"!![[CSI:"1;2r"]]!!!![[ESC:"8"]]!!"#, "");
             // Restoring row five into rows 1..2 moved the cursor to row two.
             // Restoring that new save into rows 3..4 selects the top margin.
             // Reverse index there retires d before Z is written.
             let direct = b"\x1b[s\x1b[3;4r\x1b[H\x1bMZ\r\n";
-            let limit = session.display.preflight(0, 0, direct, 1).unwrap();
-            session.display.set_limit(limit).unwrap();
-            let mut text = Vec::new();
-            for packet in packets {
-                let required = session.display.preflight(0, 0, packet, 1).unwrap();
-                assert!(required <= limit, "packet needs {required} bytes, limit {limit}");
-                text.extend(session.receive_both(packet, 0));
-            }
-            assert_eq!(text, b"!![[CSI:\"s\"]]!!!![[CSI:\"3;4r\"]]!!!![[CSI:\"u\"]]!!!![[ESC:\"M\"]]!!Z\r\n");
+            session.check_restore_within_limit(direct, split, b"\x1b[3;4r\x1b[u\x1bMZ\r\n",
+                b"!![[CSI:\"3;4r\"]]!!!![[CSI:\"u\"]]!!!![[ESC:\"M\"]]!!Z\r\n", "d\r\nZ\r\n");
             assert_eq!(row_text(&mut session.display, 2), "Z");
             assert_eq!(row_text(&mut session.display, 3), "c");
-            assert_eq!(effects(&session.display).1, utf16le("d\r\nZ\r\n"));
         }
     }
 
     #[test]
     fn changing_alternate_wrap_mode_preserves_the_parked_normal_wrap() {
         let mut session = RecordingSession::with_height(10, 4);
+        session.begin_part(Model::RECORD_TEXT, 1);
         assert_eq!(session.receive(b"abcdefghij"), b"abcdefghij");
         assert_eq!(session.receive(b"\x1b[?1049h"), b"!![[SM:?1049]]!!");
         assert_eq!(session.receive(b"\x1b[?7l"), b"!![[RM:?7]]!!");
@@ -2333,27 +2352,26 @@ mod tests {
     #[test]
     fn overwrite_preserves_tail_and_logs_final_text() {
         let mut session = RecordingSession::with_height(120, 40);
+        session.begin_formats(1);
         let progress = b"progress 10%\rprogress 100%\r\n";
-        assert_eq!(session.receive_both(progress, 0), progress);
-        assert_eq!(effects(&session.display).1, utf16le("progress 100%\r\n"));
+        session.check_recordings(progress, progress, "progress 100%\r\n");
         assert_eq!(row_text(&mut session.display, 0), "progress 100%");
 
         let overwrite = b"abcdef\rXY\n";
-        assert_eq!(session.receive_both(overwrite, 0), overwrite);
-        assert_eq!(effects(&session.display).1, utf16le("XYcdef\n"));
+        session.check_recordings(overwrite, overwrite, "XYcdef\n");
         assert_eq!(row_text(&mut session.display, 1), "XYcdef");
     }
     #[test]
     fn tabs_sgr_unicode_and_fragmentation() {
         let mut session = RecordingSession::with_height(120, 40);
-        let input = "A\t界e\u{301}😀\x1b[31m!\x1b[0m\r\n";
-        let mut text = Vec::new();
-        for byte in input.bytes() {
-            text.extend(session.receive_both(&[byte], 0));
-            let expected = if byte == b'\n' { utf16le("A\t界e\u{301}😀!\r\n") } else { Vec::new() };
-            assert_eq!(effects(&session.display).1, expected);
-        }
-        assert_eq!(text, "A\t界e\u{301}😀!![[SGR:31]]!!!!![[SGR:0]]!!\r\n".as_bytes());
+        session.begin_formats(1);
+        let mut script = RecordingScript::literal("A\t界e\u{301}😀");
+        script.append_text(&[
+            (b"\x1b[31m", "!![[SGR:31]]!!"), (b"!", ""),
+            (b"\x1b", "!"), (b"[0m", "!![[SGR:0]]!!"), (b"\r", "\r"),
+        ]);
+        script.push(b"\n", "\n", "A\t界e\u{301}😀!\r\n");
+        session.check_bytewise(&script);
         assert_eq!(row_text(&mut session.display, 0), "A       界e\u{301}😀!");
     }
     #[test]
@@ -2396,6 +2414,7 @@ mod tests {
     #[test]
     fn retention_bounds_wrapped_output() {
         let mut session = RecordingSession::with_height(8, 4);
+        session.begin_part(Model::RECORD_TEXT, 1);
         for _ in 0..160 {
             assert_eq!(session.receive(b"abcdefghijkl\r\n"), b"abcdefghijkl\r\n");
         }
@@ -2406,18 +2425,19 @@ mod tests {
     #[test]
     fn alternate_screen_keeps_normal_output_and_records_its_own_text() {
         let mut session = RecordingSession::with_height(120, 40);
+        session.begin_formats(1);
         let input = b"normal\x1b[?1049hALT\r\n\x1b[?1049h!\x1b[?1049l";
-        assert_eq!(session.receive_both(input, 0), b"normal!![[SM:?1049]]!!ALT\r\n!![[SM:?1049]]!!!!![[RM:?1049]]!!");
-        let mut t = session.display;
-        assert_eq!(row_text(&mut t, 0), "normal");
-        t.feed(0, b"\x1b[?47h", 1).unwrap();
-        assert_eq!(t.snapshot().unwrap().flags & 4, 4);
-        assert_eq!(row_text(&mut t, 0), "ALT");
-        t.feed(0, b"\x1b[?1047l\x1b[?47h", 1).unwrap();
-        assert_eq!(t.snapshot().unwrap().row_count, 0);
-        t.resize(100, 40).unwrap();
-        t.feed(0, b"\x1b[?47l", 1).unwrap();
-        assert_eq!(row_text(&mut t, 0), "normal");
+        session.check_recordings(input, b"normal!![[SM:?1049]]!!ALT\r\n!![[SM:?1049]]!!!!![[RM:?1049]]!!",
+            "normal\r\nALT\r\n!");
+        assert_eq!(row_text(&mut session.display, 0), "normal");
+        session.check_recordings(b"\x1b[?47h", b"!![[SM:?47]]!!", "");
+        assert_eq!(session.display.snapshot().unwrap().flags & 4, 4);
+        assert_eq!(row_text(&mut session.display, 0), "ALT");
+        session.check_recordings(b"\x1b[?1047l\x1b[?47h", b"!![[RM:?1047]]!!!![[SM:?47]]!!", "\r\nALT\r\n!");
+        assert_eq!(session.display.snapshot().unwrap().row_count, 0);
+        session.resize(100, "");
+        session.check_recordings(b"\x1b[?47l", b"!![[RM:?47]]!!", "");
+        assert_eq!(row_text(&mut session.display, 0), "normal");
     }
     #[test]
     fn disabling_autowrap_cancels_pending_wrap() {
@@ -2430,22 +2450,24 @@ mod tests {
     #[test]
     fn edited_snapshot_preserves_prior_recording_and_independent_sources() {
         let mut session = RecordingSession::with_height(16, 4);
+        session.begin_formats(1);
         assert_eq!(session.display.snapshot().unwrap().row_count, 0);
-        assert_eq!(session.receive_both(b"A\r\n", 0), b"A\r\n");
-        let first_body = effects(&session.display).1.to_vec();
-        assert_eq!(session.receive_both(b"\x1b[1;1HB", 0), b"!![[CUP:1;1]]!!B");
+        let first = session.feed_effects(b"A\r\n", 0);
+        let first_body = unsafe {
+            test_effects::assert_recording(&first, b"A\r\n", "A\r\n");
+            test_effects::assert_replies(&first, b"");
+            slice::from_raw_parts(first.terminal, first.terminal_length as usize).to_vec()
+        };
+        session.check_recordings(b"\x1b[1;1HB", b"!![[CUP:1;1]]!!B", "");
         assert_eq!(row_text(&mut session.display, 0), "B");
         assert_eq!(first_body, utf16le("A\r\n"));
-        assert!(effects(&session.display).1.is_empty());
-
-        assert!(session.receive_both(&[0xe7], 0).is_empty());
-        assert_eq!(session.receive_both(b"\x1b[3", 1), b"!![[FRG:hex=E7]]!!");
-        assert_eq!(session.receive_both(&[0x95, 0x8c], 0), b"!![[FRG:hex=1B5B33]]!!!![[FRG:hex=958C]]!!");
-        assert_eq!(session.receive_both(b"1m", 1), b"!![[FRG:hex=316D]]!!");
-        assert_eq!(session.receive_both(b"\x1b[1b", 0), b"!![[REP:1]]!!");
+        session.check_recordings(&[0xe7], b"", "");
+        session.check_outputs(1, b"\x1b[3", b"!![[FRG:hex=E7]]!!", "", b"");
+        session.check_recordings(&[0x95, 0x8c], b"!![[FRG:hex=1B5B33]]!!!![[FRG:hex=958C]]!!", "");
+        session.check_outputs(1, b"1m", b"!![[FRG:hex=316D]]!!", "", b"");
+        session.check_recordings(b"\x1b[1b", b"!![[REP:1]]!!", "");
         assert_eq!(row_text(&mut session.display, 0), "B界界");
-        assert!(session.display.end_part(session.formats, session.owner, 2, false).unwrap());
-        assert_eq!(effects(&session.display).1, utf16le("B界界"));
+        session.end_formats(2, b"", "B界界");
     }
     #[test]
     fn unsupported_preflight_and_admission_leave_native_state_unchanged() {
@@ -2521,10 +2543,12 @@ mod tests {
     #[test]
     fn revisiting_tab_history_records_only_received_operations() {
         let mut session = RecordingSession::with_retention(120, 40, 5000);
+        session.begin_part(Model::RECORD_TEXT, 1);
         for _ in 0..3000 {
             assert_eq!(session.receive(b"A\tB\r\n"), b"A\tB\r\n");
         }
         let mut session = RecordingSession::with_height(32, 4);
+        session.begin_part(Model::RECORD_TEXT, 1);
         assert_eq!(session.receive(b"A\tB\r\n"), b"A\tB\r\n");
         assert_eq!(session.receive(b"ZZ"), b"ZZ");
         assert_eq!(session.receive(b"\x1b[1;1H\n"), b"!![[CUP:1;1]]!!\n");
@@ -2533,30 +2557,34 @@ mod tests {
     #[test]
     fn shell_title_and_bracketed_paste_remain_native_when_fragmented() {
         let mut session = RecordingSession::with_height(120, 40);
-        let input = "\x1b]0;作業中\x07\x1b[?2004huser$ echo ok\r\n";
-        let mut text = Vec::new();
-        for byte in input.bytes() {
-            text.extend(session.receive_both(&[byte], 0));
-            let expected = if byte == b'\n' { utf16le("user$ echo ok\r\n") } else { Vec::new() };
-            assert_eq!(effects(&session.display).1, expected);
-        }
-        assert_eq!(text, "!![[OSC:0,\"作業中\",end=BEL]]!!!![[SM:?2004]]!!user$ echo ok\r\n".as_bytes());
+        session.begin_formats(1);
+        let mut script = RecordingScript::text(&[
+            ("\x1b]0;作業中\x07".as_bytes(), "!![[OSC:0,\"作業中\",end=BEL]]!!"),
+            (b"\x1b[?2004h", "!![[SM:?2004]]!!"),
+        ]);
+        script.append_literal("user$ echo ok\r");
+        script.push(b"\n", "\n", "user$ echo ok\r\n");
+        session.check_bytewise(&script);
         assert_eq!(session.display.effects().reserved0 & 16, 16);
-        assert_eq!(session.receive_both(b"\x1b[?2004l", 0), b"!![[RM:?2004]]!!");
+        session.check_recordings(b"\x1b[?2004l", b"!![[RM:?2004]]!!", "");
         assert_eq!(session.display.effects().reserved0 & 16, 0);
     }
     #[test]
     fn osc_escape_reprocesses_csi_and_resumes_after_terminator() {
         let mut session = RecordingSession::with_height(32, 4);
+        session.begin_formats(1);
         let input = "A\x1b]0;界\r\n\x1b[31mB";
-        assert_eq!(session.receive_both(input.as_bytes(), 0),
-            b"A!![[FRG:hex=1B5D303BE7958C0D0A]]!!!![[SGR:31]]!!B");
-        assert!(effects(&session.display).1.is_empty());
+        session.check_recordings(input.as_bytes(),
+            b"A!![[FRG:hex=1B5D303BE7958C0D0A]]!!!![[SGR:31]]!!B", "");
         assert_eq!(row_text(&mut session.display, 0), "AB");
-        assert!(session.receive_both("\x1b]0;界\x1b".as_bytes(), 0).is_empty());
+        let view = session.display.snapshot().unwrap();
+        let row = unsafe { &*view.rows };
+        assert!(row.cell_count >= 2);
+        let cells = unsafe { slice::from_raw_parts(row.cells, 2) };
+        assert_eq!((cells[0].foreground, cells[1].foreground), (0, 0x01cd0000));
+        session.check_recordings("\x1b]0;界\x1b".as_bytes(), b"", "");
         assert_eq!(session.display.preflight(0, 0, b"[6n", 1 | 128 << 8), Err(4));
-        assert_eq!(session.receive_both(b"\\C\r\n", 0), "!![[OSC:0,\"界\",end=ST]]!!C\r\n".as_bytes());
-        assert_eq!(effects(&session.display).1, utf16le("ABC\r\n"));
+        session.check_recordings(b"\\C\r\n", "!![[OSC:0,\"界\",end=ST]]!!C\r\n".as_bytes(), "ABC\r\n");
     }
     #[test]
     fn osc_size_limit_recovers_without_consuming_overflow() {
@@ -2601,9 +2629,9 @@ mod tests {
     #[test]
     fn text_log_position_wraps_when_vs15_shrinks_a_cluster() {
         let mut session = RecordingSession::with_height(16, 4);
+        session.begin_formats(1);
         let input = "AAAAAA\u{2764}\u{fe0f}\u{fe0e}\tZ\r\n";
-        assert_eq!(session.receive_both(input.as_bytes(), 0), input.as_bytes());
-        assert_eq!(effects(&session.display).1, utf16le(input));
+        session.check_recordings(input.as_bytes(), input.as_bytes(), input);
     }
     #[test]
     fn scrolled_blank_keeps_erase_background_and_late_tab_is_recorded() {
@@ -2618,6 +2646,7 @@ mod tests {
             assert_eq!((*row.cells).width, 0);
         }
         let mut session = RecordingSession::with_height(16, 4);
+        session.begin_part(Model::RECORD_TEXT, 1);
         assert_eq!(session.receive(b"Q\r\n"), b"Q\r\n");
         assert_eq!(session.receive(b"\x1b[1;2H\t\r\n"), b"!![[CUP:1;2]]!!\t\r\n");
     }

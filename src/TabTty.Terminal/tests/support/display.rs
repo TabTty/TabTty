@@ -1,6 +1,12 @@
-use super::{effects, Handle};
-use std::{ffi::c_void, mem::MaybeUninit, ptr};
-use tabtty_terminal::{tc_resize_apply, tc_resize_drop, tc_resize_prepare, tc_snapshot, Effects, SnapshotView};
+use super::{effects as test_effects, Handle};
+use std::mem::MaybeUninit;
+use tabtty_terminal::{
+    tc_resize_apply, tc_resize_drop, tc_resize_prepare, tc_snapshot, Effects, SnapshotView,
+};
+
+#[path = "resize.rs"]
+mod resize;
+use resize::Resize;
 
 impl Handle {
     #[track_caller]
@@ -14,26 +20,6 @@ impl Handle {
 
     #[track_caller]
     pub(super) fn prepare_resize(&self, columns: i32, rows: i32) -> Resize<'_> {
-        let mut plan = ptr::null_mut();
-        assert_eq!(unsafe { tc_resize_prepare(self.0, columns, rows, &mut plan) }, 0);
-        Resize { display: self, plan }
+        unsafe { Resize::prepare(self.0, columns, rows) }
     }
-}
-
-pub(super) struct Resize<'a> {
-    display: &'a Handle,
-    plan: *mut c_void,
-}
-
-impl Resize<'_> {
-    #[track_caller]
-    pub(super) fn apply(self, expected_status: i32) -> Effects {
-        effects::expect_recording_only(expected_status, |out| unsafe {
-            tc_resize_apply(self.display.0, self.plan, out)
-        })
-    }
-}
-
-impl Drop for Resize<'_> {
-    fn drop(&mut self) { unsafe { tc_resize_drop(self.plan); } }
 }
