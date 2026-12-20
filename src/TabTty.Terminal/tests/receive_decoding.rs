@@ -1,6 +1,8 @@
 use std::{mem::MaybeUninit, slice};
 use tabtty_terminal::*;
 
+#[path = "support/effects.rs"]
+mod effects;
 #[path = "support/feed.rs"]
 mod feed;
 #[path = "support/handle.rs"]
@@ -256,14 +258,9 @@ impl Session {
 
     #[track_caller]
     fn cutoff(&mut self) -> Output {
-        let replies = self.output.replies.len();
-        let mut display = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_part_end(self.display.0, self.formats, self.part, self.part + 1, 0,
-                display.as_mut_ptr()), 0);
-            self.collect(display.assume_init());
+            self.collect(effects::stop(self.display.0, self.formats, self.part, self.part + 1));
         }
-        assert_eq!(self.output.replies.len(), replies, "unexpected reply at recording stop");
         self.part = 0;
         std::mem::take(&mut self.output)
     }
@@ -378,14 +375,18 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
                 copied.as_mut_ptr(), 1, &mut plan), 0);
             assert_eq!(plan.raw_interval, 1);
             assert_eq!(&copied, bytes);
-            let mut feed = || tc_feed(raw, 0, bytes.as_ptr(), bytes.len() as u32, 0, effect.as_mut_ptr());
+            let feed = |out: &mut MaybeUninit<Effects>| {
+                tc_feed(raw, 0, bytes.as_ptr(), bytes.len() as u32, 0, out.as_mut_ptr())
+            };
             assert_eq!(tc_set_limit(raw, plan.display_bytes - 1), 0);
-            assert_eq!(feed(), 2);
+            assert_eq!(feed(&mut effect), 2);
+            effects::assert_empty(effect.assume_init_ref());
             assert_eq!(tc_quota_bytes(raw), before);
             assert_eq!(tc_set_limit(raw, plan.display_bytes), 0);
-            assert_eq!(feed(), 0);
+            assert_eq!(feed(&mut effect), 0);
             let delivered = effect.assume_init_ref();
-            assert_eq!(delivered.recording_refused, 0);
+            effects::assert_no_receive_effects(delivered);
+            assert_eq!(delivered.terminal_length, 0);
             let expected = if formats & TEXT != 0 { &b"A!![[SGR:31]]!!B"[..] } else { b"" };
             assert_eq!(slice::from_raw_parts(delivered.text, delivered.text_length as usize), expected);
             let mut stats = MaybeUninit::uninit();
@@ -400,17 +401,13 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
                 cutoff = tc_quota_bytes(raw);
             }
             assert_eq!(tc_set_limit(raw, cutoff), 0);
-            assert_eq!(tc_part_end(raw, formats, 1, 2, 0, effect.as_mut_ptr()), 0);
-            let tail = effect.assume_init_ref();
-            assert_eq!(tail.reply_length, 0, "unexpected reply at recording stop");
-            assert_eq!(tail.recording_refused, 0);
+            let tail = effects::stop(raw, formats, 1, 2);
+            assert_eq!(tail.terminal_length, 0);
             let expected = if formats & TEXT != 0 { &b"!![[FRG:hex=1B5B33]]!!"[..] } else { b"" };
             assert_eq!(slice::from_raw_parts(tail.text, tail.text_length as usize), expected);
             let stopped = tc_quota_bytes(raw);
             assert!(stopped + u64::from(tail.text_length) <= cutoff);
-            assert_eq!(tc_part_end(raw, formats, 1, 2, 0, effect.as_mut_ptr()), PART_INACTIVE);
-            let inactive = effect.assume_init_ref();
-            assert_eq!((inactive.text_length, inactive.terminal_length, inactive.reply_length), (0, 0, 0));
+            effects::end_part(raw, formats, 1, 2, false, PART_INACTIVE);
             [plan.display_bytes, stats.peak_owned_bytes, cutoff, stopped]
         }
     }
@@ -866,12 +863,8 @@ fn jis_cutoff_admits_both_fragment_markers_before_releasing_the_interval() {
     let (mut s, required, separate) = pending(b"\x1b[3\x1b(");
     assert!(separate >= single + b"!![[FRG:hex=]]!!".len() as u64);
     unsafe {
-        let mut display = MaybeUninit::uninit();
         assert_eq!(tc_set_limit(s.display.0, required - 1), 0);
-        assert_eq!(tc_part_end(s.display.0, s.formats, s.part, s.part + 1, 0,
-            display.as_mut_ptr()), 2);
-        let refused = display.assume_init_ref();
-        assert_eq!((refused.text_length, refused.terminal_length, refused.reply_length), (0, 0, 0));
+        effects::end_part(s.display.0, s.formats, s.part, s.part + 1, false, 2);
         assert_eq!(tc_set_limit(s.display.0, required), 0);
     }
     let out = s.cutoff();
@@ -1462,8 +1455,7 @@ fn refused_eof_preserves_both_remote_tails_in_data_then_stderr_order() {
             assert_eq!(tc_preflight(handle, 1, 0, std::ptr::null(), 0, s.receive_flags(), &mut estimate), 0);
             assert_eq!(tc_set_limit(handle, estimate - 1), 0);
             assert_eq!(tc_complete(handle, s.receive_flags(), refused.as_mut_ptr()), 2);
-            let effect = refused.assume_init();
-            assert_eq!((effect.observation_count, effect.text_length, effect.terminal_length), (0, 0, 0));
+            effects::assert_empty(refused.assume_init_ref());
             assert_eq!(tc_set_limit(handle, u64::MAX), 0);
         }
         assert_eq!(s.row(), "AB");

@@ -1,6 +1,8 @@
 use std::mem::MaybeUninit;
 use tabtty_terminal::*;
 
+#[path = "support/effects.rs"]
+mod effects;
 #[path = "support/feed.rs"]
 mod feed;
 #[path = "support/handle.rs"]

@@ -1,6 +1,6 @@
-use super::Handle;
-use std::{cell::Cell, mem::MaybeUninit, slice};
-use tabtty_terminal::{tc_part_begin, tc_part_end, Effects};
+use super::{effects, Handle};
+use std::{cell::Cell, slice};
+use tabtty_terminal::{tc_part_begin, Effects};
 
 pub(super) struct Session {
     pub(super) display: Handle,
@@ -58,13 +58,10 @@ impl Session {
     pub(super) fn stop_with_text(&self, text: &[u8], terminal: &str) {
         let owner = self.interval.get();
         let cutoff = owner + 1;
-        let mut out = MaybeUninit::uninit();
         unsafe {
-            assert_eq!(tc_part_end(self.display.0, self.format, owner, cutoff, 0, out.as_mut_ptr()), 0);
+            let out = effects::stop(self.display.0, self.format, owner, cutoff);
             self.interval.set(cutoff);
-            let effects = out.assume_init();
-            assert_eq!(effects.reply_length, 0, "unexpected reply at recording stop");
-            Self::check_recording(&effects, text, terminal);
+            Self::check_recording(&out, text, terminal);
         }
     }
 }

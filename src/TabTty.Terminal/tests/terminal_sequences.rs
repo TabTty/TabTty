@@ -1,6 +1,8 @@
 use std::{mem::MaybeUninit, slice};
 use tabtty_terminal::*;
 
+#[path = "support/effects.rs"]
+mod effects;
 #[path = "support/feed.rs"]
 mod feed;
 #[path = "support/handle.rs"]
@@ -87,10 +89,7 @@ impl Session {
                 expected
             );
             // tc_feed initializes the effects before it checks admission.
-            let out = out.assume_init();
-            assert_eq!(out.text_length, 0, "rejected input emitted Text");
-            assert_eq!(out.terminal_length, 0, "rejected input emitted Terminal");
-            assert_eq!(out.reply_length, 0, "rejected input emitted a reply");
+            effects::assert_empty(out.assume_init_ref());
         }
     }
 

@@ -1,6 +1,9 @@
 use std::{mem::MaybeUninit, ptr};
 use tabtty_terminal::*;
 
+#[path = "support/effects.rs"]
+mod effects;
+use effects::assert_empty;
 #[path = "support/handle.rs"]
 mod handle;
 use handle::Handle;
@@ -41,12 +44,14 @@ fn cached_estimates_require_the_entire_input_and_current_allowance() {
                 )
             };
             assert_eq!(feed(&bytes, &mut out), 2);
+            assert_empty(out.assume_init_ref());
             assert_eq!(tc_set_limit(display.0, required), 0);
             bytes[len - 4..].copy_from_slice(b"\x1b[6n");
             assert_eq!(feed(&bytes, &mut out), 4);
+            assert_empty(out.assume_init_ref());
             bytes[len - 4..].fill(0);
             assert_eq!(feed(&bytes, &mut out), 0);
-            assert_eq!(out.assume_init().reply_length, 0);
+            assert_empty(out.assume_init_ref());
         }
     }
 }
@@ -89,8 +94,8 @@ fn receive_limits_only_publish_accepted_raw_bytes() {
                 tc_feed(h, 0, input.as_ptr(), size, 0, effects.as_mut_ptr()),
                 status
             );
+            assert_empty(effects.assume_init_ref());
             if status == 0 {
-                assert_eq!(effects.assume_init_ref().recording_refused, 0);
                 assert_eq!(plan.raw_interval, 7);
                 assert_eq!(raw[..len], input[..len]);
                 assert_eq!(raw[len], 42);
@@ -116,7 +121,9 @@ fn receive_limits_only_publish_accepted_raw_bytes() {
             }
             assert_eq!(tc_preflight(h, 0, 0, ptr::null(), len, 0, &mut need), 1);
             assert_eq!(tc_feed(h, 0, ptr::null(), len, 0, effects.as_mut_ptr()), 1);
+            assert_empty(effects.assume_init_ref());
             assert_eq!(tc_feed(h, 3, data, len, 0, effects.as_mut_ptr()), 1);
+            assert_empty(effects.assume_init_ref());
             assert_eq!(tc_feed(h, 0, data, len, 0, ptr::null_mut()), 1);
             assert_eq!(tc_preflight(h, 0, 0, data, len, 0, ptr::null_mut()), 1);
         }
@@ -128,7 +135,7 @@ fn receive_limits_only_publish_accepted_raw_bytes() {
         );
         assert_eq!(tc_preflight(h, 0, 0, ptr::null(), 0, 0, &mut need), 0);
         assert_eq!(tc_feed(h, 0, ptr::null(), 0, 0, effects.as_mut_ptr()), 0);
-        assert_eq!(effects.assume_init_ref().recording_refused, 0);
+        assert_empty(effects.assume_init_ref());
         assert!(raw.iter().all(|&x| x == 42));
         assert_eq!(
             tc_receive_plan(h, 0, data, 1, 0, raw.as_mut_ptr(), 0, &mut plan),
@@ -143,7 +150,7 @@ fn receive_limits_only_publish_accepted_raw_bytes() {
             0
         );
         assert_eq!(tc_feed(h, 0, data, 1, 0, effects.as_mut_ptr()), 0);
-        assert_eq!(effects.assume_init_ref().recording_refused, 0);
+        assert_empty(effects.assume_init_ref());
         let mut state = MaybeUninit::uninit();
         assert_eq!(tc_screen_state(h, state.as_mut_ptr()), 0);
         assert_eq!(state.assume_init().cursor_column, 3);
@@ -155,20 +162,30 @@ fn recording_boundaries_invalidate_a_prepared_feed() {
     let display = Handle::create(80, 5, 100, 0, false);
     let h = display.0;
     let data = b"X".as_ptr();
-    let mut required = 0;
     let mut effects = MaybeUninit::uninit();
     unsafe {
-        assert_eq!(tc_preflight(h, 0, 0, data, 1, 0, &mut required), 0);
+        let preflight = |flags, expected| {
+            let mut required = u64::MAX;
+            assert_eq!(tc_preflight(h, 0, 0, data, 1, flags, &mut required), expected);
+            if expected == 0 {
+                assert!((1..u64::MAX).contains(&required));
+            } else {
+                assert_eq!(required, 0);
+            }
+        };
+        preflight(0, 0);
         assert_eq!(tc_part_begin(h, TERMINAL, 7), 0);
+        preflight(0, 1);
         assert_eq!(tc_feed(h, 0, data, 1, 0, effects.as_mut_ptr()), 1);
-        assert_eq!(tc_preflight(h, 0, 0, data, 1, TERMINAL, &mut required), 0);
-        assert_eq!(tc_part_end(h, TERMINAL, 7, 8, 0, effects.as_mut_ptr()), 0);
-        let end = effects.assume_init_ref();
-        assert_eq!((end.recording_refused, end.terminal_length, end.reply_length), (0, 0, 0));
+        assert_empty(effects.assume_init_ref());
+        preflight(TERMINAL, 0);
+        assert_empty(&effects::stop(h, TERMINAL, 7, 8));
+        preflight(TERMINAL, 1);
         let mut state = MaybeUninit::uninit();
         assert_eq!(tc_feed(h, 0, data, 1, TERMINAL, effects.as_mut_ptr()), 1);
+        assert_empty(effects.assume_init_ref());
         assert_eq!(tc_feed(h, 0, data, 1, 0, effects.as_mut_ptr()), 0);
-        assert_eq!(effects.assume_init_ref().recording_refused, 0);
+        assert_empty(effects.assume_init_ref());
         assert_eq!(tc_screen_state(h, state.as_mut_ptr()), 0);
         assert_eq!(state.assume_init().cursor_column, 1);
     }

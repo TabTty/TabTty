@@ -1,8 +1,10 @@
 // Input variants for the recording regression ledger. Each step gives the Text
 // body as UTF-8 and the Terminal body as a string to encode as UTF-16 LE.
-use std::{mem::MaybeUninit, slice};
+use std::slice;
 use tabtty_terminal::*;
 
+#[path = "support/effects.rs"]
+mod effects;
 #[path = "support/feed.rs"]
 mod feed;
 #[path = "support/handle.rs"]
@@ -103,15 +105,8 @@ impl Recording {
         let owner = self.interval;
         self.interval += 1;
         self.active = false;
-        let mut display = MaybeUninit::uninit();
         let mut bodies = Bodies::default();
-        unsafe {
-            assert_eq!(tc_part_end(self.display.0, TERMINAL | TEXT, owner, self.interval, 0,
-                display.as_mut_ptr()), 0);
-            let effects = display.assume_init();
-            assert_eq!(effects.reply_length, 0, "unexpected reply at recording stop");
-            bodies.collect(effects);
-        }
+        bodies.collect(unsafe { effects::stop(self.display.0, TERMINAL | TEXT, owner, self.interval) });
         bodies
     }
 

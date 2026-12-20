@@ -998,6 +998,10 @@ pub unsafe extern "C" fn tc_quota_bytes(handle: *mut c_void) -> u64 {
     }
 }
 #[cfg(test)]
+#[path = "../tests/support/effects.rs"]
+mod test_effects;
+
+#[cfg(test)]
 mod tests {
     mod recording_edit_work;
 
@@ -1237,11 +1241,7 @@ mod tests {
 
         fn end_formats(&mut self, interval: u32, text: &[u8], terminal: &str) {
             let display = &mut self.display as *mut Model as *mut c_void;
-            let mut out = std::mem::MaybeUninit::uninit();
-            assert_eq!(unsafe { tc_part_end(display, self.formats, self.owner, interval, 0, out.as_mut_ptr()) }, 0);
-            let out = unsafe { out.assume_init() };
-            assert_eq!(out.recording_refused, 0);
-            assert_eq!(out.reply_length, 0, "unexpected reply at recording stop");
+            unsafe { super::test_effects::stop(display, self.formats, self.owner, interval); }
             self.owner = 0;
             self.formats = 0;
             assert_eq!(effects(&self.display).0, text);
