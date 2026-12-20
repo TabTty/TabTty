@@ -3,8 +3,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-#[path = "../tests/support/dense_formats.rs"]
-mod dense_formats;
+#[path = "../tests/support/snapshot_inputs.rs"]
+mod snapshot_inputs;
 
 static MEASURING: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -130,10 +130,11 @@ fn snapshot_reads_each_stored_column_at_most_once() {
 #[test]
 #[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
 fn snapshot_allocations_fit_the_admitted_expansion() {
-    for lines in [0, 100, 2000] {
+    for lines in snapshot_inputs::HISTORY_LINES {
         let mut model = Model::new(80, 5, 4000, 1);
-        model.feed(0, &b"ab\r\n".repeat(lines), 0).unwrap();
-        model.feed(0, b"\x1b[?47hX", 0).unwrap();
+        snapshot_inputs::hidden_history(lines, |input| {
+            model.feed(0, input.as_bytes(), 0).unwrap();
+        });
         export(&mut model, "alternate X");
         model.feed(0, b"\x1b[?47l", 0).unwrap();
         export(&mut model, "normal history");
@@ -153,7 +154,7 @@ fn snapshot_allocations_fit_the_admitted_expansion() {
 fn dense_format_snapshot_peak_fits_the_admitted_expansion() {
     for alternate in [true, false] {
         let mut model = Model::new(256, 5, 4000, 1);
-        dense_formats::feed(alternate, |input| {
+        snapshot_inputs::dense_formats(alternate, |input| {
             model.feed(0, input.as_bytes(), 0).unwrap();
         });
         let label = if alternate { "alternate dense formats" } else { "normal dense formats" };

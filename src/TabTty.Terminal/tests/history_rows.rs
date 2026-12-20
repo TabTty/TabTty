@@ -1,5 +1,3 @@
-#[path = "support/dense_formats.rs"]
-mod dense_formats;
 #[path = "support/display.rs"]
 mod display;
 #[path = "support/feed.rs"]
@@ -8,6 +6,8 @@ mod feed;
 mod handle;
 #[path = "support/history.rs"]
 mod history;
+#[path = "support/snapshot_inputs.rs"]
+mod snapshot_inputs;
 use handle::Handle;
 use history::Fragment;
 use std::{mem::MaybeUninit, ptr, slice};
@@ -151,10 +151,9 @@ impl Handle {
 fn alternate_snapshot_only_expands_the_active_screen() {
     let mut costs = vec![];
     let mut previous = 0;
-    for lines in [0, 100, 2000] {
+    for lines in snapshot_inputs::HISTORY_LINES {
         let h = Handle::create(80, 5, 4000, 0, false);
-        h.receive(&"ab\r\n".repeat(lines));
-        h.receive("\x1b[?47hX");
+        snapshot_inputs::hidden_history(lines, |input| h.receive(input));
         let before = unsafe { tc_quota_bytes(h.0) };
         assert!(before > previous);
         previous = before;
@@ -265,7 +264,7 @@ fn dense_format_positions_fit_the_snapshot_on_either_screen() {
 
     for alternate in [false, true] {
         let h = Handle::create(256, 5, 4000, 0, false);
-        dense_formats::feed(alternate, |input| h.receive(input));
+        snapshot_inputs::dense_formats(alternate, |input| h.receive(input));
         let before = unsafe { tc_quota_bytes(h.0) };
         let (native, managed) = h.snapshot_costs();
         assert!(native <= ALLOWANCE);
