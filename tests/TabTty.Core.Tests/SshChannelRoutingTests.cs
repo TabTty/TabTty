@@ -133,8 +133,13 @@ internal static class SshChannelRoutingTests
     private sealed class ObservedRouter(NativeSshMux mux) : ISshChannelRouter
     {
         internal Action? AfterRoute { get; set; }
+        internal Action? BeforeCommit { get; set; }
 
-        public void Commit(uint channel) => mux.Commit(channel);
+        public void Commit(uint channel)
+        {
+            BeforeCommit?.Invoke();
+            mux.Commit(channel);
+        }
 
         public SshChannelFrame.Route Route(SshChannelFrame frame, SshChannelClosure closure)
         {
@@ -176,28 +181,42 @@ internal static class SshChannelRoutingTests
             }
             catch (InvalidDataException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshChannelFrame) { }
 
-            // Start the writer after native consumption but before observer capture.
-            // Submit calls commit synchronously, so the writer can only block on
-            // registration or return the new request's task.
-            var registered = new TaskCompletionSource<Task<bool>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Observe the commit call, admission to the router and completion separately.
+            // Check the writer's wait state only while it is entering the registration gate.
+            var entering = new TaskCompletionSource<Thread>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<bool>? next = null;
+            router.BeforeCommit = () => admitted.SetResult();
             router.AfterRoute = () =>
             {
-                var writer = new Thread(() => registered.SetResult(requests.RequestAsync(Submit, token)))
-                    { IsBackground = true };
-                writer.Start();
+                next = Task.Run(() => requests.RequestAsync(commit =>
+                {
+                    entering.SetResult(Thread.CurrentThread);
+                    commit();
+                    registered.SetResult();
+                    return Task.CompletedTask;
+                }, token), token);
+                entering.Task.Wait(token);
+                var writer = entering.Task.Result;
                 var spin = new SpinWait();
-                while (!registered.Task.IsCompleted && (writer.ThreadState & ThreadState.WaitSleepJoin) == 0)
+                while (!admitted.Task.IsCompleted && (writer.ThreadState & ThreadState.WaitSleepJoin) == 0)
                 {
                     token.ThrowIfCancellationRequested();
                     spin.SpinOnce();
                 }
-                if (registered.Task.IsCompleted)
+                if (admitted.Task.IsCompleted)
                     throw new InvalidOperationException("A new request registered before SSH captured the previous observer.");
             };
             var delayed = ReceiveReply(acceptFirst);
             router.AfterRoute = null;
+            if (next is null) throw new InvalidOperationException("The competing SSH request did not start.");
             // Complete registration before notifying the first observer.
-            var next = await registered.Task.WaitAsync(token);
+            if (await Task.WhenAny(registered.Task, next).WaitAsync(token) != registered.Task)
+                throw new InvalidOperationException("The competing SSH request ended before registration.");
+            if (!admitted.Task.IsCompletedSuccessfully)
+                throw new InvalidOperationException("Registration completed without reaching the SSH router.");
+            router.BeforeCommit = null;
             bool firstAccepted = delayed.Notify();
             bool nextAccepted = ReceiveReply(!acceptFirst).Notify();
             if (firstAccepted != acceptFirst || nextAccepted == acceptFirst)
