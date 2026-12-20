@@ -1157,13 +1157,28 @@ fn every_profile_consumes_one_decoded_graphic_and_keeps_the_following_byte() {
             51932 => (&b"\xa4\xa2"[..], 'あ', "あ".to_owned()),
             50220 => (&b"\xb1"[..], 'ｱ', "ｱ".to_owned()),
             _ => {
-                // Compare the same high byte in ground state and inside CSI.
+                // Independent 0xFF mappings from Windows MultiByteToWideChar
+                // (MB_ERR_INVALID_CHARS) and ISO 8859-10, -11 and -14.
+                let scalar = match page {
+                    437 | 737 | 775 | 850 | 852 | 855 | 857 | 860..=863 | 865 | 866 | 869 => '\u{a0}',
+                    864 | 874 | 1253 | 1255 | 28596..=28598 | 28601 => '�',
+                    1250 | 1257 | 28592..=28594 => '˙',
+                    1251 => 'я',
+                    1252 | 1254 | 1258 | 28591 | 28599 | 28604 | 28605 => 'ÿ',
+                    1256 => 'ے',
+                    20866 => 'Ъ',
+                    28595 => 'џ',
+                    28600 => 'ĸ',
+                    28603 => '’',
+                    _ => panic!("missing 0xFF mapping for page {page}"),
+                };
+                let spelling = if scalar == '�' { "!![[BAD:hex=FF]]!!".to_owned() } else { scalar.to_string() };
                 let mut plain = Session::new(page, false);
                 plain.receive(0, &[0xff]);
                 let out = plain.cutoff();
-                let scalar = char::from_u32(out.decoded[0].0).unwrap();
-                assert!(scalar >= '\u{a0}', "page {page}");
-                (&b"\xff"[..], scalar, String::from_utf8(out.text).unwrap())
+                assert_eq!(out.decoded, [(scalar as u32, 2)], "page {page}");
+                assert_eq!(out.text, spelling.as_bytes(), "page {page}");
+                (&b"\xff"[..], scalar, spelling)
             }
         };
         let input = [&b"\x1b["[..], bytes, b"q"].concat();
