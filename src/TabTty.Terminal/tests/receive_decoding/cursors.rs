@@ -2,6 +2,16 @@ use super::*;
 
 const ALTERNATE_SCREEN: u32 = 4;
 
+/// Read while the owning display is alive and has not performed another operation.
+#[track_caller]
+pub(super) unsafe fn snapshot_line(view: &SnapshotView, index: usize) -> (String, Vec<CellView>) {
+    assert!(index < view.row_count as usize, "row {index} of {}", view.row_count);
+    let row = *view.rows.add(index);
+    let text = slice::from_raw_parts(row.text, row.text_length as usize);
+    let cells = slice::from_raw_parts(row.cells, row.cell_count as usize);
+    (String::from_utf16(text).unwrap(), cells.to_vec())
+}
+
 impl Session {
     pub(super) fn echo(&mut self, bytes: &[u8]) {
         let flags = self.terminal_flag();
@@ -16,14 +26,7 @@ impl Session {
     }
 
     pub(super) fn line(&self, index: usize) -> (String, Vec<CellView>) {
-        unsafe {
-            let view = self.display.snapshot();
-            assert!(index < view.row_count as usize, "row {index} of {}", view.row_count);
-            let row = *view.rows.add(index);
-            let text = slice::from_raw_parts(row.text, row.text_length as usize);
-            let cells = slice::from_raw_parts(row.cells, row.cell_count as usize);
-            (String::from_utf16(text).unwrap(), cells.to_vec())
-        }
+        unsafe { snapshot_line(&self.display.snapshot(), index) }
     }
 
     fn check_screen(&self, history: i32, alternate: bool) {
@@ -79,8 +82,10 @@ impl Session {
     }
 
     #[track_caller]
-    fn check_resize_stop(&mut self, terminal: &str) {
+    fn check_stop(&mut self, terminal: &str) {
+        let replies = self.output.replies.len();
         let out = if self.part == 0 { std::mem::take(&mut self.output) } else { self.cutoff() };
+        assert_eq!(out.replies.len(), replies, "unexpected reply at recording stop");
         out.check_recording(b"", "", if self.formats & TERMINAL != 0 { terminal } else { "" });
     }
 
@@ -173,8 +178,8 @@ fn check_same_display(on: &Session, off: &Session, expected: &str) {
         assert!(expected.is_empty());
         return;
     }
-    let (text, cells) = on.line(0);
-    let (other_text, other_cells) = off.line(0);
+    let (text, cells) = unsafe { snapshot_line(&a, 0) };
+    let (other_text, other_cells) = unsafe { snapshot_line(&b, 0) };
     assert_eq!(text, expected);
     assert_eq!(text, other_text);
     assert_eq!(cells.len(), other_cells.len());
@@ -301,13 +306,16 @@ fn ssh_data_and_stderr_have_independent_current_sets() {
     ]);
 }
 
-const SAVES: &[(&[u8], &str)] = &[
-    (b"\x1b7", r#"!![[ESC:"7"]]!!"#),
+type TextUnit = (&'static [u8], &'static str);
+const DECSC: TextUnit = (b"\x1b7", r#"!![[ESC:"7"]]!!"#);
+const DECRC: TextUnit = (b"\x1b8", r#"!![[ESC:"8"]]!!"#);
+const SAVES: &[TextUnit] = &[
+    DECSC,
     (b"\x1b[s", r#"!![[CSI:"s"]]!!"#),
     (b"\x1b[?1048h", "!![[SM:?1048]]!!"),
 ];
-const RESTORES: &[(&[u8], &str)] = &[
-    (b"\x1b8", r#"!![[ESC:"8"]]!!"#),
+const RESTORES: &[TextUnit] = &[
+    DECRC,
     (b"\x1b[u", r#"!![[CSI:"u"]]!!"#),
     (b"\x1b[?1048l", "!![[RM:?1048]]!!"),
 ];
@@ -329,15 +337,18 @@ fn all_cursor_pairs_share_one_save_and_preserve_the_received_spelling_across_spl
 
 #[test]
 fn repeated_restore_recovers_origin_rendition_both_designations_and_active_selection() {
-    for &(save, _) in SAVES {
-        for &(restore, _) in RESTORES {
+    for &(save, save_text) in SAVES {
+        for &(restore, restore_text) in RESTORES {
             let mut s = Session::new(0, false);
-            s.receive(0, b"\x1b[2;5r\x1b[?6h\x1b[2;3H\x1b[1;31;44m\x1b(B\x1b)0\x0e");
-            s.receive(0, save);
+            s.receive_checked(0, b"\x1b[2;5r\x1b[?6h\x1b[2;3H\x1b[1;31;44m\x1b(B\x1b)0\x0e",
+                concat!(r#"!![[CSI:"2;5r"]]!!!![[SM:?6]]!!!![[CUP:2;3]]!!!![[SGR:1;31;44]]!!"#,
+                    r#"!![[ESC:"(B"]]!!!![[ESC:")0"]]!!!![[SO]]!!"#), "");
+            s.receive_checked(0, save, save_text, "");
             for _ in 0..2 {
-                s.receive(0, b"\x1b(0\x1b)B\x0f\x1b[?6l\x1b[H\x1b[0m");
-                s.receive(0, restore);
-                s.receive(0, b"\x1b[6nq\x0fq\x0eq");
+                s.receive_checked(0, b"\x1b(0\x1b)B\x0f\x1b[?6l\x1b[H\x1b[0m",
+                    r#"!![[ESC:"(0"]]!!!![[ESC:")B"]]!!!![[SI]]!!!![[RM:?6]]!!!![[CUP]]!!!![[SGR:0]]!!"#, "");
+                s.receive_checked(0, restore, restore_text, "");
+                s.receive_checked(0, b"\x1b[6nq\x0fq\x0eq", "!![[DSR:6]]!!─!![[SI]]!!q!![[SO]]!!─", "");
                 let (text, cells) = s.line(2);
                 assert_eq!(text, "  ─q─");
                 for cell in &cells[2..5] {
@@ -346,52 +357,58 @@ fn repeated_restore_recovers_origin_rendition_both_designations_and_active_selec
             }
             let out = s.cutoff();
             assert_eq!(out.replies, b"\x06\x1b[2;3R\x06\x1b[2;3R");
-            assert!(out.text.ends_with("!![[DSR:6]]!!─!![[SI]]!!q!![[SO]]!!─".as_bytes()));
+            // The cursor skipped the first two columns without writing spaces.
+            out.check_recording(b"", "", "─q─");
         }
     }
 }
 
 #[test]
 fn full_cursor_includes_pending_wrap_and_both_autowrap_settings() {
-    for &(save, _) in SAVES {
-        for &(restore, _) in RESTORES {
+    for &(save, save_text) in SAVES {
+        for &(restore, restore_text) in RESTORES {
             let mut s = Session::new(0, false);
-            s.receive(0, b"\x1b[1;80HA");
-            s.receive(0, save);
-            s.receive(0, b"\x1b[?7l\x1b[H");
-            s.receive(0, restore);
-            s.receive(0, b"B");
+            s.receive_checked(0, b"\x1b[1;80HA", "!![[CUP:1;80]]!!A", "");
+            s.receive_checked(0, save, save_text, "");
+            s.receive_checked(0, b"\x1b[?7l\x1b[H", "!![[RM:?7]]!!!![[CUP]]!!", "");
+            s.receive_checked(0, restore, restore_text, "");
+            s.receive_checked(0, b"B", "B", "");
             assert_eq!(s.row(), format!("{}A", " ".repeat(79)));
             assert_eq!(s.line(1).0, "B");
+            s.cutoff().check_recording(b"", "", "AB");
 
             let mut s = Session::new(0, false);
-            s.receive(0, b"\x1b[?7l\x1b[1;80H");
-            s.receive(0, save);
-            s.receive(0, b"\x1b[?7h\x1b[H");
-            s.receive(0, restore);
-            s.receive(0, b"AB");
+            s.receive_checked(0, b"\x1b[?7l\x1b[1;80H", "!![[RM:?7]]!!!![[CUP:1;80]]!!", "");
+            s.receive_checked(0, save, save_text, "");
+            s.receive_checked(0, b"\x1b[?7h\x1b[H", "!![[SM:?7]]!!!![[CUP]]!!", "");
+            s.receive_checked(0, restore, restore_text, "");
+            s.receive_checked(0, b"AB", "AB", "");
             assert_eq!(s.row(), format!("{}B", " ".repeat(79)));
+            s.cutoff().check_recording(b"", "", "B");
         }
     }
 }
 
 #[test]
 fn a_fresh_screen_restores_home_with_default_style_sets_origin_and_wrap() {
-    for enter in [&b""[..], b"\x1b[?47h"] {
-        for &(restore, _) in RESTORES {
+    for (enter, marker) in [(&b""[..], ""), (b"\x1b[?47h", "!![[SM:?47]]!!")] {
+        for &(restore, restore_text) in RESTORES {
             let mut s = Session::new(0, false);
-            s.receive(0, enter);
-            s.receive(0, b"\x1b[2;5r\x1b[?6h\x1b[?7l\x1b[1;31m\x1b(0\x1b)0\x0e\x1b[3;4H");
-            s.receive(0, restore);
-            s.receive(0, b"q\x1b)0q\x0eq");
+            s.receive_checked(0, enter, marker, "");
+            s.receive_checked(0, b"\x1b[2;5r\x1b[?6h\x1b[?7l\x1b[1;31m\x1b(0\x1b)0\x0e\x1b[3;4H",
+                concat!(r#"!![[CSI:"2;5r"]]!!!![[SM:?6]]!!!![[RM:?7]]!!!![[SGR:1;31]]!!"#,
+                    r#"!![[ESC:"(0"]]!!!![[ESC:")0"]]!!!![[SO]]!!!![[CUP:3;4]]!!"#), "");
+            s.receive_checked(0, restore, restore_text, "");
+            s.receive_checked(0, b"q\x1b)0q\x0eq", r#"q!![[ESC:")0"]]!!q!![[SO]]!!─"#, "");
             let (text, cells) = s.line(0);
             assert_eq!(text, "qq─");
             let c = cells[0];
             assert_eq!((c.foreground, c.background, c.flags), (0, 0, 0));
-            s.receive(0, restore);
-            s.receive(0, b"\x0eq\x1b[1;80HAB");
+            s.receive_checked(0, restore, restore_text, "");
+            s.receive_checked(0, b"\x0eq\x1b[1;80HAB", "!![[SO]]!!q!![[CUP:1;80]]!!AB", "");
             assert!(s.row().starts_with("qq─"));
             assert_eq!(s.line(1).0, "B");
+            s.cutoff().check_recording(b"", "", &format!("qq─{}AB", " ".repeat(76)));
         }
     }
 }
@@ -443,13 +460,12 @@ fn restoring_a_saved_cursor_after_an_early_wide_wrap_uses_the_normal_screens_wid
 fn last_save_is_shared_by_inputs_but_restore_changes_only_the_requesting_input() {
     for (data, stderr) in [(0, 1), (1, 0)] {
         let mut s = Session::new(0, false);
-        s.receive(data, b"\x1b(0\x1b7");
-        s.receive(stderr, b"\x1b[s\x1b(0");
-        s.receive(data, b"\x1b[?1048lq");
-        s.receive(stderr, b"q");
+        s.receive_checked(data, b"\x1b(0\x1b7", r#"!![[ESC:"(0"]]!!!![[ESC:"7"]]!!"#, "");
+        s.receive_checked(stderr, b"\x1b[s\x1b(0", r#"!![[CSI:"s"]]!!!![[ESC:"(0"]]!!"#, "");
+        s.receive_checked(data, b"\x1b[?1048lq", "!![[RM:?1048]]!!q", "");
+        s.receive_checked(stderr, b"q", "─", "");
         assert_eq!(s.row(), "q─");
-        s.cutoff().check_recording(b"\x1b(0\x1b7\x1b[s\x1b(0\x1b[?1048lqq",
-            r#"!![[ESC:"(0"]]!!!![[ESC:"7"]]!!!![[CSI:"s"]]!!!![[ESC:"(0"]]!!!![[RM:?1048]]!!q─"#, "q─");
+        s.cutoff().check_recording(b"", "", "q─");
     }
 }
 
@@ -527,16 +543,19 @@ fn repeated_mode_1049_saves_the_alternate_cursor_without_clearing_or_overwriting
 #[test]
 fn modes_47_and_1047_preserve_the_saves_and_only_1047_clears_contents_on_return() {
     let mut s = Session::new(0, false);
-    s.receive(0, b"\x1b(0\x1b7\x1b(BA\x1b[?47hX\x1b7Y\x1b(0\x1b[?47lq");
+    s.receive_checked(0, b"\x1b(0\x1b7\x1b(BA\x1b[?47hX\x1b7Y\x1b(0\x1b[?47lq",
+        &format!(r#"{GRAPHICS}!![[ESC:"7"]]!!{ASCII}A!![[SM:?47]]!!X!![[ESC:"7"]]!!Y{GRAPHICS}!![[RM:?47]]!!─"#),
+        "A\r\nXY");
     assert_eq!(s.row(), "A─");
-    s.receive(0, b"\x1b[?1047hq");
+    s.receive_checked(0, b"\x1b[?1047hq", "!![[SM:?1047]]!!─", "\r\n─");
     assert_eq!(s.row(), "XY─");
-    s.receive(0, b"\x1b(B\x1b[?1047lq");
+    s.receive_checked(0, b"\x1b(B\x1b[?1047lq", r#"!![[ESC:"(B"]]!!!![[RM:?1047]]!!q"#, "\r\nXY─");
     assert_eq!(s.row(), "A─q");
-    s.receive(0, b"\x1b[?47h\x1b(0\x1b[uq");
+    s.receive_checked(0, b"\x1b[?47h\x1b(0\x1b[uq", r#"!![[SM:?47]]!!!![[ESC:"(0"]]!!!![[CSI:"u"]]!!q"#, "\r\nq");
     assert_eq!(s.row(), " q");
-    s.receive(0, b"\x1b[?47l\x1b8q");
+    s.receive_checked(0, b"\x1b[?47l\x1b8q", r#"!![[RM:?47]]!!!![[ESC:"8"]]!!─"#, "\r\nq");
     assert_eq!(s.row(), "──q");
+    s.cutoff().check_recording(b"", "", "\r\n─");
 }
 
 #[cfg(windows)]
@@ -570,38 +589,42 @@ fn decstr_resets_only_the_issuing_input_and_the_active_save_and_preserves_histor
         (b"q", "q", "q"),
     ], "q");
     let mut s = Session::new(0, false);
-    s.receive(0, b"H\r\n1\r\n2\r\n3\r\n4\r\nN\x1b(0\x1b7\x1b[?47hX\x1b[s");
-    s.receive(1, b"\x1b(0");
-    s.receive(0, b"\x1b[!pq");
-    s.receive(1, b"q");
+    prepare_reset(&mut s, "X");
+    s.receive_checked(0, b"\x1b[!pq", r#"!![[CSI:"!p"]]!!q"#, "");
+    s.receive_checked(1, b"q", "─", "");
     assert_eq!(s.row(), "Xq─");
-    s.receive(0, b"\x1b8q");
+    s.receive_checked(0, b"\x1b8q", r#"!![[ESC:"8"]]!!q"#, "");
     assert_eq!(s.row(), "qq─");
-    s.receive(0, b"\x1b[?47l\x1b8q");
+    s.receive_checked(0, b"\x1b[?47l\x1b8q", r#"!![[RM:?47]]!!!![[ESC:"8"]]!!─"#, "\r\nqq─");
     assert_eq!(s.row(), "H");
     assert_eq!(s.line(5).0, "N─");
-    let terminal = "H\r\n1\r\n2\r\n3\r\n4\r\nN\r\nqq─\r\n─";
-    assert_eq!(s.cutoff().terminal, utf16le(terminal));
+    s.cutoff().check_recording(b"", "", "\r\n─");
+}
+
+fn prepare_reset(s: &mut Session, alternate: &str) {
+    let normal = "H\r\n1\r\n2\r\n3\r\n4\r\nN";
+    s.receive_checked(0, format!("{normal}\x1b(0\x1b7\x1b[?47h{alternate}\x1b[s").as_bytes(),
+        &format!(r#"{normal}{GRAPHICS}!![[ESC:"7"]]!!!![[SM:?47]]!!{alternate}!![[CSI:"s"]]!!"#), normal);
+    s.receive_checked(1, b"\x1b(0", GRAPHICS, "");
 }
 
 #[cfg(windows)]
 #[test]
 fn ris_clears_both_screens_history_and_all_sets_and_saves_but_keeps_the_cp932_profile() {
     let mut s = Session::new(932, true);
-    s.receive(0, b"H\r\n1\r\n2\r\n3\r\n4\r\nN\x1b(0\x1b7\x1b[?47hXYZ\x1b[s");
-    s.receive(1, b"\x1b(0");
-    s.receive(0, b"\x1b");
-    s.receive(0, b"cq");
-    s.receive(1, b"q");
+    prepare_reset(&mut s, "XYZ");
+    s.receive_checked(0, b"\x1b", "", "");
+    s.receive_checked(0, b"cq", r#"!![[ESC:"c"]]!!q"#, "\r\nXYZ");
+    s.receive_checked(1, b"q", "q", "");
     assert_eq!(s.row(), "qq");
-    s.receive(0, b"\x1b(0\x1b[uq\x82\xa0\x0e!\x0f");
+    s.receive_checked(0, b"\x1b(0\x1b[uq\x82\xa0\x0e!\x0f",
+        r#"!![[ESC:"(0"]]!!!![[CSI:"u"]]!!qあ!![[SO]]!!｡!![[SI]]!!"#, "");
     assert_eq!(s.row(), "qあ｡");
-    s.receive(0, b"\x1b[?47h\x1b(0\x1b8q");
+    s.receive_checked(0, b"\x1b[?47h\x1b(0\x1b8q", r#"!![[SM:?47]]!!!![[ESC:"(0"]]!!!![[ESC:"8"]]!!q"#, "\r\nqあ｡");
     assert_eq!(s.row(), "q");
-    s.receive(0, b"\x1b[?47l");
+    s.receive_checked(0, b"\x1b[?47l", "!![[RM:?47]]!!", "\r\nq");
     assert_eq!(s.row(), "qあ｡");
-    let terminal = "H\r\n1\r\n2\r\n3\r\n4\r\nN\r\nXYZ\r\nqあ｡\r\nq";
-    assert_eq!(s.cutoff().terminal, utf16le(terminal));
+    s.cutoff().check_recording(b"", "", "");
 }
 
 const REPORTS: &[u8] = b"\x1b[6n\x1b[?6n";
@@ -734,7 +757,7 @@ fn check_returned_cell(marks: usize, split: bool) {
             s.receive_checked(0, b"\x1b[6n", "!![[DSR:6]]!!", "");
             s.receive_checked(0, b"\x1b[H\x1b8\x1b[6n", r#"!![[CUP]]!!!![[ESC:"8"]]!!!![[DSR:6]]!!"#, "");
             assert_eq!(s.output.replies, b"\x06\x1b[1;2R\x06\x1b[1;2R");
-            s.check_resize_stop(if marks == 255 { "\r\n\u{feff}" } else { "" });
+            s.check_stop(if marks == 255 { "\r\n\u{feff}" } else { "" });
         }
     }
 }
@@ -773,7 +796,7 @@ fn a_resized_parked_page_uses_the_new_margins_when_selected() {
             s.receive_checked(0, b"\x1b[6n\x1b[?6nX", "!![[DSR:6]]!!!![[DSR:?6]]!!X", "");
             assert_eq!(s.output.replies, FIRST_ROW, "{columns}x{rows}, alternate={alternate}");
             assert_eq!(s.line(2).0, "X");
-            s.check_resize_stop("X");
+            s.check_stop("X");
         }
     }
 }
@@ -801,7 +824,7 @@ fn returning_from_a_wider_page_counts_marks_from_both_sides_of_a_soft_wrap() {
         s.receive_checked(0, &combined, &format!("{marker}\u{feff}"), "");
         s.check_screen(0, false);
         s.expect_rejection(mark, 0, 3);
-        s.check_resize_stop("\u{feff}");
+        s.check_stop("\u{feff}");
 
         let mut s = parked_wrap_with_format_marks(128);
         s.expect_rejection(&combined, 0, 3);
@@ -811,7 +834,7 @@ fn returning_from_a_wider_page_counts_marks_from_both_sides_of_a_soft_wrap() {
         s.expect_rejection(mark, 0, 3);
         s.receive_checked(0, b"\x1b[6n", "!![[DSR:6]]!!", "");
         assert_eq!(s.output.replies, b"\x06\x1b[1;1R\x06\x1b[1;5R");
-        s.check_resize_stop("");
+        s.check_stop("");
     }
 }
 
@@ -822,7 +845,7 @@ fn a_screen_switch_alone_is_refused_when_reflow_would_merge_too_many_marks() {
     s.check_screen(0, true);
     s.receive_checked(0, b"\x1b[6n", "!![[DSR:6]]!!", "");
     assert_eq!(s.output.replies, b"\x06\x1b[1;1R");
-    s.check_resize_stop("");
+    s.check_stop("");
 }
 
 #[test]
@@ -843,7 +866,7 @@ fn returning_to_a_clipped_alternate_page_ignores_marks_outside_the_new_view() {
                 s.receive_checked(0, format!("\x1b[?47h{mark}").as_bytes(), &format!("!![[SM:?47]]!!{mark}"), "");
             }
             s.check_screen(0, true);
-            s.check_resize_stop(stopped);
+            s.check_stop(stopped);
         }
     }
 }
@@ -862,7 +885,7 @@ fn capacity_is_charged_only_to_the_screen_and_rows_that_can_receive_the_mark() {
     s.receive_checked(0, format!("{mark}\x1b[?47l{mark}").as_bytes(),
         &format!("{mark}!![[RM:?47]]!!{mark}"), &format!("\r\n{mark}{mark}"));
     s.check_screen(1, false);
-    s.check_resize_stop(&format!("\r\n{mark}"));
+    s.check_stop(&format!("\r\n{mark}"));
 }
 
 fn check_resize_pairs(rows: i32, run: impl Fn(&mut Session, (&[u8], &str), (&[u8], &str), bool)) {
@@ -916,7 +939,7 @@ fn saving_after_origin_clamps_the_cursor_captures_the_visible_row() {
                     s.check_normal_cursor(1, 2, 1, &[first, second, "C", "D"]);
                     s.receive_checked(0, b"X", "X", "");
                     s.check_normal_cursor(1, 2, 2, &[first, second, "X", "D"]);
-                    s.check_resize_stop("\r\nX");
+                    s.check_stop("\r\nX");
                 });
             }
         }
@@ -945,7 +968,7 @@ fn a_height_change_while_parked_cannot_reinstate_a_cancelled_wrap_in_the_next_sa
                     s.check_normal_cursor(0, 1, 4, &["ABCD"]);
                     s.receive_checked(0, b"X", "X", "");
                     s.check_normal_cursor(0, 1, 5, &["ABCX"]);
-                    s.check_resize_stop("X");
+                    s.check_stop("X");
                 });
             }
         }
@@ -966,7 +989,7 @@ fn a_width_round_trip_keeps_a_pending_wrap_distinct_from_the_next_row_start() {
                 RecordingScript::literal("\rX").play(s, bytewise);
                 let expected = if pending { ["XBCD", "E"] } else { ["ABCD", "X"] };
                 s.check_normal_cursor(0, row, 2, &expected);
-                s.check_resize_stop(&expected.concat());
+                s.check_stop(&expected.concat());
             });
         }
     }
@@ -981,7 +1004,7 @@ fn check_wrap_round_trip(
         session.receive_across_width_round_trip(before, after, width, bytewise);
         assert_eq!(session.output.replies, format!("\x06\x1b[{row};{column}R").as_bytes());
         session.check_normal_cursor(0, row, written_column, &lines);
-        session.check_resize_stop(&lines.concat());
+        session.check_stop(&lines.concat());
     };
     let mut control = Session::with_size(4, 3, 0, false, s.formats);
     run(&mut control, 4);

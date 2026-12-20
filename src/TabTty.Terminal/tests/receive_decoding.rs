@@ -59,6 +59,12 @@ fn utf16le(text: &str) -> Vec<u8> {
     text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Playback {
+    SplitAt(usize),
+    Bytewise,
+}
+
 // A unit publishes its expected output when its final byte arrives.
 struct RecordingScript<'a> {
     input: Vec<u8>,
@@ -108,17 +114,17 @@ impl<'a> RecordingScript<'a> {
         }
     }
 
-    fn splits(&self) -> impl Iterator<Item = Option<usize>> {
-        (0..=self.input.len()).map(Some)
+    fn splits(&self) -> impl Iterator<Item = Playback> {
+        (0..=self.input.len()).map(Playback::SplitAt)
     }
 
-    fn splits_and_bytewise(&self) -> impl Iterator<Item = Option<usize>> {
-        self.splits().chain([None])
+    fn splits_and_bytewise(&self) -> impl Iterator<Item = Playback> {
+        self.splits().chain([Playback::Bytewise])
     }
 
     #[track_caller]
     fn check_split_rows(
-        &self, page: u32, kana: bool, splits: impl Iterator<Item = Option<usize>>,
+        &self, page: u32, kana: bool, splits: impl Iterator<Item = Playback>,
         row: &str, observed: &str, between: impl Fn(&Session, usize),
     ) {
         for split in splits {
@@ -146,23 +152,24 @@ impl<'a> RecordingScript<'a> {
 
     #[cfg(windows)]
     #[track_caller]
-    fn play_with_retry(&self, session: &mut Session, split: Option<usize>) {
+    fn play_with_retry(&self, session: &mut Session, split: Playback) {
         self.play_split_with(session, split, |s, at| s.reject_with_status_request(&self.input[at..]));
     }
 
     #[track_caller]
-    fn play_split(&self, session: &mut Session, split: Option<usize>) {
+    fn play_split(&self, session: &mut Session, split: Playback) {
         self.play_split_with(session, split, |_, _| {});
     }
 
     #[track_caller]
-    fn play_split_with(&self, session: &mut Session, split: Option<usize>, between: impl FnOnce(&Session, usize)) {
-        if let Some(at) = split {
-            self.receive(session, 0..at);
-            between(session, at);
-            self.receive(session, at..self.input.len());
-        } else {
-            self.play(session, true);
+    fn play_split_with(&self, session: &mut Session, split: Playback, between: impl FnOnce(&Session, usize)) {
+        match split {
+            Playback::SplitAt(at) => {
+                self.receive(session, 0..at);
+                between(session, at);
+                self.receive(session, at..self.input.len());
+            }
+            Playback::Bytewise => self.play(session, true),
         }
     }
 
@@ -280,7 +287,7 @@ impl Session {
         if view.row_count == 0 {
             assert!(expected.is_empty());
         } else {
-            assert_eq!(self.row(), expected);
+            assert_eq!(unsafe { cursors::snapshot_line(&view, 0) }.0, expected);
         }
     }
 
@@ -395,8 +402,8 @@ fn text_selection_preserves_echo_resize_cursor_replies_and_the_retained_screen_a
         s.output.check_and_clear_recording(b"", "", "");
         let mut out = s.cutoff();
         out.check_and_clear_recording(b"", "", "\r\nB");
-        assert_eq!(s.row(), "AeB");
         let screen = s.display.snapshot();
+        assert_eq!(unsafe { cursors::snapshot_line(&screen, 0) }.0, "AeB");
         assert_eq!((screen.columns, screen.cursor_row, screen.cursor_column), (40, 0, 3));
         assert_eq!(out.replies, b"\x06\x1b[1;3R");
         out.decoded
@@ -1153,12 +1160,13 @@ fn high_bytes_after_pending_jis_designations_use_the_selected_codec() {
                 let representative = matches!(byte, 0x9b | 0xb1 | 0xff);
                 let marker = format!("!![[FRG:hex={hex}]]!!{text}");
                 let script = RecordingScript::new(&[(prefix, "", ""), (&[byte], &marker, ""), (b"q", "q", "")]);
-                for split in 0..=if representative { script.input.len() } else { 0 } {
+                let last = if representative { script.input.len() } else { 0 };
+                for split in (0..=last).map(Playback::SplitAt) {
                     let mut s = Session::new(50220, kana);
                     if representative {
-                        script.play_with_retry(&mut s, Some(split));
+                        script.play_with_retry(&mut s, split);
                     } else {
-                        script.play_split(&mut s, Some(split));
+                        script.play_split(&mut s, split);
                     }
                     s.check_repeated_eof("");
                     let out = s.cutoff();
