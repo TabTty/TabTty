@@ -1198,11 +1198,11 @@ mod tests {
 
         fn receive(&mut self, bytes: &[u8]) -> Vec<u8> {
             assert_eq!(self.formats, Model::RECORD_TEXT);
-            self.feed(bytes, 0)
+            self.feed(bytes)
         }
 
-        fn feed(&mut self, bytes: &[u8], source: u32) -> Vec<u8> {
-            let result = self.feed_effects(bytes, source);
+        fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+            let result = self.feed_effects(bytes, 0);
             assert_eq!(result.recording_refused, 0);
             assert_eq!(result.terminal_length, 0);
             assert!(!result.text.is_null());
@@ -1572,10 +1572,10 @@ mod tests {
         session.begin_formats(1);
         session.check_recordings(b"\x1b[2;1H\r\n", b"!![[CUP:2;1]]!!\r\n", "\r\n");
         session.end_formats(2, b"", "");
-        assert!(session.feed(b"\x1b[HZZZZ", 0).is_empty());
+        assert!(session.feed(b"\x1b[HZZZZ").is_empty());
         session.resize(4, "");
         session.resize(3, "");
-        assert!(session.feed(b"\x1b[H\x1b[2K\x1b[2;1H\x1b[2K\x1b[M", 0).is_empty());
+        assert!(session.feed(b"\x1b[H\x1b[2K\x1b[2;1H\x1b[2K\x1b[M").is_empty());
         session.check_resumed_line_breaks();
     }
 
@@ -1587,7 +1587,7 @@ mod tests {
         session.check_recordings(b"\x1b[2;2H\x1b[41m\x1b[K", b"!![[CUP:2;2]]!!!![[SGR:41]]!!!![[EL]]!!", "");
         session.resize(3, "");
         session.end_formats(2, b"", "");
-        assert!(session.feed(b"\x1b[HZZZZ\x1b[H\x1b[2K\x1b[2;1H\x1b[2M", 0).is_empty());
+        assert!(session.feed(b"\x1b[HZZZZ\x1b[H\x1b[2K\x1b[2;1H\x1b[2M").is_empty());
         session.check_resumed_line_breaks();
     }
 
@@ -1603,7 +1603,7 @@ mod tests {
             session.check_recordings(setup, text, terminal);
             if let Some(width) = resize { session.resize(width, ""); }
             session.end_formats(2, b"", "");
-            assert!(session.feed(edit, 0).is_empty());
+            assert!(session.feed(edit).is_empty());
             session.check_resumed_line_breaks();
         }
     }
@@ -1616,7 +1616,7 @@ mod tests {
         session.check_recordings(b"\x1b[H\x1b[41m\x1b[K", b"!![[CUP]]!!!![[SGR:41]]!!!![[EL]]!!", "");
         session.resize(40, "");
         session.end_formats(2, b"", "");
-        assert!(session.feed(b"\x1b[2;4r\x1b[2;1H\x1b[M", 0).is_empty());
+        assert!(session.feed(b"\x1b[2;4r\x1b[2;1H\x1b[M").is_empty());
         session.check_resumed_line_breaks();
     }
 
@@ -1628,7 +1628,7 @@ mod tests {
             session.begin_formats(1);
             session.check_recordings(b"READY", b"READY", "");
             session.end_formats(2, b"", "READY");
-            assert!(session.feed(b"\x1b[H\x1b[2J", 0).is_empty());
+            assert!(session.feed(b"\x1b[H\x1b[2J").is_empty());
             session.begin_formats(3);
             session.check_recordings(input, text, terminal);
             session.end_formats(4, b"", "");
@@ -1655,7 +1655,7 @@ mod tests {
         let mut session = RecordingSession::new(32);
         session.begin_formats(1);
         session.end_formats(2, b"", "");
-        assert!(session.feed(b"\t", 0).is_empty());
+        assert!(session.feed(b"\t").is_empty());
         session.begin_formats(3);
         let mut input = b"\x1bE".to_vec();
         input.extend_from_slice(&[b'a'; 1600]);

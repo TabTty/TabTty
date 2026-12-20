@@ -171,6 +171,10 @@ impl Session {
         if self.formats & RAW != 0 { self.part } else { 0 }
     }
 
+    fn expected_text<'a>(&self, text: &'a str) -> &'a str {
+        if self.part != 0 && self.formats & TEXT != 0 { text } else { "" }
+    }
+
     fn receive_flags(&self) -> u32 {
         self.terminal_flag() | OBSERVE_RECEIVE
     }
@@ -185,17 +189,15 @@ impl Session {
         self.receive(source, bytes);
         self.output.check_and_clear_recording(
             if self.raw_interval() != 0 { bytes } else { b"" },
-            if self.part != 0 && self.formats & TEXT != 0 { text } else { "" },
+            self.expected_text(text),
             if self.terminal_flag() != 0 { terminal } else { "" },
         );
     }
 
     #[track_caller]
     fn check_repeated_eof(&mut self, text: &str) {
-        self.eof();
-        self.output.check_and_clear_recording(b"", text, "");
-        self.eof();
-        self.output.check_and_clear_recording(b"", "", "");
+        self.eof_checked(text);
+        self.eof_checked("");
     }
 
     fn receive(&mut self, source: u32, bytes: &[u8]) {
@@ -283,11 +285,13 @@ impl Session {
         std::mem::take(&mut self.output)
     }
 
-    fn eof(&mut self) {
+    #[track_caller]
+    fn eof_checked(&mut self, text: &str) {
         unsafe {
             let display = effects::expect_success(|out| tc_complete(self.display.0, self.receive_flags(), out));
             self.collect(display);
         }
+        self.output.check_and_clear_recording(b"", self.expected_text(text), "");
     }
 }
 
@@ -355,7 +359,7 @@ fn text_selection_preserves_echo_resize_cursor_replies_and_the_retained_screen_a
         s.output.check_and_clear_replies(b"\x06\x1b[1;3R");
         s.resize(40, 5);
         s.output.check_and_clear_recording(b"", "", "");
-        s.check_repeated_eof(if formats & TEXT != 0 { "!![[FRG:hex=1B5B33]]!!" } else { "" });
+        s.check_repeated_eof("!![[FRG:hex=1B5B33]]!!");
         let mut out = s.cutoff();
         out.check_and_clear_recording(b"", "", "\r\nB");
         let screen = s.display.snapshot();
@@ -1460,16 +1464,14 @@ fn refused_eof_preserves_both_remote_tails_in_data_then_stderr_order() {
         }
         assert_eq!(s.row(), "AB");
         let start = s.output.decoded.len();
-        s.eof();
-        s.output.check_and_clear_recording(b"", eof_text, "");
+        s.eof_checked(eof_text);
         assert_eq!(s.row(), "AB��");
         assert_eq!(&s.output.decoded[start..], &[
             (0xfffd, OBSERVED_CHARACTER),
             (0xfffd, OBSERVED_CHARACTER | OBSERVED_STDERR),
         ]);
         let observed = s.output.decoded.len();
-        s.eof();
-        s.output.check_and_clear_recording(b"", "", "");
+        s.eof_checked("");
         assert_eq!(s.output.decoded.len(), observed);
         s.echo(b"\xb8\xad");
         s.output.check_and_clear_recording(b"", "", "");
