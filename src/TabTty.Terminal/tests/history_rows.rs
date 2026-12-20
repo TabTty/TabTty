@@ -13,6 +13,12 @@ use history::Fragment;
 use std::{mem::MaybeUninit, ptr, slice};
 use tabtty_terminal::*;
 
+#[derive(Debug, PartialEq)]
+struct SnapshotRow {
+    text: String,
+    at: HistoryPoint,
+}
+
 impl Handle {
     fn receive(&self, input: &str) {
         self.feed(0, input.as_bytes(), 0);
@@ -30,7 +36,7 @@ impl Handle {
         }
     }
 
-    fn rows(&self) -> Vec<(String, i64, i64)> {
+    fn rows(&self) -> Vec<SnapshotRow> {
         let view = self.snapshot();
         if view.row_count == 0 {
             return Vec::new();
@@ -40,11 +46,13 @@ impl Handle {
                 .iter()
                 .map(|row| {
                     let text = slice::from_raw_parts(row.text, row.text_length as usize);
-                    (
-                        String::from_utf16(text).unwrap(),
-                        row.logical_id,
-                        row.logical_offset,
-                    )
+                    SnapshotRow {
+                        text: String::from_utf16(text).unwrap(),
+                        at: HistoryPoint {
+                            line: row.logical_id,
+                            offset: row.logical_offset,
+                        },
+                    }
                 })
                 .collect()
         }
@@ -166,7 +174,8 @@ fn alternate_snapshot_only_expands_the_active_screen() {
         assert_eq!(unsafe { tc_set_limit(h.0, before + 200_000) }, 0);
         let rows = h.rows();
         assert_eq!(rows.len(), 1);
-        assert_eq!((&*rows[0].0, rows[0].2), ("X", 0));
+        assert_eq!(rows[0].text, "X");
+        assert_eq!(rows[0].at.offset, 0);
         assert!(unsafe { tc_quota_bytes(h.0) } <= before + cost.0);
         assert_eq!(unsafe { tc_set_limit(h.0, u64::MAX) }, 0);
         let ai = h.history();
@@ -177,7 +186,7 @@ fn alternate_snapshot_only_expands_the_active_screen() {
         assert!(!ai.fragments.iter().any(|row| row.text == "X"));
         h.receive("\x1b[?47l");
         let normal = h.rows();
-        assert_eq!(normal.iter().filter(|row| row.0 == "ab").count(), lines);
+        assert_eq!(normal.iter().filter(|row| row.text == "ab").count(), lines);
     }
     assert!(costs.iter().all(|cost| *cost == costs[0]));
 }
@@ -200,7 +209,7 @@ fn visible_expansion_is_reserved_before_export_and_can_be_retried() {
     h.assert_snapshot_refused(cost.0 - 1);
     unsafe {
         assert_eq!(tc_set_limit(h.0, before + cost.0), 0);
-        assert_eq!(h.rows()[0].0, text);
+        assert_eq!(h.rows()[0].text, text);
         assert_eq!(h.exports(), 3);
         assert!(tc_quota_bytes(h.0) <= before + cost.0);
         assert_eq!(tc_set_limit(h.0, u64::MAX), 0);
@@ -208,7 +217,7 @@ fn visible_expansion_is_reserved_before_export_and_can_be_retried() {
     h.receive("\x1b[?47l");
     assert!(h.rows().is_empty());
     h.receive("\x1b[?47h");
-    assert_eq!(h.rows()[0].0, text);
+    assert_eq!(h.rows()[0].text, text);
 }
 
 #[test]
@@ -305,11 +314,13 @@ fn returning_to_normal_skips_the_hidden_alternate_rows() {
     h.receive("\x1b[?47he\u{301}ABCDEFGH");
     let alternate = h.rows();
     assert_eq!(alternate.len(), 2);
-    assert_eq!((&*alternate[0].0, alternate[0].2), ("DEFG", 0));
-    assert_eq!(alternate[1], ("H".into(), alternate[0].1, 4));
+    assert_eq!(alternate[0].text, "DEFG");
+    assert_eq!(alternate[0].at.offset, 0);
+    assert_eq!(alternate[1].text, "H");
+    assert_eq!(alternate[1].at, HistoryPoint { line: alternate[0].at.line, offset: 4 });
     h.receive("\x1b[?47l");
     assert_eq!(h.snapshot_costs(), normal);
-    assert_eq!(h.rows()[0].0, "abc");
+    assert_eq!(h.rows()[0].text, "abc");
 }
 
 #[test]
@@ -323,21 +334,26 @@ fn edits_reflow_and_eviction_preserve_both_wrapped_positions() {
     for first in [First::Snapshot, First::History, First::Reflow] {
         let h = Handle::create(4, 2, 100, 0, false);
         h.receive("e\u{301}ABCD");
-        let line = h.rows()[0].1;
+        let line = h.rows()[0].at.line;
+        let continuation = HistoryPoint { line, offset: 5 };
+        let edited = SnapshotRow { text: "X".into(), at: continuation };
         let wrapped = |text: &str| Fragment {
             text: text.into(),
-            at: HistoryPoint { line, offset: 5 },
+            at: continuation,
             stored: 4,
         };
         assert_eq!(h.history().fragments[1], wrapped("D"));
         h.receive("\x1b[1;4H\x1b[K\x1b[2;1HX");
         match first {
-            First::Snapshot => assert_eq!(h.rows()[1], ("X".into(), line, 5)),
+            First::Snapshot => assert_eq!(h.rows()[1], edited),
             First::History => assert_eq!(h.history().fragments[1], wrapped("X")),
             First::Reflow => {}
         }
         h.prepare_resize(5, 2).apply(0);
-        assert_eq!(h.rows()[0], ("e\u{301}AB X".into(), line, 0));
+        assert_eq!(h.rows()[0], SnapshotRow {
+            text: "e\u{301}AB X".into(),
+            at: HistoryPoint { line, offset: 0 },
+        });
         h.prepare_resize(4, 2).apply(0);
         assert_eq!(h.history().fragments[1], wrapped("X"));
         h.receive(&"\x1bE".repeat(99));
@@ -346,7 +362,7 @@ fn edits_reflow_and_eviction_preserve_both_wrapped_positions() {
         assert_eq!(rows[0], wrapped("X"));
         assert_ne!(rows[1].at.line, line);
         assert_eq!((rows[1].at.offset, rows[1].stored), (0, 0));
-        assert_eq!(h.rows()[0], ("X".into(), line, 5));
+        assert_eq!(h.rows()[0], edited);
         h.prepare_resize(6, 2).apply(0);
         assert_eq!(h.history().fragments[0], wrapped("X"));
     }
