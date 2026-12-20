@@ -1,5 +1,7 @@
 #[path = "support/display.rs"]
 mod display;
+#[path = "support/feed.rs"]
+mod feed;
 #[path = "support/handle.rs"]
 mod handle;
 #[path = "support/history.rs"]
@@ -11,20 +13,7 @@ use tabtty_terminal::*;
 
 impl Handle {
     fn receive(&self, input: &str) {
-        let mut effects = MaybeUninit::uninit();
-        assert_eq!(
-            unsafe {
-                tc_feed(
-                    self.0,
-                    0,
-                    input.as_ptr(),
-                    input.len() as u32,
-                    0,
-                    effects.as_mut_ptr(),
-                )
-            },
-            0
-        );
+        self.feed(0, input.as_bytes(), 0);
     }
 
     fn snapshot_costs(&self) -> (u64, u64) {

@@ -1,6 +1,8 @@
 use std::{ffi::c_void, mem::MaybeUninit, ptr, slice};
 use tabtty_terminal::*;
 
+#[path = "support/feed.rs"]
+mod feed;
 #[path = "support/handle.rs"]
 mod handle;
 use handle::Handle;
@@ -40,9 +42,7 @@ fn direct_display_rejects_text_before_consuming_input() {
             let result = out.assume_init_ref();
             assert_eq!((result.terminal_length, result.reply_length, result.text_length), (0, 0, 0));
             assert_eq!(tc_part_begin(display, 1, 1), 0);
-            assert_eq!(tc_feed(display, 0, b"A\n".as_ptr(), 2, 1,
-                out.as_mut_ptr()), 0);
-            Session::check(out.assume_init(), "A\n");
+            Session::check(owner.feed(0, b"A\n", 1), "A\n");
         }
     }
 }
@@ -63,8 +63,8 @@ unsafe fn check_raw(display: *mut c_void, flags: u32, owner: u32) {
 #[test]
 fn only_begin_can_enable_recording() {
     unsafe {
-        let owner = Handle::create(80, 5, 100, 0, false);
-        let display = owner.0;
+        let handle = Handle::create(80, 5, 100, 0, false);
+        let display = handle.0;
         let mut screen = MaybeUninit::uninit();
         for owner in [3, 5] {
             for flags in [3, 1, 2] {
@@ -83,14 +83,11 @@ fn only_begin_can_enable_recording() {
                 screen.as_mut_ptr()), 1);
             assert_eq!(tc_part_end(display, 3, owner - 2, owner - 1, 0,
                 screen.as_mut_ptr()), PART_INACTIVE);
-            assert_eq!(tc_feed(display, 0, b"X\r".as_ptr(), 2, 0,
-                screen.as_mut_ptr()), 0);
-            assert_eq!((screen.assume_init_ref().terminal_length, screen.assume_init_ref().text_length), (0, 0));
+            let inactive = handle.feed(0, b"X\r", 0);
+            assert_eq!((inactive.terminal_length, inactive.text_length), (0, 0));
             assert_eq!(tc_part_begin(display, 3, owner), 0);
             assert_eq!(tc_part_begin(display, 2, owner), 1);
-            assert_eq!(tc_feed(display, 0, b"B\r\n".as_ptr(), 3, 1,
-                screen.as_mut_ptr()), 0);
-            let result = screen.assume_init_read();
+            let result = handle.feed(0, b"B\r\n", 1);
             assert_eq!(slice::from_raw_parts(result.text, result.text_length as usize), b"B\r\n");
             Session::check(result, "B\r\n");
             assert_eq!(tc_part_end(display, 3, owner, owner + 1, 0,
@@ -106,11 +103,7 @@ fn text_cutoff_admits_capacity_growth_before_consuming_the_fragment() {
         let owner = Handle::create(80, 5, 100, 0, false);
         let display = owner.0;
         assert_eq!(tc_part_begin(display, formats, 1), 0);
-        let feed = |data: &[u8]| {
-            let mut screen = MaybeUninit::uninit();
-            assert_eq!(tc_feed(display, 0, data.as_ptr(), data.len() as u32, terminal,
-                screen.as_mut_ptr()), 0);
-        };
+        let feed = |data: &[u8]| owner.feed(0, data, terminal);
         feed(b"\x1b[0;0;0;0;0;0;0m");
         feed(b"A\x1b]");
         for chunk in vec![b'a'; 90_000].chunks(1024) { feed(chunk); }
@@ -194,10 +187,8 @@ fn every_format_selection_shares_a_single_interval() {
             assert_eq!(tc_part_begin(display, flags, 1), 1);
             assert_ne!(tc_part_begin(display, 8, 3), 0);
             check_raw(display, flags, u32::from(flags & 8 != 0));
-            let mut screen = MaybeUninit::uninit();
-            assert_eq!(tc_feed(display, 0, b"A!".as_ptr(), 2, flags & 1,
-                screen.as_mut_ptr()), 0);
-            assert_eq!(screen.assume_init().text_length, u32::from(flags & 2 != 0));
+            let screen = owner.feed(0, b"A!", flags & 1);
+            assert_eq!(screen.text_length, u32::from(flags & 2 != 0));
             assert_eq!(end(0, 0), (if flags & 1 != 0 { 4 } else { 0 },
                 if flags & 2 != 0 { b"!![[FRG:hex=21]]!!".len() as u32 } else { 0 }));
             assert_eq!(end(0, PART_INACTIVE), (0, 0));
@@ -222,7 +213,7 @@ fn recording_end_preflight_rejects_stale_owners_and_skips_inactive_parts() {
             assert_eq!(required(formats, 1), (PART_INACTIVE, 0));
             assert_eq!(tc_part_begin(display, formats, 1), 0);
             let mut screen = MaybeUninit::uninit();
-            assert_eq!(tc_feed(display, 0, b"A!".as_ptr(), 2, formats & 1, screen.as_mut_ptr()), 0);
+            owner.feed(0, b"A!", formats & 1);
             let (status, peak) = required(formats, 1);
             assert_eq!(status, 0);
             assert_eq!(peak == 0, formats == 8);
@@ -237,7 +228,7 @@ fn recording_end_preflight_rejects_stale_owners_and_skips_inactive_parts() {
             assert_eq!(tc_part_end(display, formats, 1, 2, 0, screen.as_mut_ptr()), 1);
             assert_eq!(tc_part_end(display, formats, 1, 2, 1, screen.as_mut_ptr()), 1);
             check_raw(display, formats, if formats & 8 != 0 { 3 } else { 0 });
-            assert_eq!(tc_feed(display, 0, b"Z!".as_ptr(), 2, formats & 1, screen.as_mut_ptr()), 0);
+            owner.feed(0, b"Z!", formats & 1);
             assert_eq!(tc_part_end(display, formats, 3, 4, 1, screen.as_mut_ptr()), 0);
             let aborted = screen.assume_init_ref();
             assert_eq!((aborted.text_length, aborted.terminal_length), (0, 0));
@@ -289,8 +280,7 @@ fn direct_flags_cannot_change_the_selected_recording_formats() {
             assert_eq!(tc_complete(display, flags, out.as_mut_ptr()), 1);
         }
         assert_eq!(tc_part_end(display, 9, 1, 2, 1, out.as_mut_ptr()), 1);
-        assert_eq!(tc_feed(display, 0, b"A\n".as_ptr(), 2, 1, out.as_mut_ptr()), 0);
-        let result = out.assume_init();
+        let result = owner.feed(0, b"A\n", 1);
         assert_eq!(result.text_length, 2);
         Session::check(result, "A\n");
     }
@@ -346,8 +336,7 @@ fn receive_delivers_original_bytes_and_only_the_active_interval() {
                 output.as_mut_ptr(), 1, &mut plan), 0);
             assert_eq!(plan.raw_interval, interval);
             assert_eq!(output, if interval == 0 { [0, 0] } else { bytes });
-            assert_eq!(tc_feed(session.0, 0, bytes.as_ptr(), 2, 0,
-                screen.as_mut_ptr()), 0);
+            session.feed(0, &bytes, 0);
             if interval != 0 {
                 assert_eq!(tc_part_end(session.0, 8, interval, interval + 1, 0,
                     screen.as_mut_ptr()), 0);
@@ -405,12 +394,7 @@ impl Session {
     }
 
     fn feed(&self, flags: u32, source: u32, input: &[u8], expected: &str) {
-        let mut out = MaybeUninit::uninit();
-        unsafe {
-            assert_eq!(tc_feed(self.display.0, source, input.as_ptr(), input.len() as u32, flags,
-                out.as_mut_ptr()), 0);
-            Self::check(out.assume_init(), expected);
-        }
+        unsafe { Self::check(self.display.feed(source, input, flags), expected); }
     }
 
     fn resize(&self, columns: i32, rows: i32, expected: &str) {

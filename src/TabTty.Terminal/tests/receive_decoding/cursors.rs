@@ -5,15 +5,12 @@ const ALTERNATE_SCREEN: u32 = 4;
 impl Session {
     pub(super) fn echo(&mut self, bytes: &[u8]) {
         let flags = self.terminal_flag();
-        let mut effect = MaybeUninit::uninit();
         let mut estimate = 0;
         unsafe {
             assert_eq!(tc_preflight(self.display.0, 0, 2, bytes.as_ptr(),
                 bytes.len() as u32, flags, &mut estimate), 0);
             assert_eq!(tc_set_limit(self.display.0, estimate), 0);
-            assert_eq!(tc_feed(self.display.0, 2, bytes.as_ptr(),
-                bytes.len() as u32, flags, effect.as_mut_ptr()), 0);
-            self.collect(effect.assume_init());
+            self.collect(self.display.feed(2, bytes, flags));
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
         }
     }

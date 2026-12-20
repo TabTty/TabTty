@@ -1,6 +1,8 @@
 use std::{mem::MaybeUninit, slice};
 use tabtty_terminal::*;
 
+#[path = "support/feed.rs"]
+mod feed;
 #[path = "support/handle.rs"]
 mod handle;
 use handle::Handle;
@@ -83,16 +85,13 @@ impl Session {
         let mut raw = vec![0; bytes.len()];
         let mut plan = ReceivePlan::default();
         let flags = self.receive_flags();
-        let mut display = MaybeUninit::uninit();
         unsafe {
             assert_eq!(tc_receive_plan(self.display.0, source,
                 bytes.as_ptr(), bytes.len() as u32, flags, raw.as_mut_ptr(), 1, &mut plan), 0);
             assert_eq!(plan.raw_interval, self.raw_interval());
             assert_eq!(tc_set_limit(self.display.0, plan.display_bytes), 0);
             if plan.raw_interval != 0 { self.output.raw.extend_from_slice(&raw); }
-            assert_eq!(tc_feed(self.display.0, source, bytes.as_ptr(),
-                bytes.len() as u32, flags, display.as_mut_ptr()), 0);
-            let result = display.assume_init();
+            let result = self.display.feed(source, bytes, flags);
             assert!(tc_quota_bytes(self.display.0) + u64::from(result.text_length) <= plan.display_bytes);
             self.collect(result);
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
@@ -197,10 +196,7 @@ fn text_is_selected_once_on_the_live_terminal_part() {
     let terminal = Handle::create(80, 5, 100, 0, false);
     unsafe {
         assert_eq!(tc_part_begin(terminal.0, TEXT, 1), 0);
-        let mut display = MaybeUninit::uninit();
-        assert_eq!(tc_feed(terminal.0, 0, b"q".as_ptr(), 1, 0,
-            display.as_mut_ptr()), 0);
-        let effect = display.assume_init();
+        let effect = terminal.feed(0, b"q", 0);
         assert_eq!(slice::from_raw_parts(effect.text, effect.text_length as usize), b"q");
     }
 }

@@ -3,6 +3,8 @@
 use std::{mem::MaybeUninit, slice};
 use tabtty_terminal::*;
 
+#[path = "support/feed.rs"]
+mod feed;
 #[path = "support/handle.rs"]
 mod handle;
 use handle::Handle;
@@ -110,13 +112,7 @@ impl Recording {
 
     fn feed(&self, source: u32, input: &[u8]) -> Bodies {
         let mut bodies = Bodies::default();
-        let mut display = MaybeUninit::uninit();
-        let flag = u32::from(self.active);
-        unsafe {
-            assert_eq!(tc_feed(self.display.0, source, input.as_ptr(), input.len() as u32,
-                flag, display.as_mut_ptr()), 0);
-            bodies.collect(display.assume_init());
-        }
+        bodies.collect(self.display.feed(source, input, u32::from(self.active)));
         bodies
     }
 

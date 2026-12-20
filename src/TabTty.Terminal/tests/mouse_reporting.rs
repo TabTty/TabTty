@@ -1,6 +1,8 @@
 use std::mem::MaybeUninit;
 use tabtty_terminal::*;
 
+#[path = "support/feed.rs"]
+mod feed;
 #[path = "support/handle.rs"]
 mod handle;
 
@@ -24,22 +26,10 @@ fn reporting_agrees_across_receive_display_and_snapshot() {
         ("\x1b[!p", sgr | 1002, 8),
         ("\x1bc", 0, 9),
     ] {
+        let e = display.feed(0, input.as_bytes(), 0);
         unsafe {
-            let mut effects = MaybeUninit::uninit();
             let mut state = MaybeUninit::uninit();
             let mut snapshot = MaybeUninit::uninit();
-            assert_eq!(
-                tc_feed(
-                    h,
-                    0,
-                    input.as_ptr(),
-                    input.len() as u32,
-                    0,
-                    effects.as_mut_ptr()
-                ),
-                0
-            );
-            let e = effects.assume_init();
             assert_eq!(tc_screen_state(h, state.as_mut_ptr()), 0);
             let s = state.assume_init();
             assert_eq!(tc_snapshot(h, snapshot.as_mut_ptr()), 0);

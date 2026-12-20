@@ -1,6 +1,8 @@
 use std::{mem::MaybeUninit, slice};
 use tabtty_terminal::*;
 
+#[path = "support/feed.rs"]
+mod feed;
 #[path = "support/handle.rs"]
 mod handle;
 use handle::Handle;
@@ -24,12 +26,7 @@ impl Session {
     }
 
     fn from_source(&self, source: u32, bytes: &[u8], expected: &[u8]) {
-        let mut out = MaybeUninit::uninit();
-        unsafe {
-            assert_eq!(tc_feed(self.display.0, source, bytes.as_ptr(), bytes.len() as u32,
-                0, out.as_mut_ptr()), 0);
-            Self::check(out.assume_init(), expected);
-        }
+        unsafe { Self::check(self.display.feed(source, bytes, 0), expected); }
     }
 
     fn cutoff(&self, expected: &[u8]) {

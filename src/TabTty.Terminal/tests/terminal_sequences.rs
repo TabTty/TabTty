@@ -1,6 +1,8 @@
 use std::{mem::MaybeUninit, slice};
 use tabtty_terminal::*;
 
+#[path = "support/feed.rs"]
+mod feed;
 #[path = "support/handle.rs"]
 mod handle;
 #[path = "support/history.rs"]
@@ -53,19 +55,7 @@ impl Session {
             assert_eq!(raw, input);
             assert!(plan.display_bytes > 0);
             assert_eq!(tc_set_limit(self.display.0, plan.display_bytes), 0);
-            let mut out = MaybeUninit::uninit();
-            assert_eq!(
-                tc_feed(
-                    self.display.0,
-                    source,
-                    input.as_ptr(),
-                    len,
-                    flags,
-                    out.as_mut_ptr()
-                ),
-                0
-            );
-            let out = out.assume_init();
+            let out = self.display.feed(source, input, flags);
             assert_eq!((out.recording_refused, out.terminal_length), (0, 0));
             let replies = slice::from_raw_parts(out.replies, out.reply_length as usize).to_vec();
             let text = slice::from_raw_parts(out.text, out.text_length as usize).to_vec();
@@ -124,14 +114,7 @@ impl Session {
 
     #[track_caller]
     fn receive_terminal(&self, input: &[u8], expected: &str) {
-        unsafe {
-            let mut out = MaybeUninit::uninit();
-            assert_eq!(
-                tc_feed(self.display.0, 0, input.as_ptr(), input.len() as u32, 1, out.as_mut_ptr()),
-                0
-            );
-            Self::check_terminal(out.assume_init(), expected);
-        }
+        Self::check_terminal(self.display.feed(0, input, 1), expected);
     }
 
     fn finish(&self, expected: &str) {
@@ -444,18 +427,7 @@ fn verify_mode(session: &Session, mode: u32, set: bool) {
             return;
         }
         20 => {
-            unsafe {
-                let mut out = MaybeUninit::uninit();
-                assert_eq!(
-                    tc_feed(session.display.0, 0, b"\n".as_ptr(), 1, 1, out.as_mut_ptr()),
-                    0
-                );
-                let out = out.assume_init();
-                assert_eq!(
-                    slice::from_raw_parts(out.terminal, out.terminal_length as usize),
-                    b"\n\0"
-                );
-            }
+            session.receive_terminal(b"\n", "\n");
             assert_eq!(state(session).cursor_column, if set { 0 } else { 3 });
         }
         _ => unreachable!(),
