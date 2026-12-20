@@ -413,6 +413,8 @@ function serve(client) {
       };
       const status = (id, code) => channel.status(id, code);
       channel.on('REALPATH', (id, path) => {
+        if (username === 'tabtty-sftp' && path === '/fixture-request-id')
+          return channel.name(id, [{ filename: '/' + id, attrs: directory }]);
         if (username === 'tabtty-sftp' && path === '/fixture-oversize-frame')
           return client._protocol.channelData(channel.outgoing.id, Buffer.from([0, 4, 0, 1]));
         const resolved = require('node:path').posix.resolve('/home', path);

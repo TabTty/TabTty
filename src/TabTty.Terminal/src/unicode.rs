@@ -1,19 +1,21 @@
-// Direct port of TabTty.Core/Unicode17.cs using the identical pinned tables.
+// Property order follows eng/Generate-UnicodeData.py.
+const PROPERTY_COUNT: usize = 5;
+const EXTENDED_PICTOGRAPHIC: usize = 4;
 const DATA: &[u8] = include_bytes!("Unicode17.bin");
 const EMOJI: &[u8] = include_bytes!("Emoji17.bin");
 #[derive(Clone)]
 pub struct Unicode {
-    offsets: [usize; 9],
-    lengths: [usize; 9],
+    offsets: [usize; PROPERTY_COUNT],
+    lengths: [usize; PROPERTY_COUNT],
 }
 impl Unicode {
     pub fn new() -> Self {
         let mut result = Self {
-            offsets: [0; 9],
-            lengths: [0; 9],
+            offsets: [0; PROPERTY_COUNT],
+            lengths: [0; PROPERTY_COUNT],
         };
         let mut offset = 0;
-        for table in 0..9 {
+        for table in 0..PROPERTY_COUNT {
             result.lengths[table] = read_u32(offset) as usize;
             offset += 4;
             result.offsets[table] = offset;
@@ -217,7 +219,7 @@ impl GraphemeState {
             || matches!(following, 4 | 5 | 8)
             || previous == 7
             || (self.indic == 2 && u.get(2, next) == 1)
-            || (self.pictograph_zwj && u.get(6, next) != 0)
+            || (self.pictograph_zwj && u.get(EXTENDED_PICTOGRAPHIC, next) != 0)
             || (following == 6 && self.odd_ri)
     }
 
@@ -236,7 +238,7 @@ impl GraphemeState {
         self.odd_ri = property == 6 && !self.odd_ri;
         self.pictograph_zwj = property == 5 && self.pictograph_extend;
         self.pictograph_extend =
-            u.get(6, scalar) != 0 || (property == 4 && self.pictograph_extend);
+            u.get(EXTENDED_PICTOGRAPHIC, scalar) != 0 || (property == 4 && self.pictograph_extend);
         self.indic = match u.get(2, scalar) {
             1 => 1,
             3 if self.indic != 0 => 2,

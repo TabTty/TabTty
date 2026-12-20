@@ -6,9 +6,13 @@ namespace TabTty.Core;
 // also run from writer callbacks and therefore share a separate short lock.
 internal sealed class NativeSshMux
 {
-    internal enum Event { Timer, PeerInit, Received, Reply, Defer, Flush, OpenControl, Hold, Drain, Ready }
-    internal enum Decision { Wait, Probe, Rekey, Accept, Backpressure }
-    private enum Channel { Reserve, Release, Commit, Complete, Route, Open, LeaveWait }
+    internal enum Event
+    {
+        Timer = 0, Received = 2, Reply = 3, Defer = 4, Flush = 5,
+        OpenControl = 6, Hold = 7, Drain = 8, Ready = 9
+    }
+    internal enum Decision { Wait = 0, Probe = 1, Rekey = 2, Backpressure = 4 }
+    private enum Channel { Release = 1, Commit = 2, Complete = 3, Route = 4, Open = 5, LeaveWait = 6 }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Pump

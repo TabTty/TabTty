@@ -71,7 +71,7 @@ pub unsafe extern "C" fn tc_input_progress(
                 }
                 if echo > echo_size { return Err(1); }
             }
-            if boundary && source > 0 && page == 50220 {
+            if boundary && source > 0 {
                 suffix = crate::legacy_encode::closure(page, &input[..source], flags,
                     &payload[alt as usize..confirmed as usize], std::slice::from_raw_parts_mut(reset, 16))?;
             }

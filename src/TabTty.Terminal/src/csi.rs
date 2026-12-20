@@ -1,4 +1,4 @@
-use super::{Csi, CursorMode, Edit, EraseRange, Mode, Reply, RowShift, Style, Unit, RESOURCE};
+use super::{Csi, CursorMode, DisplayMode, Edit, EraseRange, Mode, Reply, RowShift, Style, Unit, RESOURCE};
 
 // Marker identity is independent of whether the action has a supported value.
 pub(super) enum Marker {
@@ -222,12 +222,11 @@ pub(super) fn parse(parameters: &[u8], final_byte: u8, mut style: Style) -> Resu
         }
         b'h' | b'l' => {
             let set = final_byte == b'h';
-            let action = if plain {
-                modes(groups, private, set)
-            } else {
-                Csi::Ignored
-            };
-            (Marker::Named(if set { b"SM" } else { b"RM" }), action)
+            let marker = Marker::Named(if set { b"SM" } else { b"RM" });
+            if plain {
+                return Ok(Unit::Modes(modes(groups, private), set, Some(marker)));
+            }
+            (marker, Csi::Ignored)
         }
         b'c' => single(
             b"DA",
@@ -251,43 +250,40 @@ pub(super) fn parse(parameters: &[u8], final_byte: u8, mut style: Style) -> Resu
                 bottom: second.checked_sub(1),
             })),
         ),
-        b's' | b'u' => (
-            Marker::Quoted,
-            match (parameters.is_empty(), final_byte) {
-                (true, b's') => Csi::SaveCursor,
-                (true, b'u') => Csi::RestoreCursor,
-                _ => Csi::Ignored,
-            },
-        ),
+        b's' | b'u' if parameters.is_empty() => {
+            return Ok(Unit::cursor_save_restore(final_byte == b's', Some(Marker::Quoted)));
+        }
+        b's' | b'u' => (Marker::Quoted, Csi::Ignored),
         _ => return Ok(ignored()),
     };
     Ok(Unit::Csi(action, marker))
 }
 
-fn modes(groups: &[Group<'_>], private: bool, set: bool) -> Csi {
+fn modes(groups: &[Group<'_>], private: bool) -> [Option<Mode>; 32] {
+    let display = |mode| Some(Mode::Display(mode));
     let mut modes = [None; 32];
     for (slot, group) in modes.iter_mut().zip(groups) {
         *slot = match (private, group.first.value) {
-            (true, Some(7)) => Some(Mode::Wrap),
-            (true, Some(25)) => Some(Mode::Cursor),
-            (true, Some(2004)) => Some(Mode::Paste),
-            (true, Some(1)) => Some(Mode::ApplicationCursor),
-            (true, Some(6)) => Some(Mode::Origin),
+            (true, Some(7)) => display(DisplayMode::Wrap),
+            (true, Some(25)) => display(DisplayMode::Cursor),
+            (true, Some(2004)) => display(DisplayMode::Paste),
+            (true, Some(1)) => display(DisplayMode::ApplicationCursor),
+            (true, Some(6)) => display(DisplayMode::Origin),
             (true, Some(1048)) => Some(Mode::ScreenCursor(CursorMode::SaveRestore)),
-            (true, Some(9)) => Some(Mode::Mouse(9)),
-            (true, Some(1000)) => Some(Mode::Mouse(1000)),
-            (true, Some(1002)) => Some(Mode::Mouse(1002)),
-            (true, Some(1003)) => Some(Mode::Mouse(1003)),
-            (true, Some(1006)) => Some(Mode::MouseCoordinates),
+            (true, Some(9)) => display(DisplayMode::Mouse(9)),
+            (true, Some(1000)) => display(DisplayMode::Mouse(1000)),
+            (true, Some(1002)) => display(DisplayMode::Mouse(1002)),
+            (true, Some(1003)) => display(DisplayMode::Mouse(1003)),
+            (true, Some(1006)) => display(DisplayMode::MouseCoordinates),
             (true, Some(47)) => Some(Mode::ScreenCursor(CursorMode::Switch)),
             (true, Some(1047)) => Some(Mode::ScreenCursor(CursorMode::ClearOnReturn)),
             (true, Some(1049)) => Some(Mode::ScreenCursor(CursorMode::SaveAndSwitch)),
-            (false, Some(4)) => Some(Mode::Insert),
-            (false, Some(20)) => Some(Mode::Newline),
+            (false, Some(4)) => display(DisplayMode::Insert),
+            (false, Some(20)) => display(DisplayMode::Newline),
             _ => None,
         };
     }
-    Csi::Modes(modes, set)
+    modes
 }
 
 const PALETTE: [u32; 16] = [

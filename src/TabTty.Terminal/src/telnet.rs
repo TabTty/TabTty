@@ -198,12 +198,28 @@ pub extern "C" fn tc_telnet_command(command: u32, output: &mut [u8; 2]) -> i32 {
     2
 }
 
-fn suffix(input: &[u8], index: usize, binary: bool) -> Option<u8> {
-    match input[index] {
-        IAC => Some(IAC),
-        13 if !binary && input.get(index + 1) != Some(&10) => Some(0),
-        _ => None,
-    }
+struct FramedByte {
+    byte: u8,
+    extra: Option<u8>,
+    payload_end: usize,
+    wire_start: usize,
+    wire_end: usize,
+    // Non-BINARY CR LF confirms two input bytes separately but stops as one unit.
+    pending_lf: bool,
+}
+
+fn framed_bytes(input: &[u8], binary: bool) -> impl Iterator<Item = FramedByte> + '_ {
+    input.iter().enumerate().scan(0, move |wire, (i, &byte)| {
+        let (extra, pending_lf) = match byte {
+            IAC => (Some(IAC), false),
+            b'\r' if !binary && input.get(i + 1) == Some(&b'\n') => (None, true),
+            b'\r' if !binary => (Some(0), false),
+            _ => (None, false),
+        };
+        let wire_start = *wire;
+        *wire += 1 + usize::from(extra.is_some());
+        Some(FramedByte { byte, extra, payload_end: i + 1, wire_start, wire_end: *wire, pending_lf })
+    })
 }
 
 // A failed write may have stopped anywhere in [confirmed, confirmed + pending].
@@ -211,22 +227,23 @@ fn suffix(input: &[u8], index: usize, binary: bool) -> Option<u8> {
 // so a soft stop can finish exactly one started unit, including a CR LF pair.
 fn boundary(input: &[u8], binary: bool, confirmed: usize, pending: usize) -> Option<(bool, usize)> {
     let limit = confirmed.checked_add(pending)?;
-    let (mut raw, mut wire, mut finish) = (0, 0, 0);
+    if limit == 0 {
+        return Some((true, 0));
+    }
+    let mut finish = 0;
     let mut safe = true;
-    while wire < limit {
-        let byte = *input.get(raw)?;
-        let extra = suffix(input, raw, binary);
-        let pair = !binary && byte == 13 && extra.is_none();
-        if (extra.is_some() || pair) && wire + 1 >= confirmed {
+    for part in framed_bytes(input, binary) {
+        if (part.extra.is_some() || part.pending_lf) && part.wire_start + 1 >= confirmed {
             safe = false;
         }
-        raw += if pair { 2 } else { 1 };
-        wire += if pair || extra.is_some() { 2 } else { 1 };
-        if wire >= confirmed && finish == 0 && confirmed > 0 {
-            finish = raw;
+        if confirmed > 0 && finish == 0 && part.wire_end >= confirmed {
+            finish = part.payload_end + usize::from(part.pending_lf);
+        }
+        if part.wire_end >= limit {
+            return Some((safe, finish));
         }
     }
-    Some((safe, finish))
+    None
 }
 
 #[no_mangle]
@@ -286,26 +303,23 @@ pub unsafe extern "C" fn tc_telnet_frame(
         return -1;
     }
     let input = slice::from_raw_parts(input, length as usize);
-    let mut wire = 0i32;
+    let mut wire = 0;
     let mut end = 0;
-    for i in 0..payload_limit as usize {
-        let byte = input[i];
-        let extra = suffix(input, i, binary != 0);
-        let width = if extra.is_some() { 2 } else { 1 };
-        if wire_limit - wire < width {
+    for part in framed_bytes(input, binary != 0).take(payload_limit as usize) {
+        if part.wire_end > wire_limit as usize {
             break;
         }
         if !output.is_null() {
-            if capacity - wire < width {
+            if part.wire_end > capacity as usize {
                 return -1;
             }
-            *output.add(wire as usize) = byte;
-            if let Some(next) = extra {
-                *output.add(wire as usize + 1) = next;
+            *output.add(part.wire_start) = part.byte;
+            if let Some(next) = part.extra {
+                *output.add(part.wire_start + 1) = next;
             }
         }
-        wire += width;
-        *consumed += 1;
+        wire = part.wire_end as i32;
+        *consumed = part.payload_end as i32;
         if end < end_count && *ends.add(end as usize) == *consumed {
             *ends.add(end as usize) = wire;
             end += 1;
@@ -638,26 +652,68 @@ mod send_tests {
     }
 
     #[test]
-    fn only_complete_units_can_be_interrupted() {
-        for (input, binary, raw_end) in [
-            (&b"A\xffZ"[..], true, 2),
-            (&b"A\xffZ"[..], false, 2),
-            (&b"A\rZ"[..], false, 2),
-            (&b"A\r\nZ"[..], false, 3),
-        ] {
-            for confirmed in 0..=4 {
-                for pending in 0..=4 - confirmed {
-                    let safe = !(confirmed..=confirmed + pending).contains(&2);
-                    let finish = [0, 1, raw_end, raw_end, input.len()][confirmed];
-                    assert_eq!(
-                        boundary(input, binary, confirmed, pending),
-                        Some((safe, finish))
-                    );
+    fn partial_writes_distinguish_payload_progress_from_interruptible_stops() {
+        // Wire offsets after each input byte, then positions where interruption is unsafe.
+        for binary in [false, true] {
+            check_send(b"A\xffZ", binary, b"A\xff\xffZ", &[1, 3, 4], &[2]);
+        }
+        check_send(b"A\r\nZ", false, b"A\r\nZ", &[1, 2, 3, 4], &[2]);
+        check_send(b"A\r\nZ", true, b"A\r\nZ", &[1, 2, 3, 4], &[]);
+        check_send(b"A\r\0Z", false, b"A\r\0\0Z", &[1, 3, 4, 5], &[2]);
+        check_send(b"A\r\0Z", true, b"A\r\0Z", &[1, 2, 3, 4], &[]);
+        check_send(b"\r\r\n\xff\r", false, b"\r\0\r\n\xff\xff\r\0", &[2, 3, 4, 6, 8], &[1, 3, 5, 7]);
+        check_send(b"\r\r\n\xff\r", true, b"\r\r\n\xff\xff\r", &[1, 2, 3, 5, 6], &[4]);
+    }
+
+    fn check_send(input: &[u8], binary: bool, wire: &[u8], ends: &[usize], unsafe_stops: &[usize]) {
+        let frame = |payload: &[u8], limit: usize, budget: usize, out, positions, count| {
+            let mut consumed = -1;
+            let length = unsafe {
+                tc_telnet_frame(payload.as_ptr(), payload.len() as i32, binary as i32, limit as i32,
+                    budget as i32, out, budget as i32, positions, count, &mut consumed)
+            };
+            (length as usize, consumed as usize)
+        };
+        for confirmed in 0..=wire.len() {
+            let progress = ends.partition_point(|&end| end <= confirmed);
+            for limit in 0..=input.len() {
+                let count = progress.min(limit);
+                let length = if count == 0 { 0 } else { ends[count - 1] };
+                let size = frame(input, limit, confirmed, std::ptr::null_mut(), std::ptr::null_mut(), 0);
+                assert_eq!(size, (length, count));
+                let mut bytes = vec![0; confirmed];
+                let mut positions: Vec<_> = (1..=input.len() as i32).collect();
+                let sent = frame(input, limit, confirmed, bytes.as_mut_ptr(),
+                    positions.as_mut_ptr(), positions.len() as i32);
+                assert_eq!(sent, size);
+                assert_eq!(bytes[..length], wire[..length]);
+                assert!(positions[..count].iter().zip(ends).all(|(&a, &b)| a as usize == b));
+            }
+
+            let finish = progress + usize::from(unsafe_stops.contains(&confirmed));
+            for pending in 0..=wire.len() + 1 - confirmed {
+                let mut stop = -1;
+                let safe = unsafe {
+                    tc_telnet_boundary(input.as_ptr(), input.len() as i32, binary as i32,
+                        confirmed as i32, pending as i32, &mut stop)
+                };
+                if confirmed + pending > wire.len() {
+                    assert_eq!((safe, stop), (-1, 0));
+                } else {
+                    let interrupted = unsafe_stops.iter().any(|p| (confirmed..=confirmed + pending).contains(p));
+                    assert_eq!((safe, stop), ((!interrupted) as i32, finish as i32));
                 }
             }
-            assert_eq!(boundary(input, binary, 4, 1), None);
+
+            // Drain the current unit before resuming from the next input byte.
+            let mut resumed = vec![0; wire.len()];
+            let (cut, sent) = frame(input, finish, wire.len(), resumed.as_mut_ptr(), std::ptr::null_mut(), 0);
+            assert_eq!(sent, finish);
+            assert!(cut >= confirmed);
+            let rest = &input[finish..];
+            assert_eq!(frame(rest, rest.len(), wire.len() - cut, resumed[cut..].as_mut_ptr(),
+                std::ptr::null_mut(), 0), (wire.len() - cut, rest.len()));
+            assert_eq!(resumed, wire);
         }
-        assert_eq!(boundary(b"A\r\nZ", true, 2, 2), Some((true, 2)));
-        assert_eq!(boundary(b"\r\r\n", false, 2, 1), Some((false, 1)));
     }
 }

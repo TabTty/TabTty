@@ -602,8 +602,7 @@ pub(super) fn normal(
     Row::mark_history_tails(&mut build.result.rows);
     let mut prior = build.result.rows.front().and_then(|row| build.retired_prefix.before(row));
     for row in &mut build.result.rows {
-        row.refresh_plain();
-        normalize_row(row, &mut prior);
+        row.prepare_position(&mut prior);
     }
     // Cursor operations can address a row that has yet to be materialized.
     let materialized = model.history.len() + screen.len();

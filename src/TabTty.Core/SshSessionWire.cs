@@ -1138,7 +1138,6 @@ internal sealed partial class SshSessionWire : ISessionWire
         if (decoded.Action == ControlAction.Rekey)
         {
             if (duringExchange) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshControlMessage);
-            mux.Advance(NativeSshMux.Event.PeerInit);
             var rekey = RekeyAsync(packet, null);
             packet = [];
             await rekey.ConfigureAwait(false);

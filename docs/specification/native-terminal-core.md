@@ -218,6 +218,8 @@ The map is independent of submission progress. Its interface has neither a
 `confirmed` input nor a `source_prefix` result. At a stop, the caller uses
 the map and actual progress to find the complete source prefix. Both paths
 use the same Rust transmit-unit rules, including JIS closure at a safe boundary.
+`tc_transmit_closure` returns zero bytes for a supported encoding that needs
+no reset. An unsupported code page returns invalid argument (1).
 
 ## Shared grapheme operations
 
@@ -453,6 +455,11 @@ derives eligibility from that interval. `tc_receive_plan` delivers Raw bytes
 with their part number before display and Text admission. Local echo
 produces no Raw bytes or Text markers. Select Text at Begin. Setting the
 Text bit (value 2) on a direct display feed fails before mutation.
+
+For otherwise valid input above 1 MiB, `tc_receive_plan`, `tc_preflight`
+and `tc_feed` return resource limit (2). Oversize input produces no Raw
+bytes. An in-range payload accepted for Raw retains those bytes even if
+display admission subsequently fails.
 
 The active part owns the selection for all three formats. Raw alone is
 an active part with no pending cutoff output. Across pauses, a pending CSI

@@ -1335,12 +1335,12 @@ internal static partial class ArchitectureOwnershipContracts
         catch (TransportClosedException) { }
         if (failFlush)
         {
-            if (!file.Closed || file.FlushCalls == 0 || !(await session.GetOutputAsync()).Contains("AB"))
+            if (!file.Closed || file.FlushCalls == 0 || !(await session.GetOutputAsync()).Contains("ABC"))
                 throw new IOException("The failed file or the serial prefix was not settled.");
             await session.ReleaseRetainedOutputAsync();
             return;
         }
-        string saved = paused ? "A" : "AB";
+        string saved = paused ? "A" : "ABC";
         if (!files[RecordingFormat.Text].Bytes.ToArray().SequenceEqual(Encoding.UTF8.GetBytes(saved)) ||
             !files[RecordingFormat.Terminal].Bytes.ToArray().SequenceEqual(Encoding.Unicode.GetBytes(saved)))
             throw new IOException("A simultaneous COM fault changed a saved projection.");
@@ -1351,8 +1351,8 @@ internal static partial class ArchitectureOwnershipContracts
         }
         var wanted = paused ? RecordingDisposition.Saved : RecordingDisposition.Incomplete;
         if (session.RecordingStatus.Disposition != wanted || !file.Closed ||
-            !file.Bytes.ToArray().AsSpan().SequenceEqual(paused ? "A"u8 : "AB"u8) ||
-            !(await session.GetOutputAsync(deadline.Token)).Contains("AB"))
+            !file.Bytes.ToArray().AsSpan().SequenceEqual(Encoding.ASCII.GetBytes(saved)) ||
+            !(await session.GetOutputAsync(deadline.Token)).Contains("ABC"))
             throw new InvalidOperationException("A COM completion with both data and loss crossed a recording cutoff.");
         await session.ReleaseRetainedOutputAsync();
 
@@ -1369,9 +1369,11 @@ internal static partial class ArchitectureOwnershipContracts
         public IOException? ReceiveError { get; private set; }
         public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token)
         {
-            buffer.Span[0] = ++reads == 1 ? (byte)'A' : (byte)'B';
+            if (++reads > 2) throw new IOException("Read again after serial loss.");
+            ReadOnlySpan<byte> payload = reads == 1 ? "A"u8 : "BC"u8;
+            payload.CopyTo(buffer.Span);
             if (reads == 2) ReceiveError = new SerialLineException(mask);
-            return ValueTask.FromResult(1);
+            return ValueTask.FromResult(payload.Length);
         }
         public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token) => throw new NotSupportedException();
         public bool CanSetDtr => false;

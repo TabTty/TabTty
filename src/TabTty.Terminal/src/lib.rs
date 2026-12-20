@@ -2,6 +2,8 @@
 mod input;
 pub use input::{tc_input_key, tc_input_progress, tc_input_text};
 mod legacy_encode;
+mod encoding;
+use encoding::LegacyEncoding;
 #[cfg(windows)]
 mod legacy_receive;
 mod model;
@@ -28,8 +30,9 @@ mod tcp_session;
 mod unicode;
 #[cfg(windows)]
 mod windows_icu;
-use model::{HistoryFragmentView, HistoryMatchView, HistoryPageView, HistoryPoint, HistoryRange,
-    HistorySearchCheckpoint, HistorySearchPageView, HistorySearchWindow, Model, OrdinalEquals};
+use model::Model;
+pub use model::{HistoryFragmentView, HistoryMatchView, HistoryPageView, HistoryPoint, HistoryRange,
+    HistorySearchCheckpoint, HistorySearchPageView, HistorySearchWindow, OrdinalEquals};
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -524,13 +527,13 @@ fn valid_dimensions(columns: i32, rows: i32) -> bool {
     (2..=1024).contains(&columns) && (1..=512).contains(&rows)
 }
 
-fn creation_cost(columns: i32, rows: i32, retained: i32, ambiguous: i32, page: u32) -> Result<u64, i32> {
+fn creation_cost(columns: i32, rows: i32, retained: i32, ambiguous: i32, encoding: Option<LegacyEncoding>) -> Result<u64, i32> {
     if !valid_dimensions(columns, rows) || !(100..=100000).contains(&retained)
         || rows > retained || !(1..=2).contains(&ambiguous)
     {
         return Err(1);
     }
-    let workspace = decoder_workspace(page)?;
+    let workspace = encoding.map_or(0, LegacyEncoding::workspace_bytes);
     Ok(Model::creation_required(columns as usize, rows as usize, retained as usize) + workspace)
 }
 
@@ -548,7 +551,8 @@ pub unsafe extern "C" fn tc_create_required(
     }
     out.write(0);
     run(|| {
-        out.write(creation_cost(columns, rows, retained, ambiguous, page)?);
+        let encoding = LegacyEncoding::for_profile(page)?;
+        out.write(creation_cost(columns, rows, retained, ambiguous, encoding)?);
         Ok(())
     })
 }
@@ -571,7 +575,8 @@ pub unsafe extern "C" fn tc_create(
         if shift_kana > 1 {
             return Err(1);
         }
-        if creation_cost(columns, rows, retained, ambiguous, page)? > allowance {
+        let encoding = LegacyEncoding::for_profile(page)?;
+        if creation_cost(columns, rows, retained, ambiguous, encoding)? > allowance {
             return Err(2);
         }
         let mut terminal = Box::new(Model::new(
@@ -581,8 +586,8 @@ pub unsafe extern "C" fn tc_create(
             ambiguous as usize,
         ));
         #[cfg(windows)]
-        if page != 0 {
-            terminal.use_legacy_decoder(page, shift_kana != 0)?;
+        if let Some(encoding) = encoding {
+            terminal.use_legacy_decoder(encoding, shift_kana != 0);
         }
         terminal.set_limit(allowance)?;
         out.write(Box::into_raw(terminal) as *mut c_void);
@@ -590,16 +595,6 @@ pub unsafe extern "C" fn tc_create(
     })
 }
 
-fn decoder_workspace(page: u32) -> Result<u64, i32> {
-    if page == 0 {
-        return Ok(0);
-    }
-    #[cfg(windows)]
-    if legacy_encode::supports(page) {
-        return Ok(legacy_receive::workspace_bytes(page));
-    }
-    Err(1)
-}
 #[no_mangle]
 pub unsafe extern "C" fn tc_destroy(handle: *mut c_void) {
     if !handle.is_null() {
@@ -610,6 +605,11 @@ pub unsafe extern "C" fn tc_destroy(handle: *mut c_void) {
 pub unsafe extern "C" fn tc_set_limit(handle: *mut c_void, allowance: u64) -> i32 {
     run(|| model(handle)?.set_limit(allowance))
 }
+
+fn check_receive_length(length: usize) -> Result<(), i32> {
+    if length > 1024 * 1024 { Err(2) } else { Ok(()) }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tc_preflight(
     handle: *mut c_void,
@@ -628,9 +628,7 @@ pub unsafe extern "C" fn tc_preflight(
         if length != 0 && data.is_null() {
             return Err(1);
         }
-        if length > 1024 * 1024 {
-            return Err(2);
-        }
+        check_receive_length(length as usize)?;
         let payload = if length == 0 {
             &[]
         } else {
@@ -655,14 +653,15 @@ pub unsafe extern "C" fn tc_receive_plan(
     raw: *mut u8, workspace: u32, plan: &mut ReceivePlan,
 ) -> i32 {
     *plan = ReceivePlan::default();
-    if source > 1 || length > 1024 * 1024 || length == 0 || !valid(data) {
+    if source > 1 || length == 0 || !valid(data) {
         return 1;
     }
     run(|| {
         let display = model(handle)?;
         let raw_interval = display.check_receive(flags)?;
+        if raw_interval != 0 && !valid(raw) { return Err(1); }
+        check_receive_length(length as usize)?;
         if raw_interval != 0 {
-            if !valid(raw) { return Err(1); }
             // The synchronous writer may borrow the admitted input itself.
             // An aliased input can be read-only and must never be written.
             if data != raw as *const u8 { ptr::copy(data, raw, length as usize); }
@@ -685,7 +684,7 @@ pub unsafe extern "C" fn tc_feed(
         if source > 2 || flags & Model::RECORD_TEXT != 0 || (length != 0 && data.is_null()) {
             return Err(1);
         }
-        if length > 1024 * 1024 { return Err(2); }
+        check_receive_length(length as usize)?;
         let bytes = if length == 0 { &[] } else { slice::from_raw_parts(data, length as usize) };
         let terminal = model(handle)?;
         terminal.admit(0, source as usize, bytes, flags)?;
@@ -2177,7 +2176,7 @@ mod tests {
             (28604, &b"\xa1\xa2"[..], "Ḃḃ"),
         ] {
             let mut model = Model::new(16, 4, 100, 1);
-            model.use_legacy_decoder(page, false).unwrap();
+            model.use_legacy_decoder(LegacyEncoding::select(page).unwrap(), false);
             OPEN_ATTEMPTS.with(|count| count.set(0));
             model.preflight(0, 0, bytes, 0).unwrap();
             assert_eq!(OPEN_ATTEMPTS.with(|count| count.get()), 1);
@@ -2194,7 +2193,7 @@ mod tests {
     #[test]
     fn icu_receive_partials_keep_their_source_and_recording_interval() {
         let mut euc = Model::new(16, 4, 100, 1);
-        euc.use_legacy_decoder(51932, false).unwrap();
+        euc.use_legacy_decoder(LegacyEncoding::select(51932).unwrap(), false);
         euc.begin_part(1, 7).unwrap();
         assert_eq!(receive_through_abi(&mut euc, 0, b"\xa4", 1).0, 0);
         assert!(effects(&euc).1.is_empty());
@@ -2209,7 +2208,7 @@ mod tests {
         assert_eq!(effects(&euc).1, utf16le("Xあ"));
 
         let mut jis = Model::new(16, 4, 100, 1);
-        jis.use_legacy_decoder(50220, true).unwrap();
+        jis.use_legacy_decoder(LegacyEncoding::select(50220).unwrap(), true);
         assert_eq!(receive_through_abi(&mut jis, 0, b"\x1b$B$", 0).0, 0);
         assert_eq!(receive_through_abi(&mut jis, 1, b"X", 0).0, 0);
         let rejected = receive_through_abi(&mut jis, 0, b"\x22\x1b[6n", 128 << 8);
@@ -2233,7 +2232,7 @@ mod tests {
             (EofConverterWalk::Execute(1), "ready�", false),
         ] {
             let mut terminal = Model::new(16, 2, 100, 1);
-            terminal.use_legacy_decoder(50220, false).unwrap();
+            terminal.use_legacy_decoder(LegacyEncoding::select(50220).unwrap(), false);
             terminal.begin_part(1, 1).unwrap();
             terminal.feed(0, b"ready\x1b$B$", 1).unwrap();
             FAIL_EOF_CONVERTER_WALK.with(|failure| failure.set(Some(walk)));
@@ -2253,7 +2252,7 @@ mod tests {
     fn icu_initialization_failure_is_distinct_in_estimate_and_execute() {
         use crate::legacy_receive::{FAIL_ON_OPEN, ICU_RECEIVE_INITIALIZATION, OPEN_ATTEMPTS};
         let mut working = Model::new(16, 4, 100, 1);
-        working.use_legacy_decoder(51932, false).unwrap();
+        working.use_legacy_decoder(LegacyEncoding::select(51932).unwrap(), false);
         working.begin_part(1, 1).unwrap();
         assert_eq!(receive_through_abi(&mut working, 0, b"\x8f\xa1\n", 1).0, 0);
         assert_eq!(effects(&working).1, utf16le("�\n"));
@@ -2261,7 +2260,7 @@ mod tests {
         assert!(row_text(&mut working, 1).contains('あ'));
 
         let mut failing = Model::new(16, 4, 100, 1);
-        failing.use_legacy_decoder(51932, false).unwrap();
+        failing.use_legacy_decoder(LegacyEncoding::select(51932).unwrap(), false);
         failing.begin_part(1, 1).unwrap();
         assert_eq!(receive_through_abi(&mut failing, 0, b"ready", 1).0, 0);
         let before = failing.snapshot().unwrap();

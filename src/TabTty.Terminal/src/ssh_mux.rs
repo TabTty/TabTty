@@ -3,7 +3,6 @@
 use super::ssh_channel::Recipient;
 
 const TIMER: u32 = 0;
-const PEER_INIT: u32 = 1;
 const RECEIVED: u32 = 2;
 const REPLY: u32 = 3;
 const DEFER: u32 = 4;
@@ -23,7 +22,6 @@ const CONTROL_LIMIT: i32 = -3;
 const WAIT: i32 = 0;
 const PROBE: i32 = 1;
 const REKEY: i32 = 2;
-const ACCEPT: i32 = 3;
 const BACKPRESSURE: i32 = 4;
 
 #[repr(C)]
@@ -82,7 +80,6 @@ impl Pump {
                 self.outstanding += 1;
                 PROBE
             }
-            PEER_INIT => ACCEPT,
             RECEIVED => {
                 self.last = n;
                 self.idle = 0;
@@ -112,7 +109,6 @@ pub extern "C" fn tc_ssh_poll(s: &mut Pump, event: u32, n: u64, interval: u64, f
     s.poll(event, n, interval, flags)
 }
 
-const RESERVE: u32 = 0;
 const RELEASE: u32 = 1;
 const COMMIT: u32 = 2;
 const COMPLETE: u32 = 3;
@@ -167,50 +163,38 @@ impl Channels {
             None
         }
     }
-
-    fn step(&mut self, event: u32, id: u32) -> u32 {
-        if event == RESERVE {
-            if self.active != 0 || self.next == u32::MAX || self.waiting != id {
-                return 0;
-            }
-            self.next += 1;
-            self.active = self.next;
-            return self.active;
-        }
-        let (channel, slot) = match self.resolve(id) {
-            Some(active) => active,
-            None => return 0,
-        };
-        if event == OPEN {
-            if slot.phase != 0 {
-                return 0;
-            }
-            slot.phase = 1;
-            return 1;
-        }
-        let pending = match channel {
-            Recipient::Terminal => &mut self.terminal_pending,
-            Recipient::Transfer { .. } => &mut self.transfer_pending,
-        };
-        match event {
-            LEAVE_WAIT if id == 0 && self.waiting == 1 => self.waiting = 0,
-            RELEASE if id != 0 => {
-                self.active = 0;
-                self.transfer = Identity::default();
-                *pending = 0;
-            }
-            COMMIT if *pending == 0 => *pending = 1,
-            COMPLETE if *pending != 0 => *pending = 0,
-            ROUTE => (),
-            _ => return 0,
-        }
-        1
-    }
 }
 
 #[no_mangle]
 pub extern "C" fn tc_ssh_channels(s: &mut Channels, event: u32, id: u32) -> u32 {
-    s.step(event, id)
+    let (channel, slot) = match s.resolve(id) {
+        Some(active) => active,
+        None => return 0,
+    };
+    if event == OPEN {
+        if slot.phase != 0 {
+            return 0;
+        }
+        slot.phase = 1;
+        return 1;
+    }
+    let pending = match channel {
+        Recipient::Terminal => &mut s.terminal_pending,
+        Recipient::Transfer { .. } => &mut s.transfer_pending,
+    };
+    match event {
+        LEAVE_WAIT if id == 0 && s.waiting == 1 => s.waiting = 0,
+        RELEASE if id != 0 => {
+            s.active = 0;
+            s.transfer = Identity::default();
+            *pending = 0;
+        }
+        COMMIT if *pending == 0 => *pending = 1,
+        COMPLETE if *pending != 0 => *pending = 0,
+        ROUTE => (),
+        _ => return 0,
+    }
+    1
 }
 
 // One successor can wait while the old parser, writer and memory lease
@@ -221,7 +205,12 @@ pub extern "C" fn tc_ssh_reserve_transfer(s: &mut Channels, closing: i32, waiter
         return 0;
     }
     if s.active == 0 {
-        return s.step(RESERVE, waiter) as i64;
+        if s.next == u32::MAX {
+            return 0;
+        }
+        s.next += 1;
+        s.active = s.next;
+        return i64::from(s.active);
     }
     if closing == 0 {
         return 0;
@@ -281,16 +270,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exhausted_transfer_ids_never_wrap_or_consume_terminal_replies() {
+        let s = &mut Channels { next: u32::MAX - 1, ..Channels::default() };
+        assert_eq!(tc_ssh_channels(s, COMMIT, 0), 1);
+        assert_eq!(tc_ssh_channels(s, 0, 0), 0); // Retired generic reservation.
+        assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), i64::from(u32::MAX));
+        assert_eq!(tc_ssh_channels(s, RELEASE, u32::MAX), 1);
+        assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), 0);
+        assert_eq!(tc_ssh_channels(s, COMPLETE, 0), 1);
+    }
+
+    #[test]
+    fn readiness_and_timer_share_rekey_priority_without_peer_notifications() {
+        let pump = &mut Pump::default();
+        assert_eq!(tc_ssh_poll(pump, 1, 0, 0, 0), INVALID);
+        for event in [TIMER, READY] {
+            assert_eq!(tc_ssh_poll(pump, event, 0, 0, CLOSED | DUE), WAIT);
+            assert_eq!(tc_ssh_poll(pump, event, 0, 0, DUE), REKEY);
+            assert_eq!(tc_ssh_poll(pump, event, 0, 0, 0), WAIT);
+        }
+    }
+
+    #[test]
     fn retired_channel_replies_do_not_tear_down_the_replacement() {
         let s = &mut Channels::default();
         assert_eq!(tc_ssh_channels(s, OPEN, 0), 1);
         assert_eq!(tc_ssh_mux_route(s, 91, 0, 7, 0), 1);
-        let old = tc_ssh_channels(s, RESERVE, 0);
+        let old = tc_ssh_reserve_transfer(s, 0, 0) as u32;
         assert_eq!(tc_ssh_channels(s, OPEN, old), 1);
         assert_eq!(tc_ssh_mux_route(s, 91, old, 11, 0), 1);
         assert_eq!(tc_ssh_mux_route(s, 97, old, 0, 0), 7);
         assert_eq!(tc_ssh_channels(s, RELEASE, old), 1);
-        let next = tc_ssh_channels(s, RESERVE, 0);
+        let next = tc_ssh_reserve_transfer(s, 0, 0) as u32;
         assert_eq!(tc_ssh_channels(s, OPEN, next), 1);
         assert_eq!(tc_ssh_mux_route(s, 91, next, 11, 0), 1);
         assert_eq!(tc_ssh_channels(s, ROUTE, next), 1);
@@ -334,17 +345,17 @@ mod tests {
         let s = &mut Channels::default();
         assert_eq!(tc_ssh_channels(s, OPEN, 0), 1);
         assert_eq!(tc_ssh_mux_route(s, 91, 0, 5, 0), 1);
-        let first = tc_ssh_channels(s, RESERVE, 0);
+        let first = tc_ssh_reserve_transfer(s, 0, 0) as u32;
         assert_eq!(tc_ssh_mux_route(s, 91, first, 10, 0), -1);
         assert_eq!(tc_ssh_channels(s, OPEN, first), 1);
         assert_eq!(tc_ssh_mux_route(s, 91, first, 5, 2), -1);
         assert_eq!(tc_ssh_mux_route(s, 91, first, 10, 2), 13);
         assert_eq!(s.transfer.peer, 10);
         assert_eq!(s.terminal.peer, 5);
-        assert_eq!(tc_ssh_channels(s, RESERVE, 0), 0);
+        assert_eq!(tc_ssh_reserve_transfer(s, 0, 0) as u32, 0);
         assert_eq!(tc_ssh_mux_route(s, 97, first, 0, 2), 7);
         assert_eq!(tc_ssh_channels(s, RELEASE, first), 1);
-        let next = tc_ssh_channels(s, RESERVE, 0);
+        let next = tc_ssh_reserve_transfer(s, 0, 0) as u32;
         assert_ne!(first, next);
         assert_eq!(tc_ssh_channels(s, OPEN, next), 1);
         assert_eq!(tc_ssh_mux_route(s, 91, next, 10, 0), 1);
@@ -388,7 +399,6 @@ mod tests {
         assert_eq!(s.poll(RECEIVED, 0, 10, 0), WAIT);
         assert_eq!(s.poll(TIMER, 10, 10, STARTING), WAIT);
         assert_eq!(s.poll(TIMER, 11, 10, DUE), REKEY);
-        assert_eq!(s.poll(PEER_INIT, 12, 10, DUE), ACCEPT);
         for t in [20, 30, 40] {
             assert_eq!(s.poll(TIMER, t, 10, 0), PROBE);
         }
@@ -404,24 +414,23 @@ mod tests {
     #[test]
     fn a_cancelled_observer_does_not_free_its_channel_request() {
         let mut s = Channels::default();
-        let id = s.step(RESERVE, 0);
+        let id = tc_ssh_reserve_transfer(&mut s, 0, 0) as u32;
         assert_eq!(id, 1);
-        assert_eq!(s.step(RESERVE, 0), 0);
-        assert_eq!(s.step(COMMIT, id), 1);
-        assert_eq!(s.step(COMMIT, id), 0);
-        assert_eq!(s.step(COMMIT, 0), 1);
-        assert_eq!(s.step(COMPLETE, 0), 1);
-        assert_eq!(s.step(COMPLETE, 0), 0);
-        assert_eq!(s.step(COMPLETE, id), 1);
-        assert_eq!(s.step(RELEASE, id), 1);
-        assert_eq!(s.step(RESERVE, 0), 2);
-        assert_eq!(s.step(COMMIT, id), 0);
+        assert_eq!(tc_ssh_reserve_transfer(&mut s, 0, 0), 0);
+        assert_eq!(tc_ssh_channels(&mut s, COMMIT, id), 1);
+        assert_eq!(tc_ssh_channels(&mut s, COMMIT, id), 0);
+        assert_eq!(tc_ssh_channels(&mut s, COMMIT, 0), 1);
+        assert_eq!(tc_ssh_channels(&mut s, COMPLETE, 0), 1);
+        assert_eq!(tc_ssh_channels(&mut s, COMPLETE, 0), 0);
+        assert_eq!(tc_ssh_channels(&mut s, COMPLETE, id), 1);
+        assert_eq!(tc_ssh_channels(&mut s, RELEASE, id), 1);
+        assert_eq!(tc_ssh_reserve_transfer(&mut s, 0, 0), 2);
+        assert_eq!(tc_ssh_channels(&mut s, COMMIT, id), 0);
     }
 
     #[test]
     fn deferred_close_waits_for_the_new_keys_and_cannot_be_lost() {
         let mut s = Pump::default();
-        assert_eq!(s.poll(PEER_INIT, 0, 0, 0), ACCEPT);
         assert_eq!(s.poll(DEFER, 5, 0, 0), WAIT);
         assert_eq!(s.poll(DEFER, 262140, 0, 0), CONTROL_LIMIT);
         assert_eq!(s.poll(FLUSH, 5, 0, 0), WAIT);

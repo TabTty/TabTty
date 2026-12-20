@@ -16,6 +16,7 @@ internal static class SshChannelRoutingTests
         using var wire = new SshSessionWire(packets, packets, SshDestination.Parse("localhost", 22), profile, interaction);
         wire.CommitTerminalOpen();
         await wire.ProcessAsync(Frame(91, 0, TerminalPeer), token);
+        await RejectAsync([20], SessionProtocolError.SshControlMessage, duringExchange: true);
 
         var original = await BeginTransferAsync(token);
         await RefuseSubsystemAsync(original);
@@ -88,9 +89,9 @@ internal static class SshChannelRoutingTests
             await wire.ProcessAsync(Frame(97, transfer.Id), token);
         }
 
-        async Task RejectAsync(byte[] packet, SessionProtocolError expected)
+        async Task RejectAsync(byte[] packet, SessionProtocolError expected, bool duringExchange = false)
         {
-            try { await wire.ProcessAsync(packet, token); }
+            try { await wire.ProcessAsync(packet, token, duringExchange); }
             catch (InvalidDataException error) when (SessionProtocolErrors.Code(error) == expected) { return; }
             throw new InvalidOperationException($"SSH accepted unexpected message {packet[0]}.");
         }

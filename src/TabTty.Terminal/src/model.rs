@@ -69,6 +69,10 @@ const MAX_FORMATS_PER_COLUMN: usize = 256;
 const RECORDING_EFFECT_LIMIT: usize = 256 * 1024;
 pub const UNSUPPORTED: i32 = 2;
 pub const RESOURCE: i32 = 3;
+
+// Finish SSH DATA before stderr. Local echo remains usable after remote EOF.
+const REMOTE_SOURCES: [usize; 2] = [0, 1];
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Style {
     fg: u32,
@@ -311,16 +315,19 @@ impl RecordingBuffer {
         Ok(())
     }
 
-    fn string_marker(&mut self, sequence: &[u8], bel: bool) {
-        let name: &[u8] = match sequence.get(1) {
-            Some(b']') => b"OSC", Some(b'P') => b"DCS", Some(b'X') => b"SOS",
-            Some(b'^') => b"PM", Some(b'_') => b"APC", _ => return,
-        };
+    fn string_marker(&mut self, sequence: &[u8], family: StringFamily, end: StringEnd) {
+        let bel = matches!(end, StringEnd::Bel);
         let mut body = &sequence[2..sequence.len() - if bel { 1 } else { 2 }];
         self.append(b"!![[");
-        self.append(name);
+        self.append(match family {
+            StringFamily::Osc => b"OSC",
+            StringFamily::Dcs => b"DCS",
+            StringFamily::Sos => b"SOS",
+            StringFamily::Pm => b"PM",
+            StringFamily::Apc => b"APC",
+        });
         self.append(b":");
-        if name == b"OSC" {
+        if family == StringFamily::Osc {
             if let Some(i) = body.iter().position(|b| *b == b';') {
                 if i != 0 && body[..i].iter().all(u8::is_ascii_digit) {
                     self.append(&body[..i]);
@@ -407,7 +414,10 @@ impl CellShift {
 #[derive(Clone, Copy)]
 struct LogicalPosition { id: i64, utf16: i64, stored: i64 }
 #[derive(Clone, Copy)]
-struct RowContinuation(Option<LogicalPosition>);
+enum RowContinuation {
+    HardBreak,
+    SoftWrap(LogicalPosition),
+}
 
 struct RowAdvance {
     row_id: i64,
@@ -1870,16 +1880,19 @@ impl Row {
         &self.plain[..self.plain.len() - self.history_padding()]
     }
 
-    fn spans(&self, mut visit: impl FnMut(usize, usize) -> bool) {
-        if self.positions.is_empty() {
-            for offset in 0..self.history_text().len() {
-                if !visit(offset, offset + 1) { break; }
-            }
-        } else {
-            for position in &self.positions[..self.positions.len() - self.history_padding()] {
-                if !visit(position.start as usize, position.end as usize) { break; }
-            }
-        }
+    fn stored_before(&self, offset: usize) -> usize {
+        if self.positions.is_empty() { return offset; }
+        self.positions.partition_point(|pos| (pos.start as usize) < offset)
+    }
+
+    fn spans(&self, from: usize, to: usize) -> impl DoubleEndedIterator<Item = Range<usize>> + '_ {
+        let first = if self.positions.is_empty() { from }
+            else { self.positions.partition_point(|pos| pos.end as usize <= from) };
+        (first..self.stored_before(to)).map(move |index| {
+            if self.positions.is_empty() { return index..index + 1; }
+            let pos = &self.positions[index];
+            from.max(pos.start as usize)..to.min(pos.end as usize)
+        })
     }
 
     fn continuation(&self) -> RowContinuation {
@@ -1888,11 +1901,12 @@ impl Row {
     }
 
     fn continuation_after(&self, utf16: usize, stored: usize) -> RowContinuation {
-        RowContinuation(self.soft.then(|| LogicalPosition {
+        if !self.soft { return RowContinuation::HardBreak; }
+        RowContinuation::SoftWrap(LogicalPosition {
             id: self.logical.id,
             utf16: self.logical.utf16 + utf16 as i64,
             stored: self.logical.stored + stored as i64,
-        }))
+        })
     }
 
     fn retiring_continuation(&self) -> RowContinuation {
@@ -1912,7 +1926,17 @@ impl Row {
     }
 
     fn start_after(&mut self, prior: RowContinuation) {
-        self.logical = prior.0.unwrap_or_else(|| LogicalPosition::start(self.id));
+        self.logical = match prior {
+            RowContinuation::HardBreak => LogicalPosition::start(self.id),
+            RowContinuation::SoftWrap(position) => position,
+        };
+    }
+
+    fn prepare_position(&mut self, previous: &mut Option<RowContinuation>) {
+        // Without a predecessor, preserve any prefix lost to retention.
+        if let Some(prior) = *previous { self.start_after(prior); }
+        self.refresh_plain();
+        *previous = Some(self.continuation());
     }
 
     fn wrap(&mut self, column: usize, stamp: i64) -> RowAdvance {
@@ -2057,15 +2081,42 @@ enum ParserState {
     Ground,
     Escape,
     Csi,
-    String,
-    StringEscape,
+    String(StringFamily),
+    StringEscape(StringFamily),
     Intermediate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StringFamily {
+    Osc,
+    Dcs,
+    Sos,
+    Pm,
+    Apc,
+}
+
+impl StringFamily {
+    fn introduced_by(scalar: u32) -> Option<Self> {
+        match scalar {
+            93 => Some(Self::Osc),
+            80 => Some(Self::Dcs),
+            88 => Some(Self::Sos),
+            94 => Some(Self::Pm),
+            95 => Some(Self::Apc),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StringEnd {
+    Bel,
+    St,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ControlParser {
     escape: ParserState,
-    osc: bool,
     string_bytes: usize,
 }
 
@@ -2144,7 +2195,7 @@ impl Source {
         let mut sequence = self.text_sequence.as_slice();
         // A multibyte lead following ESC already rules out the ASCII ST
         // terminator, even if no scalar has reached the parser at cutoff.
-        if self.parser.escape == ParserState::StringEscape && pending.len != 0 && sequence.len() > 1 && sequence.last() == Some(&27) {
+        if matches!(self.parser.escape, ParserState::StringEscape(_)) && pending.len != 0 && sequence.len() > 1 && sequence.last() == Some(&27) {
             let (string, escape) = sequence.split_at(sequence.len() - 1);
             emit(string, &[]);
             sequence = escape;
@@ -2152,7 +2203,7 @@ impl Source {
         // A pending JIS ESC starts a different operation. A bare ESC in a
         // string may still be the first byte of ST. Pending character bytes
         // otherwise continue the same unfinished unit as the parser prefix.
-        let new_escape = pending.raw().starts_with(&[27]) && !(self.parser.escape == ParserState::String && pending.len == 1);
+        let new_escape = pending.raw().starts_with(&[27]) && !(matches!(self.parser.escape, ParserState::String(_)) && pending.len == 1);
         if new_escape && !sequence.is_empty() && !suffix.is_empty() {
             emit(sequence, &[]);
             emit(suffix, &[]);
@@ -2350,7 +2401,6 @@ impl Default for SavedCursor {
 }
 struct PreparedOperation {
     valid: bool,
-    generation: u64,
     operation: u32,
     source: usize,
     flags: u32,
@@ -2378,7 +2428,6 @@ impl Default for PreparedOperation {
     fn default() -> Self {
         Self {
             valid: false,
-            generation: 0,
             operation: 0,
             source: 0,
             flags: 0,
@@ -2400,6 +2449,26 @@ impl RecordingPart {
             return Err(1);
         }
         Ok(Self { owner, formats })
+    }
+}
+
+#[derive(Default)]
+struct MouseReporting {
+    tracking: u32,
+    sgr: bool,
+    generation: i32,
+}
+
+impl MouseReporting {
+    // A repeated setting invalidates the previous press just like a change.
+    fn update(&mut self, tracking: u32, sgr: bool) {
+        self.tracking = tracking;
+        self.sgr = sgr;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn packed(&self) -> u32 {
+        self.tracking | ((self.sgr as u32) << 31)
     }
 }
 
@@ -2441,9 +2510,7 @@ pub struct Model {
     insert: bool,
     application_cursor: bool,
     application_keypad: bool,
-    mouse_tracking: u32,
-    mouse_sgr: bool,
-    mouse_generation: i32,
+    mouse: MouseReporting,
     margin_top: usize,
     margin_bottom: usize,
     tab_stops: [u64; 16],
@@ -2538,9 +2605,7 @@ impl Model {
             insert: false,
             application_cursor: false,
             application_keypad: false,
-            mouse_tracking: 0,
-            mouse_sgr: false,
-            mouse_generation: 0,
+            mouse: MouseReporting::default(),
             margin_top: 0,
             margin_bottom: rows - 1,
             tab_stops: DEFAULT_TABS,
@@ -2616,14 +2681,13 @@ impl Model {
     }
 
     #[cfg(windows)]
-    pub fn use_legacy_decoder(&mut self, page: u32, shift_kana: bool) -> Result<(), i32> {
-        self.sources[0].legacy = Some(Receiver::new(page, shift_kana)?);
-        self.sources[1].legacy = Some(Receiver::new(page, shift_kana)?);
-        self.sources[0].started = true;
-        self.sources[1].started = true;
-        self.decoder_workspace = crate::legacy_receive::workspace_bytes(page);
+    pub fn use_legacy_decoder(&mut self, encoding: crate::encoding::LegacyEncoding, shift_kana: bool) {
+        for index in REMOTE_SOURCES {
+            self.sources[index].legacy = Some(Receiver::new(encoding, shift_kana));
+            self.sources[index].started = true;
+        }
+        self.decoder_workspace = encoding.workspace_bytes();
         self.update_accounting();
-        Ok(())
     }
     fn update_accounting(&mut self) {
         self.invalidate_prepared();
@@ -2665,8 +2729,8 @@ impl Model {
             terminal_length: self.terminal_log.bytes.len() as u32,
             reply_length: self.replies.len() as u32,
             replies: self.replies.as_ptr(),
-            mouse_tracking: self.mouse_tracking | ((self.mouse_sgr as u32) << 31),
-            mouse_generation: self.mouse_generation,
+            mouse_tracking: self.mouse.packed(),
+            mouse_generation: self.mouse.generation,
             layout_epoch: self.layout_epoch,
             observations: self.observations.as_ptr(),
             observation_count: self.observations.len() as u32,
@@ -2733,7 +2797,7 @@ impl Model {
         }
         let mut result = Ok(());
         if self.recording_text() { self.finish_text_prefix(); }
-        for index in 0..2 {
+        for index in REMOTE_SOURCES {
             self.active_source = index;
             #[cfg(all(test, windows))]
             if let Err(error) = check_eof_converter(&self.sources[index], EofConverterWalk::Execute(index)) {
@@ -3230,7 +3294,7 @@ impl Model {
         let raw = bytes.eligible();
         if !raw.is_empty() {
             self.release_text_prefix();
-            if source.parser.escape == ParserState::StringEscape { source.separate_string_escape(&mut self.text_log, true); }
+            if matches!(source.parser.escape, ParserState::StringEscape(_)) { source.separate_string_escape(&mut self.text_log, true); }
         }
         if source.parser.escape != ParserState::Ground {
             apply_codec_control(bytes, &mut source.parser.escape, Parameters::Live(&mut source.parameters));
@@ -3624,14 +3688,14 @@ impl Model {
     {
         use ParserState::{Csi, Escape, Ground, Intermediate, String, StringEscape};
         let c = decoded.scalar();
-        let prior_escape = if prior_escape == StringEscape && c != 92 {
+        let prior_escape = if matches!(prior_escape, StringEscape(_)) && !matches!(unit, Unit::StringEnd(..)) {
             source.separate_string_escape(&mut self.text_log, legacy);
             Escape
         } else { prior_escape };
         if decoded.value.is_none() || decoded.bytes.skipped != 0 {
             self.release_text_prefix();
             let suffix = decoded.bytes.eligible();
-            if source.parser.escape == String && decoded.value.is_some() {
+            if matches!(source.parser.escape, String(_)) && decoded.value.is_some() {
                 source.text_sequence.extend_from_slice(suffix);
                 source.text_sequence_split = true;
             } else {
@@ -3647,8 +3711,9 @@ impl Model {
             return Ok(());
         }
         let in_sequence = prior_escape != Ground || c == 27;
-        let interrupted = prior_escape != Ground && (matches!(c, 24 | 26)
-            || !matches!(prior_escape, String | StringEscape) && (c < 32 || c > 126));
+        let in_string = matches!(prior_escape, String(_) | StringEscape(_));
+        let interrupted = prior_escape != Ground && (matches!(unit, Unit::Cancel)
+            || !in_string && (c < 32 || c > 126));
         if interrupted {
             if !source.text_sequence.is_empty() {
                 self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
@@ -3672,25 +3737,25 @@ impl Model {
                     self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
                 }
             }
-            _ if (!matches!(prior_escape, String | StringEscape) || interrupted) && (0x80..=0x9f).contains(&c) => {
+            _ if (!in_string || interrupted) && (0x80..=0x9f).contains(&c) => {
                 self.text_log.hex_marker(b"CTL", &[decoded.bytes.eligible()]);
             }
             _ if interrupted && c > 127 => self.ordinary_text(resolved),
-            _ if prior_escape == String && c == 7 && source.parser.osc || prior_escape == StringEscape && c == 92 => {
+            Unit::StringEnd(family, end) => {
                 let sequence = if legacy { &source.decoded_sequence } else { &source.text_sequence };
-                self.text_log.string_marker(sequence, c == 7);
+                self.text_log.string_marker(sequence, *family, *end);
             }
-            Unit::Escape(_) | Unit::SaveCursor | Unit::RestoreCursor if prior_escape != Csi => {
+            Unit::Escape(_) | Unit::Modes(_, _, None) if prior_escape != Csi => {
                 self.text_log.escape_marker(&source.text_sequence)?;
             }
             Unit::Ignored if sequence_byte && source.parser.escape == Ground && matches!(prior_escape, Escape | Intermediate) => {
                 self.text_log.hex_marker(b"UNK", &[&source.text_sequence]);
             }
             Unit::Graphic => self.ordinary_text(resolved),
-            _ if (!matches!(prior_escape, String | StringEscape) || interrupted) && (c < 32 && c != 27 || c == 127) => {
+            _ if (!in_string || interrupted) && (c < 32 && c != 27 || c == 127) => {
                 self.text_log.single_control(c);
             }
-            Unit::Csi(_, marker) if source.escape_interval == self.recording_interval => {
+            Unit::Csi(_, marker) | Unit::Modes(_, _, Some(marker)) if source.escape_interval == self.recording_interval => {
                 self.text_log.csi_marker(marker, &source.parameters, c as u8);
             }
             _ => {}
@@ -3781,7 +3846,7 @@ impl Model {
 
     fn apply_display_unit(&mut self, source: &mut Source, unit: Unit, c: u32, previous_cr: bool) -> Result<(), i32> {
         match unit {
-            Unit::Ignored => {
+            Unit::Ignored | Unit::StringEnd(..) | Unit::Cancel => {
                 return Ok(());
             }
             Unit::Bell => {
@@ -3789,14 +3854,7 @@ impl Model {
                 return Ok(());
             }
             Unit::Escape(command) => return self.escape(command),
-            Unit::SaveCursor | Unit::Csi(Csi::SaveCursor, _) => {
-                self.save_cursor();
-                return Ok(());
-            }
-            Unit::RestoreCursor | Unit::Csi(Csi::RestoreCursor, _) => {
-                self.restore_cursor();
-                return Ok(());
-            }
+            Unit::Modes(modes, set, _) => return self.apply_modes(modes, set),
             Unit::Csi(Csi::Repeat(count), _) => {
                 let mut spelling = [0; 256];
                 let spelling = copy_graphic(source.previous.spelling(), &mut spelling);
@@ -4364,9 +4422,7 @@ impl Model {
             self.cursor_shape = 0;
             self.cursor_blink = true;
             self.bracketed_paste = false;
-            self.mouse_tracking = 0;
-            self.mouse_sgr = false;
-            self.mouse_generation = self.mouse_generation.wrapping_add(1);
+            self.mouse.update(0, false);
             self.tab_stops = DEFAULT_TABS;
             self.charsets = [Charset::default(); 2];
         }
@@ -4455,68 +4511,14 @@ impl Model {
             self.cursor_blink = matches!(style, 0 | 1 | 3 | 5);
         } else if let Csi::Rendition(style) = command {
             self.style = style;
-        } else if let Csi::Modes(modes, set) = command {
-            for mode in modes.into_iter().flatten() {
-                match mode {
-                    Mode::Wrap => {
-                        self.auto_wrap = set;
-                        self.reconcile_cursor_modes();
-                    }
-                    Mode::Cursor => {
-                        self.cursor_visible = set;
-                    }
-                    Mode::Paste => {
-                        self.bracketed_paste = set;
-                    }
-                    Mode::Newline => {
-                        self.line_feed_returns = set;
-                    }
-                    Mode::Insert => {
-                        self.insert = set;
-                    }
-                    Mode::ApplicationCursor => {
-                        self.application_cursor = set;
-                    }
-                    Mode::Mouse(tracking) => {
-                        self.mouse_tracking = if set { tracking } else { 0 };
-                        self.mouse_generation = self.mouse_generation.wrapping_add(1);
-                    }
-                    Mode::MouseCoordinates => {
-                        self.mouse_sgr = set;
-                        self.mouse_generation = self.mouse_generation.wrapping_add(1);
-                    }
-                    Mode::ScreenCursor(mode) => self.set_cursor_mode(mode, set)?,
-                    Mode::Origin => {
-                        self.clear_archived_anchors();
-                        self.origin = set;
-                        self.cursor_row = if set { self.margin_top } else { 0 };
-                        self.column = 0;
-                        self.cluster_row = 0;
-                        self.wrap_pending = false;
-                    }
-                }
-            }
-            return Ok(());
         } else if matches!(command, Csi::Reset) {
             self.reset(false);
         } else if let Csi::Edit(edit) = command {
-            let affected = match edit {
-                Edit::EraseScreen(_) => Some(0..self.screen_rows),
-                Edit::EraseRow(_) | Edit::EraseCells(_) | Edit::ShiftCells { .. } => {
-                    Some(self.cursor_row..self.cursor_row + 1)
-                }
-                _ => None,
-            };
-            if self.apply_edit(edit) {
-                if let Some(rows) = affected {
-                    let end = rows.end.min(self.screen.len());
-                    self.update_history_tails(rows.start..end);
-                }
-            }
+            self.apply_edit(edit);
         }
         Ok(())
     }
-    fn apply_edit(&mut self, edit: Edit) -> bool {
+    fn apply_edit(&mut self, edit: Edit) {
         let (top, bottom) = if self.origin {
             (self.margin_top, self.margin_bottom)
         } else {
@@ -4538,7 +4540,7 @@ impl Model {
                 self.ensure_cursor();
                 let (start, end) = range.columns(self.column, self.columns);
                 self.erase_recording_cells(start, end);
-                return true;
+                return;
             }
             Edit::EraseScreen(EraseRange::All) => {
                 self.clear_archived_anchors();
@@ -4551,7 +4553,8 @@ impl Model {
                     row.erase(0, self.columns, self.style.erase(), self.content_stamp);
                     row.erase_wrap_suffix();
                 }
-                return true;
+                self.update_history_tails(0..self.screen.len());
+                return;
             }
             Edit::EraseScreen(range) => {
                 let first = if range == EraseRange::After { self.cursor_row } else { 0 };
@@ -4566,6 +4569,7 @@ impl Model {
                     row.erase(start, end, self.style.erase(), self.content_stamp);
                     if range == EraseRange::After { row.erase_wrap_suffix(); }
                 }
+                self.update_history_tails(first..last);
             }
             Edit::ClearScrollback => {
                 if self.parked.is_none() {
@@ -4578,7 +4582,7 @@ impl Model {
                     self.archived_cluster = None;
                     self.history.clear(self.screen.front_mut());
                 }
-                return true;
+                return;
             }
             Edit::EraseCells(count) => {
                 self.ensure_cursor();
@@ -4608,21 +4612,17 @@ impl Model {
                     row.set_promoted_wrap_padding(false);
                 }
                 if !insert && moves_content { self.restore_promoted_wrap_padding(); }
+                self.update_history_tails(self.cursor_row..self.cursor_row + 1);
             }
             Edit::ShiftRows { count, shift, down } => {
                 let top = if shift == RowShift::LineEdit { self.cursor_row } else { self.margin_top };
                 if !(self.margin_top..=self.margin_bottom).contains(&top) {
-                    return true;
+                    return;
                 }
                 self.scroll_region(top, self.margin_bottom, count, down, shift);
             }
             Edit::Margins { top, bottom } => {
-                let bottom = match scroll_margin_bottom(top, bottom, self.screen_rows) {
-                    Some(bottom) => bottom,
-                    None => {
-                        return false;
-                    }
-                };
+                let Some(bottom) = scroll_margin_bottom(top, bottom, self.screen_rows) else { return };
                 self.margin_top = top;
                 self.margin_bottom = bottom;
                 self.cursor_row = if self.origin { top } else { 0 };
@@ -4633,17 +4633,16 @@ impl Model {
             }
             Edit::ClearTab => {
                 self.tab_stops[self.column / 64] &= !(1 << (self.column % 64));
-                return true;
+                return;
             }
             Edit::ClearTabs => {
                 self.tab_stops = [0; 16];
-                return true;
+                return;
             }
         }
         self.clear_archived_anchors();
         self.cluster_row = 0;
         self.wrap_pending = false;
-        true
     }
 
     pub fn screen_state(&self) -> ScreenState {
@@ -4652,7 +4651,7 @@ impl Model {
             | ((self.application_cursor as u32) << 2)
             | ((self.application_keypad as u32) << 3)
             | ((self.bracketed_paste as u32) << 4);
-        let mouse_tracking = self.mouse_tracking | ((self.mouse_sgr as u32) << 31);
+        let mouse_tracking = self.mouse.packed();
         let mut hash = DefaultHasher::new();
         (
             self.layout_epoch,
@@ -4661,7 +4660,7 @@ impl Model {
             flags,
             self.cursor_shape,
             mouse_tracking,
-            self.mouse_generation,
+            self.mouse.generation,
         )
             .hash(&mut hash);
         for row in &self.screen {
@@ -4677,7 +4676,7 @@ impl Model {
             flags,
             cursor_shape: self.cursor_shape,
             mouse_tracking,
-            mouse_generation: self.mouse_generation,
+            mouse_generation: self.mouse.generation,
         }
     }
 
@@ -4753,8 +4752,7 @@ impl Model {
         let mut previous = None;
         let history_size = if self.parked.is_none() {
             self.history.edit_rows(|row| {
-                row.refresh_plain();
-                normalize_row(row, &mut previous);
+                row.prepare_position(&mut previous);
                 self.view_rows.push(view(row));
             });
             self.history.len()
@@ -4767,8 +4765,7 @@ impl Model {
             }
         }
         for row in &mut self.screen {
-            row.refresh_plain();
-            normalize_row(row, &mut previous);
+            row.prepare_position(&mut previous);
             self.view_rows.push(view(row));
         }
         let empty = history_size == 0
@@ -4792,8 +4789,8 @@ impl Model {
                 | (if self.cursor_blink { 2 } else { 0 })
                 | (if self.parked.is_some() { 4 } else { 0 }),
             cursor_shape: self.cursor_shape,
-            mouse_tracking: self.mouse_tracking | ((self.mouse_sgr as u32) << 31),
-            mouse_generation: self.mouse_generation,
+            mouse_tracking: self.mouse.packed(),
+            mouse_generation: self.mouse.generation,
         })
     }
     pub fn creation_required(columns: usize, rows: usize, retained: usize) -> u64 {
@@ -4951,6 +4948,7 @@ impl Model {
             // Keep the established padding projection: the surviving item
             // retains its position, not every display cell before it.
         }
+        self.update_history_tails(self.cursor_row..self.cursor_row + 1);
     }
 
     fn shift_cursor_cells(&mut self, width: usize, insert: bool) {
@@ -5169,7 +5167,6 @@ impl Model {
     ) -> Result<u64, i32> {
         let prepared = &self.prepared;
         if prepared.valid
-            && prepared.generation == self.generation
             && prepared.operation == operation
             && prepared.source == source
             && prepared.flags == flags
@@ -5182,7 +5179,6 @@ impl Model {
         let required = self.estimate_operation(operation, source, payload, flags)?;
         if payload.len() <= self.prepared.payload.len() {
             self.prepared.payload[..payload.len()].copy_from_slice(payload);
-            self.prepared.generation = self.generation;
             self.prepared.operation = operation;
             self.prepared.source = source;
             self.prepared.flags = flags;
@@ -5243,11 +5239,12 @@ impl Model {
         let mut screen_changes = 0;
         let mut restores_initial_parked_page = false;
         if operation == 0 {
-            if (self.finished && source != 2) || payload.len() > 1024 * 1024 {
+            crate::check_receive_length(payload.len())?;
+            if self.finished && source != 2 {
                 return Err(UNSUPPORTED);
             }
-            let mut probe = Probe::from_source(source, self);
-            probe.decode_source(&self.sources[source], payload, false)?;
+            let mut probe = Probe::new(self);
+            probe.decode_source(source, payload, false)?;
             if probe.reply_count + pending_replies > MAX_REPLIES {
                 return Err(4);
             }
@@ -5256,14 +5253,10 @@ impl Model {
             screen_changes = probe.screen_changes as u64;
             restores_initial_parked_page = probe.restores_initial_parked_page;
         } else if operation == 1 {
-            let mut probe = Probe::from_source(0, self);
-            #[cfg(all(test, windows))]
-            check_eof_converter(&self.sources[0], EofConverterWalk::Estimate(0))?;
-            probe.decode_source(&self.sources[0], &[], true)?;
-            probe.replace_source(1);
-            #[cfg(all(test, windows))]
-            check_eof_converter(&self.sources[1], EofConverterWalk::Estimate(1))?;
-            probe.decode_source(&self.sources[1], &[], true)?;
+            let mut probe = Probe::new(self);
+            for index in REMOTE_SOURCES {
+                probe.decode_source(index, &[], true)?;
+            }
             restores_initial_parked_page = probe.restores_initial_parked_page;
             screen_changes = probe.screen_changes as u64;
         }
@@ -5357,10 +5350,6 @@ impl Drop for Model {
         LIVE_MODELS.fetch_sub(1, Ordering::Relaxed);
     }
 }
-fn normalize_row(row: &mut Row, previous: &mut Option<RowContinuation>) {
-    if let Some(prior) = *previous { row.start_after(prior); }
-    *previous = Some(row.continuation());
-}
 fn view(r: &Row) -> RowView {
     RowView {
         id: r.id,
@@ -5378,31 +5367,6 @@ fn view(r: &Row) -> RowView {
         soft_wrap: r.soft as u32,
     }
 }
-// Match the managed parser: ESC inside OSC ends the ignored string and the
-// next scalar is interpreted as an ordinary ESC continuation, not only ST.
-fn consume_control_string(parser: &mut ControlParser, scalar: u32) -> Result<bool, i32> {
-    let ControlParser { escape, osc, string_bytes } = parser;
-    if *escape == ParserState::StringEscape {
-        *escape = ParserState::Escape;
-        return Ok(false);
-    }
-    if *escape != ParserState::String {
-        return Ok(false);
-    }
-    if matches!(scalar, 24 | 26) || (scalar == 7 && *osc) {
-        *escape = ParserState::Ground;
-    } else if scalar == 27 {
-        *escape = ParserState::StringEscape;
-    } else {
-        *string_bytes += char::from_u32(scalar)
-            .unwrap_or(char::REPLACEMENT_CHARACTER)
-            .len_utf8();
-        if *string_bytes > 1024 * 1024 {
-            return Err(RESOURCE);
-        }
-    }
-    Ok(true)
-}
 
 fn is_control(scalar: u32) -> bool {
     scalar < 32 || (127..=159).contains(&scalar)
@@ -5410,16 +5374,23 @@ fn is_control(scalar: u32) -> bool {
 
 enum Unit {
     Ignored,
+    StringEnd(StringFamily, StringEnd),
+    Cancel,
     Bell,
     Graphic,
     Control,
     Escape(Escape),
-    SaveCursor,
-    RestoreCursor,
+    Modes([Option<Mode>; 32], bool, Option<csi::Marker>),
     Csi(Csi, csi::Marker),
 }
 
 impl Unit {
+    fn cursor_save_restore(save: bool, marker: Option<csi::Marker>) -> Self {
+        let mut modes = [None; 32];
+        modes[0] = Some(Mode::ScreenCursor(CursorMode::SaveRestore));
+        Self::Modes(modes, save, marker)
+    }
+
     fn edits_row_columns(&self) -> bool {
         matches!(self, Self::Csi(Csi::Edit(Edit::EraseRow(_) | Edit::EraseCells(_) | Edit::ShiftCells { .. }), _))
     }
@@ -5482,21 +5453,40 @@ fn interpret_scalar(
     mut parameters: Parameters<'_>,
     style: Style,
 ) -> Result<Unit, i32> {
-    if parser.escape == ParserState::StringEscape {
+    let ControlParser { escape, string_bytes } = parser;
+    if let ParserState::StringEscape(family) = *escape {
         parameters.clear();
+        if scalar == 92 {
+            *escape = ParserState::Ground;
+            return Ok(Unit::StringEnd(family, StringEnd::St));
+        }
+        // A non-ST escape starts a new command using the same ESC.
+        *escape = ParserState::Escape;
     }
-    if consume_control_string(parser, scalar)? {
+    if matches!(scalar, 24 | 26) {
+        *escape = ParserState::Ground;
+        return Ok(Unit::Cancel);
+    }
+    if let ParserState::String(family) = *escape {
+        match scalar {
+            7 if family == StringFamily::Osc => {
+                *escape = ParserState::Ground;
+                return Ok(Unit::StringEnd(family, StringEnd::Bel));
+            }
+            27 => *escape = ParserState::StringEscape(family),
+            _ => {
+                *string_bytes += char::from_u32(scalar).unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8();
+                if *string_bytes > 1024 * 1024 {
+                    return Err(RESOURCE);
+                }
+            }
+        }
         return Ok(Unit::Ignored);
     }
-    let ControlParser { escape, osc, string_bytes } = parser;
     match scalar {
         27 => {
             *escape = ParserState::Escape;
             parameters.clear();
-            return Ok(Unit::Ignored);
-        }
-        24 | 26 => {
-            *escape = ParserState::Ground;
             return Ok(Unit::Ignored);
         }
         7 => return Ok(Unit::Bell),
@@ -5507,19 +5497,18 @@ fn interpret_scalar(
     match *escape {
         ParserState::Ground => return Ok(Unit::Graphic),
         ParserState::Escape => {
+            if let Some(family) = StringFamily::introduced_by(scalar) {
+                *escape = ParserState::String(family);
+                *string_bytes = 0;
+                return Ok(Unit::Ignored);
+            }
             *escape = ParserState::Ground;
             match scalar {
                 91 => *escape = ParserState::Csi,
-                93 | 80 | 88 | 94 | 95 => {
-                    *escape = ParserState::String;
-                    *osc = scalar == 93;
-                    *string_bytes = 0;
-                }
                 92 => {}
                 68 | 69 => return Ok(Unit::Escape(Escape::Index(scalar == 69))),
                 77 => return Ok(Unit::Escape(Escape::ReverseIndex)),
-                55 => return Ok(Unit::SaveCursor),
-                56 => return Ok(Unit::RestoreCursor),
+                55 | 56 => return Ok(Unit::cursor_save_restore(scalar == 55, None)),
                 72 => return Ok(Unit::Escape(Escape::Tab)),
                 61 | 62 => return Ok(Unit::Escape(Escape::Keypad(scalar == 61))),
                 99 => return Ok(Unit::Escape(Escape::Reset)),
@@ -5620,7 +5609,7 @@ fn legacy_vt_byte(escape: ParserState, byte: Option<u8>) -> bool {
     // controls literally so SO and SI in payload cannot change the decoder.
     byte.map_or(false, |b| match escape {
         ParserState::Ground => false,
-        ParserState::String => b < 0x20,
+        ParserState::String(_) => b < 0x20,
         _ => b.is_ascii() && !matches!(b, 14 | 15),
     })
 }
@@ -5662,8 +5651,8 @@ struct Probe<'a> {
 }
 
 impl<'a> Probe<'a> {
-    fn from_source(source: usize, model: &'a Model) -> Self {
-        let mut result = Self {
+    fn new(model: &'a Model) -> Self {
+        Self {
             model,
             alternate_active: model.parked.is_some(),
             screen_changes: 0,
@@ -5683,12 +5672,10 @@ impl<'a> Probe<'a> {
             parser: ControlParser::default(),
             parameters: [0; 4096],
             parameter_count: 0,
-        };
-        result.replace_source(source);
-        result
+        }
     }
 
-    fn replace_source(&mut self, index: usize) {
+    fn select_source(&mut self, index: usize) -> &'a Source {
         let source = &self.model.sources[index];
         self.pending = source.pending;
         self.started = source.started;
@@ -5697,6 +5684,7 @@ impl<'a> Probe<'a> {
         self.parameters[..self.parameter_count].copy_from_slice(&source.parameters);
         self.previous = source.previous;
         self.charset = self.model.charsets[charset_slot(index)];
+        source
     }
 
     fn graphic(&mut self, c: u32) -> Result<(), i32> {
@@ -5710,9 +5698,16 @@ impl<'a> Probe<'a> {
         Ok(())
     }
 
-    fn decode_source(&mut self, _source: &Source, payload: &[u8], flush: bool) -> Result<(), i32> {
+    fn decode_source(&mut self, index: usize, payload: &[u8], flush: bool) -> Result<(), i32> {
+        let source = self.select_source(index);
+        #[cfg(all(test, windows))]
+        if flush {
+            check_eof_converter(source, EofConverterWalk::Estimate(index))?;
+        }
+        #[cfg(not(windows))]
+        let _ = source;
         #[cfg(windows)]
-        if let Some(legacy) = &_source.legacy {
+        if let Some(legacy) = &source.legacy {
             return LegacyBatch::Estimate(legacy).decode(payload, flush, self.parser.escape, |event, _| {
                 match event {
                     Event::Character(unit) => self.emit(unit.scalar())?,
@@ -5777,8 +5772,7 @@ impl<'a> Probe<'a> {
         .map_err(|_| UNSUPPORTED)?;
         match unit {
             Unit::Escape(Escape::Designate(slot, graphics)) => self.charset.designate(slot, graphics),
-            Unit::SaveCursor | Unit::Csi(Csi::SaveCursor, _) => self.save_cursor(),
-            Unit::RestoreCursor | Unit::Csi(Csi::RestoreCursor, _) => self.restore_cursor(),
+            Unit::Modes(modes, set, _) => self.apply_modes(modes, set)?,
             Unit::Escape(Escape::Reset) => {
                 self.charset = Charset::default();
                 self.saved = PerScreen::default();
@@ -5787,11 +5781,6 @@ impl<'a> Probe<'a> {
                     alternate: Some(MAX_FORMATS_PER_COLUMN),
                 };
                 self.alternate_active = false;
-            }
-            Unit::Csi(Csi::Modes(modes, set), _) => {
-                for mode in modes.into_iter().flatten() {
-                    if let Mode::ScreenCursor(mode) = mode { self.set_cursor_mode(mode, set)?; }
-                }
             }
             Unit::Csi(Csi::Reset, _) => {
                 self.charset = Charset::default();
@@ -5854,9 +5843,20 @@ enum CursorMode {
 // Estimate and Execute must agree on the screen owning each command, even
 // when a repeated mode changes a save without switching screens.
 trait CursorCommands {
+    fn set_display_mode(&mut self, mode: DisplayMode, set: bool);
     fn save_cursor(&mut self);
     fn restore_cursor(&mut self);
     fn switch_screen(&mut self, enable: bool, clear_alternate: bool) -> Result<(), i32>;
+
+    fn apply_modes(&mut self, modes: [Option<Mode>; 32], set: bool) -> Result<(), i32> {
+        for mode in modes.into_iter().flatten() {
+            match mode {
+                Mode::ScreenCursor(mode) => self.set_cursor_mode(mode, set)?,
+                Mode::Display(mode) => self.set_display_mode(mode, set),
+            }
+        }
+        Ok(())
+    }
 
     fn set_cursor_mode(&mut self, mode: CursorMode, set: bool) -> Result<(), i32> {
         match mode {
@@ -5878,6 +5878,34 @@ trait CursorCommands {
 }
 
 impl CursorCommands for Model {
+    fn set_display_mode(&mut self, mode: DisplayMode, set: bool) {
+        match mode {
+            DisplayMode::Wrap => {
+                self.auto_wrap = set;
+                self.reconcile_cursor_modes();
+            }
+            DisplayMode::Cursor => self.cursor_visible = set,
+            DisplayMode::Paste => self.bracketed_paste = set,
+            DisplayMode::Newline => self.line_feed_returns = set,
+            DisplayMode::Insert => self.insert = set,
+            DisplayMode::ApplicationCursor => self.application_cursor = set,
+            DisplayMode::Mouse(tracking) => {
+                self.mouse.update(if set { tracking } else { 0 }, self.mouse.sgr);
+            }
+            DisplayMode::MouseCoordinates => {
+                self.mouse.update(self.mouse.tracking, set);
+            }
+            DisplayMode::Origin => {
+                self.clear_archived_anchors();
+                self.origin = set;
+                self.cursor_row = if set { self.margin_top } else { 0 };
+                self.column = 0;
+                self.cluster_row = 0;
+                self.wrap_pending = false;
+            }
+        }
+    }
+
     fn save_cursor(&mut self) {
         *self.saved.active(self.parked.is_some()) = SavedCursor {
             position: Some(self.capture_position()),
@@ -5958,6 +5986,8 @@ impl CursorCommands for Model {
 }
 
 impl CursorCommands for Probe<'_> {
+    fn set_display_mode(&mut self, _: DisplayMode, _: bool) {}
+
     fn save_cursor(&mut self) {
         *self.saved.active(self.alternate_active) = self.charset;
     }
@@ -5988,6 +6018,12 @@ impl CursorCommands for Probe<'_> {
 
 #[derive(Clone, Copy)]
 enum Mode {
+    ScreenCursor(CursorMode),
+    Display(DisplayMode),
+}
+
+#[derive(Clone, Copy)]
+enum DisplayMode {
     Wrap,
     Cursor,
     Paste,
@@ -5995,16 +6031,12 @@ enum Mode {
     Origin,
     Insert,
     ApplicationCursor,
-    ScreenCursor(CursorMode),
     Mouse(u32),
     MouseCoordinates,
 }
 enum Csi {
     Ignored,
-    SaveCursor,
-    RestoreCursor,
     Rendition(Style),
-    Modes([Option<Mode>; 32], bool),
     Reset,
     Edit(Edit),
     Reply(Reply),

@@ -405,6 +405,57 @@ fn recorded_string(page: u32, kana: bool, chunks: &[(u32, &[u8])], visible: &str
 }
 
 #[test]
+fn string_boundaries_preserve_each_recording_and_bell_at_every_split() {
+    for (intro, family) in [(b']', "OSC"), (b'P', "DCS"), (b'X', "SOS"), (b'^', "PM"), (b'_', "APC")] {
+        let prefix = [27, intro, b'x'];
+        let fragment = format!("!![[FRG:hex=1B{intro:02X}78]]!!");
+        let bell = if intro == b']' {
+            "!![[OSC:\"x\",end=BEL]]!!".to_owned()
+        } else {
+            format!("!![[{family}:\"x\\u0007\",end=ST]]!!")
+        };
+        for (tail, marker) in [
+            (&b"\x1b\\"[..], format!("!![[{family}:\"x\",end=ST]]!!")),
+            (if intro == b']' { b"\x07".as_slice() } else { b"\x07\x1b\\" }, bell),
+            (b"\x18", format!("{fragment}!![[CAN]]!!")),
+            (b"\x1a", format!("{fragment}!![[SUB]]!!")),
+            (b"\x1b[31m", format!("{fragment}!![[SGR:31]]!!")),
+            (b"\xff\x1b\\", format!("{fragment}!![[BAD:hex=FF]]!!!![[FRG:hex=1B5C]]!!")),
+        ] {
+            let input = [prefix.as_slice(), tail, b"Z\x07"].concat();
+            for split in 0..=input.len() {
+                let mut s = Session::new(0, false);
+                s.receive(0, &input[..split]);
+                s.receive(0, &input[split..]);
+                assert_eq!(s.row(), "Z");
+                let out = s.cutoff();
+                assert_eq!(out.raw, input);
+                assert_eq!(out.text, format!("{marker}Z!![[BEL]]!!").as_bytes(), "{family} split {split}");
+                assert_eq!(out.terminal, b"Z\0");
+                assert_eq!(out.bells, 1);
+            }
+        }
+        let mut s = Session::new(0, false);
+        s.receive(0, &prefix);
+        let first = s.cutoff();
+        assert_eq!(first.raw, prefix);
+        assert_eq!(first.text, fragment.as_bytes());
+        assert!(first.terminal.is_empty());
+        assert_eq!(first.bells, 0);
+        s.begin(3);
+        s.receive(0, b"y\x1b\\Z");
+        s.eof();
+        s.eof();
+        assert_eq!(s.row(), "Z");
+        let last = s.cutoff();
+        assert_eq!(last.raw, b"y\x1b\\Z");
+        assert_eq!(last.text, b"!![[FRG:hex=791B5C]]!!Z");
+        assert_eq!(last.terminal, b"Z\0");
+        assert_eq!(last.bells, 0);
+    }
+}
+
+#[test]
 #[cfg(windows)]
 fn only_a_real_string_terminator_keeps_the_escape_in_the_string() {
     for (page, kana) in [(0, false), (932, false), (932, true), (50220, false), (50220, true)] {
@@ -1144,6 +1195,45 @@ fn a_string_terminator_interrupts_the_pending_jis_payload_character() {
     check_splits(50220, true, b"\x1b$B\x1b]$\x07$\"", "あ",
         r#"!![[ESC:"$B"]]!!!![[FRG:hex=1B5D]]!!!![[BAD:hex=24]]!!!![[FRG:hex=07]]!!あ"#,
         "あ");
+}
+
+#[test]
+#[cfg(windows)]
+fn refused_eof_preserves_both_remote_tails_in_data_then_stderr_order() {
+    for (page, data, stderr, text) in [
+        (0, &b"\xef\xbb\xbfA\xc3"[..], &b"\xef\xbb\xbfB\xe3\x81"[..],
+            "A!![[FRG:hex=C3]]!!B!![[FRG:hex=E381]]!!"),
+        (50220, b"A\x1b$B$", b"B\x1b$B%",
+            r#"A!![[ESC:"$B"]]!!!![[FRG:hex=24]]!!B!![[ESC:"$B"]]!!!![[FRG:hex=25]]!!"#),
+    ] {
+        let mut s = Session::new(page, false);
+        s.receive(0, data);
+        s.receive(1, stderr);
+        s.echo(b"\xe4");
+        let handle = s.display.0;
+        let mut estimate = 0;
+        let mut refused = MaybeUninit::uninit();
+        unsafe {
+            assert_eq!(tc_preflight(handle, 1, 0, std::ptr::null(), 0, s.receive_flags(), &mut estimate), 0);
+            assert_eq!(tc_set_limit(handle, estimate - 1), 0);
+            assert_eq!(tc_complete(handle, s.receive_flags(), refused.as_mut_ptr()), 2);
+            let effect = refused.assume_init();
+            assert_eq!((effect.observation_count, effect.text_length, effect.terminal_length), (0, 0, 0));
+            assert_eq!(tc_set_limit(handle, u64::MAX), 0);
+        }
+        assert_eq!(s.row(), "AB");
+        s.eof();
+        assert_eq!(s.row(), "AB��");
+        let observed = s.output.decoded.len();
+        s.eof();
+        assert_eq!(s.output.decoded.len(), observed);
+        s.echo(b"\xb8\xad");
+        assert_eq!(s.row(), "AB��中");
+        let out = s.cutoff();
+        assert_eq!(out.raw, [data, stderr].concat());
+        assert_eq!(std::str::from_utf8(&out.text).unwrap(), text);
+        assert_eq!(out.terminal, b"A\0B\0\xfd\xff\xfd\xff\x2d\x4e");
+    }
 }
 
 #[test]

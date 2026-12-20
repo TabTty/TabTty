@@ -14,6 +14,7 @@ pub struct Parameters {
 
 #[repr(C)]
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct Plan {
     read_limit: i32,
     file_data: i32,
@@ -53,8 +54,17 @@ pub(super) enum Response {
     Attributes,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Arguments {
+    OnePath,
+    TwoPaths,
+    OneHandle,
+    HandleAndBlock,
+}
+
 pub(super) struct Operation {
     wire: u8,
+    arguments: Arguments,
     pub file_data: bool,
     mutation: bool,
     pub response: Response,
@@ -63,27 +73,28 @@ pub(super) struct Operation {
 // Keep the adapter command in the ledger. OPEN has two meanings on the wire.
 // Only namespace mutations require an unknown-outcome decision on a lost reply.
 pub(super) fn operation(command: i32) -> Option<Operation> {
+    use Arguments::*;
     use Response::*;
-    let (wire, file_data, mutation, response) = match command {
-        RESOLVE => (16, false, false, Path),
-        STAT => (7, false, false, Attributes),
-        OPEN_DIRECTORY => (11, false, false, Handle),
-        READ_DIRECTORY => (12, false, false, Directory),
-        OPEN_READ => (3, false, false, Handle),
-        CREATE_FILE => (3, false, true, Handle),
-        GET_ATTRIBUTES => (8, false, false, Attributes),
-        READ => (5, true, false, Data),
-        WRITE => (6, true, false, Status),
-        SET_TIME => (10, false, false, Status),
-        CLOSE => (4, false, false, Status),
-        CREATE_DIRECTORY => (14, false, true, Status),
-        REMOVE_FILE => (13, false, true, Status),
-        REMOVE_DIRECTORY => (15, false, true, Status),
-        RENAME => (18, false, true, Status),
-        REPLACE => (200, false, true, Status),
+    let (wire, arguments, file_data, mutation, response) = match command {
+        RESOLVE => (16, OnePath, false, false, Path),
+        STAT => (7, OnePath, false, false, Attributes),
+        OPEN_DIRECTORY => (11, OnePath, false, false, Handle),
+        READ_DIRECTORY => (12, OneHandle, false, false, Directory),
+        OPEN_READ => (3, OnePath, false, false, Handle),
+        CREATE_FILE => (3, OnePath, false, true, Handle),
+        GET_ATTRIBUTES => (8, OneHandle, false, false, Attributes),
+        READ => (5, OneHandle, true, false, Data),
+        WRITE => (6, HandleAndBlock, true, false, Status),
+        SET_TIME => (10, OneHandle, false, false, Status),
+        CLOSE => (4, OneHandle, false, false, Status),
+        CREATE_DIRECTORY => (14, OnePath, false, true, Status),
+        REMOVE_FILE => (13, OnePath, false, true, Status),
+        REMOVE_DIRECTORY => (15, OnePath, false, true, Status),
+        RENAME => (18, TwoPaths, false, true, Status),
+        REPLACE => (200, TwoPaths, false, true, Status),
         _ => return None,
     };
-    Some(Operation { wire, file_data, mutation, response })
+    Some(Operation { wire, arguments, file_data, mutation, response })
 }
 
 // A size pass reserves no request ID and holds no file or path bytes.
@@ -118,6 +129,7 @@ impl Body<'_> {
 
 fn build(
     args: &Parameters,
+    operation: Option<Operation>,
     id: u32,
     target: &[u8],
     data: &[u8],
@@ -131,25 +143,19 @@ fn build(
         body.bytes(&[1])?;
         return body.number(3);
     }
-    let op = operation(args.command).ok_or(-1)?;
+    let op = operation.ok_or(-1)?;
     if args.command == REPLACE && args.can_replace != 1 {
         return Err(-3);
     }
     plan.mutation = op.mutation as i32;
     plan.file_data = op.file_data as i32;
-    if matches!(
-        args.command,
-        READ_DIRECTORY | GET_ATTRIBUTES | READ | WRITE | SET_TIME | CLOSE
-    ) {
-        if target.len() > MAX_HANDLE {
-            return Err(-1);
-        }
-    } else if target.contains(&0) || (matches!(args.command, RENAME | REPLACE) && data.contains(&0))
-    {
-        return Err(-2);
-    }
-    if !matches!(args.command, WRITE | RENAME | REPLACE) && !data.is_empty() {
-        return Err(-1);
+    use Arguments::*;
+    match op.arguments {
+        OneHandle | HandleAndBlock if target.len() > MAX_HANDLE => return Err(-1),
+        OnePath | TwoPaths if target.contains(&0) => return Err(-2),
+        TwoPaths if data.contains(&0) => return Err(-2),
+        OnePath | OneHandle if !data.is_empty() => return Err(-1),
+        _ => (),
     }
     body.bytes(&[op.wire])?;
     if id == 0 && body.output.is_some() {
@@ -160,8 +166,10 @@ fn build(
         body.string(b"posix-rename@openssh.com")?;
     }
     body.string(target)?;
+    if op.arguments == TwoPaths {
+        return body.string(data);
+    }
     match args.command {
-        RENAME | REPLACE => body.string(data),
         SET_TIME => {
             let accessed = if args.has_accessed != 0 {
                 args.accessed
@@ -172,12 +180,12 @@ fn build(
             body.number(u32::try_from(accessed).map_err(|_| -6)?)?;
             body.number(u32::try_from(args.modified).map_err(|_| -6)?)
         }
-        READ | WRITE => {
+        _ if op.file_data => {
             if args.offset < 0 {
                 return Err(-4);
             }
             body.bytes(&args.offset.to_be_bytes())?;
-            if args.command == READ {
+            if op.arguments == OneHandle {
                 if !(1..=MAX_BLOCK as i32).contains(&args.count) {
                     return Err(-5);
                 }
@@ -221,8 +229,13 @@ pub unsafe extern "C" fn tc_sftp_request(
     capacity: usize,
     plan: &mut Plan,
 ) -> i32 {
-    if data_len > MAX_BLOCK {
-        return if args.command == WRITE { -5 } else { -2 };
+    let op = operation(args.command);
+    if op.as_ref().is_some_and(|o| o.arguments == Arguments::HandleAndBlock) {
+        if data_len > MAX_BLOCK {
+            return -5;
+        }
+    } else if data_len > MAX_PATH {
+        return -2;
     }
     if target_len > MAX_PATH {
         return -2;
@@ -249,7 +262,7 @@ pub unsafe extern "C" fn tc_sftp_request(
         used: 0,
     };
     *plan = Plan::default();
-    match build(args, id, target, data, &mut body, plan) {
+    match build(args, op, id, target, data, &mut body, plan) {
         Ok(()) => body.used as i32,
         Err(code) => code,
     }
@@ -260,8 +273,7 @@ mod tests {
     use super::*;
 
     fn request(args: Parameters, target: &[u8], data: &[u8]) -> Result<(Plan, Vec<u8>), i32> {
-        let mut plan = Plan::default();
-        let mut make = |id, output, capacity| unsafe {
+        let make = |id, output, capacity, plan: &mut Plan| unsafe {
             tc_sftp_request(
                 &args,
                 id,
@@ -271,15 +283,21 @@ mod tests {
                 data.len(),
                 output,
                 capacity,
-                &mut plan,
+                plan,
             )
         };
-        let length = make(0, std::ptr::null_mut(), 0);
+        let mut measured = Plan::default();
+        let mut plan = Plan::default();
+        let length = make(0, std::ptr::null_mut(), 0, &mut measured);
+        let id = if args.command == INIT { 0 } else { 0x01020304 };
         if length < 0 {
+            let mut out = vec![0; MAX_BODY as usize];
+            assert_eq!(make(id, out.as_mut_ptr(), out.len(), &mut plan), length);
             return Err(length);
         }
         let mut out = vec![0; length as usize];
-        assert_eq!(make(0x01020304, out.as_mut_ptr(), out.len()), length);
+        assert_eq!(make(id, out.as_mut_ptr(), out.len(), &mut plan), length);
+        assert_eq!(plan, measured);
         Ok((plan, out))
     }
 
@@ -497,43 +515,60 @@ mod tests {
     }
 
     #[test]
-    fn path_bounds_apply_to_both_names_while_handles_remain_opaque() {
+    fn rename_paths_share_the_path_bound_and_reject_nul() {
+        for command in [RENAME, REPLACE] {
+            let run = |target: &[u8], data: &[u8]| {
+                request(Parameters { command, can_replace: 1, ..Parameters::default() }, target, data)
+            };
+            for len in [32767, 32768, 32769] {
+                let path = vec![b'p'; len];
+                for (a, b) in [(&path[..], &b"b"[..]), (&b"a"[..], &path[..])] {
+                    let result = run(a, b);
+                    if len <= 32768 {
+                        let (_, out) = result.unwrap();
+                        assert!(out.ends_with(b));
+                        assert!(out[..out.len() - b.len() - 4].ends_with(a));
+                    } else {
+                        assert_eq!(result.err(), Some(-2));
+                    }
+                }
+            }
+            assert_eq!(run(b"a\0x", b"b").err(), Some(-2));
+            assert_eq!(run(b"a", b"b\0x").err(), Some(-2));
+        }
+    }
+
+    #[test]
+    fn handle_block_and_argument_errors_keep_their_precedence() {
         let run = |command, target: &[u8], data: &[u8]| {
-            request(
-                Parameters {
-                    command,
-                    ..Parameters::default()
-                },
-                target,
-                data,
-            )
+            request(Parameters { command, count: 1, ..Parameters::default() }, target, data)
         };
-        assert_eq!(run(2, b"x\0y", &[]).err(), Some(-2));
-        assert_eq!(run(15, b"x", b"y\0z").err(), Some(-2));
-        assert_eq!(run(15, b"x", &vec![1; 32769]).err(), Some(-2));
-        assert!(run(1, &vec![1; 32768], &[]).is_ok());
-        assert_eq!(run(1, &vec![1; 32769], &[]).err(), Some(-2));
-        assert!(run(7, &[0; 256], &[]).is_ok());
-        assert!(run(7, &[0; 257], &[]).is_err());
+        for command in [READ_DIRECTORY, GET_ATTRIBUTES, READ, WRITE, SET_TIME, CLOSE] {
+            let data: &[u8] = if command == WRITE { &[0] } else { &[] };
+            for len in [255, 256, 257] {
+                let result = run(command, &vec![0; len], data);
+                assert_eq!(result.err(), (len > 256).then_some(-1));
+            }
+        }
+        for len in [32767, 32768, 32769] {
+            let result = run(WRITE, b"h\0x", &vec![0; len]);
+            assert_eq!(result.err(), (len > 32768).then_some(-5));
+            let read = Parameters { command: READ, count: len as i32, ..Parameters::default() };
+            assert_eq!(request(read, b"h", &[]).err(), (len > 32768).then_some(-5));
+        }
+        let long = vec![1; 32769];
+        assert_eq!(run(WRITE, &long, &long).err(), Some(-5));
+        assert_eq!(run(REPLACE, b"\0", &long).err(), Some(-2));
+        assert_eq!(run(REPLACE, b"\0", b"\0").err(), Some(-3));
+        assert_eq!(run(STAT, b"x\0y", b"extra").err(), Some(-2));
+        assert_eq!(run(STAT, b"x", b"extra").err(), Some(-1));
+        assert_eq!(run(CLOSE, b"h", b"extra").err(), Some(-1));
+        assert_eq!(run(INIT, b"x", &[]).err(), Some(-1));
     }
 
     #[test]
     fn init_offers_v3_without_a_request_id() {
-        let mut out = [0; 5];
-        let size = unsafe {
-            tc_sftp_request(
-                &Parameters::default(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                out.as_mut_ptr(),
-                out.len(),
-                &mut Plan::default(),
-            )
-        };
-        assert_eq!(size, 5);
+        let (_, out) = request(Parameters::default(), &[], &[]).unwrap();
         assert_eq!(out, [1, 0, 0, 0, 3]);
     }
 }

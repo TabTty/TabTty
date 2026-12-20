@@ -34,10 +34,31 @@ internal static class SftpNameTests
             await profile.SaveNewAsync(path, token);
             await using var session = await TerminalSession.ConnectAsync(path, token, interaction);
             using var client = await session.OpenFileTransferAsync(token);
+            await CheckFirstRequestIdAsync(client, token);
             CheckNames(client, encoding);
             if (encoding == "jis") await UndecodableEntryKeepsItsWireNameAsync(client, token);
         }
         Console.WriteLine("PASS strict SFTP name and path conversion in JIS, CP932, EUC-JP and UTF-8");
+    }
+
+    private static async Task CheckFirstRequestIdAsync(SftpClient client, CancellationToken token)
+    {
+        try
+        {
+            await client.RenameAsync([97], [98, 0], false, token);
+            throw new InvalidOperationException("Accepted a NUL in the second path.");
+        }
+        catch (SftpException error) when (error.Failure == SftpFailure.InvalidName) { }
+        try
+        {
+            await client.WriteAsync([0], 0, new byte[32769], token);
+            throw new InvalidOperationException("Accepted an oversized WRITE.");
+        }
+        catch (ArgumentOutOfRangeException error) when (error.ParamName == "data") { }
+
+        var first = await client.ResolveAsync("/fixture-request-id"u8.ToArray(), token);
+        if (!first.AsSpan().SequenceEqual("/1"u8))
+            throw new InvalidOperationException("Rejected or sized requests consumed the first SFTP ID.");
     }
 
     private static async Task UndecodableEntryKeepsItsWireNameAsync(SftpClient client, CancellationToken token)

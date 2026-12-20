@@ -329,6 +329,23 @@ fn last_save_is_shared_by_inputs_but_restore_changes_only_the_requesting_input()
 }
 
 #[test]
+fn cursor_modes_before_and_after_a_screen_change_run_in_wire_order() {
+    for bytewise in [false, true] {
+        let mut s = Session::new(0, false);
+        let normal = b"A\x1b(0\x1b[?1048;47;1048hX\x1b(B\x1b[?1048;47;1048lq";
+        s.receive_script(normal, bytewise);
+        assert_eq!(s.row(), "A─");
+        let alternate = b"\x1b[?47h\x1b(B\x1b8q";
+        s.receive_script(alternate, bytewise);
+        assert_eq!(s.row(), "─");
+        check_recording(&s.cutoff(), &[&normal[..], alternate].concat(), concat!(
+            r#"A!![[ESC:"(0"]]!!!![[SM:?1048;47;1048]]!!X!![[ESC:"(B"]]!!"#,
+            r#"!![[RM:?1048;47;1048]]!!─!![[SM:?47]]!!!![[ESC:"(B"]]!!!![[ESC:"8"]]!!─"#,
+        ), "A\r\nX\r\n─\r\n─");
+    }
+}
+
+#[test]
 fn mode_1049_restores_the_normal_save_after_entering_via_mode_47() {
     let input = b"A\x1b(0\x1b7\x1b(B\x1b[6G\x1b[?47hX\x1b[s\x1b[?1049lq\x1b(B\x1b[6G\x1b[uq";
     let text = concat!(

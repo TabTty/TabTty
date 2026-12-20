@@ -1,5 +1,6 @@
+use crate::encoding::LegacyEncoding;
 #[cfg(windows)]
-use crate::windows_icu;
+use crate::{encoding::IcuEncoding, windows_icu};
 
 pub(crate) const LIMIT: usize = 1024 * 1024;
 pub(crate) const SHIFT_KANA: u32 = 8;
@@ -22,9 +23,10 @@ pub(crate) fn encode(
     flags: u32,
     mut destination: Option<&mut [u8]>,
 ) -> Result<usize, i32> {
+    let encoding = LegacyEncoding::select(page)?;
     #[cfg(windows)]
-    if let Some(name) = icu_name(page, flags) {
-        return windows_icu::with_converter(name, |converter| {
+    if let LegacyEncoding::Icu(codec) = encoding {
+        return windows_icu::with_converter(codec.name(flags & SHIFT_KANA != 0), |converter| {
             // ICU can ignore some Unicode format characters. Validate every
             // scalar exactly before accepting any byte from the full conversion.
             let mut source = [0; 2];
@@ -37,7 +39,7 @@ pub(crate) fn encode(
                 let original = scalar.map_err(|_| 1)?.encode_utf16(source.0);
                 let count = converter.encode(original, bytes.0)?;
                 if count == 0
-                    || (page == 51932 && !euc_unit(&bytes.0[..count]))
+                    || !codec.accepts_unit(&bytes.0[..count])
                     || converter.decode(&bytes.0[..count], decoded.0)? != original.len()
                     || &decoded.0[..original.len()] != original
                 {
@@ -60,10 +62,7 @@ pub(crate) fn encode(
         });
     }
     #[cfg(not(windows))]
-    let _ = flags;
-    if !windows_page(page) {
-        return Err(1);
-    }
+    let _ = (encoding, flags);
     let mut length = 0;
     let mut encoded = [0; 2];
     let encoded = WipeOnDrop(&mut encoded);
@@ -116,22 +115,21 @@ pub(crate) fn visit_transmit_units(
         }
         Ok(())
     };
+    let encoding = LegacyEncoding::for_profile(page)?;
     #[cfg(windows)]
-    if let Some(name) = icu_name(page, flags) {
+    if let Some(LegacyEncoding::Icu(codec)) = encoding {
+        let name = codec.name(flags & SHIFT_KANA != 0);
         return visit_icu_output(name, input, |scalar, bytes| match scalar {
             Some(scalar) => unit(scalar, bytes, &mut position),
             None if encoded.get(position..) == Some(bytes) => Ok(()),
             None => Err(3),
         });
     }
-    if page != 0 && !windows_page(page) {
-        return Err(1);
-    }
     let mut bytes = [0; 4];
     let bytes = WipeOnDrop(&mut bytes);
     for scalar in char::decode_utf16(input.iter().copied()) {
         let scalar = scalar.map_err(|_| 1)?;
-        if page == 0 {
+        if encoding.is_none() {
             unit(scalar, scalar.encode_utf8(bytes.0).as_bytes(), &mut position)?;
         } else {
             let count = windows::encode(page, scalar, bytes.0)?;
@@ -151,11 +149,10 @@ pub(crate) fn closure(
     prefix: &[u8],
     output: &mut [u8],
 ) -> Result<usize, i32> {
-    if page != 50220 {
-        return Ok(0);
-    }
+    let encoding = LegacyEncoding::for_profile(page)?;
     #[cfg(windows)]
-    if let Some(name) = icu_name(page, flags) {
+    if let Some(LegacyEncoding::Icu(codec @ IcuEncoding::Jis)) = encoding {
+        let name = codec.name(flags & SHIFT_KANA != 0);
         let mut remaining = prefix;
         let mut written = 0;
         // Verify the submitted prefix one scalar at a time. Only the final codec reset can be returned.
@@ -172,8 +169,8 @@ pub(crate) fn closure(
         return Ok(written);
     }
     #[cfg(not(windows))]
-    let _ = (input, flags, prefix, output);
-    Err(1)
+    let _ = (encoding, input, flags, prefix, output);
+    Ok(0)
 }
 
 #[cfg(windows)]
@@ -200,46 +197,8 @@ fn visit_icu_output(
     })
 }
 
-fn windows_page(page: u32) -> bool {
-    matches!(
-        page, 437 | 737 | 775 | 850 | 852 | 855 | 857 | 860..=866 | 869 | 874 |
-        932 | 936 | 949 | 950 | 1250..=1258 | 20866 | 28591..=28599 | 28603 | 28605
-    )
-}
-
 #[cfg(windows)]
-pub(crate) fn supports(page: u32) -> bool {
-    windows_page(page) || icu_name(page, 0).is_some()
-}
-
-#[cfg(windows)]
-fn icu_name(page: u32, flags: u32) -> Option<&'static [u8]> {
-    match page {
-        51932 => Some(windows_icu::EUC_JP),
-        50220 if flags & SHIFT_KANA != 0 => Some(windows_icu::JIS_SHIFT_KANA),
-        50220 => Some(windows_icu::JIS_EIGHT_BIT_KANA),
-        _ => windows_icu::iso_name(page),
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn euc_unit(input: &[u8]) -> bool {
-    matches!(
-        input,
-        [0..=0x7f] | [0x8e, 0xa1..=0xdf] | [0xa1..=0xfe, 0xa1..=0xfe]
-    )
-}
-
-pub(crate) fn decode_windows_unit(page: u32, input: &[u8]) -> Option<u16> {
-    if windows_page(page) {
-        windows::decode(page, input)
-    } else {
-        None
-    }
-}
-
-#[cfg(windows)]
-mod windows {
+pub(crate) mod windows {
     use super::WipeOnDrop;
 
     #[link(name = "kernel32")]
@@ -264,7 +223,7 @@ mod windows {
         ) -> i32;
     }
 
-    pub(super) fn decode(page: u32, input: &[u8]) -> Option<u16> {
+    pub(crate) fn decode(page: u32, input: &[u8]) -> Option<u16> {
         let mut output = [0; 2];
         let output = WipeOnDrop(&mut output);
         let length = unsafe {
@@ -313,9 +272,6 @@ mod windows {
 
 #[cfg(not(windows))]
 mod windows {
-    pub(super) fn decode(_: u32, _: &[u8]) -> Option<u16> {
-        None
-    }
     pub(super) fn encode(_: u32, _: char, _: &mut [u8]) -> Result<usize, i32> {
         Err(1)
     }
@@ -337,10 +293,10 @@ mod tests {
     #[test]
     fn windows_mappings_leave_undefined_units_undefined() {
         for byte in [0xa0, 0xfd, 0xfe, 0xff] {
-            assert_eq!(decode_windows_unit(932, &[byte]), None);
+            assert_eq!(windows::decode(932, &[byte]), None);
         }
-        assert_eq!(decode_windows_unit(857, &[0xd5]), None);
-        assert_eq!(decode_windows_unit(950, &[0xa2, 0xa4]), Some(0x2550));
+        assert_eq!(windows::decode(857, &[0xd5]), None);
+        assert_eq!(windows::decode(950, &[0xa2, 0xa4]), Some(0x2550));
         assert_eq!(bytes(932, "\u{301c}", 0), Err(1));
     }
 

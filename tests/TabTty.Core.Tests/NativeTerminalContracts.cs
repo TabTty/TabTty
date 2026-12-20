@@ -109,12 +109,12 @@ internal static class NativeTerminalContracts
             .Where(import => import?.Value == "tabtty_terminal")
             .Select(import => import!.EntryPoint).ToHashSet(StringComparer.Ordinal);
         foreach (string entry in new[] { "tc_input_key", "tc_input_progress", "tc_transmit_boundaries", "tc_telnet_receive",
-            "tc_decode_legacy_component",
+            "tc_decode_legacy_component", "tc_serial_read_fault",
             "tc_receive_plan", "tc_feed", "tc_complete", "tc_part_begin", "tc_part_end_required", "tc_part_end" })
             if (!imports.Contains(entry) || !NativeLibrary.TryGetExport(library, entry, out _))
                 throw new InvalidOperationException($"Missing terminal import or export {entry}.");
         foreach (string entry in new[] { "tc_receive_only", "tc_encode_key", "tc_transmit_cutoff", "tc_negotiation_parse",
-            "tc_legacy_open", "tc_legacy_step", "tc_legacy_destroy", "tc_flush_text",
+            "tc_legacy_open", "tc_legacy_step", "tc_legacy_destroy", "tc_flush_text", "tc_serial_read_result",
             "tc_ssh_route_received", "tc_ssh_auth_eligible", "tc_ssh_auth_transition", "tc_ssh_auth_result" })
             if (imports.Contains(entry) || NativeLibrary.TryGetExport(library, entry, out _))
                 throw new InvalidOperationException($"Unexpected terminal import or export {entry}.");

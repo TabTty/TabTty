@@ -20,6 +20,17 @@ fn component(page: u32, bytes: &[u8]) -> Option<String> {
 }
 
 #[test]
+fn euc_jp_components_accept_only_the_supported_complete_units() {
+    assert_eq!(component(51932, b"A\x8e\xb6\xa4\xa2").as_deref(), Some("Aｶあ"));
+    for suffix in [&b"\x8e"[..], b"\x8e\xe0", b"\xa4", b"\x8f\xa2\xaf", b"\x80", b"\xff"] {
+        assert_eq!(component(51932, &[&b"A"[..], suffix].concat()), None);
+    }
+    for page in [0, 65001, 28602, u32::MAX] {
+        assert_eq!(component(page, b"A"), None);
+    }
+}
+
+#[test]
 fn legacy_components_end_atomically_with_fresh_codec_state() {
     assert_eq!(component(50220, b"valid\x1b("), None);
     assert_eq!(component(50220, b"\x1b$B$\"").as_deref(), Some("あ"));

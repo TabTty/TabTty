@@ -1,6 +1,5 @@
 //! Independent peer credit and outstanding reservations for one SSH channel.
 
-use super::ssh_transport::put_string;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PTY_SENT: u32 = 3;
@@ -103,9 +102,45 @@ pub extern "C" fn tc_ssh_shell_event(
     }
 }
 
+struct ChannelPacket<'a> {
+    output: &'a mut [u8],
+    used: usize,
+}
+
+impl ChannelPacket<'_> {
+    fn bytes(&mut self, data: &[u8]) {
+        let end = self.used + data.len();
+        self.output[self.used..end].copy_from_slice(data);
+        self.used = end;
+    }
+
+    fn number(&mut self, n: u32) {
+        self.bytes(&n.to_be_bytes());
+    }
+
+    fn string(&mut self, data: &[u8]) {
+        self.number(data.len() as u32);
+        self.bytes(data);
+    }
+
+    fn request(&mut self, peer: u32, name: &[u8], want_reply: bool) {
+        self.bytes(&[98]);
+        self.number(peer);
+        self.string(name);
+        self.bytes(&[want_reply as u8]);
+    }
+
+    fn dimensions(&mut self, columns: u32, rows: u32) {
+        for n in [columns, rows, 0, 0] {
+            self.number(n);
+        }
+    }
+}
+
 impl Startup {
     fn advance(
         &mut self,
+        packet: &mut ChannelPacket<'_>,
         event: u32,
         channel: u32,
         window: u32,
@@ -114,47 +149,37 @@ impl Startup {
         columns: u32,
         rows: u32,
         utf8: bool,
-    ) -> Option<Vec<u8>> {
-        let mut packet = Vec::with_capacity(128);
+    ) -> Option<usize> {
         match (self.phase, event) {
             (0, 0 | 1) if (event == 0) == (self.generation != 0) => {
-                packet.push(90);
-                put_string(&mut packet, b"session");
+                packet.bytes(&[90]);
+                packet.string(b"session");
                 for n in [channel, window, max_packet] {
-                    packet.extend_from_slice(&n.to_be_bytes());
+                    packet.number(n);
                 }
                 self.phase = if event == 0 { 1 } else { 2 };
             }
             (1 | 2, 2) => {
                 self.peer = channel;
-                packet.push(98);
-                packet.extend_from_slice(&channel.to_be_bytes());
                 if self.phase == 1 {
-                    put_string(&mut packet, b"pty-req");
-                    packet.push(1);
-                    put_string(&mut packet, term);
-                    for n in [columns, rows, 0, 0] {
-                        packet.extend_from_slice(&n.to_be_bytes());
-                    }
-                    put_string(&mut packet, if utf8 { &[42, 0, 0, 0, 1, 0] } else { &[0] });
+                    packet.request(channel, b"pty-req", true);
+                    packet.string(term);
+                    packet.dimensions(columns, rows);
+                    packet.string(if utf8 { &[42, 0, 0, 0, 1, 0] } else { &[0] });
                     self.phase = PTY_SENT;
                 } else {
-                    put_string(&mut packet, b"subsystem");
-                    packet.push(1);
-                    put_string(&mut packet, b"sftp");
+                    packet.request(channel, b"subsystem", true);
+                    packet.string(b"sftp");
                     self.phase = SUBSYSTEM_SENT;
                 }
             }
             (SHELL_GRANTED, 3) => {
-                packet.push(98);
-                packet.extend_from_slice(&self.peer.to_be_bytes());
-                put_string(&mut packet, b"shell");
-                packet.push(1);
+                packet.request(self.peer, b"shell", true);
                 self.phase = SHELL_SENT;
             }
             _ => return None,
         }
-        Some(packet)
+        Some(packet.used)
     }
 }
 
@@ -173,15 +198,24 @@ pub unsafe extern "C" fn tc_ssh_channel_startup(
     output: *mut u8,
     capacity: u32,
 ) -> i32 {
-    if term_len > 64 || (term_len != 0 && term.is_null()) || output.is_null() || capacity < 128 {
+    // The largest packet is a PTY request with a 64-byte name and IUTF8 (111 bytes).
+    const STARTUP_CAPACITY: usize = 128;
+    if term_len > 64 || output.is_null() || (capacity as usize) < STARTUP_CAPACITY {
         return -1;
     }
     let term = if term_len == 0 {
         &[]
     } else {
+        if term.is_null() || (term.addr() < output.addr().saturating_add(capacity as usize)
+            && output.addr() < term.addr().saturating_add(term_len as usize))
+        {
+            return -1;
+        }
         std::slice::from_raw_parts(term, term_len as usize)
     };
+    let output = std::slice::from_raw_parts_mut(output, STARTUP_CAPACITY);
     match state.advance(
+        &mut ChannelPacket { output, used: 0 },
         event,
         channel,
         window,
@@ -191,10 +225,7 @@ pub unsafe extern "C" fn tc_ssh_channel_startup(
         rows,
         utf8 != 0,
     ) {
-        Some(packet) => {
-            std::ptr::copy_nonoverlapping(packet.as_ptr(), output, packet.len());
-            packet.len() as i32
-        }
+        Some(size) => size as i32,
         None => -1,
     }
 }
@@ -730,13 +761,9 @@ pub unsafe extern "C" fn tc_ssh_channel_message(
 #[no_mangle]
 pub extern "C" fn tc_ssh_resize(peer: u32, columns: u32, rows: u32, packet: &mut [u8; 39]) -> i32 {
     if columns == 0 || rows == 0 { return 0; }
-    packet[0] = 98;
-    packet[1..5].copy_from_slice(&peer.to_be_bytes());
-    packet[5..9].copy_from_slice(&13u32.to_be_bytes());
-    packet[9..23].copy_from_slice(b"window-change\0");
-    packet[23..27].copy_from_slice(&columns.to_be_bytes());
-    packet[27..31].copy_from_slice(&rows.to_be_bytes());
-    packet[31..].fill(0);
+    let mut packet = ChannelPacket { output: packet, used: 0 };
+    packet.request(peer, b"window-change", false);
+    packet.dimensions(columns, rows);
     1
 }
 
@@ -1033,8 +1060,45 @@ mod shell_tests {
         }
     }
 
+    #[test]
+    fn startup_rejects_short_or_overlapping_storage_before_advancing() {
+        for utf8 in [0, 1] {
+            let mut state = Startup::default();
+            assert_ne!(tc_ssh_shell_begin(&mut state), 0);
+            assert_eq!(packet(&mut state, 0, 1).unwrap(),
+                b"\x5a\0\0\0\x07session\0\0\0\x01\0\x01\0\0\0\0\x80\0");
+            let term = [b'T'; 64];
+            let mut bytes = [0x55; 192];
+            let mut request = |name, output, capacity| unsafe {
+                tc_ssh_channel_startup(&mut state, 2, 7, 0, 0, name, 64, 80, 24, utf8, output, capacity)
+            };
+            let out = bytes.as_mut_ptr();
+            assert_eq!(request(term.as_ptr(), out, 127), -1);
+            assert_eq!(request(out.wrapping_add(127), out, 128), -1);
+            assert_eq!(request(out, out.wrapping_add(63), 128), -1);
+            assert_eq!(bytes, [0x55; 192]);
+            let mut expected = b"\x62\0\0\0\x07\0\0\0\x07pty-req\x01\0\0\0\x40".to_vec();
+            expected.extend_from_slice(&term);
+            expected.extend_from_slice(b"\0\0\0\x50\0\0\0\x18\0\0\0\0\0\0\0\0");
+            expected.extend_from_slice(if utf8 == 1 {
+                b"\0\0\0\x06\x2a\0\0\0\x01\0"
+            } else {
+                b"\0\0\0\x01\0"
+            });
+            assert_eq!(request(term.as_ptr(), out, 128), expected.len() as i32);
+            assert_eq!(&bytes[..expected.len()], expected);
+            assert!(bytes[expected.len()..].iter().all(|b| *b == 0x55));
+            assert_eq!(packet(&mut state, 2, 7), None);
+        }
+    }
+
     fn packet(state: &mut Startup, event: u32, peer: u32) -> Option<Vec<u8>> {
         let mut bytes = [0; 128];
+        assert_eq!(unsafe {
+            tc_ssh_channel_startup(state, event, peer, 65536, 32768, b"xterm".as_ptr(),
+                5, 80, 24, 1, bytes.as_mut_ptr(), 127)
+        }, -1);
+        assert_eq!(bytes, [0; 128]);
         let size = unsafe {
             tc_ssh_channel_startup(state, event, peer, 65536, 32768, b"xterm".as_ptr(),
                 5, 80, 24, 1, bytes.as_mut_ptr(), 128)

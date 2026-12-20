@@ -163,31 +163,26 @@ impl<'a> HistoryEndpoints<'a> {
 
     fn tail(&mut self, target: PageTarget, last: usize, end: usize, limit: usize, byte_limit: u32) -> Result<HistoryBounds, i32> {
         let model = self.model;
-        let end_point = model.point_at(last, end)?;
-        let (mut first, mut offset, mut bytes) = (last, end, 0);
+        let last_row = model.history_row(last)?;
+        let end_point = HistoryPoint::at(last_row, end);
+        let mut start = end_point;
+        let mut remaining = byte_limit;
         for index in (last.saturating_add(1).saturating_sub(limit)..=last).rev() {
-            let to = if index == last { end } else { model.history_row(index)?.history_text().len() };
-            let suffix = model.history_slice(index, 0, to, SUFFIX, byte_limit - bytes, u32::MAX)?;
-            if suffix.start == 0 {
-                (first, offset, bytes) = (index, 0, bytes + suffix.bytes);
-            } else {
-                if (suffix.start as usize) < to {
-                    (first, offset) = (index, suffix.start as usize);
-                } else if bytes == 0 && model.point_at(index, to)? == end_point {
-                    // Only empty soft fragments follow this excluded cluster.
-                    // A read must make progress. An Earlier reference can
-                    // name the minimum cluster for a later, larger request.
-                    if matches!(target, PageTarget::Latest) { return Err(RESOURCE); }
-                    first = index;
-                    clusters(model.history_row(index)?, 0, to, |start, _, _| {
-                        offset = start;
-                        true
-                    });
-                }
-                break;
+            let row = if index == last { last_row } else { model.history_row(index)? };
+            let to = if index == last { end } else { row.history_text().len() };
+            let offset = suffix_start(row, to, &mut remaining);
+            if offset == 0 || offset < to {
+                start = HistoryPoint::at(row, offset);
+            } else if remaining == byte_limit && HistoryPoint::at(row, to) == end_point {
+                // Only empty soft fragments follow this excluded cluster.
+                // An Earlier reference can name it for a larger request.
+                if matches!(target, PageTarget::Latest) { return Err(RESOURCE); }
+                let span = row.spans(0, to).next_back().ok_or(RESOURCE)?;
+                start = HistoryPoint::at(row, span.start);
             }
+            if offset != 0 { break; }
         }
-        self.bounds(model.point_at(first, offset)?, end_point)
+        self.bounds(start, end_point)
     }
 
     fn range_from_bounds(&mut self, bounds: HistoryBounds, include_break: bool) -> Result<HistoryRange, i32> {
@@ -261,9 +256,6 @@ const SEARCH_HAS_COVERAGE: u32 = 1 << 0;
 const SEARCH_HAS_SCANNED: u32 = 1 << 1;
 const SEARCH_HAS_NEXT: u32 = 1 << 2;
 
-const PREFIX: u32 = 0;
-const SUFFIX: u32 = 1;
-const OVERLAP: u32 = 2;
 const FRAGMENT_COST: u32 = 640;
 const RESOURCE: i32 = 5;
 const SEARCH_BYTES: u32 = 256 * 1024;
@@ -316,12 +308,7 @@ impl SearchPart {
         let offset = self.text.len();
         self.text.extend_from_slice(&row.history_text()[from..to]);
         if self.boundaries.is_empty() { self.boundaries.push(0); }
-        row.spans(|_, end| {
-            if end <= from { return true; }
-            if end > to { return false; }
-            self.boundaries.push(offset + end - from);
-            true
-        });
+        self.boundaries.extend(row.spans(from, to).map(|span| offset + span.end - from));
     }
 
     fn position(&self, offset: usize) -> HistoryPoint {
@@ -447,28 +434,36 @@ pub struct HistoryRowView {
     pub soft_wrap: u32,
 }
 
-#[repr(C)]
-#[derive(Default)]
-pub struct HistorySlice {
-    pub start: u32,
-    pub end: u32,
-    pub bytes: u32,
-    pub json: u32,
-    pub clusters: u32,
+fn utf8_bytes(text: &[u16]) -> u32 {
+    char::decode_utf16(text.iter().copied())
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8() as u32)
+        .sum()
 }
 
-// Visit the part of each stored unit within the requested UTF-16 range.
-fn clusters(row: &Row, from: usize, to: usize, mut visit: impl FnMut(usize, usize, u32) -> bool) {
-    row.spans(|start, end| {
-        if start >= to { return false; }
-        if end <= from { return true; }
-        let start = start.max(from);
-        let end = end.min(to);
-        let bytes = char::decode_utf16(row.history_text()[start..end].iter().copied())
-            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8() as u32)
-            .sum();
-        visit(start - from, end - from, bytes)
-    });
+fn prefix_end(row: &Row, from: usize, to: usize, utf8: &mut u32, mut json: Option<&mut u32>) -> usize {
+    let text = row.history_text();
+    for span in row.spans(from, to) {
+        let cluster = &text[span.clone()];
+        let size = utf8_bytes(cluster);
+        if size > *utf8 { return span.start; }
+        if let Some(remaining) = json.as_deref_mut() {
+            let cost = json_cost(cluster);
+            if cost > *remaining { return span.start; }
+            *remaining -= cost;
+        }
+        *utf8 -= size;
+    }
+    to
+}
+
+fn suffix_start(row: &Row, to: usize, utf8: &mut u32) -> usize {
+    let text = row.history_text();
+    for span in row.spans(0, to).rev() {
+        let size = utf8_bytes(&text[span.clone()]);
+        if size > *utf8 { return span.end; }
+        *utf8 -= size;
+    }
+    0
 }
 
 fn json_cost(text: &[u16]) -> u32 {
@@ -663,9 +658,12 @@ impl JoinTable {
             if count != 0 {
                 Self::locate_occurrences(row, start, &mut rest[..count], joins);
             }
-            line = row.retiring_continuation().0.map(|end| HistoryPoint {
-                line: start.line, offset: start.offset + end.utf16 - row.logical.utf16,
-            });
+            line = match row.retiring_continuation() {
+                RowContinuation::HardBreak => None,
+                RowContinuation::SoftWrap(end) => Some(HistoryPoint {
+                    line: start.line, offset: start.offset + end.utf16 - row.logical.utf16,
+                }),
+            };
         }
         // Erased tails share a UTF-16 offset with their successor. Project
         // their display slots separately, using the same bounded scratch.
@@ -1083,7 +1081,7 @@ impl Scrollback {
             while first > indexed && self.rows[first - 1].soft {
                 first -= 1;
             }
-            let mut prior = first.checked_sub(1).map(|index| after(&self.rows[index]));
+            let mut prior = first.checked_sub(1).map(|index| self.rows[index].continuation());
             for row in self.rows.range_mut(first..) {
                 if let Some(prior) = prior { row.start_after(prior); }
                 prior = Some(row.retiring_continuation());
@@ -1170,10 +1168,10 @@ impl Scrollback {
         if indexed == self.rows.len() || maximum == 0 {
             return;
         }
-        let mut prior = indexed.checked_sub(1).map(|i| after(&self.rows[i]));
+        let mut prior = indexed.checked_sub(1).map(|i| self.rows[i].continuation());
         for row in self.rows.range_mut(indexed..).take(maximum) {
             let before = row.bytes();
-            prior = Some(normalize(row, prior));
+            row.prepare_position(&mut prior);
             self.charge.bytes = self.charge.bytes - before + row.bytes();
             archive.append(row, whole(row, archive.bases));
             #[cfg(test)]
@@ -1321,18 +1319,6 @@ impl Archive {
     }
 }
 
-type Prior = RowContinuation;
-
-fn normalize(row: &mut Row, prior: Option<Prior>) -> Prior {
-    if let Some(prior) = prior { row.start_after(prior); }
-    row.refresh_plain();
-    after(row)
-}
-
-fn after(row: &Row) -> Prior {
-    row.continuation()
-}
-
 fn whole(row: &Row, bases: [u64; 2]) -> HistoryProof {
     let mut proof = fragment(row, bases, 0, row.history_text().len());
     proof.revision = proof.revision.max(row.entry_revision);
@@ -1364,70 +1350,6 @@ fn fragment(row: &Row, bases: [u64; 2], from: usize, to: usize) -> HistoryProof 
 impl Model {
     fn prepared_history_index(&self) -> Result<&Archive, i32> {
         self.history.index.as_ref().filter(|index| index.count() == self.history.len()).ok_or(BUSY)
-    }
-
-    pub fn history_slice(
-        &self,
-        index: usize,
-        from: usize,
-        to: usize,
-        kind: u32,
-        bytes: u32,
-        json: u32,
-    ) -> Result<HistorySlice, i32> {
-        let row = self.history_row(index)?;
-        let text = row.history_text().get(from..to).ok_or(1)?;
-        let mut result = HistorySlice {
-            start: from as u32,
-            end: from as u32,
-            ..HistorySlice::default()
-        };
-        match kind {
-            PREFIX => {
-                clusters(row, from, to, |start, end, size| {
-                    let serialized = if json == u32::MAX {
-                        0
-                    } else {
-                        json_cost(&text[start..end])
-                    };
-                    if size > bytes - result.bytes || serialized > json - result.json {
-                        return false;
-                    }
-                    result.end = (from + end) as u32;
-                    result.bytes += size;
-                    result.json += serialized;
-                    result.clusters += 1;
-                    true
-                });
-            }
-            SUFFIX => {
-                let total = char::decode_utf16(text.iter().copied())
-                    .map(|character| {
-                        character.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8() as u32
-                    })
-                    .sum::<u32>();
-                result.bytes = total;
-                result.end = to as u32;
-                if total > bytes {
-                    clusters(row, from, to, |_, end, size| {
-                        result.bytes -= size;
-                        result.start = (from + end) as u32;
-                        result.bytes > bytes
-                    });
-                }
-            }
-            OVERLAP => {
-                clusters(row, from, to, |start, end, _| {
-                    if start >= bytes as usize {
-                        return false;
-                    }
-                    result.end = (from + end) as u32;
-                    true
-                });
-            }
-            _ => return Err(1),
-        }
-        Ok(result)
     }
 
     // This storage is owned by the archive but used exclusively by AI.
@@ -1487,14 +1409,14 @@ impl Model {
             self.update_accounting();
             return Err(BUSY);
         }
-        let mut prior = self.history.rows.back().map(|row| after(row));
+        let mut prior = self.history.rows.back().map(Row::continuation);
         archive.page.clear();
         let page = self
             .parked
             .as_mut()
             .map_or(&mut self.screen, |parked| &mut parked.screen);
         for (index, row) in page.iter_mut().enumerate() {
-            prior = Some(normalize(row, prior));
+            row.prepare_position(&mut prior);
             LineEntry::index(&mut archive.page, row, index);
         }
         let count = self.history.len() + page.len();
@@ -1690,8 +1612,8 @@ impl Model {
         // A continuation at the end still owns the final break, just like
         // a page that starts there.
         let (last, end) = if start.point == range.end { (first, offset) } else { end_at };
-        let mut bytes = 0;
-        let mut serialized = 0;
+        let mut utf8 = byte_limit;
+        let mut json = output_budget;
         page.range = range;
         page.flags = PAGE_HAS_RANGE;
         let first_retained = self.history_row(0)?.logical;
@@ -1699,27 +1621,25 @@ impl Model {
             let row = self.history_row(index)?;
             let from = if index == first { offset } else { 0 };
             let to = if index == last { end } else { row.history_text().len() };
-            if page.count as usize == fragments.len() || serialized + FRAGMENT_COST > output_budget {
+            if page.count as usize == fragments.len() || json < FRAGMENT_COST {
                 if page.count == 0 { return Err(RESOURCE); }
                 page.next = HistoryPoint::at(row, from);
                 page.flags |= PAGE_HAS_NEXT;
                 break;
             }
-            let slice = self.history_slice(index, from, to, PREFIX, byte_limit - bytes, output_budget - serialized - FRAGMENT_COST)?;
-            let cut = slice.end as usize;
+            json -= FRAGMENT_COST;
+            let cut = prefix_end(row, from, to, &mut utf8, Some(&mut json));
             if cut == from && to != from && page.count == 0 { return Err(RESOURCE); }
-            bytes += slice.bytes;
-            serialized += slice.json + FRAGMENT_COST;
             if cut != from || to == from {
                 let line_end = cut == row.history_text().len() && (index < last && !row.soft || index == last && range.end_boundary != 0);
                 let position = HistoryPoint::at(row, from);
-                let before = self.history_slice(index, 0, from, PREFIX, u32::MAX, u32::MAX)?.clusters;
+                let before = row.stored_before(from);
                 let flags = u32::from(line_end) * FRAGMENT_LINE_END
                     | u32::from(position.offset > 0) * FRAGMENT_CONTINUES_BEFORE
                     | u32::from(cut < row.history_text().len() || row.soft && !line_end) * FRAGMENT_CONTINUES_AFTER
                     | u32::from(first_retained.id == row.logical.id && first_retained.utf16 > 0) * FRAGMENT_PREFIX_MISSING
                     | u32::from(index + 1 == count && row.soft) * FRAGMENT_SUFFIX_MISSING;
-                fragments[page.count as usize].write(HistoryFragmentView { position, cluster_offset: row.logical.stored + i64::from(before),
+                fragments[page.count as usize].write(HistoryFragmentView { position, cluster_offset: row.logical.stored + before as i64,
                     text: row.history_text()[from..cut].as_ptr(), length: (cut - from) as u32, flags });
                 page.count += 1;
             }
@@ -1784,7 +1704,7 @@ impl Model {
                 Some(endpoints.range_from_bounds(prefix, true)?)
             };
         let mut parts = Vec::new();
-        let (mut progress, mut covered, mut bytes) = (start, start, 0);
+        let (mut progress, mut covered, mut utf8) = (start, start, SEARCH_BYTES);
         let mut overlap_start = (first, offset);
         let mut part: Option<SearchPart> = None;
         for index in first..=last.min(first + SEARCH_ROWS - 1) {
@@ -1792,10 +1712,8 @@ impl Model {
             let row = self.history_row(index)?;
             let from = if index == first { offset } else { 0 };
             let to = if index == last { end_offset } else { row.history_text().len() };
-            let slice = self.history_slice(index, from, to, PREFIX, SEARCH_BYTES - bytes, u32::MAX)?;
-            let cut = slice.end as usize;
+            let cut = prefix_end(row, from, to, &mut utf8, None);
             if cut == from && cut != to { break; }
-            bytes += slice.bytes;
             let current = part.get_or_insert_with(|| SearchPart { start: HistoryPoint::at(row, from), ..SearchPart::default() });
             current.push(row, from, cut);
             covered = HistoryPoint::at(row, cut);
@@ -1807,7 +1725,7 @@ impl Model {
                 finished.next = progress;
                 parts.push(finished);
             }
-            if cut < to || bytes == SEARCH_BYTES { break; }
+            if cut < to || utf8 == 0 { break; }
         }
         if let Some(mut partial) = part {
             partial.owned = partial.text.len();
@@ -1818,7 +1736,8 @@ impl Model {
                 if row.logical.id != partial.start.line { break; }
                 let to = if index == last { end_offset } else { row.history_text().len() };
                 let units = query_length - 1 - (partial.text.len() - partial.owned);
-                let cut = self.history_slice(index, from, to, OVERLAP, units as u32, u32::MAX)?.end as usize;
+                let cut = row.spans(from, to).take_while(|span| span.start < from + units)
+                    .last().map_or(from, |span| span.end);
                 partial.push(row, from, cut);
                 covered = HistoryPoint::at(row, cut);
                 if !row.soft { break; }
@@ -5780,7 +5699,7 @@ mod tests {
         ] {
             let mut model = Model::new(80, 24, 403, 1);
             model.terminal_threshold = 0;
-            model.use_legacy_decoder(932, true).unwrap();
+            model.use_legacy_decoder(crate::encoding::LegacyEncoding::select(932).unwrap(), true);
             model.begin_part(1, 1).unwrap();
             model.feed(0, &row.repeat(400), 1).unwrap();
             assert!(model.terminal_log.bytes.is_empty());

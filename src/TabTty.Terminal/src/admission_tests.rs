@@ -202,9 +202,10 @@ fn assert_probe_equal(left: &Probe, right: &Probe) {
 }
 
 fn check_preview(model: &Model, payload: &[u8]) {
-    let mut bulk = Probe::from_source(0, model);
-    let mut scalar = Probe::from_source(0, model);
-    let actual = bulk.decode(payload, false);
+    let mut bulk = Probe::new(model);
+    let mut scalar = Probe::new(model);
+    scalar.select_source(0);
+    let actual = bulk.decode_source(0, payload, false);
     let mut expected = Ok(());
     for byte in payload {
         expected = scalar.decode(std::slice::from_ref(byte), false);

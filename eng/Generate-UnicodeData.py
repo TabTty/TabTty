@@ -65,8 +65,7 @@ def generate(directory):
                         {("InCB", "Consonant"): 1, ("InCB", "Extend"): 2, ("InCB", "Linker"): 3},
                         "InCB; None"))
     result.extend(table("DerivedGeneralCategory.txt", {("Mn",): 1, ("Mc",): 1, ("Me",): 1}))
-    for property_name in ("Emoji", "Emoji_Presentation", "Extended_Pictographic", "Emoji_Modifier_Base", "Emoji_Modifier"):
-        result.extend(table("emoji-data.txt", {(property_name,): 1}))
+    result.extend(table("emoji-data.txt", {("Extended_Pictographic",): 1}))
     return result
 
 

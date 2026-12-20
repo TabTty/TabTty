@@ -283,21 +283,15 @@ fn break_waits_for_elapsed_time_and_closes_only_after_the_last_clear_result() {
 }
 
 #[test]
-fn empty_com_reads_retry_and_line_errors_keep_the_confirmed_prefix() {
-    let gate = unsafe { &*tc_serial_write_gate_create() };
-    let read = |n, flags, status| {
-        let mut confirmed = 0;
-        let decision = tc_serial_read_result(gate, n, flags, status, &mut confirmed);
-        (decision, confirmed)
-    };
-    assert_eq!(read(0, 0, 0), (-2, 0));
-    assert_eq!(read(3, 16, 0), (-1, 3));
-    assert_eq!(read(2, 6, 0), (4, 2));
-    assert_eq!(tc_serial_write_available(gate), 0);
-    assert_eq!(read(2, 0, 5), (2, 2));
-    assert_eq!(read(0, 3, 0), (0, 0));
-    assert_eq!(read(1, 12, 0), (1, 1));
-    unsafe { tc_serial_write_gate_destroy(gate as *const _ as *mut _) };
+fn empty_com_reads_retry_and_only_faults_stop_transmission() {
+    for (count, errors, status, expected) in [
+        (0, 0, 0, -2), (3, 16, 0, -1), (2, 6, 0, 4),
+        (2, 0, 5, 2), (0, 3, 0, 0), (1, 12, 0, 1),
+    ] {
+        let gate = WriteGate::default();
+        assert_eq!(read_disposition(&gate, count, errors, status), expected);
+        assert_eq!(tc_serial_write_available(&gate), (expected < 0) as i32);
+    }
 }
 
 // Nonnegative results match SerialReceiveFault. Data and a line failure can
@@ -312,11 +306,7 @@ pub extern "C" fn tc_serial_read_fault(errors: u32) -> i32 {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn tc_serial_read_result(
-    gate: &WriteGate, count: u32, errors: u32, status: u32, confirmed: &mut u32,
-) -> i32 {
-    *confirmed = count;
+fn read_disposition(gate: &WriteGate, count: u32, errors: u32, status: u32) -> i32 {
     let fault = if status != 0 { 2 } else { tc_serial_read_fault(errors) };
     if fault >= 0 {
         tc_serial_write_gate_stop(gate);
@@ -440,7 +430,7 @@ pub unsafe extern "C" fn tc_serial_transfer_checked(
         if ClearCommError(device, &mut errors, ptr::null_mut()) == 0 {
             *status_error = GetLastError();
         }
-        *disposition = tc_serial_read_result(gate, *count, errors, *status_error, count);
+        *disposition = read_disposition(gate, *count, errors, *status_error);
     }
     0
 }

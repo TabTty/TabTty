@@ -1,19 +1,6 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut, NonNull};
 
-pub(crate) const EUC_JP: &[u8] = b"euc-jp-2007\0";
-pub(crate) const JIS_SHIFT_KANA: &[u8] = b"ISO_2022,locale=ja,version=3\0";
-pub(crate) const JIS_EIGHT_BIT_KANA: &[u8] = b"ISO_2022,locale=ja,version=4\0";
-
-pub(crate) fn iso_name(page: u32) -> Option<&'static [u8]> {
-    match page {
-        28600 => Some(b"iso-8859-10\0"),
-        28601 => Some(b"iso-8859-11\0"),
-        28604 => Some(b"iso-8859-14\0"),
-        _ => None,
-    }
-}
-
 pub(crate) struct Converter {
     handle: NonNull<c_void>,
 }

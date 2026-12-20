@@ -1,23 +1,11 @@
-use crate::legacy_encode::{decode_windows_unit, euc_unit, supports};
+use crate::encoding::{IcuEncoding, LegacyEncoding};
+use crate::legacy_encode::windows;
 use crate::receive::{DecodedUnit, SourceBytes};
-use crate::windows_icu::{self, Apartment, Converter};
+use crate::windows_icu::{Apartment, Converter};
 
-const JIS: u32 = 50220;
-const EUC_JP: u32 = 51932;
-// Both source converters and one temporary ICU clone can coexist during admission.
-const JIS_WORKSPACE_BYTES: u64 = 32 * 1024;
-const STATELESS_WORKSPACE_BYTES: u64 = 16 * 1024;
+const JIS: LegacyEncoding = LegacyEncoding::Icu(IcuEncoding::Jis);
+const EUC_JP: LegacyEncoding = LegacyEncoding::Icu(IcuEncoding::EucJp);
 pub(crate) const ICU_RECEIVE_INITIALIZATION: i32 = 9;
-
-pub(crate) fn workspace_bytes(page: u32) -> u64 {
-    if page == JIS {
-        JIS_WORKSPACE_BYTES
-    } else if page == EUC_JP || windows_icu::iso_name(page).is_some() {
-        STATELESS_WORKSPACE_BYTES
-    } else {
-        0
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct BatchConverter {
@@ -26,20 +14,15 @@ pub(crate) struct BatchConverter {
 }
 
 impl BatchConverter {
-    fn decode_unit(&mut self, page: u32, bytes: &[u8]) -> Result<Option<u32>, i32> {
-        let name = if page == EUC_JP {
-            if !euc_unit(bytes) { return Ok(None); }
-            Some(windows_icu::EUC_JP)
-        } else {
-            windows_icu::iso_name(page)
+    fn decode_unit(&mut self, encoding: LegacyEncoding, bytes: &[u8]) -> Result<Option<u32>, i32> {
+        let codec = match encoding {
+            LegacyEncoding::Windows(page) => return Ok(windows::decode(page, bytes).map(u32::from)),
+            LegacyEncoding::Icu(codec) => codec,
         };
-        let name = match name {
-            Some(name) => name,
-            None => return Ok(decode_windows_unit(page, bytes).map(u32::from)),
-        };
+        if !codec.accepts_unit(bytes) { return Ok(None); }
         if self.icu.is_none() {
             let apartment = receive_apartment()?;
-            let converter = open_receive_converter(name, true)?;
+            let converter = open_receive_converter(codec.name(false), true)?;
             self.icu = Some((converter, apartment));
         }
         let (converter, _) = self.icu.as_mut().unwrap();
@@ -84,15 +67,16 @@ std::thread_local! {
 // Names are isolated codec streams. Stage UTF-16 until the final unit is
 // complete so malformed input never exposes a usable filename prefix.
 pub(crate) fn decode_component(page: u32, bytes: &[u8]) -> Result<Vec<u16>, i32> {
+    let encoding = LegacyEncoding::select(page)?;
     let decode = || {
-        let mut receiver = Receiver::new(page, false)?;
+        let mut receiver = Receiver::new(encoding, false);
         let mut batch = BatchConverter::default();
         let mut name = Vec::new();
         name.try_reserve_exact(bytes.len()).map_err(|_| 2)?;
         for byte in bytes.iter().copied().map(Some).chain([None]) {
             // An interrupted JIS designation in a name is literal text.
             // There is no terminal parser to execute the intervening control.
-            if page == JIS && receiver.pending.raw().first() == Some(&27)
+            if encoding == JIS && receiver.pending.raw().first() == Some(&27)
                 && byte.is_some_and(|b| b.is_ascii_control())
             {
                 let pending = std::mem::take(&mut receiver.pending);
@@ -115,7 +99,7 @@ pub(crate) fn decode_component(page: u32, bytes: &[u8]) -> Result<Vec<u16>, i32>
         if receiver.pending.len != 0 { return Err(1); }
         Ok(name)
     };
-    if page == JIS { in_receive_apartment(decode) } else { decode() }
+    if encoding == JIS { in_receive_apartment(decode) } else { decode() }
 }
 
 pub(crate) enum Event {
@@ -141,7 +125,7 @@ enum G2 {
 }
 
 pub struct Receiver {
-    page: u32,
+    encoding: LegacyEncoding,
     shift_kana: bool,
     kana: bool,
     pub(crate) pending: SourceBytes,
@@ -153,26 +137,23 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    pub fn new(page: u32, shift_kana: bool) -> Result<Self, i32> {
-        if !supports(page) {
-            return Err(1);
-        }
-        Ok(Self {
-            page,
+    pub fn new(encoding: LegacyEncoding, shift_kana: bool) -> Self {
+        Self {
+            encoding,
             shift_kana,
             kana: false,
             pending: SourceBytes::default(),
             jis: None,
             g2: G2::Unassigned,
             prefix_emitted: false,
-        })
+        }
     }
 
     pub(crate) fn clone_state(&self) -> Result<Self, i32> {
         let jis = self.jis.as_ref().map(Converter::clone_state).transpose()
             .map_err(|_| ICU_RECEIVE_INITIALIZATION)?;
         Ok(Self {
-            page: self.page,
+            encoding: self.encoding,
             shift_kana: self.shift_kana,
             kana: self.kana,
             pending: self.pending,
@@ -183,7 +164,7 @@ impl Receiver {
     }
 
     pub(crate) fn requires_apartment(&self) -> bool {
-        self.page == JIS
+        self.encoding == JIS
     }
 
     pub(crate) fn decode_byte(
@@ -206,7 +187,7 @@ impl Receiver {
         input: DecodeInput<impl Fn() -> bool>,
         mut emit: impl FnMut(Event) -> Result<(), i32>,
     ) -> Result<(), i32> {
-        if self.page == JIS {
+        if self.encoding == JIS {
             self.jis_step(input, &mut emit)?;
             // ICU can buffer an impossible lead in a double-byte repertoire.
             // Resolve it in this step, before a cutoff or another source runs.
@@ -219,11 +200,11 @@ impl Receiver {
         if self.pending.len != 0 {
             if let Some(byte) = byte.filter(|&b| self.accepts_continuation(b)) {
                 self.pending.push(byte, recording);
-                if self.pending.data[0] == 0x8f && self.page == EUC_JP && self.pending.len == 2 {
+                if self.pending.data[0] == 0x8f && self.encoding == EUC_JP && self.pending.len == 2 {
                     return Ok(());
                 }
                 let bytes = std::mem::take(&mut self.pending);
-                let value = batch.decode_unit(self.page, bytes.raw())?;
+                let value = batch.decode_unit(self.encoding, bytes.raw())?;
                 return emit(Event::Character(DecodedUnit { value, bytes }));
             }
             let bytes = std::mem::take(&mut self.pending);
@@ -234,7 +215,7 @@ impl Receiver {
         bytes.push(byte, recording);
         let value = if in_vt() {
             Some(byte.into())
-        } else if self.page == 932 && self.shift_kana && matches!(byte, 0x0e | 0x0f) {
+        } else if self.encoding == LegacyEncoding::Windows(932) && self.shift_kana && matches!(byte, 0x0e | 0x0f) {
             self.kana = byte == 0x0e;
             return emit(Event::Codec(bytes));
         } else if self.starts_unit(byte) {
@@ -244,26 +225,26 @@ impl Receiver {
             Some(byte.into())
         } else {
             let mapped = if self.kana && (0x21..=0x5f).contains(&byte) { byte + 0x80 } else { byte };
-            batch.decode_unit(self.page, &[mapped])?
+            batch.decode_unit(self.encoding, &[mapped])?
         };
         emit(Event::Character(DecodedUnit { value, bytes }))
     }
 
     fn starts_unit(&self, byte: u8) -> bool {
-        match self.page {
-            932 => matches!(byte, 0x81..=0x9f | 0xe0..=0xfc),
-            936 | 949 | 950 => (0x81..=0xfe).contains(&byte),
+        match self.encoding {
+            LegacyEncoding::Windows(932) => matches!(byte, 0x81..=0x9f | 0xe0..=0xfc),
+            LegacyEncoding::Windows(936 | 949 | 950) => (0x81..=0xfe).contains(&byte),
             EUC_JP => matches!(byte, 0x8e | 0x8f | 0xa1..=0xfe),
             _ => false,
         }
     }
 
     fn accepts_continuation(&self, byte: u8) -> bool {
-        match self.page {
-            932 => matches!(byte, 0x40..=0x7e | 0x80..=0xfc),
-            936 => matches!(byte, 0x40..=0x7e | 0x80..=0xfe),
-            949 => matches!(byte, 0x41..=0x5a | 0x61..=0x7a | 0x81..=0xfe),
-            950 => matches!(byte, 0x40..=0x7e | 0xa1..=0xfe),
+        match self.encoding {
+            LegacyEncoding::Windows(932) => matches!(byte, 0x40..=0x7e | 0x80..=0xfc),
+            LegacyEncoding::Windows(936) => matches!(byte, 0x40..=0x7e | 0x80..=0xfe),
+            LegacyEncoding::Windows(949) => matches!(byte, 0x41..=0x5a | 0x61..=0x7a | 0x81..=0xfe),
+            LegacyEncoding::Windows(950) => matches!(byte, 0x40..=0x7e | 0xa1..=0xfe),
             EUC_JP if self.pending.data[0] == 0x8e => (0xa1..=0xdf).contains(&byte),
             EUC_JP => (0xa1..=0xfe).contains(&byte),
             _ => false,
@@ -382,11 +363,7 @@ impl Receiver {
         emit: &mut impl FnMut(Event) -> Result<(), i32>,
     ) -> Result<(), i32> {
         if self.jis.is_none() {
-            let name = if self.shift_kana {
-                windows_icu::JIS_SHIFT_KANA
-            } else {
-                windows_icu::JIS_EIGHT_BIT_KANA
-            };
+            let name = IcuEncoding::Jis.name(self.shift_kana);
             self.jis = Some(open_receive_converter(name, false)?);
         }
         let mut output = [0; 16];
