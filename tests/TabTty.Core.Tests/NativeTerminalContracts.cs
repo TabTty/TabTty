@@ -16,7 +16,9 @@ internal static class NativeTerminalContracts
         RejectedOperationPublishesNothingAndOwnedSnapshotSurvives();
         RefusedCreationDoesNotStartAManagedTerminal();
         RefusedSnapshotKeepsTheNativeTerminal();
-        ReleasedSnapshotMakesRoomForTheAlternateScreen();
+        // At 300 lines, reclaiming the snapshot alone is insufficient without its row data.
+        ReleasedSnapshotMakesRoomForTheAlternateScreen(300);
+        ReleasedSnapshotMakesRoomForTheAlternateScreen(2_000);
         LiveSnapshotSharesUnchangedRows();
         AlternateSnapshotAllocationIsIndependentOfCachedHistory();
         DisplayResizeHoldsOnlyItsOwnPeakUntilConsumed();
@@ -250,7 +252,7 @@ internal static class NativeTerminalContracts
         finally { terminal.ReleaseNativeState(); }
     }
 
-    private static void ReleasedSnapshotMakesRoomForTheAlternateScreen()
+    private static void ReleasedSnapshotMakesRoomForTheAlternateScreen(int lines)
     {
         const long limit = 64L * 1024 * 1024;
         var quota = new ResourceQuota(limit, collectOnPressure: false);
@@ -258,7 +260,7 @@ internal static class NativeTerminalContracts
         try
         {
             string batch = string.Concat(Enumerable.Repeat("ab\r\n", 100));
-            for (int i = 0; i < 20; i++) Feed(terminal, batch);
+            for (int i = 0; i < lines; i += 100) Feed(terminal, batch);
             using var pressure = HoldRemainingBudget(terminal, quota);
             GC.Collect();
             GC.WaitForPendingFinalizers();
