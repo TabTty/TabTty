@@ -41,6 +41,18 @@ struct Output {
     bells: u32,
 }
 
+impl Output {
+    #[track_caller]
+    fn check_and_clear_recording(&mut self, raw: &[u8], text: &str, terminal: &str) {
+        assert_eq!(self.raw, raw);
+        assert_eq!(self.text, text.as_bytes());
+        assert_eq!(self.terminal, terminal.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        self.raw.clear();
+        self.text.clear();
+        self.terminal.clear();
+    }
+}
+
 struct Session {
     display: Handle,
     part: u32,
@@ -227,28 +239,31 @@ fn text_selection_preserves_echo_resize_cursor_replies_and_the_retained_screen_a
     let input = b"\x1b[6n\x1b[?1049hZ\x1b[?1049lB\x1b[3";
     let capture = |formats| {
         let mut s = Session::recording(0, false, formats);
+        let selected = |text: &'static str| if formats & TEXT != 0 { text } else { "" };
         s.receive(0, b"A");
+        s.output.check_and_clear_recording(b"A", selected("A"), "");
         s.echo(b"e");
+        s.output.check_and_clear_recording(b"", "", "");
         s.receive(0, input);
+        s.output.check_and_clear_recording(input,
+            selected("!![[DSR:6]]!!!![[SM:?1049]]!!Z!![[RM:?1049]]!!B"), "Ae\r\nZ");
         s.resize(40, 5);
+        s.output.check_and_clear_recording(b"", "", "");
         s.eof();
-        let first = s.output.text.clone();
+        s.output.check_and_clear_recording(b"", selected("!![[FRG:hex=1B5B33]]!!"), "");
         s.eof();
-        let out = s.cutoff();
-        assert_eq!(out.text, first);
+        s.output.check_and_clear_recording(b"", "", "");
+        let mut out = s.cutoff();
+        out.check_and_clear_recording(b"", "", "\r\nB");
         assert_eq!(s.row(), "AeB");
         let screen = s.display.snapshot();
         assert_eq!((screen.columns, screen.cursor_row, screen.cursor_column), (40, 0, 3));
-        assert_eq!(out.raw, [&b"A"[..], input].concat());
         assert_eq!(out.replies, b"\x06\x1b[1;3R");
-        assert_eq!(out.terminal, "Ae\r\nZ\r\nB".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-        out
+        out.decoded
     };
     let off = capture(RAW | TERMINAL);
     let on = capture(ALL_FORMATS);
-    assert!(off.text.is_empty());
-    assert_eq!(on.text, b"A!![[DSR:6]]!!!![[SM:?1049]]!!Z!![[RM:?1049]]!!B!![[FRG:hex=1B5B33]]!!");
-    assert_eq!(off.decoded, on.decoded);
+    assert_eq!(off, on);
 }
 
 #[test]
@@ -1332,16 +1347,19 @@ fn a_string_terminator_interrupts_the_pending_jis_payload_character() {
 #[test]
 #[cfg(windows)]
 fn refused_eof_preserves_both_remote_tails_in_data_then_stderr_order() {
-    for (page, data, stderr, text) in [
-        (0, &b"\xef\xbb\xbfA\xc3"[..], &b"\xef\xbb\xbfB\xe3\x81"[..],
-            "A!![[FRG:hex=C3]]!!B!![[FRG:hex=E381]]!!"),
-        (50220, b"A\x1b$B$", b"B\x1b$B%",
-            r#"A!![[ESC:"$B"]]!!!![[FRG:hex=24]]!!B!![[ESC:"$B"]]!!!![[FRG:hex=25]]!!"#),
+    for (page, data, data_text, stderr, stderr_text, eof_text) in [
+        (0, &b"\xef\xbb\xbfA\xc3"[..], "A", &b"\xef\xbb\xbfB\xe3\x81"[..],
+            "!![[FRG:hex=C3]]!!B", "!![[FRG:hex=E381]]!!"),
+        (50220, b"A\x1b$B$", r#"A!![[ESC:"$B"]]!!"#, b"B\x1b$B%",
+            r#"!![[FRG:hex=24]]!!B!![[ESC:"$B"]]!!"#, "!![[FRG:hex=25]]!!"),
     ] {
         let mut s = Session::new(page, false);
         s.receive(0, data);
+        s.output.check_and_clear_recording(data, data_text, "");
         s.receive(1, stderr);
+        s.output.check_and_clear_recording(stderr, stderr_text, "");
         s.echo(b"\xe4");
+        s.output.check_and_clear_recording(b"", "", "");
         let handle = s.display.0;
         let mut estimate = 0;
         let mut refused = MaybeUninit::uninit();
@@ -1356,6 +1374,7 @@ fn refused_eof_preserves_both_remote_tails_in_data_then_stderr_order() {
         assert_eq!(s.row(), "AB");
         let start = s.output.decoded.len();
         s.eof();
+        s.output.check_and_clear_recording(b"", eof_text, "");
         assert_eq!(s.row(), "AB��");
         assert_eq!(&s.output.decoded[start..], &[
             (0xfffd, OBSERVED_CHARACTER),
@@ -1363,13 +1382,12 @@ fn refused_eof_preserves_both_remote_tails_in_data_then_stderr_order() {
         ]);
         let observed = s.output.decoded.len();
         s.eof();
+        s.output.check_and_clear_recording(b"", "", "");
         assert_eq!(s.output.decoded.len(), observed);
         s.echo(b"\xb8\xad");
+        s.output.check_and_clear_recording(b"", "", "");
         assert_eq!(s.row(), "AB��中");
-        let out = s.cutoff();
-        assert_eq!(out.raw, [data, stderr].concat());
-        assert_eq!(std::str::from_utf8(&out.text).unwrap(), text);
-        assert_eq!(out.terminal, b"A\0B\0\xfd\xff\xfd\xff\x2d\x4e");
+        s.cutoff().check_and_clear_recording(b"", "", "AB��中");
     }
 }
 
