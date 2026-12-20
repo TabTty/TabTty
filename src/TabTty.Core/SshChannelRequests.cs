@@ -1,14 +1,32 @@
 namespace TabTty.Core;
 
-internal readonly struct SshChannelDispatch(SshChannelFrame.Route route, TaskCompletionSource<bool>? target)
+internal readonly struct SshChannelReply(TaskCompletionSource<bool> target, bool accepted)
 {
-    internal SshChannelFrame.Route Route => route;
-
     internal bool Notify()
     {
-        bool accepted = route == SshChannelFrame.Route.Success;
-        target!.SetResult(accepted);
+        target.SetResult(accepted);
         return accepted;
+    }
+}
+
+internal readonly struct SshChannelDispatch
+{
+    internal SshChannelFrame.Route Route { get; }
+    internal SshChannelReply? Reply { get; }
+
+    internal SshChannelDispatch(SshChannelFrame.Route route, ref TaskCompletionSource<bool>? pending)
+    {
+        Route = route;
+        bool accepted;
+        switch (route)
+        {
+            case SshChannelFrame.Route.Success: accepted = true; break;
+            case SshChannelFrame.Route.Failure: accepted = false; break;
+            default: return;
+        }
+        if (pending is null) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
+        Reply = new SshChannelReply(pending, accepted);
+        pending = null;
     }
 }
 
@@ -39,15 +57,7 @@ internal sealed class SshChannelRequests(NativeSshMux mux, uint channel = 0)
     {
         // Dispatch consumes the protocol slot. Capture its observer before a writer
         // can register the next request, even if notification runs later.
-        lock (gate)
-        {
-            var route = mux.Route(frame, closure);
-            if (route is not (SshChannelFrame.Route.Success or SshChannelFrame.Route.Failure))
-                return new(route, null);
-            if (pending is not { } request) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
-            pending = null;
-            return new(route, request);
-        }
+        lock (gate) return new(mux.Route(frame, closure), ref pending);
     }
 
     internal void End(Exception failure)

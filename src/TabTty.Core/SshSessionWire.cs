@@ -1166,6 +1166,18 @@ internal sealed partial class SshSessionWire : ISessionWire
             return;
         }
         var dispatch = terminalRequests.Dispatch(frame, channelClosure);
+        if (dispatch.Reply is { } reply)
+        {
+            lock (creditGate)
+            {
+                bool accepted = reply.Notify();
+                terminalStartup.Reply(startupAttempt, accepted, enqueuedTerminalBytes, channelClosure.State);
+                // Do not start the next output callback until startup advances.
+                // This also separates adjacent DATA packets in the same ring.
+                resumeDelivery = NewSignal();
+            }
+            return;
+        }
         var route = dispatch.Route;
         switch (route)
         {
@@ -1214,17 +1226,6 @@ internal sealed partial class SshSessionWire : ISessionWire
                 {
                     using var response = ChannelMessage(frame.Response);
                     await RespondAsync(response.Memory, token, duringExchange).ConfigureAwait(false);
-                }
-                break;
-            case SshChannelFrame.Route.Success:
-            case SshChannelFrame.Route.Failure:
-                lock (creditGate)
-                {
-                    bool accepted = dispatch.Notify();
-                    terminalStartup.Reply(startupAttempt, accepted, enqueuedTerminalBytes, channelClosure.State);
-                    // Do not start the next output callback until startup advances.
-                    // This also separates adjacent DATA packets in the same ring.
-                    resumeDelivery = NewSignal();
                 }
                 break;
             default:

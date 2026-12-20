@@ -136,7 +136,7 @@ internal static class SshChannelRoutingTests
         var requests = new SshChannelRequests(mux);
         var closure = new SshChannelClosure();
         mux.Open(0);
-        if (Receive(91).Route != SshChannelFrame.Route.Confirm)
+        if (Receive(91) is not { Route: SshChannelFrame.Route.Confirm, Reply: null })
             throw new InvalidOperationException("Terminal OPEN was not confirmed.");
 
         foreach (bool acceptFirst in new[] { true, false })
@@ -162,7 +162,7 @@ internal static class SshChannelRoutingTests
             catch (InvalidDataException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshChannelFrame) { }
 
             // Let the writer register the next request before the reader notifies the first.
-            var delayed = Receive(acceptFirst ? (byte)99 : (byte)100);
+            var delayed = ReceiveReply(acceptFirst);
             var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var next = Task.Run(() => requests.RequestAsync(commit =>
             {
@@ -172,7 +172,7 @@ internal static class SshChannelRoutingTests
             }, token), token);
             await registered.Task.WaitAsync(token);
             bool firstAccepted = delayed.Notify();
-            bool nextAccepted = Receive(acceptFirst ? (byte)100 : (byte)99).Notify();
+            bool nextAccepted = ReceiveReply(!acceptFirst).Notify();
             if (firstAccepted != acceptFirst || nextAccepted == acceptFirst)
                 throw new InvalidOperationException("SSH dispatch returned the wrong channel request result.");
             if (await next != nextAccepted || (!cancel && await first != firstAccepted))
@@ -181,6 +181,10 @@ internal static class SshChannelRoutingTests
 
         SshChannelDispatch Receive(byte kind) =>
             requests.Dispatch(SshChannelFrame.Read(Frame(kind, 0, TerminalPeer), out _), closure);
+
+        SshChannelReply ReceiveReply(bool accepted) =>
+            Receive(accepted ? (byte)99 : (byte)100).Reply
+                ?? throw new InvalidOperationException("SSH dispatch lost the channel reply.");
 
         static Task Submit(Action commit)
         {

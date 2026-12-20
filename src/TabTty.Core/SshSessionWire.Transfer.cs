@@ -229,6 +229,11 @@ internal sealed partial class SshSessionWire
             lock (gate)
             {
                 var dispatch = Requests.Dispatch(frame, closure);
+                if (dispatch.Reply is { } reply)
+                {
+                    reply.Notify();
+                    return null;
+                }
                 var route = dispatch.Route;
                 switch (route)
                 {
@@ -281,10 +286,6 @@ internal sealed partial class SshSessionWire
                     case SshChannelFrame.Route.Request:
                         if (frame.Response == ChannelCommand.None || Closing) return null;
                         using (SshWriter failure = Message(frame.Response)) return failure.Memory.ToArray();
-                    case SshChannelFrame.Route.Success:
-                    case SshChannelFrame.Route.Failure:
-                        dispatch.Notify();
-                        return null;
                     default:
                         throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
                 }
