@@ -27,6 +27,7 @@ const RECORDING_MASKS: [u32; 8] = [
 ];
 const OBSERVE_RECEIVE: u32 = 4;
 const OBSERVED_CHARACTER: u32 = 2;
+const OBSERVED_STDERR: u32 = 1;
 
 #[derive(Default)]
 struct Output {
@@ -1353,8 +1354,13 @@ fn refused_eof_preserves_both_remote_tails_in_data_then_stderr_order() {
             assert_eq!(tc_set_limit(handle, u64::MAX), 0);
         }
         assert_eq!(s.row(), "AB");
+        let start = s.output.decoded.len();
         s.eof();
         assert_eq!(s.row(), "AB��");
+        assert_eq!(&s.output.decoded[start..], &[
+            (0xfffd, OBSERVED_CHARACTER),
+            (0xfffd, OBSERVED_CHARACTER | OBSERVED_STDERR),
+        ]);
         let observed = s.output.decoded.len();
         s.eof();
         assert_eq!(s.output.decoded.len(), observed);

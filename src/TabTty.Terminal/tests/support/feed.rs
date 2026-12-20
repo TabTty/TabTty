@@ -9,7 +9,9 @@ impl Handle {
         let len = u32::try_from(input.len()).unwrap();
         unsafe {
             assert_eq!(tc_feed(self.0, source, input.as_ptr(), len, flags, effects.as_mut_ptr()), 0);
-            effects.assume_init()
+            let effects = effects.assume_init();
+            assert_eq!(effects.recording_refused, 0, "recording refused during feed");
+            effects
         }
     }
 }

@@ -1190,12 +1190,17 @@ mod tests {
         }
 
         fn feed(&mut self, bytes: &[u8], source: u32) -> Vec<u8> {
+            let result = self.feed_effects(bytes, source);
+            assert_eq!(result.recording_refused, 0);
+            unsafe { slice::from_raw_parts(result.text, result.text_length as usize).to_vec() }
+        }
+
+        fn feed_effects(&mut self, bytes: &[u8], source: u32) -> Effects {
             let display = &mut self.display as *mut Model as *mut c_void;
             let mut out = std::mem::MaybeUninit::uninit();
             assert_eq!(unsafe { tc_feed(display, source, bytes.as_ptr(), bytes.len() as u32,
                 self.formats & Model::RECORD_TERMINAL, out.as_mut_ptr()) }, 0);
-            let result = unsafe { out.assume_init() };
-            unsafe { slice::from_raw_parts(result.text, result.text_length as usize).to_vec() }
+            unsafe { out.assume_init() }
         }
 
         fn resize(&mut self, columns: i32, apply: bool) -> Vec<u8> {
@@ -1211,13 +1216,13 @@ mod tests {
                 assert_eq!(tc_resize_apply(display, plan, out.as_mut_ptr()), 0);
                 tc_resize_drop(plan);
                 let result = out.assume_init();
+                assert_eq!(result.recording_refused, 0);
                 slice::from_raw_parts(result.text, result.text_length as usize).to_vec()
             }
         }
 
         fn check_recordings(&mut self, input: &[u8], text: &[u8], terminal: &str) {
             assert_eq!(self.receive_both(input, 0), text);
-            assert_eq!(self.display.effects().recording_refused, 0);
             assert_eq!(effects(&self.display).1, utf16le(terminal));
         }
 
@@ -2489,9 +2494,10 @@ mod tests {
         let mut session = RecordingSession::with_height(120, 40);
         let mut batch = vec![b'x'; 256 * 1024];
         batch.extend_from_slice(b"\n\x1b[6n");
-        assert!(session.receive(&batch).is_empty());
-        assert_eq!(session.display.effects().recording_refused, 1);
-        assert_ne!(session.display.effects().reply_length, 0);
+        session.begin_part(Model::RECORD_TEXT, 1);
+        let result = session.feed_effects(&batch, 0);
+        assert_eq!((result.text_length, result.recording_refused), (0, 1));
+        assert_ne!(result.reply_length, 0);
         assert_eq!(row_text(&mut session.display, 0), "x".repeat(120));
     }
     #[test]
