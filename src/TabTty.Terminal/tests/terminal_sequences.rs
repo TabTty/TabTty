@@ -65,7 +65,7 @@ impl Session {
             assert!(plan.display_bytes > 0);
             assert_eq!(tc_set_limit(self.display.0, plan.display_bytes), 0);
             let out = self.display.feed(source, input, flags);
-            Self::check_recording(&out, text.as_bytes(), terminal);
+            effects::assert_recording(&out, text.as_bytes(), terminal);
             assert_eq!(slice::from_raw_parts(out.replies, out.reply_length as usize), replies);
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
             plan.display_bytes
@@ -75,22 +75,9 @@ impl Session {
     #[track_caller]
     fn assert_feed_rejected(&self, input: &[u8], flags: u32, expected: i32) {
         assert_ne!(expected, 0);
-        let mut out = MaybeUninit::uninit();
-        unsafe {
-            assert_eq!(
-                tc_feed(
-                    self.display.0,
-                    0,
-                    input.as_ptr(),
-                    input.len() as u32,
-                    flags,
-                    out.as_mut_ptr()
-                ),
-                expected
-            );
-            // tc_feed initializes the effects before it checks admission.
-            effects::assert_empty(out.assume_init_ref());
-        }
+        effects::expect_empty(expected, |out| unsafe {
+            tc_feed(self.display.0, 0, input.as_ptr(), input.len() as u32, flags, out)
+        });
     }
 
     #[track_caller]
@@ -702,7 +689,7 @@ fn wide_tabs_and_erasure_keep_history_positions_and_terminal_bytes_on_round_trip
         check_retained(&session.display);
         for columns in [width, 10] {
             let out = session.display.prepare_resize(columns, 3).apply(0);
-            unsafe { Session::check_recording(&out, b"", ""); }
+            effects::assert_empty(&out);
         }
         check_retained(&session.display);
         session.stop("123456789界");

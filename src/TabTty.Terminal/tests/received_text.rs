@@ -30,14 +30,14 @@ impl Session {
     }
 
     fn from_source(&self, source: u32, bytes: &[u8], expected: &[u8]) {
-        unsafe { Self::check_recording(&self.display.feed(source, bytes, 0), expected, ""); }
+        unsafe { effects::assert_recording(&self.display.feed(source, bytes, 0), expected, ""); }
     }
 
     fn eof(&self, expected: &[u8]) {
         let mut out = MaybeUninit::uninit();
         unsafe {
             assert_eq!(tc_complete(self.display.0, 0, out.as_mut_ptr()), 0);
-            Self::check_recording(&out.assume_init(), expected, "");
+            effects::assert_recording(out.assume_init_ref(), expected, "");
         }
     }
 }

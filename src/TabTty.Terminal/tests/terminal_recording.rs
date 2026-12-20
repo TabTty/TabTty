@@ -40,11 +40,8 @@ fn direct_display_rejects_text_before_consuming_input() {
         for flags in [TEXT, TERMINAL | TEXT] {
             let owner = Handle::create(8, 2, 100, 0, false);
             let display = owner.0;
-            let mut out = MaybeUninit::uninit();
             let input = b"X\x1b[6n\n";
-            assert_eq!(tc_feed(display, 0, input.as_ptr(), input.len() as u32,
-                flags, out.as_mut_ptr()), 1);
-            effects::assert_empty(out.assume_init_ref());
+            effects::expect_empty(1, |out| tc_feed(display, 0, input.as_ptr(), input.len() as u32, flags, out));
             assert_eq!(tc_part_begin(display, TERMINAL, 1), 0);
             check_selected(&owner.feed(0, b"A\n", TERMINAL), TERMINAL, b"", "A\n");
         }
@@ -69,14 +66,10 @@ fn only_begin_can_enable_recording() {
     unsafe {
         let handle = Handle::create(80, 5, 100, 0, false);
         let display = handle.0;
-        let mut screen = MaybeUninit::uninit();
         for owner in [3, 5] {
             for flags in [TERMINAL | TEXT, TERMINAL, TEXT] {
-                assert_eq!(tc_feed(display, 0, b"A\n".as_ptr(), 2, flags,
-                    screen.as_mut_ptr()), 1);
-                effects::assert_empty(screen.assume_init_ref());
-                assert_eq!(tc_complete(display, flags, screen.as_mut_ptr()), 1);
-                effects::assert_empty(screen.assume_init_ref());
+                effects::expect_empty(1, |out| tc_feed(display, 0, b"A\n".as_ptr(), 2, flags, out));
+                effects::expect_empty(1, |out| tc_complete(display, flags, out));
             }
             for flags in [TERMINAL, TEXT] {
                 let mut charge = 0;
@@ -84,9 +77,7 @@ fn only_begin_can_enable_recording() {
                     assert_eq!(tc_preflight(display, operation, 0, ptr::null(), 0, flags, &mut charge), 1);
                 }
             }
-            assert_eq!(tc_feed(display, 2, b"X".as_ptr(), 1, TERMINAL,
-                screen.as_mut_ptr()), 1);
-            effects::assert_empty(screen.assume_init_ref());
+            effects::expect_empty(1, |out| tc_feed(display, 2, b"X".as_ptr(), 1, TERMINAL, out));
             effects::end_part(display, TERMINAL | TEXT, owner - 2, owner - 1, false, PART_INACTIVE);
             check_selected(&handle.feed(0, b"X\r", 0), 0, b"", "");
             assert_eq!(tc_part_begin(display, TERMINAL | TEXT, owner), 0);
@@ -158,7 +149,7 @@ fn begin_and_end_reject_the_same_invalid_recording_identity() {
 #[track_caller]
 unsafe fn check_selected(out: &Effects, formats: u32, text: &[u8], terminal: &str) {
     effects::assert_no_receive_effects(out);
-    Session::check_recording(out, if formats & TEXT != 0 { text } else { &[] },
+    effects::assert_recording(out, if formats & TEXT != 0 { text } else { &[] },
         if formats & TERMINAL != 0 { terminal } else { "" });
 }
 
@@ -262,17 +253,14 @@ fn direct_flags_cannot_change_the_selected_recording_formats() {
         let owner = Handle::create(8, 2, 100, 0, false);
         let display = owner.0;
         assert_eq!(tc_part_begin(display, ALL_FORMATS, 1), 0);
-        let mut out = MaybeUninit::uninit();
         for flags in [0, TEXT, TERMINAL | TEXT, RAW | TERMINAL, ALL_FORMATS] {
             let mut raw = [0; 1];
             let mut plan = ReceivePlan::default();
             assert_eq!(tc_receive_plan(display, 0, b"X".as_ptr(), 1, flags,
                 raw.as_mut_ptr(), 1, &mut plan), 1);
             assert_eq!((plan.raw_interval, raw), (0, [0]));
-            assert_eq!(tc_feed(display, 0, b"X".as_ptr(), 1, flags, out.as_mut_ptr()), 1);
-            effects::assert_empty(out.assume_init_ref());
-            assert_eq!(tc_complete(display, flags, out.as_mut_ptr()), 1);
-            effects::assert_empty(out.assume_init_ref());
+            effects::expect_empty(1, |out| tc_feed(display, 0, b"X".as_ptr(), 1, flags, out));
+            effects::expect_empty(1, |out| tc_complete(display, flags, out));
         }
         effects::end_part(display, RAW | TERMINAL, 1, 2, true, 1);
         check_selected(&owner.feed(0, b"A\n", TERMINAL), ALL_FORMATS, b"A\n", "A\n");
@@ -866,7 +854,6 @@ fn resize_rechecks_current_allowance_before_retiring_pending_content() {
             assert_eq!(tc_set_limit(handle, allowance), 0);
             let effects = plan.apply(if allowance < required { 5 } else { 0 });
             if allowance < required {
-                effects::assert_empty(&effects);
                 assert_eq!(state(), before);
                 assert_eq!(tc_quota_bytes(handle), live);
             } else {
@@ -885,7 +872,7 @@ fn a_threshold_change_invalidates_pending_resize_delivery() {
     s.receive(b"ABC", "");
     let plan = s.display.prepare_resize(80, 5);
     s.threshold(2);
-    effects::assert_empty(&plan.apply(1));
+    plan.apply(1);
     s.resize(80, 5, "ABC");
     s.stop("");
 }

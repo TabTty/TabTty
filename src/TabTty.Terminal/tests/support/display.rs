@@ -1,4 +1,4 @@
-use super::Handle;
+use super::{effects, Handle};
 use std::{ffi::c_void, mem::MaybeUninit, ptr};
 use tabtty_terminal::{tc_resize_apply, tc_resize_drop, tc_resize_prepare, tc_snapshot, Effects, SnapshotView};
 
@@ -28,12 +28,9 @@ pub(super) struct Resize<'a> {
 impl Resize<'_> {
     #[track_caller]
     pub(super) fn apply(self, expected_status: i32) -> Effects {
-        let mut effects = MaybeUninit::uninit();
-        unsafe {
-            let status = tc_resize_apply(self.display.0, self.plan, effects.as_mut_ptr());
-            assert_eq!(status, expected_status);
-            effects.assume_init()
-        }
+        effects::expect_recording_only(expected_status, |out| unsafe {
+            tc_resize_apply(self.display.0, self.plan, out)
+        })
     }
 }
 

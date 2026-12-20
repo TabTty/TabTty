@@ -1021,12 +1021,12 @@ mod tests {
     }
     use super::*;
     use std::mem::size_of;
-    fn effects(t: &Model) -> (Vec<u8>, Vec<u8>) {
+    fn effects(t: &Model) -> (&[u8], &[u8]) {
         let e = t.effects();
         unsafe {
             (
-                slice::from_raw_parts(e.text, e.text_length as usize).to_vec(),
-                slice::from_raw_parts(e.terminal, e.terminal_length as usize).to_vec(),
+                slice::from_raw_parts(e.text, e.text_length as usize),
+                slice::from_raw_parts(e.terminal, e.terminal_length as usize),
             )
         }
     }
@@ -1050,13 +1050,14 @@ mod tests {
         display.begin_part(2, 1).unwrap();
         let display_handle = &mut display as *mut Model as *mut c_void;
         unsafe {
-            let mut out = std::mem::MaybeUninit::uninit();
-            assert_eq!(receive_through_abi(&mut display, 0, text, 0).0, 0);
-            assert_eq!(effects(&display).0, text);
+            let (status, received) = receive_through_abi(&mut display, 0, text, 0);
+            assert_eq!(status, 0);
+            test_effects::assert_recording(&received, text, "");
             assert_eq!(display.snapshot().unwrap().screen_start, 1);
             let echo = b"ECHO";
             let (status, echoed) = receive_through_abi(&mut display, 2, echo, 0);
-            assert_eq!((status, echoed.text_length), (0, 0));
+            assert_eq!(status, 0);
+            test_effects::assert_empty(&echoed);
 
             let mut discarded = ptr::null_mut();
             assert_eq!(tc_resize_prepare(display_handle, 4, 2, &mut discarded), 0);
@@ -1065,19 +1066,20 @@ mod tests {
             let mut stale = ptr::null_mut();
             assert_eq!(tc_resize_prepare(display_handle, 4, 2, &mut stale), 0);
             display.feed(2, b"+", 0).unwrap();
-            assert_eq!(tc_resize_apply(display_handle, stale, out.as_mut_ptr()), 1);
+            test_effects::expect_empty(1, |out| tc_resize_apply(display_handle, stale, out));
             tc_resize_drop(stale);
             assert!(effects(&display).0.is_empty());
             assert_eq!(display.snapshot().unwrap().columns, 8);
 
             let mut applied = ptr::null_mut();
             assert_eq!(tc_resize_prepare(display_handle, 4, 2, &mut applied), 0);
-            assert_eq!(tc_resize_apply(display_handle, applied, out.as_mut_ptr()), 0);
+            test_effects::expect_empty(0, |out| tc_resize_apply(display_handle, applied, out));
             tc_resize_drop(applied);
             assert_eq!(display.snapshot().unwrap().columns, 4);
             assert!(effects(&display).0.is_empty());
-            assert_eq!(receive_through_abi(&mut display, 0, b"\n", 0).0, 0);
-            assert_eq!(effects(&display).0, b"\n");
+            let (status, received) = receive_through_abi(&mut display, 0, b"\n", 0);
+            assert_eq!(status, 0);
+            test_effects::assert_recording(&received, b"\n", "");
         }
     }
 
@@ -1093,15 +1095,14 @@ mod tests {
             let mut input = prefix.to_vec();
             input.extend_from_slice(&[b'a'; 1600]);
             unsafe {
-                let mut out = std::mem::MaybeUninit::uninit();
-                assert_eq!(receive_through_abi(&mut display, 0, &input, 0).0, 0);
-                assert_eq!(effects(&display).0, [recorded, &[b'a'; 1600]].concat());
+                let (status, received) = receive_through_abi(&mut display, 0, &input, 0);
+                assert_eq!(status, 0);
+                test_effects::assert_recording(&received, &[recorded, &[b'a'; 1600]].concat(), "");
 
                 let mut resize = ptr::null_mut();
                 assert_eq!(tc_resize_prepare(display_handle, 16, 2, &mut resize), 0);
-                assert_eq!(tc_resize_apply(display_handle, resize, out.as_mut_ptr()), 0);
+                test_effects::expect_empty(0, |out| tc_resize_apply(display_handle, resize, out));
                 tc_resize_drop(resize);
-                assert_eq!(out.assume_init_ref().text_length, 0);
             }
         }
     }
@@ -1224,8 +1225,9 @@ mod tests {
         }
 
         fn check_recordings(&mut self, input: &[u8], text: &[u8], terminal: &str) {
-            assert_eq!(self.receive_both(input, 0), text);
-            assert_eq!(effects(&self.display).1, utf16le(terminal));
+            if self.owner == 0 { self.begin_formats(1); }
+            let out = self.feed_effects(input, 0);
+            unsafe { super::test_effects::assert_recording(&out, text, terminal); }
         }
 
         fn begin_formats(&mut self, interval: u32) {
@@ -1241,11 +1243,10 @@ mod tests {
 
         fn end_formats(&mut self, interval: u32, text: &[u8], terminal: &str) {
             let display = &mut self.display as *mut Model as *mut c_void;
-            unsafe { super::test_effects::stop(display, self.formats, self.owner, interval); }
+            let out = unsafe { super::test_effects::stop(display, self.formats, self.owner, interval) };
+            unsafe { super::test_effects::assert_recording(&out, text, terminal); }
             self.owner = 0;
             self.formats = 0;
-            assert_eq!(effects(&self.display).0, text);
-            assert_eq!(effects(&self.display).1, utf16le(terminal));
         }
 
         fn check_completed_line(&mut self, input: &[u8], expected_text: &[u8], expected_row: &str) {
@@ -2164,13 +2165,15 @@ mod tests {
 
     #[track_caller]
     fn receive_through_abi(model: &mut Model, source: u32, payload: &[u8], flags: u32) -> (i32, Effects) {
-        let mut display = std::mem::MaybeUninit::uninit();
-        let status = unsafe {
+        let (status, effects) = test_effects::call_with_sentinels(|out| unsafe {
             tc_feed(model as *mut Model as *mut c_void, source,
-                payload.as_ptr(), payload.len() as u32, flags, display.as_mut_ptr())
-        };
-        let effects = unsafe { display.assume_init() };
-        if status == 0 { assert_eq!(effects.recording_refused, 0); }
+                payload.as_ptr(), payload.len() as u32, flags, out)
+        });
+        if status == 0 {
+            assert_eq!(effects.recording_refused, 0);
+        } else {
+            test_effects::assert_empty(&effects);
+        }
         (status, effects)
     }
 
@@ -2222,7 +2225,6 @@ mod tests {
         assert_eq!(receive_through_abi(&mut jis, 1, b"X", 0).0, 0);
         let rejected = receive_through_abi(&mut jis, 0, b"\x22\x1b[6n", 128 << 8);
         assert_eq!(rejected.0, 4);
-        assert_eq!(rejected.1.reply_length, 0);
         assert_eq!(row_text(&mut jis, 0), "X");
         assert_eq!(receive_through_abi(&mut jis, 0, b"\x22$\x24", 0).0, 0);
         assert_eq!(row_text(&mut jis, 0), "Xあい");
@@ -2245,12 +2247,10 @@ mod tests {
             terminal.begin_part(1, 1).unwrap();
             terminal.feed(0, b"ready\x1b$B$", 1).unwrap();
             FAIL_EOF_CONVERTER_WALK.with(|failure| failure.set(Some(walk)));
-            let mut out = std::mem::MaybeUninit::uninit();
-            let status = unsafe { tc_complete(&mut terminal as *mut Model as *mut c_void, 1,
-                out.as_mut_ptr()) };
-            assert_eq!(status, ICU_RECEIVE_INITIALIZATION, "{walk:?}");
+            test_effects::expect_empty(ICU_RECEIVE_INITIALIZATION, |out| unsafe {
+                tc_complete(&mut terminal as *mut Model as *mut c_void, 1, out)
+            });
             assert!(FAIL_EOF_CONVERTER_WALK.with(|failure| failure.get().is_none()));
-            assert_eq!(unsafe { out.assume_init_ref().terminal_length }, 0);
             assert_eq!(row_text(&mut terminal, 0), retained);
             assert_eq!(terminal.preflight(1, 0, &[], 1).is_ok(), can_estimate_next);
         }
@@ -2276,19 +2276,17 @@ mod tests {
         let rejected = b"\r\n\x1b[6n\xa4\xa2Z";
         OPEN_ATTEMPTS.with(|count| count.set(0));
         FAIL_ON_OPEN.with(|failure| failure.set(Some(1)));
-        let (status, display) = receive_through_abi(&mut failing, 0, rejected, 1);
+        let (status, _) = receive_through_abi(&mut failing, 0, rejected, 1);
         assert_eq!(status, ICU_RECEIVE_INITIALIZATION);
-        assert_eq!((display.terminal_length, display.reply_length, display.text_length), (0, 0, 0));
         let after = failing.snapshot().unwrap();
         assert_eq!((after.cursor_row, after.cursor_column), (before.cursor_row, before.cursor_column));
         assert_eq!(row_text(&mut failing, 0), "ready");
 
         FAIL_ON_OPEN.with(|failure| failure.set(Some(3)));
         failing.preflight(0, 0, rejected, 1).unwrap();
-        let (status, display) = receive_through_abi(&mut failing, 0, rejected, 1);
+        let (status, _) = receive_through_abi(&mut failing, 0, rejected, 1);
         FAIL_ON_OPEN.with(|failure| failure.set(None));
         assert_eq!(status, ICU_RECEIVE_INITIALIZATION);
-        assert_eq!((display.terminal_length, display.reply_length, display.text_length), (0, 0, 0));
         assert_eq!(failing.snapshot().unwrap().cursor_row, before.cursor_row + 1);
         assert_eq!(row_text(&mut failing, 0), "ready");
         assert_eq!(row_text(&mut failing, 1), "");
@@ -2416,7 +2414,7 @@ mod tests {
         let mut session = RecordingSession::with_height(16, 4);
         assert_eq!(session.display.snapshot().unwrap().row_count, 0);
         assert_eq!(session.receive_both(b"A\r\n", 0), b"A\r\n");
-        let first_body = effects(&session.display).1;
+        let first_body = effects(&session.display).1.to_vec();
         assert_eq!(session.receive_both(b"\x1b[1;1HB", 0), b"!![[CUP:1;1]]!!B");
         assert_eq!(row_text(&mut session.display, 0), "B");
         assert_eq!(first_body, utf16le("A\r\n"));

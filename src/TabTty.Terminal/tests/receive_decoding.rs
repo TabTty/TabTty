@@ -365,7 +365,6 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
         let bytes = b"A\x1b[31mB\x1b[3";
         let mut copied = [0; 10];
         let mut plan = ReceivePlan::default();
-        let mut effect = MaybeUninit::uninit();
         unsafe {
             let terminal = Handle::create(80, 5, retained, 0, false);
             let raw = terminal.0;
@@ -375,20 +374,14 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
                 copied.as_mut_ptr(), 1, &mut plan), 0);
             assert_eq!(plan.raw_interval, 1);
             assert_eq!(&copied, bytes);
-            let feed = |out: &mut MaybeUninit<Effects>| {
-                tc_feed(raw, 0, bytes.as_ptr(), bytes.len() as u32, 0, out.as_mut_ptr())
-            };
             assert_eq!(tc_set_limit(raw, plan.display_bytes - 1), 0);
-            assert_eq!(feed(&mut effect), 2);
-            effects::assert_empty(effect.assume_init_ref());
+            effects::expect_empty(2, |out| tc_feed(raw, 0, bytes.as_ptr(), bytes.len() as u32, 0, out));
             assert_eq!(tc_quota_bytes(raw), before);
             assert_eq!(tc_set_limit(raw, plan.display_bytes), 0);
-            assert_eq!(feed(&mut effect), 0);
-            let delivered = effect.assume_init_ref();
-            effects::assert_no_receive_effects(delivered);
-            assert_eq!(delivered.terminal_length, 0);
+            let delivered = terminal.feed(0, bytes, 0);
+            effects::assert_no_receive_effects(&delivered);
             let expected = if formats & TEXT != 0 { &b"A!![[SGR:31]]!!B"[..] } else { b"" };
-            assert_eq!(slice::from_raw_parts(delivered.text, delivered.text_length as usize), expected);
+            effects::assert_recording(&delivered, expected, "");
             let mut stats = MaybeUninit::uninit();
             assert_eq!(tc_stats(raw, stats.as_mut_ptr()), 0);
             let stats = stats.assume_init();
@@ -402,9 +395,8 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
             }
             assert_eq!(tc_set_limit(raw, cutoff), 0);
             let tail = effects::stop(raw, formats, 1, 2);
-            assert_eq!(tail.terminal_length, 0);
             let expected = if formats & TEXT != 0 { &b"!![[FRG:hex=1B5B33]]!!"[..] } else { b"" };
-            assert_eq!(slice::from_raw_parts(tail.text, tail.text_length as usize), expected);
+            effects::assert_recording(&tail, expected, "");
             let stopped = tc_quota_bytes(raw);
             assert!(stopped + u64::from(tail.text_length) <= cutoff);
             effects::end_part(raw, formats, 1, 2, false, PART_INACTIVE);
@@ -1450,12 +1442,10 @@ fn refused_eof_preserves_both_remote_tails_in_data_then_stderr_order() {
         s.output.check_and_clear_recording(b"", "", "");
         let handle = s.display.0;
         let mut estimate = 0;
-        let mut refused = MaybeUninit::uninit();
         unsafe {
             assert_eq!(tc_preflight(handle, 1, 0, std::ptr::null(), 0, s.receive_flags(), &mut estimate), 0);
             assert_eq!(tc_set_limit(handle, estimate - 1), 0);
-            assert_eq!(tc_complete(handle, s.receive_flags(), refused.as_mut_ptr()), 2);
-            effects::assert_empty(refused.assume_init_ref());
+            effects::expect_empty(2, |out| tc_complete(handle, s.receive_flags(), out));
             assert_eq!(tc_set_limit(handle, u64::MAX), 0);
         }
         assert_eq!(s.row(), "AB");

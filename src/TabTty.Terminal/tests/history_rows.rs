@@ -1,5 +1,7 @@
 #[path = "support/display.rs"]
 mod display;
+#[path = "support/effects.rs"]
+pub mod effects;
 #[path = "support/feed.rs"]
 mod feed;
 #[path = "support/handle.rs"]

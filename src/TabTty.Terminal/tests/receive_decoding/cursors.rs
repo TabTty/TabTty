@@ -282,9 +282,7 @@ fn unconfirmed_or_refused_echo_cannot_change_the_character_set() {
             assert_eq!(tc_preflight(handle, 0, 2, bytes, length, s.terminal_flag(), &mut required), 0);
             if reject {
                 assert_eq!(tc_set_limit(handle, required - 1), 0);
-                let mut effects = MaybeUninit::uninit();
-                assert_eq!(tc_feed(handle, 2, bytes, length, s.terminal_flag(), effects.as_mut_ptr()), 2);
-                effects::assert_empty(effects.assume_init_ref());
+                effects::expect_empty(2, |out| tc_feed(handle, 2, bytes, length, s.terminal_flag(), out));
                 assert_eq!(tc_set_limit(handle, u64::MAX), 0);
             }
         }
