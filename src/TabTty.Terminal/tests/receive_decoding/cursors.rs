@@ -53,11 +53,28 @@ impl Session {
         }
     }
 
+    #[track_caller]
+    fn resize_without_output(&mut self, columns: i32, rows: i32) {
+        let lengths = |out: &Output| (out.raw.len(), out.text.len(), out.replies.len());
+        let before = lengths(&self.output);
+        assert!(self.output.terminal.is_empty(), "unexpected Terminal output before resize");
+        self.resize(columns, rows);
+        assert_eq!(lengths(&self.output), before);
+        assert!(self.output.terminal.is_empty(), "unexpected Terminal output resizing to {columns}x{rows}");
+    }
+
+    #[track_caller]
+    fn width_round_trip(&mut self, width: i32) {
+        self.resize_without_output(width, 3);
+        self.resize_without_output(4, 3);
+    }
+
+    #[track_caller]
     fn receive_across_width_round_trip(&mut self, before: &[u8], after: &[u8], width: i32, bytewise: bool) {
         self.receive_script(before, bytewise);
-        self.resize(width, 3);
-        self.resize(4, 3);
+        self.width_round_trip(width);
         self.receive_script(after, bytewise);
+        assert!(self.output.terminal.is_empty(), "unexpected Terminal output after resize");
     }
 
     pub(super) fn resize(&mut self, columns: i32, rows: i32) {
@@ -73,56 +90,123 @@ impl Session {
     }
 }
 
+// The character set and cursor examples use one line and never request a reply.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Operation<'a> {
+    Data(&'a [u8]),
+    Stderr(&'a [u8]),
+    Echo(&'a [u8]),
+    Stop(&'a str),
+    Resume(u32),
+}
+use Operation::*;
+
+#[track_caller]
+pub(super) fn check_text_steps(steps: &[(Operation, &str, &str)]) {
+    let mut on = Session::new(0, false);
+    let mut off = Session::recording(0, false, RAW | TERMINAL);
+    for &(op, text, row) in steps {
+        let apply = |s: &mut Session| {
+            match op {
+                Data(bytes) => s.receive(0, bytes),
+                Stderr(bytes) => s.receive(1, bytes),
+                Echo(bytes) => s.echo(bytes),
+                Stop(_) => return s.cutoff(),
+                Resume(part) => s.begin(part),
+            }
+            std::mem::take(&mut s.output)
+        };
+        let recorded = apply(&mut on);
+        let control = apply(&mut off);
+        let raw = match op { Data(bytes) | Stderr(bytes) => bytes, _ => &[] };
+        let terminal = match op { Stop(published) => published, _ => "" };
+        recorded.check_recording(raw, text, terminal);
+        control.check_recording(raw, "", terminal);
+        assert_eq!(recorded.replies, control.replies, "{op:?}");
+        assert!(recorded.replies.is_empty(), "{op:?}");
+        assert_eq!(recorded.decoded, control.decoded, "{op:?}");
+        check_same_display(&on, &off, row);
+    }
+    assert_eq!((on.part, off.part), (0, 0));
+}
+
+#[track_caller]
+fn check_same_display(on: &Session, off: &Session, expected: &str) {
+    let a = on.display.snapshot();
+    let b = off.display.snapshot();
+    let geometry = |v: &SnapshotView| (
+        v.columns, v.screen_rows, v.screen_start, v.row_count, v.flags,
+        v.cursor_row, v.cursor_column, v.cursor_shape,
+    );
+    assert_eq!(geometry(&a), geometry(&b));
+    assert_eq!(a.screen_start, 0);
+    assert!(a.row_count <= 1);
+    if a.row_count == 0 {
+        assert!(expected.is_empty());
+        return;
+    }
+    let (text, cells) = on.line(0);
+    let (other_text, other_cells) = off.line(0);
+    assert_eq!(text, expected);
+    assert_eq!(text, other_text);
+    assert_eq!(cells.len(), other_cells.len());
+    let rendition = |c: &CellView| (c.offset, c.length, c.width, c.foreground, c.background, c.flags);
+    for (left, right) in cells.iter().zip(&other_cells) {
+        assert_eq!(rendition(left), rendition(right));
+    }
+}
+
+pub(super) const GRAPHICS: &str = r#"!![[ESC:"(0"]]!!"#;
+const ASCII: &str = r#"!![[ESC:"(B"]]!!"#;
+
 #[test]
 fn local_echo_shares_the_received_character_set_but_only_terminal_records_the_echo() {
-    let mut s = Session::new(0, false);
-    s.receive(0, b"\x1b(0");
-    s.echo(b"q");
-    s.receive(0, b"q");
-    assert_eq!(s.row(), "──");
-    s.cutoff().check_recording(b"\x1b(0q", r#"!![[ESC:"(0"]]!!─"#, "──");
+    check_text_steps(&[
+        (Data(b"\x1b(0"), GRAPHICS, ""),
+        (Echo(b"q"), "", "─"),
+        (Data(b"q"), "─", "──"),
+        (Stop("──"), "", "──"),
+    ]);
 }
 
 #[test]
 fn confirmed_echo_can_designate_either_set_and_change_the_active_selection() {
-    let mut s = Session::new(0, false);
-    s.echo(b"\x1b(0");
-    s.receive(0, b"q");
-    assert_eq!(s.row(), "─");
-    s.cutoff().check_recording(b"q", "─", "─");
-
-    let mut s = Session::new(0, false);
-    s.receive(0, b"\x1b(0");
-    s.echo(b"\x1b(B\x1b)0");
-    s.receive(0, b"q\x0e");
-    s.echo(b"q\x0f");
-    s.receive(0, b"q");
-    assert_eq!(s.row(), "q─q");
-    s.cutoff().check_recording(b"\x1b(0q\x0eq", r#"!![[ESC:"(0"]]!!q!![[SO]]!!q"#, "q─q");
+    check_text_steps(&[
+        (Echo(b"\x1b(0"), "", ""),
+        (Data(b"q"), "─", "─"),
+        (Stop("─"), "", "─"),
+    ]);
+    check_text_steps(&[
+        (Data(b"\x1b(0"), GRAPHICS, ""),
+        (Echo(b"\x1b(B\x1b)0"), "", ""),
+        (Data(b"q\x0e"), "q!![[SO]]!!", "q"),
+        (Echo(b"q\x0f"), "", "q─"),
+        (Data(b"q"), "q", "q─q"),
+        (Stop("q─q"), "", "q─q"),
+    ]);
 }
 
 #[test]
 fn sharing_a_character_set_keeps_the_decoder_unfinished_sequence_and_repeat_source_local() {
-    for (before, after, row, text) in [
-        (&b"\x1b("[..], &b"0q"[..], "X─", r#"!![[ESC:"(0"]]!!─"#),
-        (b"\xe3", b"\x81\x82", "Xあ", "あ"),
-        (b"a", b"\x1b[2b", "aXaa", "a!![[REP:2]]!!"),
+    for (before, first, after, text, row) in [
+        (&b"\x1b("[..], "", &b"0q"[..], r#"!![[ESC:"(0"]]!!─"#, "X─"),
+        (b"\xe3", "", b"\x81\x82", "あ", "Xあ"),
+        (b"a", "a", b"\x1b[2b", "!![[REP:2]]!!", "aXaa"),
     ] {
-        let mut s = Session::new(0, false);
-        s.receive(0, before);
-        s.echo(b"X");
-        s.receive(0, after);
-        assert_eq!(s.row(), row);
-        s.cutoff().check_recording(&[before, after].concat(), text, row);
+        check_text_steps(&[
+            (Data(before), first, first),
+            (Echo(b"X"), "", &format!("{first}X")),
+            (Data(after), text, row),
+            (Stop(row), "", row),
+        ]);
     }
-
-    let mut s = Session::new(0, false);
-    s.echo(b"\x1b(");
-    s.receive(0, b"q");
-    s.echo(b"0q");
-    s.receive(0, b"q");
-    assert_eq!(s.row(), "q──");
-    s.cutoff().check_recording(b"qq", "q─", "q──");
+    check_text_steps(&[
+        (Echo(b"\x1b("), "", ""),
+        (Data(b"q"), "q", "q"),
+        (Echo(b"0q"), "", "q─"),
+        (Data(b"q"), "─", "q──"),
+        (Stop("q──"), "", "q──"),
+    ]);
 }
 
 #[test]
@@ -140,41 +224,53 @@ fn unconfirmed_or_refused_echo_cannot_change_the_character_set() {
                 assert_eq!(tc_set_limit(handle, required - 1), 0);
                 let mut effects = MaybeUninit::uninit();
                 assert_eq!(tc_feed(handle, 2, bytes, length, s.terminal_flag(), effects.as_mut_ptr()), 2);
+                let refused = effects.assume_init_ref();
+                assert_eq!((refused.text_length, refused.terminal_length, refused.reply_length), (0, 0, 0));
                 assert_eq!(tc_set_limit(handle, u64::MAX), 0);
             }
         }
-        s.receive(0, b"q");
+        s.receive_checked(0, b"q", "q", "");
         s.echo(designation);
-        s.receive(0, b"q");
+        s.output.check_and_clear_recording(b"", "", "");
+        s.receive_checked(0, b"q", "─", "");
         assert_eq!(s.row(), "q─");
-        s.cutoff().check_recording(b"qq", "q─", "q─");
+        s.cutoff().check_recording(b"", "", "q─");
     }
 }
 
 #[test]
 fn recording_boundaries_do_not_reset_or_separate_the_shared_character_set() {
-    let mut s = Session::new(0, false);
-    s.receive(0, b"\x1b(");
-    s.cutoff().check_recording(b"\x1b(", "!![[FRG:hex=1B28]]!!", "");
-    s.begin(3);
-    s.receive(0, b"0q");
-    s.echo(b"q");
-    s.cutoff().check_recording(b"0q", "!![[FRG:hex=30]]!!─", "──");
-    s.echo(b"\x1b(B");
-    s.begin(5);
-    s.receive(0, b"q");
-    assert_eq!(s.row(), "──q");
-    s.cutoff().check_recording(b"q", "q", "q");
+    let pause = [
+        (Data(b"\x1b("), "", ""),
+        (Stop(""), "!![[FRG:hex=1B28]]!!", ""),
+        (Resume(3), "", ""),
+    ];
+    for resumed in [
+        &[(Data(b"0q"), "!![[FRG:hex=30]]!!─", "─")][..],
+        &[(Data(b"0"), "!![[FRG:hex=30]]!!", ""), (Data(b"q"), "─", "─")],
+    ] {
+        check_text_steps(&[&pause[..], resumed, &[(Stop("─"), "", "─")]].concat());
+    }
+    let echoed = [
+        (Data(b"0q"), "!![[FRG:hex=30]]!!─", "─"),
+        (Echo(b"q"), "", "──"),
+        (Stop("──"), "", "──"),
+        (Echo(b"\x1b(B"), "", "──"),
+        (Resume(5), "", "──"),
+        (Data(b"q"), "q", "──q"),
+        (Stop("q"), "", "──q"),
+    ];
+    check_text_steps(&[&pause[..], &echoed].concat());
 }
 
 #[test]
 fn ssh_data_and_stderr_have_independent_current_sets() {
-    let mut s = Session::new(0, false);
-    s.receive(0, b"\x1b(0");
-    s.receive(1, b"q");
-    s.receive(0, b"q");
-    assert_eq!(s.row(), "q─");
-    s.cutoff().check_recording(b"\x1b(0qq", r#"!![[ESC:"(0"]]!!q─"#, "q─");
+    check_text_steps(&[
+        (Data(b"\x1b(0"), GRAPHICS, ""),
+        (Stderr(b"q"), "q", "q"),
+        (Data(b"q"), "─", "q─"),
+        (Stop("q─"), "", "q─"),
+    ]);
 }
 
 const SAVES: &[(&[u8], &str)] = &[
@@ -192,9 +288,17 @@ const RESTORES: &[(&[u8], &str)] = &[
 fn all_cursor_pairs_share_one_save_and_preserve_the_received_spelling_across_splits() {
     for &(save, save_marker) in SAVES {
         for &(restore, restore_marker) in RESTORES {
+            check_text_steps(&[
+                (Data(b"\x1b(0"), GRAPHICS, ""),
+                (Data(save), save_marker, ""),
+                (Data(b"\x1b(B"), ASCII, ""),
+                (Data(restore), restore_marker, ""),
+                (Data(b"q"), "─", "─"),
+                (Stop("─"), "", "─"),
+            ]);
             check_splits(0, false, &[
-                (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#), (save, save_marker),
-                (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (restore, restore_marker), (b"q", "─"),
+                (b"\x1b(0", GRAPHICS), (save, save_marker),
+                (b"\x1b(B", ASCII), (restore, restore_marker), (b"q", "─"),
             ], "─", "q");
         }
     }
@@ -425,6 +529,14 @@ fn rejected_screen_changes_leave_the_current_screen_and_both_saves_untouched() {
 
 #[test]
 fn decstr_resets_only_the_issuing_input_and_the_active_save_and_preserves_history() {
+    check_text_steps(&[
+        (Data(b"\x1b(0"), GRAPHICS, ""),
+        (Data(b"\x1b[s"), r#"!![[CSI:"s"]]!!"#, ""),
+        (Data(b"\x1b[!p"), r#"!![[CSI:"!p"]]!!"#, ""),
+        (Data(b"\x1b8"), r#"!![[ESC:"8"]]!!"#, ""),
+        (Data(b"q"), "q", "q"),
+        (Stop("q"), "", "q"),
+    ]);
     check_splits(0, false, &[
         (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#), (b"\x1b[s", r#"!![[CSI:"s"]]!!"#),
         (b"\x1b[!p", r#"!![[CSI:"!p"]]!!"#), (b"\x1b8", r#"!![[ESC:"8"]]!!"#), (b"q", "q"),
@@ -851,9 +963,10 @@ fn an_empty_continuation_after_a_full_row_survives_multiple_reflows() {
     for widths in [&[6, 8][..], &[8, 3, 7], &[5, 3]] {
         let mut s = Session::with_size(4, 3, 0, false, ALL_FORMATS);
         s.receive(0, "ABCD界\r\x1b[CX\x1b[D\x1b[K\x1b[2;3H\x1b[s\x1b[H".as_bytes());
-        for &width in widths { s.resize(width, 3); }
-        s.resize(4, 3);
+        for &width in widths { s.resize_without_output(width, 3); }
+        s.resize_without_output(4, 3);
         s.receive(0, b"\x1b[u\x1b[6n\rX");
+        assert!(s.output.terminal.is_empty());
         assert_eq!(s.output.replies, b"\x06\x1b[2;3R");
         s.check_normal_cursor(0, 2, 2, &["ABCD", "X"]);
         assert_eq!(s.cutoff().terminal, utf16le("ABCDX"));
@@ -881,32 +994,31 @@ fn a_saved_column_on_an_erased_continuation_survives_a_width_round_trip() {
 #[test]
 fn a_save_before_the_wide_character_arrives_follows_the_margin_through_history() {
     let mut s = Session::with_size(4, 3, 0, false, ALL_FORMATS);
-    s.receive(0, "ABC\x1b[s界".as_bytes());
-    s.resize(4, 1);
+    s.receive_checked(0, "ABC\x1b[s界".as_bytes(), r#"ABC!![[CSI:"s"]]!!界"#, "");
+    s.resize_without_output(4, 1);
     s.check_screen(1, false);
-    s.resize(8, 1);
-    s.resize(4, 1);
+    s.resize_without_output(8, 1);
+    s.resize_without_output(4, 1);
     s.check_screen(1, false);
-    s.resize(4, 3);
-    s.receive(0, b"\x1b[u\x1b[6nX");
+    s.resize_without_output(4, 3);
+    s.receive_checked(0, b"\x1b[u\x1b[6nX", r#"!![[CSI:"u"]]!!!![[DSR:6]]!!X"#, "");
     assert_eq!(s.output.replies, b"\x06\x1b[1;4R");
     s.check_normal_cursor(0, 1, 4, &["ABCX", "界"]);
-    s.cutoff().check_recording("ABC\x1b[s界\x1b[u\x1b[6nX".as_bytes(),
-        r#"ABC!![[CSI:"s"]]!!界!![[CSI:"u"]]!!!![[DSR:6]]!!X"#, "ABCX界");
+    s.cutoff().check_recording(b"", "", "ABCX界");
 }
 
 #[test]
 fn an_erased_wide_wrap_keeps_an_empty_row_before_the_next_hard_line() {
     for width in [4, 8, 3, 2] {
         let mut s = Session::with_size(4, 4, 0, false, ALL_FORMATS);
-        s.receive(0, "ABC界\r\x1b[K\x1b[s\r\nZ".as_bytes());
-        s.resize(width, 4);
-        s.resize(4, 4);
-        s.receive(0, b"\x1b[u\x1b[6nX");
+        s.receive_checked(0, "ABC界\r\x1b[K\x1b[s\r\nZ".as_bytes(),
+            "ABC界\r!![[EL]]!!!![[CSI:\"s\"]]!!\r\nZ", "ABC\r\n");
+        s.resize_without_output(width, 4);
+        s.resize_without_output(4, 4);
+        s.receive_checked(0, b"\x1b[u\x1b[6nX", r#"!![[CSI:"u"]]!!!![[DSR:6]]!!X"#, "");
         assert_eq!(s.output.replies, b"\x06\x1b[2;1R");
         s.check_normal_cursor(0, 2, 2, &["ABC", "X", "Z"]);
-        // LF drains the first line before X edits the restored row.
-        assert_eq!(s.cutoff().terminal, utf16le("ABC\r\nX\r\nZ"));
+        s.cutoff().check_recording(b"", "", "X\r\nZ");
     }
 }
 
@@ -914,13 +1026,15 @@ fn an_erased_wide_wrap_keeps_an_empty_row_before_the_next_hard_line() {
 fn a_wide_margin_survives_a_second_save_while_clipped_with_wrap_off() {
     for prefix in ["ABC", "A界"] {
         let mut s = Session::with_size(4, 3, 0, false, ALL_FORMATS);
-        s.receive(0, format!("{prefix}界\x1b[1;4H\x1b[?7l\x1b[s\x1b[?47h").as_bytes());
-        s.resize(3, 3);
+        s.receive_checked(0, format!("{prefix}界\x1b[1;4H\x1b[?7l\x1b[s\x1b[?47h").as_bytes(),
+            &format!(r#"{prefix}界!![[CUP:1;4]]!!!![[RM:?7]]!!!![[CSI:"s"]]!!!![[SM:?47]]!!"#),
+            &format!("{prefix}界"));
+        s.resize_without_output(3, 3);
         s.receive_across_width_round_trip(b"\x1b[?47l\x1b[u\x1b[s\x1b[H", b"\x1b[u\x1b[6nXY", 8, false);
         assert_eq!(s.output.replies, b"\x06\x1b[1;4R");
         s.check_normal_cursor(0, 1, 4, &[&format!("{prefix}Y"), "界"]);
         // Entering the alternate screen already captured the wide glyph.
-        assert_eq!(s.cutoff().terminal, utf16le(&format!("{prefix}界Y")));
+        assert_eq!(s.cutoff().terminal, utf16le("Y"));
     }
 }
 
@@ -956,8 +1070,9 @@ fn the_last_erased_row_survives_a_series_of_width_changes() {
         for color in ["", "\x1b[41m"] {
             let mut s = Session::with_size(3, 6, 0, false, ALL_FORMATS);
             s.receive(0, format!("{input}\x1b[2;1H{color}\x1b[J\x1b[3;2H\x1b[s\x1b[H").as_bytes());
-            for width in [8, 2, 7, 3] { s.resize(width, 6); }
+            for width in [8, 2, 7, 3] { s.resize_without_output(width, 6); }
             s.receive(0, b"\x1b[u\x1b[6nX");
+            assert!(s.output.terminal.is_empty());
             assert_eq!(s.output.replies, b"\x06\x1b[3;2R");
             s.check_normal_cursor(0, 3, 3, &[prefix, "   ", " X"]);
             assert_eq!(s.cutoff().terminal, utf16le(&format!("{prefix}    X")));
@@ -968,37 +1083,40 @@ fn the_last_erased_row_survives_a_series_of_width_changes() {
 #[test]
 fn a_narrow_replacement_after_a_wide_wrap_preserves_the_saved_row_and_next_line() {
     for (erase, marker) in [("", ""), ("\x1b[K", "!![[EL]]!!")] {
-        for (position, move_text, tail, tail_text, column, lines, terminal) in [
-            ("", "", "\r\nQ", "\r\nQ", 2, &["ABC", "ZX", "Q"][..], "ABCZ\r\nX\r\nQ"),
-            ("\x1b[2;4H", "!![[CUP:2;4]]!!", "\x1b[H", "!![[CUP]]!!", 4, &["ABC", "Z  X"][..], "ABCZ  X"),
+        for (position, move_text, tail, tail_text, column, lines, published, stopped) in [
+            ("", "", "\r\nQ", "\r\nQ", 2, &["ABC", "ZX", "Q"][..], "ABCZ\r\n", "X\r\nQ"),
+            ("\x1b[2;4H", "!![[CUP:2;4]]!!", "\x1b[H", "!![[CUP]]!!", 4, &["ABC", "Z  X"][..], "", "ABCZ  X"),
         ] {
             let mut s = Session::with_size(4, 3, 0, false, ALL_FORMATS);
             let before = format!("ABC界\r{erase}Z{position}\x1b[s{tail}");
-            let after = b"\x1b[u\x1b[6nX";
-            s.receive_across_width_round_trip(before.as_bytes(), after, 8, false);
+            s.receive_checked(0, before.as_bytes(),
+                &format!("ABC界\r{marker}Z{move_text}!![[CSI:\"s\"]]!!{tail_text}"), published);
+            s.width_round_trip(8);
+            s.receive_checked(0, b"\x1b[u\x1b[6nX", r#"!![[CSI:"u"]]!!!![[DSR:6]]!!X"#, "");
             assert_eq!(s.output.replies, format!("\x06\x1b[2;{column}R").as_bytes());
             s.check_normal_cursor(0, 2, (column + 1).min(4), lines);
-            let text = format!("ABC界\r{marker}Z{move_text}!![[CSI:\"s\"]]!!{tail_text}!![[CSI:\"u\"]]!!!![[DSR:6]]!!X");
-            s.cutoff().check_recording(&[before.as_bytes(), after].concat(), &text, terminal);
+            s.cutoff().check_recording(b"", "", stopped);
         }
     }
 }
 
 #[test]
 fn replacing_the_second_cell_of_a_wrapped_glyph_preserves_the_gap_and_pending_wrap() {
-    for (replacement, tail, edit, column, lines, log) in [
-        ("Z", "\x1b[H", "\rX", 3, &["ABC", "XZ"][..], "ABCXZ"),
-        ("ZYX", "\r\nQ", "W", 4, &["ABC", " ZYX", "W"][..], "ABC ZYX\r\nW"),
+    for (replacement, tail, edit, column, lines, published, stopped) in [
+        ("Z", "\x1b[H", "\rX", 3, &["ABC", "XZ"][..], "", "ABCXZ"),
+        ("ZYX", "\r\nQ", "W", 4, &["ABC", " ZYX", "W"][..], "ABC ZYX\r\n", "W"),
     ] {
         let mut s = Session::with_size(4, 3, 0, false, ALL_FORMATS);
         let before = format!("ABC界\r\x1b[C{replacement}\x1b[s{tail}");
         let after = format!("\x1b[u\x1b[6n{edit}");
-        s.receive_across_width_round_trip(before.as_bytes(), after.as_bytes(), 8, false);
+        let movement = if tail == "\x1b[H" { "!![[CUP]]!!" } else { tail };
+        s.receive_checked(0, before.as_bytes(),
+            &format!("ABC界\r!![[CUF]]!!{replacement}!![[CSI:\"s\"]]!!{movement}"), published);
+        s.width_round_trip(8);
+        s.receive_checked(0, after.as_bytes(), &format!(r#"!![[CSI:"u"]]!!!![[DSR:6]]!!{edit}"#), "");
         assert_eq!(s.output.replies, format!("\x06\x1b[2;{column}R").as_bytes());
         s.check_normal_cursor(0, lines.len() as i32, 2, lines);
-        let movement = if tail == "\x1b[H" { "!![[CUP]]!!" } else { tail };
-        let text = format!("ABC界\r!![[CUF]]!!{replacement}!![[CSI:\"s\"]]!!{movement}!![[CSI:\"u\"]]!!!![[DSR:6]]!!{edit}");
-        s.cutoff().check_recording(&[before.as_bytes(), after.as_bytes()].concat(), &text, log);
+        s.cutoff().check_recording(b"", "", stopped);
     }
 }
 
