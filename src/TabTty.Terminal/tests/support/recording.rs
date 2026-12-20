@@ -9,6 +9,14 @@ pub(super) struct Session {
 }
 
 impl Session {
+    /// The display owns these bytes until its next operation.
+    #[track_caller]
+    pub(super) unsafe fn text(out: &Effects) -> &[u8] {
+        assert_eq!(out.recording_refused, 0);
+        if out.text_length == 0 { return &[]; }
+        slice::from_raw_parts(out.text, out.text_length as usize)
+    }
+
     /// Check the borrowed output before the next operation on its display.
     #[track_caller]
     pub(super) unsafe fn check_terminal(out: &Effects, expected: &str) {

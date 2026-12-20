@@ -58,7 +58,7 @@ impl Session {
             let out = self.display.feed(source, input, flags);
             Self::check_terminal(&out, "");
             let replies = slice::from_raw_parts(out.replies, out.reply_length as usize).to_vec();
-            let text = slice::from_raw_parts(out.text, out.text_length as usize).to_vec();
+            let text = Self::text(&out).to_vec();
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
             (plan.display_bytes, text, replies)
         }
