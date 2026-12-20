@@ -43,13 +43,86 @@ struct Output {
 
 impl Output {
     #[track_caller]
-    fn check_and_clear_recording(&mut self, raw: &[u8], text: &str, terminal: &str) {
+    fn check_recording(&self, raw: &[u8], text: &str, terminal: &str) {
         assert_eq!(self.raw, raw);
         assert_eq!(self.text, text.as_bytes());
-        assert_eq!(self.terminal, terminal.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        assert_eq!(self.terminal, utf16le(terminal));
+    }
+
+    #[track_caller]
+    fn check_and_clear_recording(&mut self, raw: &[u8], text: &str, terminal: &str) {
+        self.check_recording(raw, text, terminal);
         self.raw.clear();
         self.text.clear();
         self.terminal.clear();
+    }
+}
+
+fn utf16le(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+// A unit publishes its expected output when its final byte arrives.
+struct RecordingScript<'a> {
+    input: Vec<u8>,
+    outputs: Vec<(usize, &'a str, &'a str)>,
+}
+
+impl<'a> RecordingScript<'a> {
+    fn text(units: &[(&[u8], &'a str)]) -> Self {
+        Self::new(&units.iter().map(|&(bytes, text)| (bytes, text, "")).collect::<Vec<_>>())
+    }
+
+    fn new(units: &[(&[u8], &'a str, &'a str)]) -> Self {
+        let mut input = Vec::new();
+        let mut outputs = Vec::new();
+        for &(bytes, text, terminal) in units {
+            input.extend_from_slice(bytes);
+            outputs.push((input.len(), text, terminal));
+        }
+        Self { input, outputs }
+    }
+
+    #[track_caller]
+    fn receive(&self, session: &mut Session, range: std::ops::Range<usize>) {
+        let mut text = String::new();
+        let mut terminal = String::new();
+        for &(end, marker, published) in &self.outputs {
+            if range.start < end && end <= range.end {
+                text.push_str(marker);
+                terminal.push_str(published);
+            }
+        }
+        session.receive_checked(0, &self.input[range], &text, &terminal);
+    }
+
+    #[cfg(windows)]
+    #[track_caller]
+    fn receive_with_retry(&self, session: &mut Session, split: usize) {
+        self.receive(session, 0..split);
+        session.reject_with_status_request(&self.input[split..]);
+        self.receive(session, split..self.input.len());
+    }
+
+    #[track_caller]
+    fn play_split(&self, session: &mut Session, split: Option<usize>) {
+        if let Some(at) = split {
+            self.receive(session, 0..at);
+            self.receive(session, at..self.input.len());
+        } else {
+            self.play(session, true);
+        }
+    }
+
+    #[track_caller]
+    fn play(&self, session: &mut Session, bytewise: bool) {
+        if bytewise {
+            for i in 0..self.input.len() {
+                self.receive(session, i..i + 1);
+            }
+        } else {
+            self.receive(session, 0..self.input.len());
+        }
     }
 }
 
@@ -91,6 +164,24 @@ impl Session {
     fn begin(&mut self, part: u32) {
         assert_eq!(unsafe { tc_part_begin(self.display.0, self.formats, part) }, 0);
         self.part = part;
+    }
+
+    #[track_caller]
+    fn receive_checked(&mut self, source: u32, bytes: &[u8], text: &str, terminal: &str) {
+        self.receive(source, bytes);
+        self.output.check_and_clear_recording(
+            if self.raw_interval() != 0 { bytes } else { b"" },
+            if self.part != 0 && self.formats & TEXT != 0 { text } else { "" },
+            if self.terminal_flag() != 0 { terminal } else { "" },
+        );
+    }
+
+    #[track_caller]
+    fn check_repeated_eof(&mut self, text: &str) {
+        self.eof();
+        self.output.check_and_clear_recording(b"", text, "");
+        self.eof();
+        self.output.check_and_clear_recording(b"", "", "");
     }
 
     fn receive(&mut self, source: u32, bytes: &[u8]) {
@@ -172,21 +263,20 @@ impl Session {
 fn pauses_inside_a_character_and_csi_keep_each_parts_eligible_bytes() {
     for formats in RECORDING_MASKS.into_iter().filter(|&formats| formats != 0) {
         let mut s = Session::recording(0, false, formats);
-        let check = |part: Output, raw: &[u8], text: &[u8], terminal: &[u8]| {
-            assert_eq!(part.raw, if formats & RAW != 0 { raw } else { &[] });
-            assert_eq!(part.text, if formats & TEXT != 0 { text } else { &[] });
-            assert_eq!(part.terminal, if formats & TERMINAL != 0 { terminal } else { &[] });
+        let check_stop = |out: Output, text: &str, terminal: &str| {
+            out.check_recording(b"", if formats & TEXT != 0 { text } else { "" },
+                if formats & TERMINAL != 0 { terminal } else { "" });
         };
-        s.receive(0, b"\xe3");
-        check(s.cutoff(), b"\xe3", b"!![[FRG:hex=E3]]!!", b"");
-        s.receive(0, b"\x81");
+        s.receive_checked(0, b"\xe3", "", "");
+        check_stop(s.cutoff(), "!![[FRG:hex=E3]]!!", "");
+        s.receive_checked(0, b"\x81", "", "");
         s.begin(3);
-        s.receive(0, b"\x82\x1b[");
-        check(s.cutoff(), b"\x82\x1b[", b"!![[FRG:hex=82]]!!!![[FRG:hex=1B5B]]!!", b"\x42\x30");
-        s.receive(0, b"3");
+        s.receive_checked(0, b"\x82\x1b[", "!![[FRG:hex=82]]!!", "");
+        check_stop(s.cutoff(), "!![[FRG:hex=1B5B]]!!", "あ");
+        s.receive_checked(0, b"3", "", "");
         s.begin(5);
-        s.receive(0, b"1mB");
-        check(s.cutoff(), b"1mB", b"!![[FRG:hex=316D]]!!B", b"B\0");
+        s.receive_checked(0, b"1mB", "!![[FRG:hex=316D]]!!B", "");
+        check_stop(s.cutoff(), "", "B");
         assert_eq!(s.row(), "あB");
     }
 }
@@ -194,14 +284,11 @@ fn pauses_inside_a_character_and_csi_keep_each_parts_eligible_bytes() {
 #[test]
 fn a_paused_recording_can_complete_unrecorded_input() {
     let mut s = Session::new(0, false);
-    s.receive(0, b"A");
-    s.cutoff();
-    s.receive(0, b"\xe3");
-    s.eof();
+    s.receive_checked(0, b"A", "A", "");
+    s.cutoff().check_recording(b"", "", "A");
+    s.receive_checked(0, b"\xe3", "", "");
+    s.check_repeated_eof("");
     assert_eq!(s.row(), "A�");
-    assert!(s.output.raw.is_empty());
-    assert!(s.output.text.is_empty());
-    assert!(s.output.terminal.is_empty());
 }
 
 #[test]
@@ -216,20 +303,22 @@ fn text_is_selected_once_on_the_live_terminal_part() {
 
 #[test]
 fn ris_resets_graphics_for_text_and_display_but_raw_and_observations_keep_the_input() {
-    let input = b"\x1b(0q\x1bcq";
-    for split in 0..=input.len() + 1 {
+    let script = RecordingScript::new(&[
+        (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#, ""), (b"q", "─", ""),
+        (b"\x1bc", r#"!![[ESC:"c"]]!!"#, ""), (b"q", "q", ""),
+    ]);
+    for split in (0..=script.input.len()).map(Some).chain([None]) {
         let mut s = Session::new(0, false);
-        if split > input.len() {
-            for byte in input.chunks(1) { s.receive(0, byte); }
+        if let Some(at) = split {
+            script.receive(&mut s, 0..at);
+            if at == 4 { assert_eq!(s.row(), "─"); }
+            script.receive(&mut s, at..script.input.len());
         } else {
-            s.receive(0, &input[..split]);
-            if split == 4 { assert_eq!(s.row(), "─"); }
-            s.receive(0, &input[split..]);
+            script.play(&mut s, true);
         }
         assert_eq!(s.row(), "q");
         let out = s.cutoff();
-        assert_eq!(out.raw, input);
-        assert_eq!(out.text, r#"!![[ESC:"(0"]]!!─!![[ESC:"c"]]!!q"#.as_bytes(), "split {split}");
+        out.check_recording(b"", "", "q");
         assert_eq!(out.observed, "qq");
     }
 }
@@ -346,80 +435,72 @@ fn overwrite_records_original_raw_received_text_and_only_surviving_display() {
     assert_eq!(out.terminal, b"A\0C\0\n\0");
 }
 
-fn check_splits(page: u32, kana: bool, input: &[u8], row: &str, text: &str, observed: &str) {
-    for split in 0..=input.len() {
+#[track_caller]
+fn check_splits(page: u32, kana: bool, units: &[(&[u8], &str)], row: &str, observed: &str) {
+    let script = RecordingScript::text(units);
+    for split in 0..=script.input.len() {
         let mut session = Session::new(page, kana);
-        session.receive(0, &input[..split]);
-        session.receive(0, &input[split..]);
+        script.play_split(&mut session, Some(split));
         assert_eq!(session.row(), row, "split {split}");
         let out = session.cutoff();
-        assert_eq!(out.raw, input);
-        assert_eq!(String::from_utf8(out.text).unwrap(), text);
-        assert_eq!(out.terminal, row.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        out.check_recording(b"", "", row);
         assert_eq!(out.observed, observed);
     }
 }
 
 #[cfg(windows)]
 fn check_interrupted_jis_lead(
-    kana: bool, tail: &[u8], tail_text: &str, row: &str, received: &str, controls: &[u32],
+    kana: bool, tail: &[(&[u8], &str)], row: &str, received: &str, controls: &[u32],
 ) {
-    let prefix = b"\x1b$B$";
-    let input = [&prefix[..], tail].concat();
-    let text = format!("!![[ESC:\"$B\"]]!!!![[BAD:hex=24]]!!{tail_text}");
-    let terminal = received.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
-    let check = |out: Output, raw: &[u8], expected: &str| {
-        assert_eq!(out.raw, raw);
-        assert_eq!(String::from_utf8(out.text).unwrap(), expected);
+    let designation = r#"!![[ESC:"$B"]]!!"#;
+    let interrupted = format!("!![[BAD:hex=24]]!!{}", tail[0].1);
+    let mut units = vec![(&b"\x1b$B"[..], designation, ""), (b"$", "", "")];
+    for (index, &(bytes, marker)) in tail.iter().enumerate() {
+        units.push((bytes, if index == 0 { &interrupted } else { marker },
+            if bytes == b"\n" { "�\n" } else { "" }));
+    }
+    let script = RecordingScript::new(&units);
+    let check = |out: Output| {
+        out.check_recording(b"", "", if received.ends_with('\n') { "" } else { received });
         assert_eq!(out.controls, controls);
         assert_eq!(out.bells, u32::from(controls.contains(&7)));
         assert_eq!(out.observed, received);
-        assert_eq!(out.terminal, terminal);
     };
 
-    for split in 0..=input.len() {
+    for split in (0..=script.input.len()).map(Some).chain([None]) {
         let mut s = Session::new(50220, kana);
-        s.receive(0, &input[..split]);
-        s.reject_with_status_request(&input[split..]);
-        s.receive(0, &input[split..]);
-        assert_eq!(s.row(), row, "split {split}, kana {kana}");
-        s.eof();
-        s.eof();
-        check(s.cutoff(), &input, &text);
+        if let Some(at) = split {
+            script.receive_with_retry(&mut s, at);
+        } else {
+            script.play(&mut s, true);
+        }
+        assert_eq!(s.row(), row, "split {split:?}, kana {kana}");
+        s.check_repeated_eof("");
+        check(s.cutoff());
     }
 
     let mut s = Session::new(50220, kana);
-    for byte in input.chunks(1) { s.receive(0, byte); }
-    assert_eq!(s.row(), row);
-    s.eof();
-    s.eof();
-    check(s.cutoff(), &input, &text);
-
-    let mut s = Session::new(50220, kana);
-    s.receive(0, prefix);
-    let first = s.cutoff();
-    assert_eq!(first.raw, prefix);
-    assert_eq!(first.text, b"!![[ESC:\"$B\"]]!!!![[FRG:hex=24]]!!");
+    s.receive_checked(0, b"\x1b$B$", designation, "");
+    s.cutoff().check_recording(b"", "!![[FRG:hex=24]]!!", "");
     s.begin(3);
-    s.receive(0, tail);
-    check(s.cutoff(), tail, tail_text);
+    let tail_bytes = tail.iter().flat_map(|(bytes, _)| bytes.iter().copied()).collect::<Vec<_>>();
+    let tail_text: String = tail.iter().map(|(_, text)| *text).collect();
+    s.receive_checked(0, &tail_bytes, &tail_text, if received.ends_with('\n') { received } else { "" });
+    check(s.cutoff());
     assert_eq!(s.row(), row);
 }
 
 #[cfg(windows)]
-fn recorded_string(page: u32, kana: bool, chunks: &[(u32, &[u8])], visible: &str, eof: bool) -> String {
-    let mut s = Session::new(page, kana);
-    for &(source, bytes) in chunks { s.receive(source, bytes); }
-    if !visible.is_empty() { assert_eq!(s.row(), visible); }
-    assert_eq!(s.output.observed, visible);
-    assert!(s.output.terminal.is_empty());
-    let delivered = s.output.text.len();
-    if eof { s.eof(); s.eof(); }
-    let out = s.cutoff();
-    assert_eq!(out.raw, chunks.iter().flat_map(|(_, bytes)| bytes.iter().copied()).collect::<Vec<_>>());
-    assert_eq!(out.text.len(), delivered);
-    assert_eq!(out.terminal, visible.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-    String::from_utf8(out.text).unwrap()
+#[track_caller]
+fn check_string_splits(page: u32, kana: bool, script: &RecordingScript, visible: &str, eof: bool) {
+    for split in (0..=script.input.len()).map(Some).chain([None]) {
+        let mut s = Session::new(page, kana);
+        script.play_split(&mut s, split);
+        if !visible.is_empty() { assert_eq!(s.row(), visible); }
+        assert_eq!(s.output.observed, visible);
+        if eof { s.check_repeated_eof(""); }
+        s.cutoff().check_recording(b"", "", visible);
+    }
 }
 
 const CONTROL_STRINGS: [(u8, &str); 5] =
@@ -435,43 +516,39 @@ fn string_boundaries_preserve_each_recording_and_bell_at_every_split() {
         } else {
             format!("!![[{family}:\"x\\u0007\",end=ST]]!!")
         };
-        for (tail, marker) in [
-            (&b"\x1b\\"[..], format!("!![[{family}:\"x\",end=ST]]!!")),
-            (if intro == b']' { b"\x07".as_slice() } else { b"\x07\x1b\\" }, bell),
-            (b"\x18", format!("{fragment}!![[CAN]]!!")),
-            (b"\x1a", format!("{fragment}!![[SUB]]!!")),
-            (b"\x1b[31m", format!("{fragment}!![[SGR:31]]!!")),
-            (b"\xff\x1b\\", format!("{fragment}!![[BAD:hex=FF]]!!!![[FRG:hex=1B5C]]!!")),
+        // ESC may still be the first byte of ST. Only '[' confirms interruption.
+        for (tail, marker, rest, rest_text) in [
+            (&b"\x1b\\"[..], format!("!![[{family}:\"x\",end=ST]]!!"), &b""[..], ""),
+            (if intro == b']' { b"\x07".as_slice() } else { b"\x07\x1b\\" }, bell, b"", ""),
+            (b"\x18", format!("{fragment}!![[CAN]]!!"), b"", ""),
+            (b"\x1a", format!("{fragment}!![[SUB]]!!"), b"", ""),
+            (b"\x1b[", fragment.clone(), b"31m", "!![[SGR:31]]!!"),
+            (b"\xff", format!("{fragment}!![[BAD:hex=FF]]!!"), b"\x1b\\", "!![[FRG:hex=1B5C]]!!"),
         ] {
-            let input = [prefix.as_slice(), tail, b"Z\x07"].concat();
-            for split in 0..=input.len() {
+            let script = RecordingScript::new(&[
+                (&prefix, "", ""), (tail, &marker, ""), (rest, rest_text, ""),
+                (b"Z", "Z", ""), (b"\x07", "!![[BEL]]!!", ""),
+            ]);
+            for split in 0..=script.input.len() {
                 let mut s = Session::new(0, false);
-                s.receive(0, &input[..split]);
-                s.receive(0, &input[split..]);
+                script.play_split(&mut s, Some(split));
                 assert_eq!(s.row(), "Z");
                 let out = s.cutoff();
-                assert_eq!(out.raw, input);
-                assert_eq!(out.text, format!("{marker}Z!![[BEL]]!!").as_bytes(), "{family} split {split}");
-                assert_eq!(out.terminal, b"Z\0");
+                out.check_recording(b"", "", "Z");
                 assert_eq!(out.bells, 1);
             }
         }
         let mut s = Session::new(0, false);
-        s.receive(0, &prefix);
+        s.receive_checked(0, &prefix, "", "");
         let first = s.cutoff();
-        assert_eq!(first.raw, prefix);
-        assert_eq!(first.text, fragment.as_bytes());
-        assert!(first.terminal.is_empty());
+        first.check_recording(b"", &fragment, "");
         assert_eq!(first.bells, 0);
         s.begin(3);
-        s.receive(0, b"y\x1b\\Z");
-        s.eof();
-        s.eof();
+        s.receive_checked(0, b"y\x1b\\Z", "!![[FRG:hex=791B5C]]!!Z", "");
+        s.check_repeated_eof("");
         assert_eq!(s.row(), "Z");
         let last = s.cutoff();
-        assert_eq!(last.raw, b"y\x1b\\Z");
-        assert_eq!(last.text, b"!![[FRG:hex=791B5C]]!!Z");
-        assert_eq!(last.terminal, b"Z\0");
+        last.check_recording(b"", "", "Z");
         assert_eq!(last.bells, 0);
     }
 }
@@ -482,21 +559,20 @@ fn only_a_real_string_terminator_keeps_the_escape_in_the_string() {
     for (page, kana) in [(0, false), (932, false), (932, true), (50220, false), (50220, true)] {
         for (intro, name) in CONTROL_STRINGS {
             let interrupted = format!("!![[FRG:hex=1B{intro:02X}78]]!!!![[FRG:hex=1B]]!!!![[BAD:hex=FF]]!!");
-            for (last, expected) in [
-                (0xff, format!("{interrupted}q")),
-                (b'\\', format!("!![[{name}:\"x\",end=ST]]!!q")),
-            ] {
-                let input = [27, intro, b'x', 27, last, b'q'];
-                for split in 0..=input.len() {
-                    let chunks = [(0, &input[..split]), (0, &input[split..])];
-                    assert_eq!(recorded_string(page, kana, &chunks, "q", false), expected, "page={page}, kana={kana}, split={split}");
-                }
-                let bytes = input.chunks(1).map(|item| (0, item)).collect::<Vec<_>>();
-                assert_eq!(recorded_string(page, kana, &bytes, "q", false), expected);
+            let complete = format!("!![[{name}:\"x\",end=ST]]!!");
+            for (last, marker) in [(0xff, &interrupted), (b'\\', &complete)] {
+                let script = RecordingScript::new(&[
+                    (&[27, intro, b'x', 27, last], marker, ""), (b"q", "q", ""),
+                ]);
+                check_string_splits(page, kana, &script, "q", false);
             }
-            let input = [27, intro, b'x', 27, 0xff];
-            let chunks = [(0, &input[..]), (1, &b"X"[..]), (0, &b"q"[..])];
-            assert_eq!(recorded_string(page, kana, &chunks, "Xq", false), format!("{interrupted}Xq"));
+            let mut s = Session::new(page, kana);
+            s.receive_checked(0, &[27, intro, b'x', 27, 0xff], &interrupted, "");
+            s.receive_checked(1, b"X", "X", "");
+            s.receive_checked(0, b"q", "q", "");
+            assert_eq!(s.row(), "Xq");
+            assert_eq!(s.output.observed, "Xq");
+            s.cutoff().check_recording(b"", "", "Xq");
         }
     }
 }
@@ -510,19 +586,19 @@ fn a_cp932_kana_shift_distinguishes_a_new_escape_from_a_string_terminator() {
                 let prefix = [27, *intro, b'x', 27, shift];
                 let markers = format!("!![[FRG:hex=1B{intro:02X}78]]!!!![[FRG:hex=1B]]!!!![[{name}]]!!");
                 let visible = if kana && shift == 14 { "｡q" } else { "!q" };
-                for (tail, row, expected) in [
-                    (&b""[..], "", markers.clone()),
-                    (&b"\xff!q"[..], visible, format!("{markers}!![[BAD:hex=FF]]!!{visible}")),
-                ] {
-                    let input = [&prefix[..], tail].concat();
+                let mut units = vec![(&prefix[..], markers.as_str(), "")];
+                let partial = RecordingScript::new(&units);
+                units.push((b"\xff", "!![[BAD:hex=FF]]!!", ""));
+                if kana && shift == 14 {
+                    units.extend([(b"!".as_slice(), "｡", ""), (b"q", "q", "")]);
+                } else {
+                    // The literal '!' remains pending until 'q' rules out a marker.
+                    units.push((b"!q", "!q", ""));
+                }
+                let complete = RecordingScript::new(&units);
+                for (script, row) in [(&partial, ""), (&complete, visible)] {
                     for eof in [false, true] {
-                        for split in 0..=input.len() {
-                            let chunks = [(0, &input[..split]), (0, &input[split..])];
-                            assert_eq!(recorded_string(932, kana, &chunks, row, eof), expected,
-                                "kana={kana}, shift={name}, split={split}, eof={eof}");
-                        }
-                        let bytes = input.chunks(1).map(|item| (0, item)).collect::<Vec<_>>();
-                        assert_eq!(recorded_string(932, kana, &bytes, row, eof), expected);
+                        check_string_splits(932, kana, script, row, eof);
                     }
                 }
             }
@@ -558,8 +634,8 @@ fn a_cp932_shift_after_resume_only_records_the_current_intervals_escape() {
 #[cfg(windows)]
 fn invalid_jis_bytes_are_final_before_cutoff_eof_or_other_source_input() {
     for kana in [false, true] {
-        check_interrupted_jis_lead(kana, b"\xff", "!![[BAD:hex=FF]]!!", "��", "��", &[]);
-        check_interrupted_jis_lead(kana, b" ", "!![[BAD:hex=20]]!!", "��", "��", &[]);
+        check_interrupted_jis_lead(kana, &[(b"\xff", "!![[BAD:hex=FF]]!!")], "��", "��", &[]);
+        check_interrupted_jis_lead(kana, &[(b" ", "!![[BAD:hex=20]]!!")], "��", "��", &[]);
         let mut s = Session::new(50220, kana);
         s.receive(0, b"\x1b$B$\xff");
         assert_eq!(s.row(), "��");
@@ -579,48 +655,51 @@ fn invalid_jis_bytes_are_final_before_cutoff_eof_or_other_source_input() {
 #[test]
 #[cfg(windows)]
 fn an_invalid_cp932_lead_ends_csi_before_kana_decoding_resumes() {
-    check_splits(932, true, b"\x0e\x1b[3\x82!q", "｡q",
-        "!![[SO]]!!!![[FRG:hex=1B5B33]]!!!![[BAD:hex=82]]!!｡q", "｡q");
+    check_splits(932, true, &[
+        (b"\x0e", "!![[SO]]!!"), (b"\x1b[3\x82!", "!![[FRG:hex=1B5B33]]!!!![[BAD:hex=82]]!!｡"),
+        (b"q", "q"),
+    ], "｡q", "｡q");
 }
 
 #[test]
 #[cfg(windows)]
 fn an_invalid_jis_control_final_preserves_the_next_two_kanji() {
     for kana in [false, true] {
-        check_splits(50220, kana, b"\x1b$B\x1b(\xff$\"$$\x1b(Bq", "あいq",
-            r#"!![[ESC:"$B"]]!!!![[FRG:hex=1B28]]!!!![[BAD:hex=FF]]!!あい!![[ESC:"(B"]]!!q"#, "あいq");
-        check_splits(50220, kana, b"\x1b$B\x1b[3\xff$\"$$\x1b(Bq", "あいq",
-            r#"!![[ESC:"$B"]]!!!![[FRG:hex=1B5B33]]!!!![[BAD:hex=FF]]!!あい!![[ESC:"(B"]]!!q"#, "あいq");
+        check_splits(50220, kana, &[
+            (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"\x1b(\xff", "!![[FRG:hex=1B28]]!!!![[BAD:hex=FF]]!!"),
+            (b"$\"", "あ"), (b"$$", "い"), (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (b"q", "q"),
+        ], "あいq", "あいq");
+        check_splits(50220, kana, &[
+            (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"\x1b[3\xff", "!![[FRG:hex=1B5B33]]!!!![[BAD:hex=FF]]!!"),
+            (b"$\"", "あ"), (b"$$", "い"), (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (b"q", "q"),
+        ], "あいq", "あいq");
     }
 }
 
 #[test]
 #[cfg(windows)]
 fn a_control_ending_in_invalid_input_resumes_in_the_original_repertoire() {
-    for (page, prefix, tail, first_text, resumed_text, row) in [
-        (50220, &b"\x1b$B\x1b("[..], &b"\xff$\"\x1b(Bq"[..],
-            r#"!![[ESC:"$B"]]!!!![[FRG:hex=1B28]]!!"#,
-            r#"X!![[BAD:hex=FF]]!!あ!![[ESC:"(B"]]!!q"#, "Xあq"),
-        (932, b"\x0e\x1b[3\x82", b"!q",
-            "!![[SO]]!!!![[FRG:hex=1B5B3382]]!!", "X｡q", "X｡q"),
+    for (page, prefix, first, fragment, tail, row) in [
+        (50220, &b"\x1b$B\x1b("[..], r#"!![[ESC:"$B"]]!!"#, "!![[FRG:hex=1B28]]!!",
+            RecordingScript::text(&[
+                (b"\xff", "!![[BAD:hex=FF]]!!"), (b"$\"", "あ"),
+                (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (b"q", "q"),
+            ]), "Xあq"),
+        (932, b"\x0e\x1b[3\x82", "!![[SO]]!!", "!![[FRG:hex=1B5B3382]]!!",
+            RecordingScript::text(&[(b"!", "｡"), (b"q", "q")]), "X｡q"),
     ] {
         let mut s = Session::new(page, true);
-        s.receive(0, prefix);
-        let first = s.cutoff();
-        assert_eq!(first.raw, prefix);
-        assert_eq!(String::from_utf8(first.text).unwrap(), first_text);
+        s.receive_checked(0, prefix, first, "");
+        s.cutoff().check_recording(b"", fragment, "");
         s.begin(3);
-        s.receive(1, b"X");
-        s.reject_with_status_request(tail);
-        for byte in tail.chunks(1) { s.receive(0, byte); }
-        s.eof();
-        s.eof();
+        s.receive_checked(1, b"X", "X", "");
+        s.reject_with_status_request(&tail.input);
+        tail.play(&mut s, true);
+        s.check_repeated_eof("");
         let out = s.cutoff();
-        assert_eq!(out.raw, [&b"X"[..], tail].concat());
-        assert_eq!(String::from_utf8(out.text).unwrap(), resumed_text);
+        out.check_recording(b"", "", row);
         assert_eq!(out.observed, row);
         assert_eq!(s.row(), row);
-        assert_eq!(out.terminal, row.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
     }
 }
 
@@ -628,10 +707,12 @@ fn a_control_ending_in_invalid_input_resumes_in_the_original_repertoire() {
 #[cfg(windows)]
 fn a_malformed_jis_trail_starts_its_own_unit() {
     for kana in [false, true] {
-        check_interrupted_jis_lead(kana, b"\xff$\"\x1b(Bq",
-            r#"!![[BAD:hex=FF]]!!あ!![[ESC:"(B"]]!!q"#, "��あq", "��あq", &[]);
-        check_interrupted_jis_lead(kana, b" $\"\x1b(Bq",
-            r#"!![[BAD:hex=20]]!!あ!![[ESC:"(B"]]!!q"#, "��あq", "��あq", &[]);
+        check_interrupted_jis_lead(kana, &[
+            (b"\xff", "!![[BAD:hex=FF]]!!"), (b"$\"", "あ"), (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (b"q", "q"),
+        ], "��あq", "��あq", &[]);
+        check_interrupted_jis_lead(kana, &[
+            (b" ", "!![[BAD:hex=20]]!!"), (b"$\"", "あ"), (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (b"q", "q"),
+        ], "��あq", "��あq", &[]);
     }
 }
 
@@ -652,7 +733,9 @@ fn jis_reprocesses_invalid_trails_but_keeps_undefined_pairs_whole() {
             assert_eq!(out.observed, "��あ");
             assert_eq!(s.row(), "��あ");
         }
-        check_splits(50220, kana, b"\x1b$B~~$\"", "�あ", r#"!![[ESC:"$B"]]!!!![[BAD:hex=7E7E]]!!あ"#, "�あ");
+        check_splits(50220, kana, &[
+            (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"~~", "!![[BAD:hex=7E7E]]!!"), (b"$\"", "あ"),
+        ], "�あ", "�あ");
     }
 }
 
@@ -681,10 +764,12 @@ fn malformed_jis_input_leaves_the_other_sources_graphics_intact() {
 #[cfg(windows)]
 fn a_tab_or_bell_after_a_jis_lead_keeps_its_terminal_effect_and_kanji_repertoire() {
     for kana in [false, true] {
-        check_interrupted_jis_lead(kana, b"\t$\"\x1b(Bq",
-            "\tあ!![[ESC:\"(B\"]]!!q", "�       あq", "�\tあq", &[9]);
-        check_interrupted_jis_lead(kana, b"\x07$\"\x1b(Bq",
-            "!![[BEL]]!!あ!![[ESC:\"(B\"]]!!q", "�あq", "�あq", &[7]);
+        check_interrupted_jis_lead(kana, &[
+            (b"\t", "\t"), (b"$\"", "あ"), (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (b"q", "q"),
+        ], "�       あq", "�\tあq", &[9]);
+        check_interrupted_jis_lead(kana, &[
+            (b"\x07", "!![[BEL]]!!"), (b"$\"", "あ"), (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (b"q", "q"),
+        ], "�あq", "�あq", &[7]);
     }
 }
 
@@ -737,40 +822,36 @@ fn interleaved_jis_controls_and_escapes_retain_their_own_source_and_bytes() {
 #[test]
 #[cfg(windows)]
 fn a_jis_lead_cannot_consume_a_line_feed_or_kana_shift() {
-    check_interrupted_jis_lead(true, b"\n", "\n", "�", "�\n", &[10]);
-    check_interrupted_jis_lead(true, b"\x0e1\x0f$\"", "!![[SO]]!!ｱ!![[SI]]!!あ", "�ｱあ", "�ｱあ", &[]);
+    check_interrupted_jis_lead(true, &[(b"\n", "\n")], "�", "�\n", &[10]);
+    check_interrupted_jis_lead(true, &[
+        (b"\x0e", "!![[SO]]!!"), (b"1", "ｱ"), (b"\x0f", "!![[SI]]!!"), (b"$\"", "あ"),
+    ], "�ｱあ", "�ｱあ", &[]);
 }
 
 #[test]
 #[cfg(windows)]
 fn a_pending_jis_escape_and_the_csi_it_cancelled_are_separate_fragments() {
     let prefix = b"\x1b[3\x1b(";
-    let fragments = b"!![[FRG:hex=1B5B33]]!!!![[FRG:hex=1B28]]!!";
+    let fragments = "!![[FRG:hex=1B5B33]]!!!![[FRG:hex=1B28]]!!";
     for kana in [false, true] {
         for split in 0..=prefix.len() {
             let mut s = Session::new(50220, kana);
-            s.receive(0, &prefix[..split]);
-            s.receive(0, &prefix[split..]);
-            let first = s.cutoff();
-            assert_eq!(first.raw, prefix);
-            assert_eq!(first.text, fragments);
+            s.receive_checked(0, &prefix[..split], "", "");
+            s.receive_checked(0, &prefix[split..], "", "");
+            s.cutoff().check_recording(b"", fragments, "");
             s.begin(3);
-            s.receive(0, b"Bqq");
+            s.receive_checked(0, b"Bqq", "!![[FRG:hex=42]]!!qq", "");
             let resumed = s.cutoff();
-            assert_eq!(resumed.raw, b"Bqq");
-            assert_eq!(resumed.text, b"!![[FRG:hex=42]]!!qq");
+            resumed.check_recording(b"", "", "qq");
             assert_eq!(resumed.observed, "qq");
-            assert_eq!(resumed.terminal, b"q\0q\0");
             assert_eq!(s.row(), "qq");
         }
         let mut s = Session::new(50220, kana);
-        for byte in prefix.chunks(1) { s.receive(0, byte); }
-        s.eof();
-        s.eof();
+        for byte in prefix.chunks(1) { s.receive_checked(0, byte, "", ""); }
+        s.check_repeated_eof(fragments);
         let out = s.cutoff();
-        assert_eq!(out.raw, prefix);
-        assert_eq!(out.text, fragments);
-        assert!(out.observed.is_empty() && out.terminal.is_empty());
+        out.check_recording(b"", "", "");
+        assert!(out.observed.is_empty());
     }
 }
 
@@ -817,39 +898,41 @@ fn encoded_jis(text: &str, kana: bool) -> Vec<u8> {
 #[cfg(windows)]
 fn jis_g2_round_trips_the_strict_encoder_output() {
     for kana in [false, true] {
-        let (kana_wire, kana_log) = if kana {
-            (&b"\x0e6\x1b.A\x1bNi6\x0f"[..], r#"!![[SO]]!!ｶ!![[ESC:".A"]]!!!![[ESC:"N"]]!!éｶ!![[SI]]!!"#)
+        let latin = (b"\x1b.A".as_slice(), r#"!![[ESC:".A"]]!!"#);
+        let greek = (b"\x1b.F".as_slice(), r#"!![[ESC:".F"]]!!"#);
+        let shift = (b"\x1bN".as_slice(), r#"!![[ESC:"N"]]!!"#);
+        let acute = (b"i".as_slice(), "é");
+        let kana_script = if kana {
+            RecordingScript::text(&[
+                (b"\x0e", "!![[SO]]!!"), (b"6", "ｶ"), latin, shift, acute, (b"6", "ｶ"), (b"\x0f", "!![[SI]]!!"),
+            ])
         } else {
-            (&b"\xb6\x1b.A\x1bNi\xb6"[..], r#"ｶ!![[ESC:".A"]]!!!![[ESC:"N"]]!!éｶ"#)
+            RecordingScript::text(&[(b"\xb6", "ｶ"), latin, shift, acute, (b"\xb6", "ｶ")])
         };
-        for (text, bytes, log) in [
-            ("é", &b"\x1b.A\x1bNi"[..], r#"!![[ESC:".A"]]!!!![[ESC:"N"]]!!é"#),
-            ("ÿ", b"\x1b.A\x1bN\x7f", r#"!![[ESC:".A"]]!!!![[ESC:"N"]]!!ÿ"#),
-            ("\u{a0}", b"\x1b.A\x1bN ", "!![[ESC:\".A\"]]!!!![[ESC:\"N\"]]!!\u{a0}"),
-            ("ΐ", b"\x1b.F\x1bN@", r#"!![[ESC:".F"]]!!!![[ESC:"N"]]!!ΐ"#),
-            ("éé", b"\x1b.A\x1bNi\x1bNi", r#"!![[ESC:".A"]]!!!![[ESC:"N"]]!!é!![[ESC:"N"]]!!é"#),
-            ("あéあ", b"\x1b$B$\"\x1b.A\x1bNi$\"\x1b(B",
-                r#"!![[ESC:"$B"]]!!あ!![[ESC:".A"]]!!!![[ESC:"N"]]!!éあ!![[ESC:"(B"]]!!"#),
-            ("ｶéｶ", kana_wire, kana_log),
+        for (text, script) in [
+            ("é", RecordingScript::text(&[latin, shift, acute])),
+            ("ÿ", RecordingScript::text(&[latin, shift, (b"\x7f", "ÿ")])),
+            ("\u{a0}", RecordingScript::text(&[latin, shift, (b" ", "\u{a0}")])),
+            ("ΐ", RecordingScript::text(&[greek, shift, (b"@", "ΐ")])),
+            ("éé", RecordingScript::text(&[latin, shift, acute, shift, acute])),
+            ("あéあ", RecordingScript::text(&[
+                (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"$\"", "あ"), latin, shift, acute,
+                (b"$\"", "あ"), (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#),
+            ])),
+            ("ｶéｶ", kana_script),
         ] {
-            let encoded = encoded_jis(text, kana);
-            assert_eq!(encoded, bytes);
-            for split in (0..=encoded.len()).map(Some).chain([None]) {
+            assert_eq!(encoded_jis(text, kana), script.input);
+            for split in (0..=script.input.len()).map(Some).chain([None]) {
                 let mut s = Session::new(50220, kana);
                 if let Some(at) = split {
-                    s.receive(0, &encoded[..at]);
-                    s.reject_with_status_request(&encoded[at..]);
-                    s.receive(0, &encoded[at..]);
+                    script.receive_with_retry(&mut s, at);
                 } else {
-                    for byte in encoded.chunks(1) { s.receive(0, byte); }
+                    script.play(&mut s, true);
                 }
                 assert_eq!(s.row(), text, "kana {kana}, split {split:?}");
-                s.eof();
-                s.eof();
+                s.check_repeated_eof("");
                 let out = s.cutoff();
-                assert_eq!(out.raw, bytes);
-                assert_eq!(out.text, log.as_bytes());
-                assert_eq!(out.terminal, text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+                out.check_recording(b"", "", text);
                 assert_eq!(out.observed, text);
             }
         }
@@ -861,16 +944,13 @@ fn jis_g2_round_trips_the_strict_encoder_output() {
 fn jis_single_shift_requires_a_g2_designation_on_the_same_source() {
     for kana in [false, true] {
         let mut s = Session::new(50220, kana);
-        s.receive(0, b"\x1b.A\x1bN");
-        s.receive(1, b"\x1b.Z\x1bNi");
-        s.receive(0, b"i");
-        s.eof();
+        s.receive_checked(0, b"\x1b.A\x1bN", r#"!![[ESC:".A"]]!!!![[ESC:"N"]]!!"#, "");
+        s.receive_checked(1, b"\x1b.Z\x1bNi", "!![[UNK:hex=1B2E5A]]!!!![[UNK:hex=1B4E]]!!i", "");
+        s.receive_checked(0, b"i", "é", "");
+        s.check_repeated_eof("");
         let out = s.cutoff();
         assert_eq!(s.row(), "ié");
-        assert_eq!(out.raw, b"\x1b.A\x1bN\x1b.Z\x1bNii");
-        assert_eq!(out.text, concat!(r#"!![[ESC:".A"]]!!!![[ESC:"N"]]!!"#,
-            "!![[UNK:hex=1B2E5A]]!!!![[UNK:hex=1B4E]]!!ié").as_bytes());
-        assert_eq!(out.terminal, [b'i', 0, 0xe9, 0]);
+        out.check_recording(b"", "", "ié");
         assert_eq!(out.observed, "ié");
     }
 }
@@ -879,16 +959,25 @@ fn jis_single_shift_requires_a_g2_designation_on_the_same_source() {
 #[cfg(windows)]
 fn jis_g2_is_independent_of_dec_graphics_and_reverts_after_one_character() {
     for kana in [false, true] {
-        check_splits(50220, kana, b"\x1b.\x07A\x1b\x7fNi", "é",
-            "!![[FRG:hex=1B2E]]!!!![[BEL]]!!!![[FRG:hex=41]]!!!![[FRG:hex=1B]]!!!![[DEL]]!!!![[FRG:hex=4E]]!!é",
-            "\x7fé");
-        check_splits(50220, kana, b"\x1b(0q\x1b.F\x1bNqq\x1bNiqq", "─ρ─ι──",
-            r#"!![[ESC:"(0"]]!!─!![[ESC:".F"]]!!!![[ESC:"N"]]!!ρ─!![[ESC:"N"]]!!ι──"#, "qρqιqq");
-        check_splits(50220, kana, b"\x1b.A\x1bN\x7f\x7fq", "ÿq",
-            r#"!![[ESC:".A"]]!!!![[ESC:"N"]]!!ÿ!![[DEL]]!!q"#, "ÿ\x7fq");
+        check_splits(50220, kana, &[
+            (b"\x1b.\x07", "!![[FRG:hex=1B2E]]!!!![[BEL]]!!"), (b"A", "!![[FRG:hex=41]]!!"),
+            (b"\x1b\x7f", "!![[FRG:hex=1B]]!!!![[DEL]]!!"), (b"N", "!![[FRG:hex=4E]]!!"), (b"i", "é"),
+        ], "é", "\x7fé");
+        check_splits(50220, kana, &[
+            (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#), (b"q", "─"), (b"\x1b.F", r#"!![[ESC:".F"]]!!"#),
+            (b"\x1bN", r#"!![[ESC:"N"]]!!"#), (b"q", "ρ"), (b"q", "─"), (b"\x1bN", r#"!![[ESC:"N"]]!!"#),
+            (b"i", "ι"), (b"q", "─"), (b"q", "─"),
+        ], "─ρ─ι──", "qρqιqq");
+        check_splits(50220, kana, &[
+            (b"\x1b.A", r#"!![[ESC:".A"]]!!"#), (b"\x1bN", r#"!![[ESC:"N"]]!!"#), (b"\x7f", "ÿ"),
+            (b"\x7f", "!![[DEL]]!!"), (b"q", "q"),
+        ], "ÿq", "ÿ\x7fq");
     }
-    check_splits(50220, false, b"\x1b)0\x0eq\x1b.F\x1bNqq\x0fq", "─ρ─q",
-        r#"!![[ESC:")0"]]!!!![[SO]]!!─!![[ESC:".F"]]!!!![[ESC:"N"]]!!ρ─!![[SI]]!!q"#, "qρqq");
+    check_splits(50220, false, &[
+        (b"\x1b)0", r#"!![[ESC:")0"]]!!"#), (b"\x0e", "!![[SO]]!!"), (b"q", "─"),
+        (b"\x1b.F", r#"!![[ESC:".F"]]!!"#), (b"\x1bN", r#"!![[ESC:"N"]]!!"#), (b"q", "ρ"), (b"q", "─"),
+        (b"\x0f", "!![[SI]]!!"), (b"q", "q"),
+    ], "─ρ─q", "qρqq");
 }
 
 #[test]
@@ -919,16 +1008,13 @@ fn jis_g2_preserves_completed_shifts_and_fragments_only_unfinished_escapes() {
         assert_eq!(shifted.text, r#"é!![[ESC:"N"]]!!"#.as_bytes());
         assert_eq!(shifted.terminal, [0xe9, 0]);
         s.begin(9);
-        s.receive(1, b"\x1b.F\x1bN@");
+        s.receive_checked(1, b"\x1b.F\x1bN@", r#"!![[ESC:".F"]]!!!![[ESC:"N"]]!!ΐ"#, "");
         s.reject_with_status_request(b"\x1b.F\x1bN@");
-        s.receive(0, b"\x7fi");
-        s.eof();
-        s.eof();
+        s.receive_checked(0, b"\x7fi", "ÿi", "");
+        s.check_repeated_eof("");
         let out = s.cutoff();
-        assert_eq!(out.raw, b"\x1b.F\x1bN@\x7fi");
-        assert_eq!(out.text, r#"!![[ESC:".F"]]!!!![[ESC:"N"]]!!ΐÿi"#.as_bytes());
+        out.check_recording(b"", "", "ΐÿi");
         assert_eq!(out.decoded, [(27, 1), (27, 1), (0x390, 3), (0xff, 2), (b'i' as u32, 2)]);
-        assert_eq!(out.terminal, [0x90, 3, 0xff, 0, b'i', 0]);
         assert_eq!(s.row(), "éΐÿi");
     }
 }
@@ -937,19 +1023,16 @@ fn jis_g2_preserves_completed_shifts_and_fragments_only_unfinished_escapes() {
 #[cfg(windows)]
 fn jis_g2_eof_never_invents_a_character_for_an_unused_shift() {
     for kana in [false, true] {
-        for (input, text, completed) in [
-            (&b"\x1b."[..], "!![[FRG:hex=1B2E]]!!", 0),
-            (b"\x1b.A\x1b", r#"!![[ESC:".A"]]!!!![[FRG:hex=1B]]!!"#, 1),
-            (b"\x1b.A\x1bN", r#"!![[ESC:".A"]]!!!![[ESC:"N"]]!!"#, 2),
+        for (input, text, eof, completed) in [
+            (&b"\x1b."[..], "", "!![[FRG:hex=1B2E]]!!", 0),
+            (b"\x1b.A\x1b", r#"!![[ESC:".A"]]!!"#, "!![[FRG:hex=1B]]!!", 1),
+            (b"\x1b.A\x1bN", r#"!![[ESC:".A"]]!!!![[ESC:"N"]]!!"#, "", 2),
         ] {
             let mut s = Session::new(50220, kana);
-            s.receive(0, input);
-            s.eof();
-            s.eof();
+            s.receive_checked(0, input, text, "");
+            s.check_repeated_eof(eof);
             let out = s.cutoff();
-            assert_eq!(out.raw, input);
-            assert_eq!(out.text, text.as_bytes());
-            assert!(out.terminal.is_empty());
+            out.check_recording(b"", "", "");
             assert_eq!(out.decoded, vec![(27, 0); completed]);
         }
     }
@@ -959,13 +1042,18 @@ fn jis_g2_eof_never_invents_a_character_for_an_unused_shift() {
 #[cfg(windows)]
 fn unknown_jis_designators_leave_the_character_set_unchanged() {
     for kana in [false, true] {
-        check_splits(50220, kana, b"\x1b(0q\x1b(1q", "──",
-            r#"!![[ESC:"(0"]]!!─!![[UNK:hex=1B2831]]!!─"#, "qq");
-        check_splits(50220, kana, b"\x1b(0q\x1b(Zq", "──",
-            r#"!![[ESC:"(0"]]!!─!![[UNK:hex=1B285A]]!!─"#, "qq");
-        check_splits(50220, kana, b"\x1b$B\x1b$Z\x1b$(Z\x1b&Z$\"", "あ",
-            r#"!![[ESC:"$B"]]!!!![[UNK:hex=1B245A]]!!!![[UNK:hex=1B24285A]]!!!![[UNK:hex=1B265A]]!!あ"#,
-            "あ");
+        check_splits(50220, kana, &[
+            (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#), (b"q", "─"), (b"\x1b(1", "!![[UNK:hex=1B2831]]!!"),
+            (b"q", "─"),
+        ], "──", "qq");
+        check_splits(50220, kana, &[
+            (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#), (b"q", "─"), (b"\x1b(Z", "!![[UNK:hex=1B285A]]!!"),
+            (b"q", "─"),
+        ], "──", "qq");
+        check_splits(50220, kana, &[
+            (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"\x1b$Z", "!![[UNK:hex=1B245A]]!!"),
+            (b"\x1b$(Z", "!![[UNK:hex=1B24285A]]!!"), (b"\x1b&Z", "!![[UNK:hex=1B265A]]!!"), (b"$\"", "あ"),
+        ], "あ", "あ");
     }
 }
 
@@ -973,13 +1061,19 @@ fn unknown_jis_designators_leave_the_character_set_unchanged() {
 #[cfg(windows)]
 fn del_interrupts_the_jis_ascii_return_without_ending_it() {
     for kana in [false, true] {
-        check_splits(50220, kana, b"\x1b$B$\"\x1b(\x7fBqq", "あqq",
-            r#"!![[ESC:"$B"]]!!あ!![[FRG:hex=1B28]]!!!![[DEL]]!!!![[FRG:hex=42]]!!qq"#, "あ\x7fqq");
-        check_splits(50220, kana, b"\x1b$\x7fB$\"", "あ",
-            "!![[FRG:hex=1B24]]!!!![[DEL]]!!!![[FRG:hex=42]]!!あ", "\x7fあ");
-        check_splits(50220, kana, b"\x1b(0\x1b$B$\"\x1b(\x7fBqq", "あqq",
-            r#"!![[ESC:"(0"]]!!!![[ESC:"$B"]]!!あ!![[FRG:hex=1B28]]!!!![[DEL]]!!!![[FRG:hex=42]]!!qq"#,
-            "あ\x7fqq");
+        check_splits(50220, kana, &[
+            (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"$\"", "あ"),
+            (b"\x1b(\x7f", "!![[FRG:hex=1B28]]!!!![[DEL]]!!"), (b"B", "!![[FRG:hex=42]]!!"), (b"q", "q"),
+            (b"q", "q"),
+        ], "あqq", "あ\x7fqq");
+        check_splits(50220, kana, &[
+            (b"\x1b$\x7f", "!![[FRG:hex=1B24]]!!!![[DEL]]!!"), (b"B", "!![[FRG:hex=42]]!!"), (b"$\"", "あ"),
+        ], "あ", "\x7fあ");
+        check_splits(50220, kana, &[
+            (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#), (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"$\"", "あ"),
+            (b"\x1b(\x7f", "!![[FRG:hex=1B28]]!!!![[DEL]]!!"), (b"B", "!![[FRG:hex=42]]!!"), (b"q", "q"),
+            (b"q", "q"),
+        ], "あqq", "あ\x7fqq");
     }
 }
 
@@ -1027,7 +1121,6 @@ fn high_bytes_after_pending_jis_designations_use_the_selected_codec() {
             (b"\x1b.", "1B2E"),
         ] {
             for byte in 0x80..=0xff {
-                let input = [prefix, &[byte, b'q']].concat();
                 let (scalar, text) = if !kana && (0xa1..=0xdf).contains(&byte) {
                     let scalar = 0xff61 + u32::from(byte - 0xa1);
                     (scalar, char::from_u32(scalar).unwrap().to_string())
@@ -1035,24 +1128,23 @@ fn high_bytes_after_pending_jis_designations_use_the_selected_codec() {
                     (0xfffd, format!("!![[BAD:hex={byte:02X}]]!!"))
                 };
                 let representative = matches!(byte, 0x9b | 0xb1 | 0xff);
-                for split in 0..=if representative { input.len() } else { 0 } {
+                let marker = format!("!![[FRG:hex={hex}]]!!{text}");
+                let script = RecordingScript::new(&[(prefix, "", ""), (&[byte], &marker, ""), (b"q", "q", "")]);
+                for split in 0..=if representative { script.input.len() } else { 0 } {
                     let mut s = Session::new(50220, kana);
-                    s.receive(0, &input[..split]);
                     if representative {
-                        s.reject_with_status_request(&input[split..]);
+                        script.receive_with_retry(&mut s, split);
+                    } else {
+                        script.play_split(&mut s, Some(split));
                     }
-                    s.receive(0, &input[split..]);
-                    s.eof();
+                    s.check_repeated_eof("");
                     let out = s.cutoff();
-                    assert_eq!(out.raw, input);
-                    assert_eq!(String::from_utf8(out.text).unwrap(), format!("!![[FRG:hex={hex}]]!!{text}q"),
-                        "kana {kana}, byte {byte:02X}, split {split}");
+                    out.check_recording(b"", "", "q");
                     // The parser consumes the malformed final. The decoder
                     // observation still reports its scalar before graphics.
                     assert_eq!(&out.decoded[prefix.len()..], [(scalar, 0), (113, 2)]);
                     assert_eq!(out.observed, "q");
                     assert_eq!(s.row(), "q");
-                    assert_eq!(out.terminal, b"q\0");
                 }
             }
         }
@@ -1064,95 +1156,110 @@ fn high_bytes_after_pending_jis_designations_use_the_selected_codec() {
 fn interrupted_jis_designations_survive_recording_and_source_boundaries() {
     for kana in [false, true] {
         let mut s = Session::new(50220, kana);
-        let input = b"\x1b$B$\"\x1b(\x7f";
-        for byte in input.chunks(1) { s.receive(0, byte); }
+        RecordingScript::text(&[
+            (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"$\"", "あ"),
+            (b"\x1b(\x7f", "!![[FRG:hex=1B28]]!!!![[DEL]]!!"),
+        ]).play(&mut s, true);
         let first = s.cutoff();
-        assert_eq!(first.raw, input);
-        assert_eq!(first.text, "!![[ESC:\"$B\"]]!!あ!![[FRG:hex=1B28]]!!!![[DEL]]!!".as_bytes());
+        first.check_recording(b"", "", "あ");
         assert_eq!(first.controls, [127]);
-        assert_eq!(first.terminal, [0x42, 0x30]);
         s.begin(3);
-        s.receive(1, b"\x1b(0q");
+        s.receive_checked(1, b"\x1b(0q", r#"!![[ESC:"(0"]]!!─"#, "");
         s.reject_with_status_request(b"Bqq");
-        s.receive(0, b"Bqq");
-        s.eof();
-        s.eof();
+        s.receive_checked(0, b"Bqq", "!![[FRG:hex=42]]!!qq", "");
+        s.check_repeated_eof("");
         let resumed = s.cutoff();
-        assert_eq!(resumed.raw, b"\x1b(0qBqq");
-        assert_eq!(resumed.text, "!![[ESC:\"(0\"]]!!─!![[FRG:hex=42]]!!qq".as_bytes());
+        resumed.check_recording(b"", "", "─qq");
         assert_eq!(resumed.observed, "qqq");
         assert_eq!(s.row(), "あ─qq");
-        assert_eq!(resumed.terminal, "─qq".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
 
         let mut s = Session::new(50220, kana);
-        s.receive(0, b"\x1b(");
-        let first = s.cutoff();
-        assert_eq!(first.raw, b"\x1b(");
-        assert_eq!(first.text, b"!![[FRG:hex=1B28]]!!");
+        s.receive_checked(0, b"\x1b(", "", "");
+        s.cutoff().check_recording(b"", "!![[FRG:hex=1B28]]!!", "");
         s.begin(3);
-        s.receive(1, b"X");
+        s.receive_checked(1, b"X", "X", "");
         s.reject_with_status_request(b"\xb1q");
-        s.receive(0, b"\xb1");
-        s.receive(0, b"q");
-        s.eof();
+        let (scalar, text) = if kana { (0xfffd, "!![[BAD:hex=B1]]!!") } else { (0xff71, "ｱ") };
+        s.receive_checked(0, b"\xb1", text, "");
+        s.receive_checked(0, b"q", "q", "");
+        s.check_repeated_eof("");
         let resumed = s.cutoff();
-        let (scalar, text) = if kana { (0xfffd, "X!![[BAD:hex=B1]]!!q") } else { (0xff71, "Xｱq") };
-        assert_eq!(resumed.raw, b"X\xb1q");
-        assert_eq!(resumed.text, text.as_bytes());
+        resumed.check_recording(b"", "", "Xq");
         assert_eq!(resumed.decoded, [(88, 3), (27, 2), (40, 0), (scalar, 0), (113, 2)]);
         assert_eq!(s.row(), "Xq");
-        assert_eq!(resumed.terminal, b"X\0q\0");
     }
 }
 
 #[test]
 #[cfg(windows)]
 fn jis_ascii_return_also_restores_terminal_g0() {
-    check_splits(50220, true, b"\x1b(0q\x1b(Bq", "─q",
-        r#"!![[ESC:"(0"]]!!─!![[ESC:"(B"]]!!q"#, "qq");
-    check_splits(50220, true, b"\x1b(0\x1b$B$\"\x1b(Bqq", "あqq",
-        r#"!![[ESC:"(0"]]!!!![[ESC:"$B"]]!!あ!![[ESC:"(B"]]!!qq"#, "あqq");
-    check_splits(50220, true, b"\x1b(0\x1b$B$\"\x1b[3\x1b(Bqq", "あqq",
-        r#"!![[ESC:"(0"]]!!!![[ESC:"$B"]]!!あ!![[FRG:hex=1B5B33]]!!!![[ESC:"(B"]]!!qq"#, "あqq");
+    check_splits(50220, true, &[
+        (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#), (b"q", "─"), (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (b"q", "q"),
+    ], "─q", "qq");
+    check_splits(50220, true, &[
+        (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#), (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"$\"", "あ"),
+        (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (b"q", "q"), (b"q", "q"),
+    ], "あqq", "あqq");
+    check_splits(50220, true, &[
+        (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#), (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"$\"", "あ"),
+        (b"\x1b[3\x1b(B", r#"!![[FRG:hex=1B5B33]]!!!![[ESC:"(B"]]!!"#), (b"q", "q"), (b"q", "q"),
+    ], "あqq", "あqq");
 }
 
 #[test]
 #[cfg(windows)]
 fn a_jis_designation_cancels_the_control_it_interrupts() {
-    check_splits(50220, true, b"\x1b[3\x1b$B$\"\x1b(Bq", "あq",
-        r#"!![[FRG:hex=1B5B33]]!!!![[ESC:"$B"]]!!あ!![[ESC:"(B"]]!!q"#, "あq");
-    check_splits(50220, false, b"\x1b(0\x1b$B$\"\x1b]0;\x1b(Bqq", "あqq",
-        r#"!![[ESC:"(0"]]!!!![[ESC:"$B"]]!!あ!![[FRG:hex=1B5D303B]]!!!![[ESC:"(B"]]!!qq"#, "あqq");
+    check_splits(50220, true, &[
+        (b"\x1b[3\x1b$B", r#"!![[FRG:hex=1B5B33]]!!!![[ESC:"$B"]]!!"#), (b"$\"", "あ"),
+        (b"\x1b(B", r#"!![[ESC:"(B"]]!!"#), (b"q", "q"),
+    ], "あq", "あq");
+    check_splits(50220, false, &[
+        (b"\x1b(0", r#"!![[ESC:"(0"]]!!"#), (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"$\"", "あ"),
+        (b"\x1b]0;\x1b(B", r#"!![[FRG:hex=1B5D303B]]!!!![[ESC:"(B"]]!!"#), (b"q", "q"), (b"q", "q"),
+    ], "あqq", "あqq");
 }
 
 #[test]
 #[cfg(windows)]
 fn jis_without_kana_shifts_preserves_the_selected_terminal_set_on_ascii_return() {
-    check_splits(50220, false, b"\x1b)0\x1b$B$\"\x0e\x1b[3\x1b(Bq\x0fq", "あ─q",
-        r#"!![[ESC:")0"]]!!!![[ESC:"$B"]]!!あ!![[SO]]!!!![[FRG:hex=1B5B33]]!!!![[ESC:"(B"]]!!─!![[SI]]!!q"#,
-        "あqq");
+    check_splits(50220, false, &[
+        (b"\x1b)0", r#"!![[ESC:")0"]]!!"#), (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#), (b"$\"", "あ"),
+        (b"\x0e", "!![[SO]]!!"), (b"\x1b[3\x1b(B", r#"!![[FRG:hex=1B5B33]]!!!![[ESC:"(B"]]!!"#),
+        (b"q", "─"), (b"\x0f", "!![[SI]]!!"), (b"q", "q"),
+    ], "あ─q", "あqq");
 }
 
 #[test]
 #[cfg(windows)]
 fn cp932_control_string_shifts_do_not_change_the_subsequent_kana_or_terminal_set() {
-    check_splits(932, true, b"\x1b]0;\x0e\x07!X", "!X",
-        r#"!![[OSC:0,"\u000E",end=BEL]]!!!X"#, "!X");
-    check_splits(932, true, b"\x1b)0\x0e1q\x0fq", "ｱqq",
-        r#"!![[ESC:")0"]]!!!![[SO]]!!ｱq!![[SI]]!!q"#, "ｱqq");
-    check_splits(932, false, b"\x1b)0\x0e1q\x0fq", "1─q",
-        r#"!![[ESC:")0"]]!!!![[SO]]!!1─!![[SI]]!!q"#, "1qq");
+    check_splits(932, true, &[
+        (b"\x1b]0;\x0e\x07", r#"!![[OSC:0,"\u000E",end=BEL]]!!"#), (b"!X", "!X"),
+    ], "!X", "!X");
+    check_splits(932, true, &[
+        (b"\x1b)0", r#"!![[ESC:")0"]]!!"#), (b"\x0e", "!![[SO]]!!"), (b"1", "ｱ"), (b"q", "q"),
+        (b"\x0f", "!![[SI]]!!"), (b"q", "q"),
+    ], "ｱqq", "ｱqq");
+    check_splits(932, false, &[
+        (b"\x1b)0", r#"!![[ESC:")0"]]!!"#), (b"\x0e", "!![[SO]]!!"), (b"1", "1"), (b"q", "─"),
+        (b"\x0f", "!![[SI]]!!"), (b"q", "q"),
+    ], "1─q", "1qq");
 }
 
 #[test]
 fn an_unexpected_graphic_at_an_escape_or_csi_is_logged_but_never_printed_or_repeated() {
     for (prefix, hex) in [("\x1b", "1B"), ("\x1b)", "1B29"), ("\x1b[", "1B5B")] {
-        let input = format!("{prefix}界q");
-        check_splits(0, false, input.as_bytes(), "q", &format!("!![[FRG:hex={hex}]]!!界q"), "q");
+        let input = format!("{prefix}界");
+        check_splits(0, false, &[
+            (input.as_bytes(), &format!("!![[FRG:hex={hex}]]!!界")), (b"q", "q"),
+        ], "q", "q");
     }
-    check_splits(0, false, "\x1b[3あmZ".as_bytes(), "mZ", "!![[FRG:hex=1B5B33]]!!あmZ", "mZ");
-    check_splits(0, false, "A\x1b[界\x1b[1b".as_bytes(), "AA",
-        "A!![[FRG:hex=1B5B]]!!界!![[REP:1]]!!", "A");
+    check_splits(0, false, &[
+        ("\x1b[3あ".as_bytes(), "!![[FRG:hex=1B5B33]]!!あ"), ("m".as_bytes(), "m"), ("Z".as_bytes(), "Z"),
+    ], "mZ", "mZ");
+    check_splits(0, false, &[
+        ("A".as_bytes(), "A"), ("\x1b[界".as_bytes(), "!![[FRG:hex=1B5B]]!!界"),
+        ("\x1b[1b".as_bytes(), "!![[REP:1]]!!"),
+    ], "AA", "A");
 
     let mut s = Session::new(0, false);
     s.receive(0, "\x1b[31界mABC\x1b[6n".as_bytes());
@@ -1192,26 +1299,22 @@ fn every_profile_consumes_one_decoded_graphic_and_keeps_the_following_byte() {
                 };
                 let spelling = if scalar == '�' { "!![[BAD:hex=FF]]!!".to_owned() } else { scalar.to_string() };
                 let mut plain = Session::new(page, false);
-                plain.receive(0, &[0xff]);
+                plain.receive_checked(0, &[0xff], &spelling, "");
                 let out = plain.cutoff();
                 assert_eq!(out.decoded, [(scalar as u32, 2)], "page {page}");
-                assert_eq!(out.text, spelling.as_bytes(), "page {page}");
+                out.check_recording(b"", "", &scalar.to_string());
                 (&b"\xff"[..], scalar, spelling)
             }
         };
-        let input = [&b"\x1b["[..], bytes, b"q"].concat();
-        for split in 0..=input.len() {
+        let marker = format!("!![[FRG:hex=1B5B]]!!{spelling}");
+        let script = RecordingScript::new(&[(b"\x1b[", "", ""), (bytes, &marker, ""), (b"q", "q", "")]);
+        for split in 0..=script.input.len() {
             let mut s = Session::new(page, false);
-            s.receive(0, &input[..split]);
-            s.reject_with_status_request(&input[split..]);
-            s.receive(0, &input[split..]);
-            s.eof();
-            s.eof();
+            script.receive_with_retry(&mut s, split);
+            s.check_repeated_eof("");
             assert_eq!(s.row(), "q", "page {page}, split {split}");
             let out = s.cutoff();
-            assert_eq!(out.raw, input);
-            assert_eq!(out.text, format!("!![[FRG:hex=1B5B]]!!{spelling}q").as_bytes());
-            assert_eq!(out.terminal, b"q\0");
+            out.check_recording(b"", "", "q");
             assert_eq!(&out.decoded[2..], [(scalar as u32, 0), (113, 2)]);
             assert_eq!(out.observed, "q");
         }
@@ -1233,19 +1336,33 @@ fn a_consumed_format_mark_does_not_need_another_display_slot_in_admission() {
 
 #[test]
 fn csi_recovery_respects_decoded_boundaries_and_string_handoff() {
-    check_splits(0, false, "\x1b[\u{a0}q".as_bytes(), "q", "!![[FRG:hex=1B5B]]!!\u{a0}q", "q");
-    check_splits(0, false, "\x1b[�q".as_bytes(), "q", "!![[FRG:hex=1B5B]]!!�q", "q");
-    check_splits(0, false, b"\x1b[\xe3\x81q", "q", "!![[FRG:hex=1B5B]]!!!![[BAD:hex=E381]]!!q", "q");
-    check_splits(0, false, b"\x1b[\xc0\xafq", "�q",
-        "!![[FRG:hex=1B5B]]!!!![[BAD:hex=C0]]!!!![[BAD:hex=AF]]!!q", "�q");
-    check_splits(0, false, "\x1b[\u{9f}mq".as_bytes(), "q",
-        "!![[FRG:hex=1B5B]]!!!![[CTL:hex=C29F]]!!!![[FRG:hex=6D]]!!q", "q");
+    check_splits(0, false, &[
+        ("\x1b[\u{a0}".as_bytes(), "!![[FRG:hex=1B5B]]!!\u{a0}"), ("q".as_bytes(), "q"),
+    ], "q", "q");
+    check_splits(0, false, &[
+        ("\x1b[�".as_bytes(), "!![[FRG:hex=1B5B]]!!�"), ("q".as_bytes(), "q"),
+    ], "q", "q");
+    check_splits(0, false, &[
+        (b"\x1b[\xe3\x81q", "!![[FRG:hex=1B5B]]!!!![[BAD:hex=E381]]!!q"),
+    ], "q", "q");
+    check_splits(0, false, &[
+        (b"\x1b[\xc0", "!![[FRG:hex=1B5B]]!!!![[BAD:hex=C0]]!!"), (b"\xaf", "!![[BAD:hex=AF]]!!"),
+        (b"q", "q"),
+    ], "�q", "�q");
+    check_splits(0, false, &[
+        ("\x1b[\u{9f}".as_bytes(), "!![[FRG:hex=1B5B]]!!!![[CTL:hex=C29F]]!!"),
+        ("m".as_bytes(), "!![[FRG:hex=6D]]!!"), ("q".as_bytes(), "q"),
+    ], "q", "q");
     for (byte, family) in CONTROL_STRINGS {
         let intro = char::from(byte);
-        check_splits(0, false, format!("\x1b{intro}界\x1b\\q").as_bytes(), "q",
-            &format!("!![[{family}:\"界\",end=ST]]!!q"), "q");
-        check_splits(0, false, format!("\x1b{intro}界\x1b[界q").as_bytes(), "q",
-            &format!("!![[FRG:hex=1B{byte:02X}E7958C]]!!!![[FRG:hex=1B5B]]!!界q"), "q");
+        check_splits(0, false, &[
+            (format!("\x1b{intro}界\x1b\\").as_bytes(), &format!("!![[{family}:\"界\",end=ST]]!!")),
+            (b"q", "q"),
+        ], "q", "q");
+        check_splits(0, false, &[
+            (format!("\x1b{intro}界\x1b[").as_bytes(), &format!("!![[FRG:hex=1B{byte:02X}E7958C]]!!")),
+            ("界".as_bytes(), "!![[FRG:hex=1B5B]]!!界"), (b"q", "q"),
+        ], "q", "q");
     }
 }
 
@@ -1253,16 +1370,13 @@ fn csi_recovery_respects_decoded_boundaries_and_string_handoff() {
 fn csi_interruption_survives_an_intervening_source_and_a_partial_character_at_eof() {
     for source in [0, 1] {
         let mut s = Session::new(0, false);
-        s.receive(source, b"\x1b[\xe7");
-        s.receive(1 - source, b"X");
-        s.receive(source, b"\x95\x8cq\x1b[\xe3\x81");
-        s.eof();
-        s.eof();
+        s.receive_checked(source, b"\x1b[\xe7", "", "");
+        s.receive_checked(1 - source, b"X", "!![[FRG:hex=1B5BE7]]!!X", "");
+        s.receive_checked(source, b"\x95\x8cq\x1b[\xe3\x81", "!![[FRG:hex=958C]]!!q", "");
+        s.check_repeated_eof("!![[FRG:hex=1B5BE381]]!!");
         assert_eq!(s.row(), "Xq");
         let out = s.cutoff();
-        assert_eq!(out.raw, b"\x1b[\xe7X\x95\x8cq\x1b[\xe3\x81");
-        assert_eq!(out.text, b"!![[FRG:hex=1B5BE7]]!!X!![[FRG:hex=958C]]!!q!![[FRG:hex=1B5BE381]]!!");
-        assert_eq!(out.terminal, b"X\0q\0");
+        out.check_recording(b"", "", "Xq");
         assert_eq!(out.decoded[3], ('界' as u32, source));
         assert_eq!(out.decoded.last(), Some(&(0xfffd, source)));
         assert_eq!(out.observed, "Xq");
@@ -1294,8 +1408,9 @@ fn a_character_split_across_a_pause_is_hidden_only_when_it_interrupts_csi() {
     assert_eq!(s.row(), "m");
     assert_eq!(resumed.observed, "m");
     assert_eq!(resumed.terminal, b"m\0");
-    check_splits(0, false, b"\x1b[3\xffm\xef\xbf\xbd", "m�",
-        "!![[FRG:hex=1B5B33]]!!!![[BAD:hex=FF]]!!m�", "m�");
+    check_splits(0, false, &[
+        (b"\x1b[3\xff", "!![[FRG:hex=1B5B33]]!!!![[BAD:hex=FF]]!!"), (b"m", "m"), (b"\xef\xbf\xbd", "�"),
+    ], "m�", "m�");
 }
 
 #[test]
@@ -1316,32 +1431,36 @@ fn interrupted_jis_designations_affect_only_their_own_source() {
     assert_eq!(resumed.raw, b"Bq");
     assert_eq!(resumed.text, b"!![[FRG:hex=42]]!!q");
     assert_eq!(s.row(), "q─q");
-    check_splits(50220, true, b"\x1b(\x070q", "─",
-        "!![[FRG:hex=1B28]]!!!![[BEL]]!!!![[FRG:hex=30]]!!─", "q");
+    check_splits(50220, true, &[
+        (b"\x1b(\x07", "!![[FRG:hex=1B28]]!!!![[BEL]]!!"), (b"0", "!![[FRG:hex=30]]!!"), (b"q", "─"),
+    ], "─", "q");
 }
 
 #[test]
 #[cfg(windows)]
 fn a_kana_shift_inside_csi_keeps_the_terminal_selection_and_its_own_marker() {
-    check_splits(932, true, b"\x1b)0\x1b[3\x0e1m1q\x0fq", "ｱqq",
-        r#"!![[ESC:")0"]]!!!![[FRG:hex=1B5B33]]!!!![[SO]]!!!![[FRG:hex=316D]]!!ｱq!![[SI]]!!q"#,
-        "ｱqq");
+    check_splits(932, true, &[
+        (b"\x1b)0", r#"!![[ESC:")0"]]!!"#), (b"\x1b[3\x0e", "!![[FRG:hex=1B5B33]]!!!![[SO]]!!"),
+        (b"1m", "!![[FRG:hex=316D]]!!"), (b"1", "ｱ"), (b"q", "q"), (b"\x0f", "!![[SI]]!!"), (b"q", "q"),
+    ], "ｱqq", "ｱqq");
 }
 
 #[test]
 #[cfg(windows)]
 fn a_jis_kana_shift_inside_a_designation_does_not_invoke_terminal_g1() {
-    check_splits(50220, true, b"\x1b)0\x1b(\x0eB\x0fq", "q",
-        r#"!![[ESC:")0"]]!!!![[FRG:hex=1B28]]!!!![[SO]]!!!![[FRG:hex=42]]!!!![[SI]]!!q"#,
-        "q");
+    check_splits(50220, true, &[
+        (b"\x1b)0", r#"!![[ESC:")0"]]!!"#), (b"\x1b(\x0e", "!![[FRG:hex=1B28]]!!!![[SO]]!!"),
+        (b"B", "!![[FRG:hex=42]]!!"), (b"\x0f", "!![[SI]]!!"), (b"q", "q"),
+    ], "q", "q");
 }
 
 #[test]
 #[cfg(windows)]
 fn a_string_terminator_interrupts_the_pending_jis_payload_character() {
-    check_splits(50220, true, b"\x1b$B\x1b]$\x07$\"", "あ",
-        r#"!![[ESC:"$B"]]!!!![[FRG:hex=1B5D]]!!!![[BAD:hex=24]]!!!![[FRG:hex=07]]!!あ"#,
-        "あ");
+    check_splits(50220, true, &[
+        (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#),
+        (b"\x1b]$\x07", "!![[FRG:hex=1B5D]]!!!![[BAD:hex=24]]!!!![[FRG:hex=07]]!!"), (b"$\"", "あ"),
+    ], "あ", "あ");
 }
 
 #[test]
@@ -1394,25 +1513,23 @@ fn refused_eof_preserves_both_remote_tails_in_data_then_stderr_order() {
 #[test]
 #[cfg(windows)]
 fn rejected_estimates_leave_every_split_character_and_eof_tail_available_once() {
-    for (page, input, expected_text, tail, fragment) in [
-        (0, &b"\xef\xbb\xbf\xe3\x81\x82"[..], "あ", &b"\xe3\x81"[..], "!![[FRG:hex=E381]]!!"),
-        (932, b"\x82\xa0", "あ", b"\x82", "!![[FRG:hex=82]]!!"),
-        (51932, b"\xa4\xa2", "あ", b"\x8f\xa1", "!![[FRG:hex=8FA1]]!!"),
-        (50220, b"\x1b$B$\"", r#"!![[ESC:"$B"]]!!あ"#, b"$", "!![[FRG:hex=24]]!!"),
+    for (page, script, tail, fragment) in [
+        (0, RecordingScript::new(&[(b"\xef\xbb\xbf\xe3\x81\x82", "あ", "")]),
+            &b"\xe3\x81"[..], "!![[FRG:hex=E381]]!!"),
+        (932, RecordingScript::new(&[(b"\x82\xa0", "あ", "")]), b"\x82", "!![[FRG:hex=82]]!!"),
+        (51932, RecordingScript::new(&[(b"\xa4\xa2", "あ", "")]), b"\x8f\xa1", "!![[FRG:hex=8FA1]]!!"),
+        (50220, RecordingScript::new(&[
+            (b"\x1b$B", r#"!![[ESC:"$B"]]!!"#, ""), (b"$\"", "あ", ""),
+        ]), b"$", "!![[FRG:hex=24]]!!"),
     ] {
-        for split in 0..=input.len() {
+        for split in 0..=script.input.len() {
             let mut s = Session::new(page, true);
-            s.receive(0, &input[..split]);
-            s.reject_with_status_request(&input[split..]);
-            s.receive(0, &input[split..]);
+            script.receive_with_retry(&mut s, split);
             assert_eq!(s.row(), "あ");
-            s.receive(0, tail);
-            assert_eq!(s.output.text, expected_text.as_bytes());
-            s.eof();
-            s.eof();
+            s.receive_checked(0, tail, "", "");
+            s.check_repeated_eof(fragment);
             let out = s.cutoff();
-            assert_eq!(out.raw, [input, tail].concat());
-            assert_eq!(String::from_utf8(out.text).unwrap(), format!("{expected_text}{fragment}"));
+            out.check_recording(b"", "", "あ�");
             assert_eq!(out.observed, "あ�");
             assert_eq!(s.row(), "あ�");
         }
