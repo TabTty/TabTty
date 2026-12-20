@@ -131,6 +131,24 @@ positions are needed during that traversal. For `ABC`, UTF-16 offsets already
 give the display columns. In `A界B`, the same traversal places `B` at UTF-16
 offset 2 and display column 3, both zero-based.
 
+Use the same rows for native snapshot admission, managed copy sizing and
+export. On the normal screen include scrollback and the active rows. On the
+alternate screen include only its active rows. An empty snapshot has no row
+cost. Keep all hidden storage charged, including parked screens and retained
+history. AI history reads still use the normal screen and its scrollback.
+
+At 80 columns, 5 rows and a 4,000-row retention limit, receive `ab` and CRLF
+zero, 100 or 2,000 times, then `CSI ? 47 h` and `X`. Each snapshot exports
+one row containing `X` with the same additional reservation above its own
+retained charge. All three fit with 200,000 bytes available. Refuse an
+insufficient reservation before changing the snapshot state and allow a retry.
+
+Cover the peak live allocation during export, including any overlap between
+old and new buffers during growth. On either screen, place 128 U+FEFF marks
+at each of 256 consecutive columns. The row contains 32,768 marks and 255
+intervening blanks. Check all 33,023 text positions and measure peak storage
+separately from the charge retained after the snapshot.
+
 ### Positions within a wrapped logical output line
 
 Use one Rust rule to derive the next row's logical line ID and starting

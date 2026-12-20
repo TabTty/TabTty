@@ -1,8 +1,10 @@
-use std::{mem::MaybeUninit, ptr, slice};
+use std::{mem::MaybeUninit, slice};
 use tabtty_terminal::*;
 
 #[path = "support/handle.rs"]
 mod handle;
+#[path = "support/history.rs"]
+mod history;
 use handle::Handle;
 #[path = "support/display.rs"]
 mod display;
@@ -650,30 +652,24 @@ fn check_history(display: &Handle, history: i32, expected: &[(&str, i64, u32)]) 
             assert_eq!(String::from_utf16(actual).unwrap(), text);
             assert_eq!((row.logical_offset, row.soft_wrap), (offset, soft));
         }
-        let mut built = 0;
-        assert_eq!(tc_history_prepare(display.0, 31, 37, 1, &mut built), 0);
-        let mut fragments = [const { MaybeUninit::uninit() }; 32];
-        let mut page = Default::default();
-        assert_eq!(
-            tc_history_read(
-                display.0,
-                ptr::null(),
-                ptr::null(),
-                32,
-                65536,
-                65536,
-                fragments.as_mut_ptr(),
-                &mut page
-            ),
-            0
-        );
-        assert_eq!(page.count as usize, expected.len());
-        for (slot, &(text, offset, _)) in fragments.iter().zip(expected) {
-            let f = slot.assume_init_ref();
-            let actual = slice::from_raw_parts(f.text, f.length as usize);
-            assert_eq!(String::from_utf16(actual).unwrap(), text);
-            assert_eq!((f.position.offset, f.cluster_offset), (offset, offset));
-        }
+    }
+    let page = display.history();
+    assert_eq!(page.view.count as usize, expected.len());
+    for (fragment, &(text, offset, _)) in page.fragments.iter().zip(expected) {
+        assert_eq!(fragment.text, text);
+        assert_eq!((fragment.at.offset, fragment.stored), (offset, offset));
+    }
+}
+
+#[test]
+fn partial_display_erases_clear_pending_wrap_at_the_right_margin() {
+    for edit in ["J", "0J", "1J"] {
+        let session = Session::all(4, 3);
+        session.receive(0, b"ABCD");
+        session.receive(0, format!("\x1b[{edit}").as_bytes());
+        let (_, _, replies) = session.receive_with_replies(0, b"X\x1b[6n", 0);
+        assert_eq!(replies, b"\x06\x1b[1;4R", "CSI {edit}");
+        session.finish(if edit == "1J" { "X" } else { "ABCX" });
     }
 }
 

@@ -7,15 +7,14 @@ use std::time::{Duration, Instant};
 const BUILD_ROWS: usize = 2048;
 pub(super) const BUSY: i32 = 6;
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct HistoryProof {
-    pub first: u64,
-    pub second: u64,
-    pub first_power: u64,
-    pub second_power: u64,
-    pub length: i64,
-    pub revision: i64,
+struct HistoryProof {
+    first: u64,
+    second: u64,
+    first_power: u64,
+    second_power: u64,
+    length: i64,
+    revision: i64,
 }
 
 const RANGE_EVICTED: i32 = 7;
@@ -391,7 +390,7 @@ impl HistoryProof {
         revision: 0,
     };
 
-    pub(super) fn append(self, suffix: Self) -> Self {
+    fn append(self, suffix: Self) -> Self {
         Self {
             first: self
                 .first
@@ -1854,7 +1853,7 @@ impl Model {
         Ok(bounds)
     }
 
-    pub fn history_aggregate(&self, mut start: usize, end: usize) -> Result<HistoryProof, i32> {
+    fn history_aggregate(&self, mut start: usize, end: usize) -> Result<HistoryProof, i32> {
         let archive = self.prepared_history_index()?;
         let mut result = HistoryProof::EMPTY;
         if start > end || end > self.history.len() + self.normal_rows().len() {
@@ -1871,7 +1870,7 @@ impl Model {
         Ok(result)
     }
 
-    pub fn history_fragment(
+    fn history_fragment(
         &self,
         index: usize,
         from: usize,

@@ -2,21 +2,12 @@
 mod display;
 #[path = "support/handle.rs"]
 mod handle;
+#[path = "support/history.rs"]
+mod history;
 use handle::Handle;
+use history::Fragment;
 use std::{mem::MaybeUninit, ptr, slice};
 use tabtty_terminal::*;
-
-#[derive(Debug, PartialEq)]
-struct Fragment {
-    text: String,
-    at: HistoryPoint,
-    stored: i64,
-}
-
-struct Page {
-    view: HistoryPageView,
-    fragments: Vec<Fragment>,
-}
 
 impl Handle {
     fn receive(&self, input: &str) {
@@ -34,6 +25,18 @@ impl Handle {
             },
             0
         );
+    }
+
+    fn snapshot_costs(&self) -> (u64, u64) {
+        let (mut native, mut managed) = (0, 0);
+        unsafe {
+            assert_eq!(
+                tc_preflight(self.0, 3, 0, ptr::null(), 0, 0, &mut native),
+                0
+            );
+            assert_eq!(tc_snapshot_copy_required(self.0, &mut managed), 0);
+            (native - tc_quota_bytes(self.0), managed)
+        }
     }
 
     fn rows(&self) -> Vec<(String, i64, i64)> {
@@ -56,52 +59,12 @@ impl Handle {
         }
     }
 
-    fn page(
-        &self,
-        range: Option<&HistoryRange>,
-        start: Option<&HistoryPoint>,
-        bytes: u32,
-        budget: u32,
-    ) -> Result<Page, i32> {
-        let mut out = [const { MaybeUninit::uninit() }; 128];
-        let mut view = HistoryPageView::default();
+    fn exports(&self) -> u64 {
+        let mut stats = MaybeUninit::uninit();
         unsafe {
-            let status = tc_history_read(
-                self.0,
-                range.map_or(ptr::null(), ptr::from_ref),
-                start.map_or(ptr::null(), ptr::from_ref),
-                out.len() as u32,
-                bytes,
-                budget,
-                out.as_mut_ptr(),
-                &mut view,
-            );
-            if status != 0 {
-                return Err(status);
-            }
-            let fragments = out[..view.count as usize]
-                .iter()
-                .map(|slot| {
-                    let f = slot.assume_init_ref();
-                    let text = slice::from_raw_parts(f.text, f.length as usize);
-                    Fragment {
-                        text: String::from_utf16(text).unwrap(),
-                        at: f.position,
-                        stored: f.cluster_offset,
-                    }
-                })
-                .collect();
-            Ok(Page { view, fragments })
+            assert_eq!(tc_stats(self.0, stats.as_mut_ptr()), 0);
+            stats.assume_init().snapshot_exports
         }
-    }
-
-    fn history(&self) -> Page {
-        let mut count = 0;
-        assert_eq!(
-            unsafe { tc_history_prepare(self.0, 31, 37, 1, &mut count) },
-            0
-        );
-        self.page(None, None, 262144, 384 * 1024).unwrap()
     }
 
     fn search(&self, query: &str) -> Vec<HistoryPoint> {
@@ -175,6 +138,147 @@ impl Handle {
             }
         }
     }
+}
+
+#[test]
+fn alternate_snapshot_only_expands_the_active_screen() {
+    let mut costs = vec![];
+    let mut previous = 0;
+    for lines in [0, 100, 2000] {
+        let h = Handle::create(80, 5, 4000, 0, false);
+        h.receive(&"ab\r\n".repeat(lines));
+        h.receive("\x1b[?47hX");
+        let before = unsafe { tc_quota_bytes(h.0) };
+        assert!(before > previous);
+        previous = before;
+        let cost = h.snapshot_costs();
+        costs.push(cost);
+        eprintln!(
+            "{lines} lines, charged {before}, extra native {}, managed {}",
+            cost.0, cost.1
+        );
+        assert_eq!(unsafe { tc_set_limit(h.0, before + 200_000) }, 0);
+        let rows = h.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].0, rows[0].2), ("X", 0));
+        assert!(unsafe { tc_quota_bytes(h.0) } <= before + cost.0);
+        assert_eq!(unsafe { tc_set_limit(h.0, u64::MAX) }, 0);
+        let ai = h.history();
+        assert_eq!(
+            ai.fragments.iter().filter(|row| row.text == "ab").count(),
+            lines.min(127)
+        );
+        assert!(!ai.fragments.iter().any(|row| row.text == "X"));
+        h.receive("\x1b[?47l");
+        let normal = h.rows();
+        assert_eq!(normal.iter().filter(|row| row.0 == "ab").count(), lines);
+    }
+    assert!(costs.iter().all(|cost| *cost == costs[0]));
+}
+
+#[test]
+fn visible_expansion_is_reserved_before_export_and_can_be_retried() {
+    let h = Handle::create(80, 5, 4000, 0, false);
+    assert_eq!(h.snapshot_costs().1, 256); // Only the managed snapshot header.
+    assert!(h.rows().is_empty());
+    h.receive("\x1b[?47h");
+    assert_eq!(h.snapshot_costs().1, 256);
+    assert!(h.rows().is_empty());
+    let empty = h.snapshot_costs();
+    let text = "界e\u{301}".repeat(26);
+    h.receive(&text);
+    let before = unsafe { tc_quota_bytes(h.0) };
+    let cost = h.snapshot_costs();
+    assert!(cost.0 > empty.0 && cost.1 > empty.1);
+    let mut view = MaybeUninit::uninit();
+    unsafe {
+        assert_eq!(tc_set_limit(h.0, before + cost.0 - 1), 0);
+        assert_eq!(tc_snapshot(h.0, view.as_mut_ptr()), 2);
+        assert_eq!(view.assume_init().row_count, 0);
+        assert_eq!(tc_quota_bytes(h.0), before);
+        assert_eq!(h.exports(), 2);
+        assert_eq!(h.snapshot_costs(), cost);
+        assert_eq!(tc_set_limit(h.0, before + cost.0), 0);
+        assert_eq!(h.rows()[0].0, text);
+        assert_eq!(h.exports(), 3);
+        assert!(tc_quota_bytes(h.0) <= before + cost.0);
+        assert_eq!(tc_set_limit(h.0, u64::MAX), 0);
+    }
+    h.receive("\x1b[?47l");
+    assert!(h.rows().is_empty());
+    h.receive("\x1b[?47h");
+    assert_eq!(h.rows()[0].0, text);
+}
+
+#[test]
+fn dense_format_positions_fit_the_snapshot_on_either_screen() {
+    const ALLOWANCE: u64 = 1_196_272;
+    let marks = "\u{feff}".repeat(128);
+    let expected: Vec<u16> = vec![marks.as_str(); 256].join(" ").encode_utf16().collect();
+    assert_eq!(expected.len(), 33_023);
+    let buffer_bytes =
+        expected.len() as u64 * (size_of::<u16>() + size_of::<TextPosition>()) as u64;
+
+    for alternate in [false, true] {
+        let h = Handle::create(256, 5, 4000, 0, false);
+        if alternate {
+            h.receive(&"ab\r\n".repeat(2000));
+            h.receive("\x1b[?47h");
+        }
+        for column in 1..=256 {
+            h.receive(&format!("\x1b[{column}G{marks}"));
+        }
+        let before = unsafe { tc_quota_bytes(h.0) };
+        let (native, managed) = h.snapshot_costs();
+        assert!(native <= ALLOWANCE);
+        assert!(managed >= buffer_bytes + 256 + 256 + 24 + 24);
+        unsafe {
+            // Even tightly packed text and positions cannot fit.
+            assert_eq!(tc_set_limit(h.0, before + buffer_bytes - 1), 0);
+            let mut refused = MaybeUninit::uninit();
+            assert_eq!(tc_snapshot(h.0, refused.as_mut_ptr()), 2);
+            assert_eq!(refused.assume_init().row_count, 0);
+            assert_eq!(tc_quota_bytes(h.0), before);
+            assert_eq!(h.exports(), 0);
+            assert_eq!(h.snapshot_costs(), (native, managed));
+
+            assert_eq!(tc_set_limit(h.0, before + ALLOWANCE), 0);
+            let view = h.snapshot();
+            assert_eq!(view.row_count, 1);
+            let row = &*view.rows;
+            let text = slice::from_raw_parts(row.text, row.text_length as usize);
+            assert_eq!(text, expected);
+            let positions = slice::from_raw_parts(row.positions, row.position_count as usize);
+            assert_eq!(positions.len(), expected.len());
+            for (index, position) in positions.iter().enumerate() {
+                assert_eq!(
+                    (position.start, position.end),
+                    (index as u32, index as u32 + 1)
+                );
+                assert_eq!(position.column, (index / 129) as u16);
+                assert_eq!(position.width, u16::from(index % 129 == 128));
+            }
+            assert_eq!(h.exports(), 1);
+            let retained = tc_quota_bytes(h.0) - before;
+            assert!((buffer_bytes..=native).contains(&retained));
+            eprintln!("alternate {alternate}, baseline {before}, native {native}, managed {managed}, retained {retained}");
+        }
+    }
+}
+
+#[test]
+fn returning_to_normal_skips_the_hidden_alternate_rows() {
+    let h = Handle::create(4, 2, 100, 0, false);
+    h.receive("abc");
+    let normal = h.snapshot_costs();
+    h.receive("\x1b[?47he\u{301}ABCDEFGH");
+    let alternate = h.rows();
+    assert_eq!(alternate.len(), 2);
+    assert_eq!((&*alternate[0].0, alternate[0].2), ("DEFG", 0));
+    assert_eq!(alternate[1], ("H".into(), alternate[0].1, 4));
+    h.receive("\x1b[?47l");
+    assert_eq!(h.snapshot_costs(), normal);
+    assert_eq!(h.rows()[0].0, "abc");
 }
 
 #[test]

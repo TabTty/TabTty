@@ -55,7 +55,7 @@ mod history;
 #[path = "reflow.rs"]
 mod reflow;
 pub(crate) use history::MAX_DEPENDENCIES;
-pub use history::{HistoryFragmentView, HistoryMatchView, HistoryPageView, HistoryPoint, HistoryProof, HistoryRange,
+pub use history::{HistoryFragmentView, HistoryMatchView, HistoryPageView, HistoryPoint, HistoryRange,
     HistorySearchCheckpoint, HistorySearchPageView, HistorySearchWindow, OrdinalEquals};
 // Native identities are process-unique and disjoint from C#'s positive row IDs.
 static NEXT_ROW_ID: AtomicI64 = AtomicI64::new(-1);
@@ -1871,9 +1871,12 @@ impl Row {
         }
     }
 
+    fn display_columns(&self, blank_end: usize) -> usize {
+        self.cells.len().max(blank_end).max(self.last_format_column())
+    }
+
     fn display_items(&self) -> RowItems<'_> {
-        self.row_items(self.cells.len().max(self.display_blank_extent())
-            .max(self.last_format_column()))
+        self.row_items(self.display_columns(self.display_blank_extent()))
     }
 
     fn history_text(&self) -> &[u16] {
@@ -2017,8 +2020,10 @@ impl Row {
             plain.reserve(self.cells.len());
         }
         let mut positions = Vec::new();
-        self.display_padding = self.visit_display(self.display_blank_extent(), |text, column, width|
-            append_display(&mut plain, &mut positions, text, column, width));
+        let blank_end = self.display_blank_extent();
+        let position_limit = self.display_columns(blank_end) + self.format_views().len();
+        self.display_padding = self.visit_display(blank_end, |text, column, width|
+            append_display(&mut plain, &mut positions, position_limit, text, column, width));
         self.plain = plain;
         self.positions = positions;
         self.state &= !ROW_DIRTY;
@@ -2054,6 +2059,7 @@ impl Row {
 fn append_display(
     plain: &mut Vec<u16>,
     positions: &mut Vec<TextPosition>,
+    position_limit: usize,
     text: &[u16],
     column: usize,
     width: u16,
@@ -2061,6 +2067,9 @@ fn append_display(
     let start = plain.len() as u32;
     let needs_position = start as usize != column || width != 1 || text.len() != 1;
     if positions.is_empty() && needs_position {
+        // At most one entry per display column plus each zero-width mark.
+        // Avoid holding two growing position buffers during a moving realloc.
+        positions.reserve_exact(position_limit);
         positions.extend((0..start).map(|start| TextPosition {
             start,
             end: start + 1,
@@ -2691,10 +2700,6 @@ impl Model {
     }
     fn update_accounting(&mut self) {
         self.invalidate_prepared();
-        let owned = self.owned();
-        account(self.accounted, owned);
-        self.accounted = owned;
-        self.peak_owned = self.peak_owned.max(owned);
         let cells = self.history.cell_capacity()
             + self
                 .screen
@@ -2703,7 +2708,13 @@ impl Model {
                 .chain([&self.parked, &self.alternate].into_iter().flatten().flat_map(|page| &page.screen))
                 .map(|r| r.cells.capacity() as u64)
                 .sum::<u64>();
-        self.quota = owned + cells * (64 - size_of::<CellView>() as u64);
+        self.set_accounting(self.owned(), cells * (64 - size_of::<CellView>() as u64));
+    }
+    fn set_accounting(&mut self, owned: u64, cell_overhead: u64) {
+        account(self.accounted, owned);
+        self.accounted = owned;
+        self.peak_owned = self.peak_owned.max(owned);
+        self.quota = owned + cell_overhead;
     }
     pub fn stats(&mut self) -> Stats {
         Stats {
@@ -4717,14 +4728,24 @@ impl Model {
         }))
     }
 
+    fn snapshot_extent(&self) -> (usize, usize) {
+        let history = if self.parked.is_none() { self.history.len() } else { 0 };
+        let empty = history == 0
+            && self.screen.len() == 1
+            && self.screen[0].cells.is_empty()
+            && !self.screen[0].contains_recordable_text();
+        (history, if empty { 0 } else { self.screen.len() })
+    }
+
+    fn snapshot_rows(&self) -> impl Iterator<Item = &Row> {
+        let (history, screen) = self.snapshot_extent();
+        self.history.iter().take(history).chain(self.screen.iter().take(screen))
+    }
+
     pub fn snapshot_copy_required(&self) -> u64 {
         // Per row: snapshot slot and string headers, compact and expanded cell
         // slots, and UTF-16 units in the arena, row text and expanded strings.
-        let history = self.parked.is_none().then(|| self.history.iter());
-        256 + history
-            .into_iter()
-            .flatten()
-            .chain(self.screen.iter())
+        256 + self.snapshot_rows()
             .map(|row| {
                 let columns = row.cells.len().max(row.display_blank_extent()) as u64;
                 let format_units = row.format_units() as u64;
@@ -4749,37 +4770,31 @@ impl Model {
         self.invalidate_prepared();
         self.snapshots += 1;
         self.view_rows.clear();
-        let mut previous = None;
-        let history_size = if self.parked.is_none() {
+        // Only view slots and the selected rows' display buffers can change.
+        // Keep the existing charge for cells and all hidden pages.
+        let mut owned = self.accounted - (self.view_rows.capacity() * size_of::<RowView>()) as u64;
+        let (history_size, screen_size) = self.snapshot_extent();
+        self.view_rows.reserve(history_size + screen_size);
+        let mut previous = self.parked.is_some().then_some(RowContinuation::HardBreak);
+        if history_size != 0 {
+            owned -= self.history.owned_bytes(self.retained);
             self.history.edit_rows(|row| {
                 row.prepare_position(&mut previous);
                 self.view_rows.push(view(row));
             });
-            self.history.len()
-        } else {
-            0
-        };
-        if let Some(first) = self.screen.front_mut() {
-            if self.parked.is_some() {
-                first.logical = LogicalPosition::start(first.id);
-            }
+            owned += self.history.owned_bytes(self.retained);
         }
-        for row in &mut self.screen {
+        for row in self.screen.iter_mut().take(screen_size) {
+            owned -= row.bytes() as u64;
             row.prepare_position(&mut previous);
             self.view_rows.push(view(row));
+            owned += row.bytes() as u64;
         }
-        let empty = history_size == 0
-            && self.screen.len() == 1
-            && self.screen[0].cells.is_empty()
-            && !self.screen[0].contains_recordable_text();
-        self.update_accounting();
+        owned += (self.view_rows.capacity() * size_of::<RowView>()) as u64;
+        self.set_accounting(owned, self.quota - self.accounted);
         Ok(SnapshotView {
             rows: self.view_rows.as_ptr(),
-            row_count: if empty {
-                0
-            } else {
-                self.view_rows.len() as u32
-            },
+            row_count: self.view_rows.len() as u32,
             cursor_row: (history_size + self.cursor_row) as i32,
             cursor_column: self.column as i32,
             columns: self.columns as i32,
@@ -5309,15 +5324,11 @@ impl Model {
                 + observations
                 + 128 * 1024
         } else {
-            let row_list = self
-                .history
-                .iter()
-                .chain(self.screen.iter())
-                .chain(self.parked.iter().flat_map(|p| &p.screen))
-                .chain(self.alternate.iter().flat_map(|p| &p.screen));
-            let rows = row_list.clone().count() as u64;
-            let text = row_list.filter(|row| row.dirty()).map(Row::plain_growth_bound).sum::<u64>();
-            owned + text + rows * size_of::<RowView>() as u64 * 2 + 128 * 1024
+            let growth = self.snapshot_rows().map(|row| {
+                let text = if row.dirty() { row.plain_growth_bound() } else { 0 };
+                text + size_of::<RowView>() as u64 * 2
+            }).sum::<u64>();
+            owned + growth + 128 * 1024
         };
         Ok(required)
     }

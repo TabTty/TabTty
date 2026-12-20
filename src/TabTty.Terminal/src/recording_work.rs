@@ -1,11 +1,14 @@
 use super::Model;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 static MEASURING: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
+// Signed because an operation can release buffers owned before it began.
+static LIVE_DELTA: AtomicIsize = AtomicIsize::new(0);
+static PEAK_DELTA: AtomicIsize = AtomicIsize::new(0);
 pub(super) static ACCOUNTED: AtomicUsize = AtomicUsize::new(0);
 pub(super) static CAPTURE: AtomicUsize = AtomicUsize::new(0);
 pub(super) static REFLOW: AtomicUsize = AtomicUsize::new(0);
@@ -23,23 +26,40 @@ fn charge(bytes: usize) {
     if MEASURING.load(Relaxed) {
         ALLOCATIONS.fetch_add(1, Relaxed);
         BYTES.fetch_add(bytes, Relaxed);
+        let before = LIVE_DELTA.fetch_add(bytes as isize, Relaxed);
+        PEAK_DELTA.fetch_max(before + bytes as isize, Relaxed);
     }
+}
+
+fn release(bytes: usize) {
+    if MEASURING.load(Relaxed) { LIVE_DELTA.fetch_sub(bytes as isize, Relaxed); }
 }
 
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        charge(layout.size());
-        System.alloc(layout)
+        let block = System.alloc(layout);
+        if !block.is_null() { charge(layout.size()); }
+        block
     }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { System.dealloc(ptr, layout); }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        release(layout.size());
+        System.dealloc(ptr, layout);
+    }
     unsafe fn realloc(&self, ptr: *mut u8, old: Layout, size: usize) -> *mut u8 {
-        charge(size);
-        System.realloc(ptr, old, size)
+        let block = System.realloc(ptr, old, size);
+        if !block.is_null() {
+            // A moving realloc can hold both blocks until the copy finishes.
+            charge(size);
+            release(old.size());
+        }
+        block
     }
 }
 
 pub(crate) fn measure(name: &str, operation: impl FnOnce()) -> usize {
     for counter in [&ALLOCATIONS, &BYTES, &ACCOUNTED, &CAPTURE, &REFLOW, &LAYOUT] { counter.store(0, Relaxed); }
+    LIVE_DELTA.store(0, Relaxed);
+    PEAK_DELTA.store(0, Relaxed);
     let start = Instant::now();
     MEASURING.store(true, Relaxed);
     operation();
@@ -59,6 +79,63 @@ fn check_empty_column_shifts(model: &mut Model) {
         assert!(visits <= 2 * EDITS, "{name} compared {visits} rows");
         assert!(model.terminal_threshold_deferred);
         assert!(model.terminal_log.bytes.is_empty());
+    }
+}
+
+fn export(model: &mut Model, label: &str) {
+    let before = model.quota_bytes();
+    let required = model.preflight(3, 0, &[], 0).unwrap();
+    model.set_limit(required).unwrap();
+    measure(label, || {
+        model.admit(3, 0, &[], 0).unwrap();
+        model.snapshot().unwrap();
+    });
+    let peak = PEAK_DELTA.load(Relaxed);
+    let retained = model.quota_bytes() as isize - before as isize;
+    println!("budget {}, live peak {peak}, retained delta {retained}", required - before);
+    assert_eq!(retained, LIVE_DELTA.load(Relaxed));
+    assert_eq!(model.owned_bytes(), model.owned());
+    assert!(retained <= peak);
+    assert!(peak as u64 <= required - before, "{label}: peak {peak} exceeds {}", required - before);
+    model.set_limit(u64::MAX).unwrap();
+}
+
+#[test]
+#[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
+fn snapshot_allocations_fit_the_admitted_expansion() {
+    for lines in [0, 100, 2000] {
+        let mut model = Model::new(80, 5, 4000, 1);
+        model.feed(0, &b"ab\r\n".repeat(lines), 0).unwrap();
+        model.feed(0, b"\x1b[?47hX", 0).unwrap();
+        export(&mut model, "alternate X");
+        model.feed(0, b"\x1b[?47l", 0).unwrap();
+        export(&mut model, "normal history");
+        model.feed(0, "\x1b[?47h界e\u{301}".as_bytes(), 0).unwrap();
+        export(&mut model, "alternate wide and combined text");
+        model.feed(0, b"\x1b[2K", 0).unwrap();
+        export(&mut model, "alternate erased");
+    }
+    let mut indexed = Model::new(80, 5, 4000, 1);
+    indexed.feed(0, &b"ab\r\n".repeat(2048), 0).unwrap();
+    indexed.prepare_history([31, 37], true).unwrap();
+    export(&mut indexed, "already indexed normal rows");
+}
+
+#[test]
+#[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
+fn dense_format_snapshot_peak_fits_the_admitted_expansion() {
+    let marks = "\u{feff}".repeat(128);
+    for alternate in [true, false] {
+        let mut model = Model::new(256, 5, 4000, 1);
+        if alternate {
+            model.feed(0, &b"ab\r\n".repeat(2000), 0).unwrap();
+            model.feed(0, b"\x1b[?47h", 0).unwrap();
+        }
+        for column in 1..=256 {
+            model.feed(0, format!("\x1b[{column}G{marks}").as_bytes(), 0).unwrap();
+        }
+        let label = if alternate { "alternate dense formats" } else { "normal dense formats" };
+        export(&mut model, label);
     }
 }
 
