@@ -120,7 +120,7 @@ internal static class MacroReceiveContracts
             {
                 var snapshot = Capture(encoding, kana, recording, input, split, (text, screen));
                 CheckLines(snapshot, lineBreak ? [("a", true), ("b", false)] : [("a\tb", false)]);
-                await CheckCompletedWaitAsync(snapshot, "a", lineBreak);
+                await CheckWaitAsync(snapshot, "a", lineBreak, prompt: false);
             }
 
             // Controls inside a string stay hidden. A real ST ends the string,
@@ -178,7 +178,7 @@ internal static class MacroReceiveContracts
     private static Task CheckSecondLineAsync(MacroReceiveSnapshot snapshot, bool complete)
     {
         CheckLines(snapshot, complete ? [("x", true), ("y", true), ("", false)] : [("x", true), ("y", false)]);
-        return CheckCompletedWaitAsync(snapshot, "y", complete);
+        return CheckWaitAsync(snapshot, "y", complete, prompt: false);
     }
 
     private static void CheckLines(MacroReceiveSnapshot snapshot, (string Text, bool Complete)[] expected)
@@ -187,9 +187,6 @@ internal static class MacroReceiveContracts
         if (!actual.SequenceEqual(expected))
             throw new Exception($"Unexpected macro history {string.Join(", ", actual)}. Expected {string.Join(", ", expected)}.");
     }
-
-    private static Task CheckCompletedWaitAsync(MacroReceiveSnapshot snapshot, string text, bool expected)
-        => CheckWaitAsync(snapshot, text, expected, prompt: false);
 
     private static async Task CheckWaitAsync(MacroReceiveSnapshot snapshot, string text, bool expected, bool prompt)
     {
