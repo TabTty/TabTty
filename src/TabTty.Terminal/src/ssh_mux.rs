@@ -151,13 +151,26 @@ fn channel_offsets_match_the_managed_abi() {
     assert_eq!(fields.map(|p| p as *const u32 as usize - base), [0, 4, 8, 12, 16, 20, 24, 28, 32]);
 }
 
+struct ResolvedChannel<'a> {
+    recipient: Recipient,
+    identity: &'a mut Identity,
+    pending: &'a mut u32,
+}
+
 impl Channels {
-    fn resolve(&mut self, id: u32) -> Option<(Recipient, &mut Identity, &mut u32)> {
+    fn resolve(&mut self, id: u32) -> Option<ResolvedChannel<'_>> {
         if id == 0 {
-            Some((Recipient::Terminal, &mut self.terminal, &mut self.terminal_pending))
+            Some(ResolvedChannel {
+                recipient: Recipient::Terminal,
+                identity: &mut self.terminal,
+                pending: &mut self.terminal_pending,
+            })
         } else if id == self.active {
-            let channel = Recipient::Transfer { terminal_peer: self.terminal.peer };
-            Some((channel, &mut self.transfer, &mut self.transfer_pending))
+            Some(ResolvedChannel {
+                recipient: Recipient::Transfer { terminal_peer: self.terminal.peer },
+                identity: &mut self.transfer,
+                pending: &mut self.transfer_pending,
+            })
         } else {
             None
         }
@@ -170,18 +183,15 @@ pub extern "C" fn tc_ssh_channels(s: &mut Channels, event: u32, id: u32) -> u32 
         s.waiting = 0;
         return 1;
     }
-    let (_, slot, pending) = match s.resolve(id) {
-        Some(active) => active,
-        None => return 0,
-    };
+    let Some(channel) = s.resolve(id) else { return 0 };
     match event {
-        OPEN if slot.phase == OPEN_NOT_REQUESTED => slot.phase = OPEN_PENDING,
-        RELEASE if id != 0 => {
-            *slot = Identity::default();
-            *pending = 0;
+        OPEN if channel.identity.phase == OPEN_NOT_REQUESTED => channel.identity.phase = OPEN_PENDING,
+        RELEASE if matches!(channel.recipient, Recipient::Transfer { .. }) => {
+            *channel.identity = Identity::default();
+            *channel.pending = 0;
             s.active = 0;
         }
-        COMMIT if slot.phase == OPEN_CONFIRMED && *pending == 0 => *pending = 1,
+        COMMIT if channel.identity.phase == OPEN_CONFIRMED && *channel.pending == 0 => *channel.pending = 1,
         ROUTE => (),
         _ => return 0,
     }
@@ -221,26 +231,26 @@ pub extern "C" fn tc_ssh_mux_route(
     lifetime: u32,
 ) -> i32 {
     use super::ssh_channel::{CONFIRM, FAILURE, IGNORE, REFUSE, REQUEST_CLOSE, SUCCESS};
-    let (channel, slot, pending) = match s.resolve(id) {
+    let channel = match s.resolve(id) {
         Some(active) => active,
         // Local IDs are monotone. Retired EOF, CLOSE and request replies
         // cannot refer to the active slot even if its peer number is reused.
         None => return if id <= s.next && matches!(kind, 96 | 97 | 99 | 100) { IGNORE } else { -1 },
     };
-    let route = channel.route(kind, value, slot.phase, lifetime);
+    let route = channel.recipient.route(kind, value, channel.identity.phase, lifetime);
     if route == CONFIRM {
-        slot.phase = OPEN_CONFIRMED;
-        slot.peer = value;
-        if matches!(channel, Recipient::Transfer { .. }) && lifetime & REQUEST_CLOSE != 0 {
+        channel.identity.phase = OPEN_CONFIRMED;
+        channel.identity.peer = value;
+        if matches!(channel.recipient, Recipient::Transfer { .. }) && lifetime & REQUEST_CLOSE != 0 {
             return 13;
         }
     } else if route == REFUSE {
-        slot.phase = OPEN_REFUSED;
+        channel.identity.phase = OPEN_REFUSED;
     } else if matches!(route, SUCCESS | FAILURE) {
-        if *pending == 0 {
+        if *channel.pending == 0 {
             return -1;
         }
-        *pending = 0;
+        *channel.pending = 0;
     }
     route
 }
