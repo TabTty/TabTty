@@ -655,6 +655,12 @@ pub(super) const FAILURE: i32 = 10;
 const STDERR: i32 = 11;
 pub(super) const IGNORE: i32 = 12;
 
+// The channel table shares these u32 values with SshSessionWire.OpenState.
+pub(super) const OPEN_NOT_REQUESTED: u32 = 0;
+pub(super) const OPEN_PENDING: u32 = 1;
+pub(super) const OPEN_CONFIRMED: u32 = 2;
+pub(super) const OPEN_REFUSED: u32 = 3;
+
 pub(super) enum Recipient {
     Terminal,
     Transfer { terminal_peer: u32 },
@@ -666,20 +672,20 @@ impl Recipient {
         if lifetime & PEER_CLOSED != 0 { return IGNORE; }
         if lifetime & RECEIVE_EOF != 0 && matches!(kind, 94 | 95) { return -1; }
         match (phase, kind) {
-            (1, 91) => match self {
+            (OPEN_PENDING, 91) => match self {
                 Self::Transfer { terminal_peer } if value == *terminal_peer => -1,
                 _ => CONFIRM,
             },
-            (1, 92) => REFUSE,
-            (2, 93) => CREDIT,
-            (2, 94) => PAYLOAD,
-            (2, 95) if matches!(self, Self::Terminal) && value == 1 => STDERR,
-            (2, 95) => DISCARD,
-            (2, 96) => EOF,
-            (2, 97) => CLOSE,
-            (2, 98) => REQUEST,
-            (2, 99) => SUCCESS,
-            (2, 100) => FAILURE,
+            (OPEN_PENDING, 92) => REFUSE,
+            (OPEN_CONFIRMED, 93) => CREDIT,
+            (OPEN_CONFIRMED, 94) => PAYLOAD,
+            (OPEN_CONFIRMED, 95) if matches!(self, Self::Terminal) && value == 1 => STDERR,
+            (OPEN_CONFIRMED, 95) => DISCARD,
+            (OPEN_CONFIRMED, 96) => EOF,
+            (OPEN_CONFIRMED, 97) => CLOSE,
+            (OPEN_CONFIRMED, 98) => REQUEST,
+            (OPEN_CONFIRMED, 99) => SUCCESS,
+            (OPEN_CONFIRMED, 100) => FAILURE,
             _ => -1,
         }
     }

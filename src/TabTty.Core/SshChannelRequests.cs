@@ -30,9 +30,15 @@ internal readonly struct SshChannelDispatch
     }
 }
 
+internal interface ISshChannelRouter
+{
+    void Commit(uint channel);
+    SshChannelFrame.Route Route(SshChannelFrame frame, SshChannelClosure closure);
+}
+
 // A committed want-reply request retains its correlation slot even when the
 // initiating caller leaves. Notifications do not enter this ledger.
-internal sealed class SshChannelRequests(NativeSshMux mux, uint channel = 0)
+internal sealed class SshChannelRequests(ISshChannelRouter mux, uint channel = 0)
 {
     private readonly object gate = new();
     private TaskCompletionSource<bool>? pending;

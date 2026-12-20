@@ -1,6 +1,6 @@
 //! One reader advances the transport pump. A separate short, serialized
 //! ledger correlates channel requests committed by the shared writer.
-use super::ssh_channel::Recipient;
+use super::ssh_channel::{Recipient, OPEN_CONFIRMED, OPEN_NOT_REQUESTED, OPEN_PENDING, OPEN_REFUSED};
 
 const TIMER: u32 = 0;
 const RECEIVED: u32 = 2;
@@ -175,13 +175,13 @@ pub extern "C" fn tc_ssh_channels(s: &mut Channels, event: u32, id: u32) -> u32 
         None => return 0,
     };
     match event {
-        OPEN if slot.phase == 0 => slot.phase = 1,
+        OPEN if slot.phase == OPEN_NOT_REQUESTED => slot.phase = OPEN_PENDING,
         RELEASE if id != 0 => {
             *slot = Identity::default();
             *pending = 0;
             s.active = 0;
         }
-        COMMIT if slot.phase == 2 && *pending == 0 => *pending = 1,
+        COMMIT if slot.phase == OPEN_CONFIRMED && *pending == 0 => *pending = 1,
         ROUTE => (),
         _ => return 0,
     }
@@ -229,13 +229,13 @@ pub extern "C" fn tc_ssh_mux_route(
     };
     let route = channel.route(kind, value, slot.phase, lifetime);
     if route == CONFIRM {
-        slot.phase = 2;
+        slot.phase = OPEN_CONFIRMED;
         slot.peer = value;
         if matches!(channel, Recipient::Transfer { .. }) && lifetime & REQUEST_CLOSE != 0 {
             return 13;
         }
     } else if route == REFUSE {
-        slot.phase = 3;
+        slot.phase = OPEN_REFUSED;
     } else if matches!(route, SUCCESS | FAILURE) {
         if *pending == 0 {
             return -1;

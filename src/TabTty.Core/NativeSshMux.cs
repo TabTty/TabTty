@@ -4,7 +4,7 @@ namespace TabTty.Core;
 
 // The packet reader owns the pump. Channel admission and reply correlation
 // also run from writer callbacks and therefore share a separate short lock.
-internal sealed class NativeSshMux
+internal sealed class NativeSshMux : ISshChannelRouter
 {
     internal enum Event
     {
@@ -82,11 +82,11 @@ internal sealed class NativeSshMux
     [DllImport("tabtty_terminal", EntryPoint = "tc_ssh_mux_route")]
     private static extern SshChannelFrame.Route Dispatch(ref Channels state, uint kind, uint id, uint value, int lifetime);
 
-    internal SshChannelFrame.Route Route(SshChannelFrame frame, SshChannelClosure? closure)
+    public SshChannelFrame.Route Route(SshChannelFrame frame, SshChannelClosure? closure)
     {
         lock (gate) return Dispatch(ref channels, frame.Kind, frame.Recipient, frame.Value, closure?.State ?? 0);
     }
-    internal void Commit(uint id) => Apply(Channel.Commit, id);
+    public void Commit(uint id) => Apply(Channel.Commit, id);
 
     private void Apply(Channel input, uint id)
     {

@@ -130,10 +130,25 @@ internal static class SshChannelRoutingTests
         }
     }
 
+    private sealed class ObservedRouter(NativeSshMux mux) : ISshChannelRouter
+    {
+        internal Action? AfterRoute { get; set; }
+
+        public void Commit(uint channel) => mux.Commit(channel);
+
+        public SshChannelFrame.Route Route(SshChannelFrame frame, SshChannelClosure closure)
+        {
+            var route = mux.Route(frame, closure);
+            AfterRoute?.Invoke();
+            return route;
+        }
+    }
+
     private static async Task CheckDelayedNotificationAsync(CancellationToken token)
     {
         var mux = new NativeSshMux();
-        var requests = new SshChannelRequests(mux);
+        var router = new ObservedRouter(mux);
+        var requests = new SshChannelRequests(router);
         var closure = new SshChannelClosure();
         mux.Open(0);
         if (Receive(91) is not { Route: SshChannelFrame.Route.Confirm, Reply: null })
@@ -161,21 +176,33 @@ internal static class SshChannelRoutingTests
             }
             catch (InvalidDataException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshChannelFrame) { }
 
-            // Let the writer register the next request before the reader notifies the first.
-            var delayed = ReceiveReply(acceptFirst);
-            var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var next = Task.Run(() => requests.RequestAsync(commit =>
+            // Start the writer after native consumption but before observer capture.
+            // Submit calls commit synchronously, so the writer can only block on
+            // registration or return the new request's task.
+            var registered = new TaskCompletionSource<Task<bool>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            router.AfterRoute = () =>
             {
-                commit();
-                registered.SetResult();
-                return Task.CompletedTask;
-            }, token), token);
-            await registered.Task.WaitAsync(token);
+                var writer = new Thread(() => registered.SetResult(requests.RequestAsync(Submit, token)))
+                    { IsBackground = true };
+                writer.Start();
+                var spin = new SpinWait();
+                while (!registered.Task.IsCompleted && (writer.ThreadState & ThreadState.WaitSleepJoin) == 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                    spin.SpinOnce();
+                }
+                if (registered.Task.IsCompleted)
+                    throw new InvalidOperationException("A new request registered before SSH captured the previous observer.");
+            };
+            var delayed = ReceiveReply(acceptFirst);
+            router.AfterRoute = null;
+            // Complete registration before notifying the first observer.
+            var next = await registered.Task.WaitAsync(token);
             bool firstAccepted = delayed.Notify();
             bool nextAccepted = ReceiveReply(!acceptFirst).Notify();
             if (firstAccepted != acceptFirst || nextAccepted == acceptFirst)
                 throw new InvalidOperationException("SSH dispatch returned the wrong channel request result.");
-            if (await next != nextAccepted || (!cancel && await first != firstAccepted))
+            if (await next.WaitAsync(token) != nextAccepted || (!cancel && await first.WaitAsync(token) != firstAccepted))
                 throw new InvalidOperationException("A past SSH reply reached the new observer.");
         }
 
