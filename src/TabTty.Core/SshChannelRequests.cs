@@ -37,7 +37,6 @@ internal sealed class SshChannelRequests(NativeSshMux mux, uint channel = 0)
 
     internal SshChannelDispatch Dispatch(SshChannelFrame frame, SshChannelClosure closure)
     {
-        if (frame.Recipient != channel) throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
         // Dispatch consumes the protocol slot. Capture its observer before a writer
         // can register the next request, even if notification runs later.
         lock (gate)

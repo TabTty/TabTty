@@ -139,6 +139,7 @@ internal static class SshChannelRoutingTests
         if (Receive(91).Route != SshChannelFrame.Route.Confirm)
             throw new InvalidOperationException("Terminal OPEN was not confirmed.");
 
+        foreach (bool acceptFirst in new[] { true, false })
         foreach (bool cancel in new[] { false, true })
         {
             using var observation = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -161,7 +162,7 @@ internal static class SshChannelRoutingTests
             catch (InvalidDataException error) when (SessionProtocolErrors.Code(error) == SessionProtocolError.SshChannelFrame) { }
 
             // Let the writer register the next request before the reader notifies the first.
-            var delayed = Receive(99);
+            var delayed = Receive(acceptFirst ? (byte)99 : (byte)100);
             var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var next = Task.Run(() => requests.RequestAsync(commit =>
             {
@@ -171,10 +172,10 @@ internal static class SshChannelRoutingTests
             }, token), token);
             await registered.Task.WaitAsync(token);
             bool firstAccepted = delayed.Notify();
-            bool nextAccepted = Receive(100).Notify();
-            if (!firstAccepted || nextAccepted)
+            bool nextAccepted = Receive(acceptFirst ? (byte)100 : (byte)99).Notify();
+            if (firstAccepted != acceptFirst || nextAccepted == acceptFirst)
                 throw new InvalidOperationException("SSH dispatch returned the wrong channel request result.");
-            if (await next || (!cancel && !await first))
+            if (await next != nextAccepted || (!cancel && await first != firstAccepted))
                 throw new InvalidOperationException("A past SSH reply reached the new observer.");
         }
 

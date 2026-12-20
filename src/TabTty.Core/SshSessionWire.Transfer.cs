@@ -104,16 +104,20 @@ internal sealed partial class SshSessionWire
     private async Task ProcessTransferAsync(SshChannelFrame frame, byte[] packet, CancellationToken token, bool defer)
     {
         TransferChannel? channel;
+        byte[]? response;
+        int discardedCredit;
         lock (transferGate)
         {
             channel = transfer;
-            if (channel is null || channel.Id != frame.Recipient)
+            if (channel is null)
             {
                 if (mux.Route(frame, null) == SshChannelFrame.Route.Ignore) return;
                 throw SessionProtocolErrors.Invalid(SessionProtocolError.SshChannelFrame);
             }
+            // Keep the observer paired with the active mux slot until Rust has
+            // routed the frame. Retired IDs never consume a replacement's reply.
+            response = channel.Process(frame, packet, out discardedCredit);
         }
-        byte[]? response = channel.Process(frame, packet, out int discardedCredit);
         if (response is not null) await RespondAsync(response, token, defer).ConfigureAwait(false);
         channel.ScheduleDiscardedCredit(discardedCredit);
         if (channel.Finished) ReleaseTransferChannel(channel);
