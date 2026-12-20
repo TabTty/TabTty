@@ -104,9 +104,13 @@ pub extern "C" fn tc_ssh_shell_event(
 }
 
 impl Writer<'_> {
+    fn channel_header(&mut self, kind: u8, peer: u32) -> Result<(), i32> {
+        self.bytes(&[kind])?;
+        self.number(peer)
+    }
+
     fn request(&mut self, peer: u32, name: &[u8], want_reply: bool) -> Result<(), i32> {
-        self.bytes(&[98])?;
-        self.number(peer)?;
+        self.channel_header(98, peer)?;
         self.string(name)?;
         self.bytes(&[want_reply as u8])
     }
@@ -682,32 +686,27 @@ const REJECT: u32 = 5;
 const KEEPALIVE: u32 = 6;
 
 fn write_message(command: u32, peer: u32, grant: u32, data: &[u8], buffer: &mut [u8]) -> Result<usize, i32> {
-    let has_payload = !data.is_empty();
     let capacity = buffer.len();
-    if capacity < 32 || (command == DATA) != has_payload || (command == ADJUST) != (grant > 0) {
-        return Err(-1);
-    }
+    if capacity < 32 { return Err(-1); }
     let mut packet = Writer::new(Some(buffer));
-    if command == KEEPALIVE {
-        packet.bytes(&[80])?;
-        packet.string(b"keepalive@openssh.com")?;
-        packet.bytes(&[1])?;
-        return Ok(packet.len());
-    }
-    let kind = match command {
-        DATA if data.len() <= capacity - 9 => 94,
-        ADJUST => 93,
-        END => 97,
-        ACCEPT => 99,
-        REJECT => 100,
+    match (command, data, grant) {
+        (DATA, [_, ..], 0) if data.len() <= capacity - 9 => {
+            packet.channel_header(94, peer)?;
+            packet.string(data)?;
+        }
+        (ADJUST, [], 1..) => {
+            packet.channel_header(93, peer)?;
+            packet.number(grant)?;
+        }
+        (END, [], 0) => packet.channel_header(97, peer)?,
+        (ACCEPT, [], 0) => packet.channel_header(99, peer)?,
+        (REJECT, [], 0) => packet.channel_header(100, peer)?,
+        (KEEPALIVE, [], 0) => {
+            packet.bytes(&[80])?;
+            packet.string(b"keepalive@openssh.com")?;
+            packet.bytes(&[1])?;
+        }
         _ => return Err(-1),
-    };
-    packet.bytes(&[kind])?;
-    packet.number(peer)?;
-    match command {
-        DATA => packet.string(data)?,
-        ADJUST => packet.number(grant)?,
-        _ => (),
     }
     Ok(packet.len())
 }
@@ -856,9 +855,17 @@ mod lifecycle_tests {
         assert_eq!(&out[..11], &[94, 0, 0, 0, 42, 0, 0, 0, 2, 65, 66]);
         assert_eq!(message(ADJUST, 7, 1024, &[], &mut out), 9);
         assert_eq!(&out[..9], &[93, 0, 0, 0, 7, 0, 0, 4, 0]);
+        assert_eq!(message(DATA, 42, 0, &[9; 23], &mut out), 32);
+        assert_eq!(&out[5..9], &[0, 0, 0, 23]);
+        assert_eq!(&out[9..], &[9; 23]);
         let before = out;
+        assert_eq!(message(DATA, 0, 0, &[], &mut out), -1);
         assert_eq!(message(DATA, 0, 0, &[9; 24], &mut out), -1);
         assert_eq!(message(ADJUST, 0, 0, &[], &mut out), -1);
+        assert_eq!(message(ADJUST, 0, 1, b"x", &mut out), -1);
+        assert_eq!(message(KEEPALIVE, 0, 1, &[], &mut out), -1);
+        assert_eq!(message(END, 0, 0, &[], &mut out[..31]), -1);
+        assert_eq!(message(0, 0, 0, &[], &mut out), -1);
         assert_eq!(out, before);
     }
 
