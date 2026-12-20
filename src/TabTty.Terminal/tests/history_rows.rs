@@ -19,20 +19,30 @@ struct SnapshotRow {
     at: HistoryPoint,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnapshotCosts {
+    native_extra: u64,
+    managed_copy: u64,
+}
+
 impl Handle {
     fn receive(&self, input: &str) {
         self.feed(0, input.as_bytes(), 0);
     }
 
-    fn snapshot_costs(&self) -> (u64, u64) {
-        let (mut native, mut managed) = (0, 0);
+    fn snapshot_costs(&self) -> SnapshotCosts {
+        let mut native_total = 0;
+        let mut managed_copy = 0;
         unsafe {
             assert_eq!(
-                tc_preflight(self.0, 3, 0, ptr::null(), 0, 0, &mut native),
+                tc_preflight(self.0, 3, 0, ptr::null(), 0, 0, &mut native_total),
                 0
             );
-            assert_eq!(tc_snapshot_copy_required(self.0, &mut managed), 0);
-            (native - tc_quota_bytes(self.0), managed)
+            assert_eq!(tc_snapshot_copy_required(self.0, &mut managed_copy), 0);
+            SnapshotCosts {
+                native_extra: native_total - tc_quota_bytes(self.0),
+                managed_copy,
+            }
         }
     }
 
@@ -169,14 +179,14 @@ fn alternate_snapshot_only_expands_the_active_screen() {
         costs.push(cost);
         eprintln!(
             "{lines} lines, charged {before}, extra native {}, managed {}",
-            cost.0, cost.1
+            cost.native_extra, cost.managed_copy
         );
         assert_eq!(unsafe { tc_set_limit(h.0, before + 200_000) }, 0);
         let rows = h.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "X");
         assert_eq!(rows[0].at.offset, 0);
-        assert!(unsafe { tc_quota_bytes(h.0) } <= before + cost.0);
+        assert!(unsafe { tc_quota_bytes(h.0) } <= before + cost.native_extra);
         assert_eq!(unsafe { tc_set_limit(h.0, u64::MAX) }, 0);
         let ai = h.history();
         assert_eq!(
@@ -194,24 +204,25 @@ fn alternate_snapshot_only_expands_the_active_screen() {
 #[test]
 fn visible_expansion_is_reserved_before_export_and_can_be_retried() {
     let h = Handle::create(80, 5, 4000, 0, false);
-    assert_eq!(h.snapshot_costs().1, 256); // Only the managed snapshot header.
+    assert_eq!(h.snapshot_costs().managed_copy, 256); // Only the managed snapshot header.
     assert!(h.rows().is_empty());
     h.receive("\x1b[?47h");
-    assert_eq!(h.snapshot_costs().1, 256);
+    assert_eq!(h.snapshot_costs().managed_copy, 256);
     assert!(h.rows().is_empty());
     let empty = h.snapshot_costs();
     let text = "界e\u{301}".repeat(26);
     h.receive(&text);
     let before = unsafe { tc_quota_bytes(h.0) };
     let cost = h.snapshot_costs();
-    assert!(cost.0 > empty.0 && cost.1 > empty.1);
+    assert!(cost.native_extra > empty.native_extra);
+    assert!(cost.managed_copy > empty.managed_copy);
     assert_eq!(h.exports(), 2);
-    h.assert_snapshot_refused(cost.0 - 1);
+    h.assert_snapshot_refused(cost.native_extra - 1);
     unsafe {
-        assert_eq!(tc_set_limit(h.0, before + cost.0), 0);
+        assert_eq!(tc_set_limit(h.0, before + cost.native_extra), 0);
         assert_eq!(h.rows()[0].text, text);
         assert_eq!(h.exports(), 3);
-        assert!(tc_quota_bytes(h.0) <= before + cost.0);
+        assert!(tc_quota_bytes(h.0) <= before + cost.native_extra);
         assert_eq!(tc_set_limit(h.0, u64::MAX), 0);
     }
     h.receive("\x1b[?47l");
@@ -275,9 +286,9 @@ fn dense_format_positions_fit_the_snapshot_on_either_screen() {
         let h = Handle::create(256, 5, 4000, 0, false);
         snapshot_inputs::dense_formats(alternate, |input| h.receive(input));
         let before = unsafe { tc_quota_bytes(h.0) };
-        let (native, managed) = h.snapshot_costs();
-        assert!(native <= ALLOWANCE);
-        assert!(managed >= buffer_bytes + 256 + 256 + 24 + 24);
+        let cost = h.snapshot_costs();
+        assert!(cost.native_extra <= ALLOWANCE);
+        assert!(cost.managed_copy >= buffer_bytes + 256 + 256 + 24 + 24);
         // Even tightly packed text and positions cannot fit.
         assert_eq!(h.exports(), 0);
         h.assert_snapshot_refused(buffer_bytes - 1);
@@ -300,8 +311,11 @@ fn dense_format_positions_fit_the_snapshot_on_either_screen() {
             }
             assert_eq!(h.exports(), 1);
             let retained = tc_quota_bytes(h.0) - before;
-            assert!((buffer_bytes..=native).contains(&retained));
-            eprintln!("alternate {alternate}, baseline {before}, native {native}, managed {managed}, retained {retained}");
+            assert!((buffer_bytes..=cost.native_extra).contains(&retained));
+            eprintln!(
+                "alternate {alternate}, baseline {before}, native {}, managed {}, retained {retained}",
+                cost.native_extra, cost.managed_copy
+            );
         }
     }
 }
