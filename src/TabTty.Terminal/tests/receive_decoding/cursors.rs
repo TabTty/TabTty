@@ -653,13 +653,15 @@ const REPORTS: [TextUnit; 2] = [(b"\x1b[6n", "!![[DSR:6]]!!"), (b"\x1b[?6n", "!!
 type Reports = [&'static [u8]; 2];
 const FIRST_ROW: Reports = [b"\x06\x1b[1;1R", b"\x07\x1b[?1;1R"];
 
-impl RecordingScript<'_> {
-    fn append_query<'a>(&mut self, (query, marker): TextUnit, bytes: &'a [u8]) -> ExpectedReply<'a> {
-        ExpectedReply { query_end: self.push(query, marker, ""), bytes }
+impl<'a> RecordingScript<'a> {
+    fn append_query(&mut self, (query, marker): TextUnit, reply: &'a [u8]) {
+        self.push_with_reply(query, marker, "", reply);
     }
 
-    fn append_reports(&mut self, reports: Reports) -> Vec<ExpectedReply<'static>> {
-        REPORTS.into_iter().zip(reports).map(|(query, reply)| self.append_query(query, reply)).collect()
+    fn append_reports(&mut self, reports: Reports) {
+        for (query, reply) in REPORTS.into_iter().zip(reports) {
+            self.append_query(query, reply);
+        }
     }
 }
 
@@ -684,12 +686,12 @@ fn check_restored_mode(
                     input.append_text(set);
                     input.append_text(&[save, unset, restore, leave]);
                     if extra_save_restore { input.append_text(&[DECSC, DECRC]); }
-                    let replies = reports.map(|pair| input.append_reports(pair)).unwrap_or_default();
+                    if let Some(pair) = reports { input.append_reports(pair); }
                     input.append_text(write);
                     for formats in RECORDING_MASKS {
                         for playback in [Playback::Whole, Playback::Bytewise] {
                             let mut s = Session::with_size(4, 5, 0, false, formats);
-                            input.play_with_replies(&mut s, playback, &replies);
+                            input.play(&mut s, playback);
                             s.check_stop_at(stopped, &cursor);
                         }
                     }
@@ -739,14 +741,14 @@ fn screen_entry_and_return_clamp_both_ends_of_the_origin_region_before_any_resto
         CursorExpectation { line: "Y", ..cursor }.check(&before);
         for (&save, &restore) in SAVES.iter().zip(RESTORES) {
             let mut input = RecordingScript::text(setup);
-            let mut replies = input.append_reports(reports);
+            input.append_reports(reports);
             input.append_text(&[save, restore]);
-            replies.extend(input.append_reports(reports));
+            input.append_reports(reports);
             input.append_literal("X");
             for formats in [0, ALL_FORMATS] {
                 for playback in [Playback::Whole, Playback::Bytewise] {
                     let mut s = Session::with_size(10, 5, 0, false, formats);
-                    input.play_with_replies(&mut s, playback, &replies);
+                    input.play(&mut s, playback);
                     s.check_stop_at("X", &cursor);
                 }
             }
@@ -986,8 +988,8 @@ fn saving_after_origin_clamps_the_cursor_captures_the_visible_row() {
                     let mut input = RecordingScript::text(&[
                         save, (b"\x1b[1;3r", r#"!![[CSI:"1;3r"]]!!"#), restore,
                     ]);
-                    let reply = input.append_query(REPORTS[0], b"\x06\x1b[2;1R");
-                    input.play_with_replies(s, playback, &[reply]);
+                    input.append_query(REPORTS[0], b"\x06\x1b[2;1R");
+                    input.play(s, playback);
                     s.check_normal_cursor(1, 2, 1, &[first, second, "C", "D"]);
                     s.receive_checked(0, b"X", "X", "");
                     s.check_normal_cursor(1, 2, 2, &[first, second, "X", "D"]);
@@ -1061,9 +1063,9 @@ impl RestoreExpectation<'_> {
         let mut script = RecordingScript::text(&[restore]);
         let (row, column) = self.reported;
         let bytes = format!("\x06\x1b[{row};{column}R");
-        let reply = script.append_query(REPORTS[0], bytes.as_bytes());
+        script.append_query(REPORTS[0], bytes.as_bytes());
         script.append_literal(edit);
-        script.play_with_replies(s, playback, &[reply]);
+        script.play(s, playback);
         s.check_normal_cursor(0, self.cursor.0, self.cursor.1, self.lines);
         s.check_stop(self.stopped);
     }

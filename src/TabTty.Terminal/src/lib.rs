@@ -1242,8 +1242,8 @@ mod tests {
         }
 
         fn check_bytewise(&mut self, script: &RecordingScript) {
-            for (input, text, terminal) in script.chunks(1) {
-                self.check_recordings(input, text.as_bytes(), &terminal);
+            for step in script.chunks(1) {
+                self.check_outputs(0, step.input, step.text.as_bytes(), &step.terminal, &step.replies);
             }
         }
 
@@ -1258,12 +1258,32 @@ mod tests {
             self.owner = interval;
         }
 
-        fn end_formats(&mut self, interval: u32, text: &[u8], terminal: &str) {
-            let display = &mut self.display as *mut Model as *mut c_void;
-            let out = unsafe { super::test_effects::stop(display, self.formats, self.owner, interval) };
-            unsafe { super::test_effects::assert_recording(&out, text, terminal); }
+        #[track_caller]
+        fn abort_formats(&mut self, interval: u32) {
+            let display = ptr::from_mut(&mut self.display).cast();
+            unsafe { test_effects::end_part(display, self.formats, self.owner, interval, true, 0); }
             self.owner = 0;
             self.formats = 0;
+        }
+
+        #[track_caller]
+        fn end_formats(&mut self, interval: u32, text: &[u8], terminal: &str) {
+            let display = ptr::from_mut(&mut self.display).cast();
+            let out = unsafe { test_effects::stop(display, self.formats, self.owner, interval) };
+            unsafe { test_effects::assert_recording(&out, text, terminal); }
+            self.owner = 0;
+            self.formats = 0;
+        }
+
+        #[track_caller]
+        fn check_resumed_line_breaks(&mut self, last_row: usize) {
+            self.begin_formats(3);
+            self.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
+            self.check_recordings(
+                format!("\x1b[{last_row};1H\r\n").as_bytes(),
+                format!("!![[CUP:{last_row};1]]!!\r\n").as_bytes(), "\r\n",
+            );
+            self.end_formats(4, b"", "");
         }
 
         fn check_completed_line(&mut self, input: &[u8], expected_text: &[u8], expected_row: &str) {
@@ -1546,10 +1566,7 @@ mod tests {
         session.resize(4, "");
         session.resize(3, "");
         assert!(session.feed(b"\x1b[H\x1b[2K\x1b[2;1H\x1b[2K\x1b[M", 0).is_empty());
-        session.begin_formats(3);
-        session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
-        session.check_recordings(b"\x1b[5;1H\r\n", b"!![[CUP:5;1]]!!\r\n", "\r\n");
-        session.end_formats(4, b"", "");
+        session.check_resumed_line_breaks(5);
     }
 
     #[test]
@@ -1561,10 +1578,7 @@ mod tests {
         session.resize(3, "");
         session.end_formats(2, b"", "");
         assert!(session.feed(b"\x1b[HZZZZ\x1b[H\x1b[2K\x1b[2;1H\x1b[2M", 0).is_empty());
-        session.begin_formats(3);
-        session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
-        session.check_recordings(b"\x1b[7;1H\r\n", b"!![[CUP:7;1]]!!\r\n", "\r\n");
-        session.end_formats(4, b"", "");
+        session.check_resumed_line_breaks(7);
     }
 
     #[test]
@@ -1580,10 +1594,7 @@ mod tests {
             if let Some(width) = resize { session.resize(width, ""); }
             session.end_formats(2, b"", "");
             assert!(session.feed(edit, 0).is_empty());
-            session.begin_formats(3);
-            session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
-            session.check_recordings(b"\x1b[5;1H\r\n", b"!![[CUP:5;1]]!!\r\n", "\r\n");
-            session.end_formats(4, b"", "");
+            session.check_resumed_line_breaks(5);
         }
     }
 
@@ -1596,10 +1607,7 @@ mod tests {
         session.resize(40, "");
         session.end_formats(2, b"", "");
         assert!(session.feed(b"\x1b[2;4r\x1b[2;1H\x1b[M", 0).is_empty());
-        session.begin_formats(3);
-        session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
-        session.check_recordings(b"\x1b[5;1H\r\n", b"!![[CUP:5;1]]!!\r\n", "\r\n");
-        session.end_formats(4, b"", "");
+        session.check_resumed_line_breaks(5);
     }
 
     #[test]
@@ -1628,10 +1636,7 @@ mod tests {
                 session.resize(narrow, "");
             }
             session.end_formats(2, b"", "");
-            session.begin_formats(3);
-            session.check_recordings(b"\x1b[H\r\n", b"!![[CUP]]!!\r\n", "\r\n");
-            session.check_recordings(b"\x1b[5;1H\r\n", b"!![[CUP:5;1]]!!\r\n", "\r\n");
-            session.end_formats(4, b"", "");
+            session.check_resumed_line_breaks(5);
         }
     }
 
@@ -2561,14 +2566,31 @@ mod tests {
     }
     #[test]
     fn oversized_text_effect_refuses_recording_and_preserves_terminal_effects() {
+        let check_display = |display: &mut Model| {
+            let view = display.snapshot().unwrap();
+            assert_eq!((view.cursor_row - view.screen_start, view.cursor_column), (39, 64));
+            assert_eq!(row_text(display, 0), "x".repeat(120));
+            // The last 64 bytes before LF are still on the visible page.
+            assert_eq!(row_text(display, view.cursor_row as usize - 1), "x".repeat(64));
+        };
         let mut session = RecordingSession::with_height(120, 40);
         let mut batch = vec![b'x'; 256 * 1024];
-        batch.extend_from_slice(b"\n\x1b[6n");
+        // An orderly cutoff would publish the unfinished CSI as a Text fragment.
+        batch.extend_from_slice(b"\n\x1b[6n\x1b[");
         session.begin_part(Model::RECORD_TEXT, 1);
         let result = session.feed_effects(&batch, 0);
         assert_eq!((result.text_length, result.terminal_length, result.recording_refused), (0, 0, 1));
         unsafe { test_effects::assert_replies(&result, b"\x08\x1b[40;65R"); }
-        assert_eq!(row_text(&mut session.display, 0), "x".repeat(120));
+        check_display(&mut session.display);
+
+        // Abort discards the recording tail, but the display can still complete the CSI.
+        session.abort_formats(2);
+        check_display(&mut session.display);
+        let continued = session.feed_effects(b"6n", 0);
+        unsafe {
+            test_effects::assert_recording(&continued, b"", "");
+            test_effects::assert_replies(&continued, b"\x08\x1b[40;65R");
+        }
     }
     #[test]
     fn revisiting_tab_history_records_only_received_operations() {

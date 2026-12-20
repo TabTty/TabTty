@@ -81,12 +81,7 @@ enum Playback {
 
 #[path = "support/recording_script.rs"]
 mod recording_script;
-use recording_script::RecordingScript;
-
-struct ExpectedReply<'a> {
-    query_end: usize,
-    bytes: &'a [u8],
-}
+use recording_script::{ExpectedReceive, RecordingScript};
 
 impl RecordingScript<'_> {
     fn splits(&self) -> impl Iterator<Item = Playback> {
@@ -104,7 +99,7 @@ impl RecordingScript<'_> {
     ) {
         for split in splits {
             let mut session = Session::new(page, kana);
-            self.play_with(&mut session, split, &[], &between);
+            self.play_with(&mut session, split, &between);
             assert_eq!(session.row(), row, "split {split:?}");
             let out = session.cutoff();
             out.check_recording(b"", "", row);
@@ -115,36 +110,19 @@ impl RecordingScript<'_> {
     #[cfg(windows)]
     #[track_caller]
     fn play_with_retry_at_split(&self, session: &mut Session, playback: Playback) {
-        self.play_with(session, playback, &[], |s, at| s.reject_with_status_request(&self.input()[at..]));
+        self.play_with(session, playback, |s, at| s.reject_with_status_request(&self.input()[at..]));
     }
 
     #[track_caller]
     fn play(&self, session: &mut Session, playback: Playback) {
-        self.play_with_replies(session, playback, &[]);
+        self.play_with(session, playback, |_, _| {});
     }
 
     #[track_caller]
-    fn play_with_replies(&self, session: &mut Session, playback: Playback, replies: &[ExpectedReply]) {
-        self.play_with(session, playback, replies, |_, _| {});
-    }
-
-    #[track_caller]
-    fn play_with(
-        &self, session: &mut Session, playback: Playback, mut replies: &[ExpectedReply],
-        between: impl FnOnce(&Session, usize),
-    ) {
-        let mut received = 0;
-        let mut receive = |session: &mut Session, (input, text, terminal): (&[u8], String, String)| {
-            session.receive_checked(0, input, &text, &terminal);
-            received += input.len();
-            // A reply is due in the receive that completes its query.
-            let mut expected = Vec::new();
-            while let Some((reply, rest)) = replies.split_first() {
-                if reply.query_end > received { break; }
-                expected.extend_from_slice(reply.bytes);
-                replies = rest;
-            }
-            session.output.check_and_clear_replies(&expected);
+    fn play_with(&self, session: &mut Session, playback: Playback, between: impl FnOnce(&Session, usize)) {
+        let receive = |session: &mut Session, step: ExpectedReceive| {
+            session.receive_checked(0, step.input, &step.text, &step.terminal);
+            session.output.check_and_clear_replies(&step.replies);
         };
         match playback {
             Playback::Whole => receive(session, self.expected(0..self.input().len())),
@@ -159,7 +137,6 @@ impl RecordingScript<'_> {
                 }
             }
         }
-        assert!(replies.is_empty(), "unreached reply boundary");
     }
 }
 

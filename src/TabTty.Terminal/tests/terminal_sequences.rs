@@ -20,7 +20,7 @@ mod recording;
 use recording::Session;
 #[path = "support/recording_script.rs"]
 mod recording_script;
-use recording_script::RecordingScript;
+use recording_script::{ExpectedReceive, RecordingScript};
 
 impl Session {
     fn all(columns: i32, rows: i32) -> Self {
@@ -81,14 +81,17 @@ impl Session {
     }
 
     #[track_caller]
-    fn receive_split(&self, script: &RecordingScript, split: usize, replies: &[u8]) {
+    fn receive_step(&self, step: ExpectedReceive) {
+        self.receive_with_replies(0, step.input, 0, &step.text, &step.terminal, &step.replies);
+    }
+
+    #[track_caller]
+    fn receive_split(&self, script: &RecordingScript, split: usize) {
         let len = script.input().len();
         assert!((1..=len).contains(&split));
         for range in [0..split, split..len] {
             if range.is_empty() { continue; }
-            let expected = if range.end == len { replies } else { b"" };
-            let (input, text, terminal) = script.expected(range);
-            self.receive_with_replies(0, input, 0, &text, &terminal, expected);
+            self.receive_step(script.expected(range));
         }
     }
 
@@ -129,8 +132,8 @@ fn rep_uses_the_bounded_prefix_and_tracks_the_next_boundary_per_source() {
         let len = script.input().len();
         for chunk_size in [len, 17] {
             let session = Session::all(20, 4);
-            for (input, text, terminal) in script.chunks(chunk_size) {
-                session.receive_terminal(input, &text, &terminal);
+            for step in script.chunks(chunk_size) {
+                session.receive_step(step);
             }
             session.receive(1, b"Q", "Q");
             let mut charge = 0;
@@ -185,7 +188,7 @@ fn csi_spelling_and_action_eligibility_survive_every_split() {
         ]);
         for split in 1..=script.input().len() {
             let session = Session::all(20, 4);
-            session.receive_split(&script, split, b"");
+            session.receive_split(&script, split);
             assert_eq!(session.first_row(), expected);
             session.stop(expected);
         }
@@ -228,11 +231,12 @@ fn queries_reserve_reply_slots_before_any_display_edit() {
 #[track_caller]
 fn check_positioned_csi_splits(sequence: &str, marker: &str, replies: &[u8], check: impl Fn(&Session)) {
     let text = format!("!![[{marker}]]!!");
-    let script = RecordingScript::text(&[(format!("\x1b[{sequence}").as_bytes(), &text)]);
+    let mut script = RecordingScript::new(&[]);
+    script.push_with_reply(format!("\x1b[{sequence}").as_bytes(), &text, "", replies);
     for split in 1..=script.input().len() {
         let session = Session::all(20, 4);
         session.receive_text(b"\x1b[3;7H", "!![[CUP:3;7]]!!");
-        session.receive_split(&script, split, replies);
+        session.receive_split(&script, split);
         check(&session);
         session.stop("");
     }
@@ -364,7 +368,7 @@ fn all_supported_modes_set_and_reset_at_every_split() {
                     if mode == 1048 {
                         session.receive_text(b"\x1b[2C", "!![[CUF:2]]!!");
                     }
-                    session.receive_split(&script, split, b"");
+                    session.receive_split(&script, split);
                     verify_mode(&session, mode, set);
                 }
             }
@@ -455,7 +459,7 @@ fn extended_colors_preserve_group_boundaries_and_following_attributes() {
             ]);
             for split in 1..=script.input().len() {
                 let session = Session::all(20, 4);
-                session.receive_split(&script, split, b"");
+                session.receive_split(&script, split);
                 let row = session.first_snapshot_row();
                 assert!(row.cell_count >= 3);
                 let cells = unsafe { slice::from_raw_parts(row.cells, 3) };
