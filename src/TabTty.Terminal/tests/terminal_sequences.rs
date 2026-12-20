@@ -241,6 +241,19 @@ fn queries_reserve_reply_slots_before_any_display_edit() {
     session.stop("X");
 }
 
+#[track_caller]
+fn check_positioned_csi_splits(sequence: &str, marker: &str, replies: &[u8], check: impl Fn(&Session)) {
+    let text = format!("!![[{marker}]]!!");
+    let script = RecordingScript::text(&[(format!("\x1b[{sequence}").as_bytes(), &text)]);
+    for split in 1..=script.input().len() {
+        let session = Session::all(20, 4);
+        session.receive_text(b"\x1b[3;7H", "!![[CUP:3;7]]!!");
+        session.receive_split(&script, split, replies);
+        check(&session);
+        session.stop("");
+    }
+}
+
 #[test]
 fn decimal_queries_reply_once_and_keep_the_received_spelling_at_every_split() {
     for (sequence, marker, expected) in [
@@ -263,14 +276,10 @@ fn decimal_queries_reply_once_and_keep_the_received_spelling_at_every_split() {
         ("4294967301n", "DSR:4294967301", ""),
         ("4294967296c", "DA:4294967296", ""),
     ] {
-        let text = format!("!![[{marker}]]!!");
-        let script = RecordingScript::text(&[(format!("\x1b[{sequence}").as_bytes(), &text)]);
-        for split in 1..=script.input().len() {
-            let session = Session::all(20, 4);
-            session.receive_text(b"\x1b[3;7H", "!![[CUP:3;7]]!!");
-            session.receive_split(&script, split, expected.as_bytes());
-            session.stop("");
-        }
+        check_positioned_csi_splits(sequence, marker, expected.as_bytes(), |session| {
+            let screen = state(session);
+            assert_eq!((screen.cursor_row, screen.cursor_column), (2, 6));
+        });
     }
 }
 
@@ -512,23 +521,17 @@ fn mixed_mode_lists_preserve_the_original_marker_and_primary_cursor_at_every_spl
         ("?001;?025h", "UNK:hex=1B5B3F3030313B3F30323568", false),
         ("?4294967297h", "SM:?4294967297", false),
     ] {
-        let text = format!("!![[{marker}]]!!");
-        let script = RecordingScript::text(&[(format!("\x1b[{sequence}").as_bytes(), &text)]);
-        for split in 1..=script.input().len() {
-            let session = Session::all(20, 4);
-            session.receive_text(b"\x1b[3;7H", "!![[CUP:3;7]]!!");
-            session.receive_split(&script, split, b"");
-            assert_eq!(state(&session).flags & 6, if applied { 6 } else { 0 });
+        check_positioned_csi_splits(sequence, marker, b"", |session| {
+            assert_eq!(state(session).flags & 6, if applied { 6 } else { 0 });
             if applied {
                 session.receive_text(b"\x1b[?01049l", "!![[RM:?01049]]!!");
             }
-            let primary = state(&session);
+            let primary = state(session);
             assert_eq!(
                 (primary.flags & 2, primary.cursor_row, primary.cursor_column),
                 (0, 2, 6)
             );
-            session.stop("");
-        }
+        });
     }
 }
 
@@ -609,7 +612,7 @@ fn check_retained(display: &Handle) {
 
 #[track_caller]
 fn check_history(display: &Handle, history: i32, expected: &[(&str, i64, u32)]) {
-    unsafe {
+    let logical_ids = unsafe {
         let view = display.snapshot();
         assert_eq!((view.screen_start, view.row_count as usize), (history, expected.len()));
         let rows = slice::from_raw_parts(view.rows, view.row_count as usize);
@@ -618,10 +621,16 @@ fn check_history(display: &Handle, history: i32, expected: &[(&str, i64, u32)]) 
             assert_eq!(String::from_utf16(actual).unwrap(), text);
             assert_eq!((row.logical_offset, row.soft_wrap), (offset, soft));
         }
-    }
+        for pair in rows.windows(2) {
+            assert_eq!(pair[0].logical_id == pair[1].logical_id, pair[0].soft_wrap != 0,
+                "only a soft wrap continues the same logical line");
+        }
+        rows.iter().map(|row| row.logical_id).collect::<Vec<_>>()
+    };
     let page = display.history();
     assert_eq!(page.view.count as usize, expected.len());
-    for (fragment, &(text, offset, _)) in page.fragments.iter().zip(expected) {
+    for (index, (fragment, &(text, offset, _))) in page.fragments.iter().zip(expected).enumerate() {
+        assert_eq!(fragment.at.line, logical_ids[index], "logical line at row {index}");
         assert_eq!(fragment.text, text);
         assert_eq!((fragment.at.offset, fragment.stored), (offset, offset));
     }
