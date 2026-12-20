@@ -8,6 +8,9 @@ mod handle;
 #[path = "support/history.rs"]
 mod history;
 use handle::Handle;
+#[path = "support/formats.rs"]
+pub mod formats;
+use formats::{ALL_FORMATS, TERMINAL};
 #[path = "support/display.rs"]
 mod display;
 #[path = "support/recording.rs"]
@@ -16,7 +19,7 @@ use recording::Session;
 
 impl Session {
     fn all(columns: i32, rows: i32) -> Self {
-        Self::recording(Handle::create(columns, rows, 100, 0, false), 1 | 2 | 8)
+        Self::recording(Handle::create(columns, rows, 100, 0, false), ALL_FORMATS)
     }
 
     #[track_caller]
@@ -34,7 +37,7 @@ impl Session {
         pending: u32,
     ) -> (u64, Vec<u8>, Vec<u8>) {
         unsafe {
-            let flags = 1 | pending << 8;
+            let flags = TERMINAL | pending << 8;
             let mut plan = ReceivePlan::default();
             let mut raw = vec![0; input.len()];
             let len = input.len() as u32;
@@ -116,7 +119,7 @@ impl Session {
 
     #[track_caller]
     fn receive_terminal(&self, input: &[u8], expected: &str) {
-        unsafe { Self::check_terminal(&self.display.feed(0, input, 1), expected); }
+        unsafe { Self::check_terminal(&self.display.feed(0, input, TERMINAL), expected); }
     }
 }
 
@@ -149,7 +152,7 @@ fn rep_uses_the_bounded_prefix_and_tracks_the_next_boundary_per_source() {
                         1,
                         b"\x1b[2b".as_ptr(),
                         4,
-                        1,
+                        TERMINAL,
                         &mut charge
                     ),
                     0
@@ -171,7 +174,7 @@ fn rep_over_budget_rejects_the_whole_edit_and_keeps_the_previous_graphic() {
     let session = Session::all(20, 4);
     assert_eq!(session.receive(0, b"A").1, b"A");
     let input = format!("B{}\x1b[1024b\x1b[1024b\x1b[1024b", "\u{301}".repeat(256));
-    session.assert_feed_status(input.as_bytes(), 1, 3);
+    session.assert_feed_status(input.as_bytes(), TERMINAL, 3);
     assert_eq!(session.first_row(), "A");
     assert_eq!(session.receive(0, b"\x1b[b").1, b"!![[REP]]!!");
     session.stop("AA");
@@ -208,7 +211,7 @@ fn queries_reserve_reply_slots_before_any_display_edit() {
     let session = Session::all(20, 4);
     let input = b"X\x1b[005n";
     for (pending, input) in [(128, input.as_slice()), (127, b"X\x1b[6n\x1b[005n")] {
-        let flags = 1 | (pending << 8);
+        let flags = TERMINAL | (pending << 8);
         unsafe {
             let mut plan = ReceivePlan::default();
             let mut raw = vec![0; input.len()];
@@ -486,7 +489,7 @@ fn all_csi_commands_reject_excess_groups_fields_and_leading_digits_atomically() 
     ] {
         let session = Session::all(20, 4);
         let input = format!("X\x1b[5n\x1b[{parameters}");
-        session.assert_feed_status(input.as_bytes(), 1, 2);
+        session.assert_feed_status(input.as_bytes(), TERMINAL, 2);
         assert_eq!(session.display.snapshot().row_count, 0);
         session.stop("");
     }
@@ -546,11 +549,11 @@ fn escape_limits_count_parameter_and_intermediate_bytes_only() {
             unsafe {
                 let (data, len) = (input.as_ptr(), input.len() as u32);
                 assert_eq!(
-                    tc_preflight(session.display.0, 0, 0, data, len, 1, &mut estimate),
+                    tc_preflight(session.display.0, 0, 0, data, len, TERMINAL, &mut estimate),
                     status
                 );
             }
-            session.assert_feed_status(input.as_bytes(), 1, status);
+            session.assert_feed_status(input.as_bytes(), TERMINAL, status);
         }
     }
 }
@@ -561,7 +564,7 @@ fn csi_limits_reject_before_editing_the_prefix() {
         let session = Session::all(20, 4);
         let params = byte.repeat(limit);
         let input = format!("X\x1b[{params}{byte}m");
-        session.assert_feed_status(input.as_bytes(), 1, 2);
+        session.assert_feed_status(input.as_bytes(), TERMINAL, 2);
         assert_eq!(session.display.snapshot().row_count, 0);
         let input = format!("A\x1b[{params}mB");
         assert_eq!(

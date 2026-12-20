@@ -8,6 +8,9 @@ mod feed;
 #[path = "support/handle.rs"]
 mod handle;
 use handle::Handle;
+#[path = "support/formats.rs"]
+pub mod formats;
+use formats::{TERMINAL, TEXT};
 
 #[path = "support/display.rs"]
 mod display;
@@ -90,7 +93,7 @@ impl Recording {
         assert!(!self.active);
         self.interval += 1;
         unsafe {
-            assert_eq!(tc_part_begin(self.display.0, 3, self.interval), 0);
+            assert_eq!(tc_part_begin(self.display.0, TERMINAL | TEXT, self.interval), 0);
         }
         self.active = true;
     }
@@ -103,7 +106,7 @@ impl Recording {
         let mut display = MaybeUninit::uninit();
         let mut bodies = Bodies::default();
         unsafe {
-            assert_eq!(tc_part_end(self.display.0, 3, owner, self.interval, 0,
+            assert_eq!(tc_part_end(self.display.0, TERMINAL | TEXT, owner, self.interval, 0,
                 display.as_mut_ptr()), 0);
             bodies.collect(display.assume_init());
         }
@@ -112,7 +115,7 @@ impl Recording {
 
     fn feed(&self, source: u32, input: &[u8]) -> Bodies {
         let mut bodies = Bodies::default();
-        bodies.collect(self.display.feed(source, input, u32::from(self.active)));
+        bodies.collect(self.display.feed(source, input, if self.active { TERMINAL } else { 0 }));
         bodies
     }
 
@@ -124,7 +127,7 @@ impl Recording {
 
     fn check_cutoff(&self, context: &str) {
         let mut required = 0;
-        let result = unsafe { tc_part_end_required(self.display.0, 3, self.interval, &mut required) };
+        let result = unsafe { tc_part_end_required(self.display.0, TERMINAL | TEXT, self.interval, &mut required) };
         if self.active {
             assert_eq!(result, 0, "{context}");
             assert!(required >= unsafe { tc_quota_bytes(self.display.0) }, "{context}");

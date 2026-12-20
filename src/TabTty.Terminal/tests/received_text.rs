@@ -6,6 +6,9 @@ mod feed;
 #[path = "support/handle.rs"]
 mod handle;
 use handle::Handle;
+#[path = "support/formats.rs"]
+pub mod formats;
+use formats::TEXT;
 
 #[path = "support/recording.rs"]
 mod recording;
@@ -17,7 +20,6 @@ impl Session {
     }
 
     fn encoded(page: u32) -> Self {
-        const TEXT: u32 = 2;
         Self::recording(Handle::create(80, 5, 100, page, false), TEXT)
     }
 

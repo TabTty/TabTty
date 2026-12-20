@@ -1,4 +1,4 @@
-use super::Handle;
+use super::{formats::TEXT, Handle};
 use std::{cell::Cell, mem::MaybeUninit, slice};
 use tabtty_terminal::{tc_part_begin, tc_part_end, Effects};
 
@@ -54,7 +54,7 @@ impl Session {
             self.interval.set(cutoff);
             let effects = out.assume_init();
             Self::check_terminal(&effects, expected);
-            if self.format & 2 == 0 { assert!(Self::text(&effects).is_empty()); }
+            if self.format & TEXT == 0 { assert!(Self::text(&effects).is_empty()); }
             effects
         }
     }

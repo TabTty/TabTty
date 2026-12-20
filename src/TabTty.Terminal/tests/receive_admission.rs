@@ -4,6 +4,9 @@ use tabtty_terminal::*;
 #[path = "support/handle.rs"]
 mod handle;
 use handle::Handle;
+#[path = "support/formats.rs"]
+pub mod formats;
+use formats::{RAW, TERMINAL};
 
 #[test]
 fn cached_estimates_require_the_entire_input_and_current_allowance() {
@@ -60,7 +63,7 @@ fn receive_limits_only_publish_accepted_raw_bytes() {
     let mut need = 0;
     let mut effects = MaybeUninit::uninit();
     unsafe {
-        assert_eq!(tc_part_begin(h, 8, 7), 0);
+        assert_eq!(tc_part_begin(h, RAW, 7), 0);
         for (len, status) in [(limit - 1, 0), (limit, 0), (limit + 1, 2)] {
             raw.fill(42);
             let size = len as u32;
@@ -156,15 +159,16 @@ fn recording_boundaries_invalidate_a_prepared_feed() {
     let mut effects = MaybeUninit::uninit();
     unsafe {
         assert_eq!(tc_preflight(h, 0, 0, data, 1, 0, &mut required), 0);
-        assert_eq!(tc_part_begin(h, 1, 7), 0);
+        assert_eq!(tc_part_begin(h, TERMINAL, 7), 0);
         assert_eq!(tc_feed(h, 0, data, 1, 0, effects.as_mut_ptr()), 1);
-        assert_eq!(tc_preflight(h, 0, 0, data, 1, 1, &mut required), 0);
-        assert_eq!(tc_part_end(h, 1, 7, 8, 0, effects.as_mut_ptr()), 0);
+        assert_eq!(tc_preflight(h, 0, 0, data, 1, TERMINAL, &mut required), 0);
+        assert_eq!(tc_part_end(h, TERMINAL, 7, 8, 0, effects.as_mut_ptr()), 0);
         let end = effects.assume_init_ref();
         assert_eq!((end.recording_refused, end.terminal_length), (0, 0));
         let mut state = MaybeUninit::uninit();
-        assert_eq!(tc_feed(h, 0, data, 1, 1, effects.as_mut_ptr()), 1);
+        assert_eq!(tc_feed(h, 0, data, 1, TERMINAL, effects.as_mut_ptr()), 1);
         assert_eq!(tc_feed(h, 0, data, 1, 0, effects.as_mut_ptr()), 0);
+        assert_eq!(effects.assume_init_ref().recording_refused, 0);
         assert_eq!(tc_screen_state(h, state.as_mut_ptr()), 0);
         assert_eq!(state.assume_init().cursor_column, 1);
     }
