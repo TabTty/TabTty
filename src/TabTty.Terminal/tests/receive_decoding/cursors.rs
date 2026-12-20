@@ -141,28 +141,21 @@ fn check_text_steps(steps: &[(Operation, &str, &str)]) {
 pub(super) fn check_cursor_script(units: &[(&[u8], &str, &str)], observed: &str) {
     let mut steps = Vec::new();
     let mut script = RecordingScript::new(&[]);
+    let mut checkpoints = Vec::new();
     for &(input, text, row) in units {
         steps.push((Data(input), text, row));
-        script.push(input, text, "");
+        let end = script.push(input, text, "");
+        checkpoints.push((end, row));
     }
     let row = units.last().unwrap().2;
     steps.push((Stop(row), "", row));
     check_text_steps(&steps);
 
-    for split in (0..=script.input.len()).map(Some).chain([None]) {
-        let mut s = Session::new(0, false);
-        script.play_split_with(&mut s, split, |session, _| {
-            for (&(end, _, _), &(_, _, expected)) in script.outputs.iter().zip(units) {
-                if split == Some(end) && !expected.is_empty() {
-                    assert_eq!(session.row(), expected, "split {end}");
-                }
-            }
-        });
-        assert_eq!(s.row(), row, "split {split:?}");
-        let out = s.cutoff();
-        out.check_recording(b"", "", row);
-        assert_eq!(out.observed, observed);
-    }
+    script.check_split_rows(0, false, script.splits_and_bytewise(), row, observed, |s, at| {
+        if let Some(&(_, expected)) = checkpoints.iter().find(|(end, _)| *end == at) {
+            s.check_single_row(expected);
+        }
+    });
 }
 
 #[track_caller]
@@ -505,7 +498,7 @@ fn mode_1049_restores_the_normal_save_after_entering_via_mode_47() {
         (b"\x1b[u", r#"!![[CSI:"u"]]!!"#, ""),
         (b"q", "─", ""),
     ]);
-    for split in (0..=script.input.len()).map(Some).chain([None]) {
+    for split in script.splits_and_bytewise() {
         let mut s = Session::new(0, false);
         script.play_split(&mut s, split);
         assert_eq!(s.row(), "A─", "split {split:?}");
