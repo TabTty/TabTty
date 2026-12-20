@@ -102,8 +102,8 @@ impl RecordingScript<'_> {
 
     #[cfg(windows)]
     #[track_caller]
-    fn play_with_retry(&self, session: &mut Session, split: Playback) {
-        self.play_with(session, split, |s, at| s.reject_with_status_request(&self.input()[at..]));
+    fn play_with_retry_at_split(&self, session: &mut Session, playback: Playback) {
+        self.play_with(session, playback, |s, at| s.reject_with_status_request(&self.input()[at..]));
     }
 
     #[track_caller]
@@ -464,7 +464,7 @@ fn check_interrupted_jis_lead(
 
     for split in script.splits_and_bytewise() {
         let mut s = Session::new(50220, kana);
-        script.play_with_retry(&mut s, split);
+        script.play_with_retry_at_split(&mut s, split);
         assert_eq!(s.row(), row, "split {split:?}, kana {kana}");
         s.check_repeated_eof("");
         check(s.cutoff());
@@ -913,7 +913,7 @@ fn jis_g2_round_trips_the_strict_encoder_output() {
             assert_eq!(encoded_jis(text, kana), script.input());
             for split in script.splits_and_bytewise() {
                 let mut s = Session::new(50220, kana);
-                script.play_with_retry(&mut s, split);
+                script.play_with_retry_at_split(&mut s, split);
                 assert_eq!(s.row(), text, "kana {kana}, split {split:?}");
                 s.check_repeated_eof("");
                 let out = s.cutoff();
@@ -1108,7 +1108,7 @@ fn high_bytes_after_pending_jis_designations_use_the_selected_codec() {
                 for split in (0..=last).map(Playback::SplitAt) {
                     let mut s = Session::new(50220, kana);
                     if representative {
-                        script.play_with_retry(&mut s, split);
+                        script.play_with_retry_at_split(&mut s, split);
                     } else {
                         script.play(&mut s, split);
                     }
@@ -1237,11 +1237,15 @@ fn an_unexpected_graphic_at_an_escape_or_csi_is_logged_but_never_printed_or_repe
     ], "AA", "A");
 
     let mut s = Session::new(0, false);
-    s.receive(0, "\x1b[31界mABC\x1b[6n".as_bytes());
+    s.receive_checked(0, "\x1b[31界mABC\x1b[6n".as_bytes(),
+        "!![[FRG:hex=1B5B3331]]!!界mABC!![[DSR:6]]!!", "");
     let (line, cells) = s.line(0);
     assert_eq!(line, "mABC");
     assert!(cells.iter().all(|cell| cell.foreground == 0));
     assert_eq!(s.output.replies, b"\x06\x1b[1;5R");
+    let out = s.cutoff();
+    out.check_recording(b"", "", "mABC");
+    assert_eq!(out.observed, "mABC");
 }
 
 #[test]
@@ -1285,7 +1289,7 @@ fn every_profile_consumes_one_decoded_graphic_and_keeps_the_following_byte() {
         let script = RecordingScript::new(&[(b"\x1b[", "", ""), (bytes, &marker, ""), (b"q", "q", "")]);
         for split in script.splits() {
             let mut s = Session::new(page, false);
-            script.play_with_retry(&mut s, split);
+            script.play_with_retry_at_split(&mut s, split);
             s.check_repeated_eof("");
             assert_eq!(s.row(), "q", "page {page}, split {split:?}");
             let out = s.cutoff();
@@ -1489,7 +1493,7 @@ fn rejected_estimates_leave_every_split_character_and_eof_tail_available_once() 
     ] {
         for split in script.splits() {
             let mut s = Session::new(page, true);
-            script.play_with_retry(&mut s, split);
+            script.play_with_retry_at_split(&mut s, split);
             assert_eq!(s.row(), "あ");
             s.receive_checked(0, tail, "", "");
             s.check_repeated_eof(fragment);

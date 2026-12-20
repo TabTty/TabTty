@@ -2,7 +2,9 @@ use super::*;
 
 const ALTERNATE_SCREEN: u32 = 4;
 
+#[derive(Clone, Copy)]
 struct CursorExpectation {
+    alternate: bool,
     row: usize,
     column: i32,
     line: &'static str,
@@ -13,6 +15,7 @@ impl CursorExpectation {
     fn check(&self, s: &Session) {
         let view = s.display.snapshot();
         assert_eq!(view.screen_start, 0);
+        assert_eq!(view.flags & ALTERNATE_SCREEN != 0, self.alternate, "alternate screen");
         assert_eq!((view.cursor_row + 1, view.cursor_column + 1), (self.row as i32, self.column));
         assert_eq!(unsafe { snapshot_line(&view, self.row - 1) }.0, self.line);
     }
@@ -687,38 +690,39 @@ fn check_restored_mode(
 fn switching_screens_clamps_the_cursor_to_the_restored_origin_for_both_reports_and_writes() {
     check_restored_mode("", &[REGION, ORIGIN], (b"\x1b[?6l", "!![[RM:?6]]!!"),
         &[REPORTS[0], REPORTS[1], (b"X", "X")], "X", FIRST_ROW,
-        CursorExpectation { row: 3, column: 2, line: "X" });
+        CursorExpectation { alternate: false, row: 3, column: 2, line: "X" });
 }
 
 #[test]
 fn switching_to_a_page_with_pending_wrap_honors_restored_autowrap_off() {
     check_restored_mode("ABCD", &[(b"\x1b[?7l", "!![[RM:?7]]!!")], (b"\x1b[?7h", "!![[SM:?7]]!!"),
         &[(b"X", "X"), (b"Y", "Y")], "Y", b"",
-        CursorExpectation { row: 1, column: 4, line: "ABCY" });
+        CursorExpectation { alternate: false, row: 1, column: 4, line: "ABCY" });
 }
 
 #[test]
 fn screen_entry_and_return_clamp_both_ends_of_the_origin_region_before_any_restore() {
-    let cases: &[(&[TextUnit], usize, &[u8])] = &[
-        (&[REGION, ORIGIN, ENTER], 3, FIRST_ROW),
-        (&[REGION, ORIGIN, ENTER_1047], 3, FIRST_ROW),
-        (&[REGION, ORIGIN, ENTER_1049], 3, FIRST_ROW),
-        (&[ENTER, REGION, ORIGIN, LEAVE], 3, FIRST_ROW),
-        (&[ENTER, REGION, ORIGIN, LEAVE_1047], 3, FIRST_ROW),
-        (&[REGION, ORIGIN, ENTER_1049, (b"\x1b[?1049l", "!![[RM:?1049]]!!")], 3, FIRST_ROW),
+    let normal = CursorExpectation { alternate: false, row: 3, column: 2, line: "X" };
+    let alternate = |row| CursorExpectation { alternate: true, row, ..normal };
+    let cases: &[(&[TextUnit], CursorExpectation, &[u8])] = &[
+        (&[REGION, ORIGIN, ENTER], alternate(3), FIRST_ROW),
+        (&[REGION, ORIGIN, ENTER_1047], alternate(3), FIRST_ROW),
+        (&[REGION, ORIGIN, ENTER_1049], alternate(3), FIRST_ROW),
+        (&[ENTER, REGION, ORIGIN, LEAVE], normal, FIRST_ROW),
+        (&[ENTER, REGION, ORIGIN, LEAVE_1047], normal, FIRST_ROW),
+        (&[REGION, ORIGIN, ENTER_1049, (b"\x1b[?1049l", "!![[RM:?1049]]!!")], normal, FIRST_ROW),
         (&[ENTER, (b"\x1b[5;1H", "!![[CUP:5;1]]!!"), LEAVE, (b"\x1b[2;3r", r#"!![[CSI:"2;3r"]]!!"#),
-            ORIGIN, ENTER], 3, b"\x06\x1b[2;1R\x07\x1b[?2;1R"),
-        (&[(b"\x1b[2;5r", r#"!![[CSI:"2;5r"]]!!"#), ORIGIN, ENTER_1049], 2, FIRST_ROW),
-        (&[REGION, ENTER_1049], 1, FIRST_ROW),
-        (&[REGION, ORIGIN], 3, FIRST_ROW),
-        (&[(b"\x1b[1;5r", r#"!![[CSI:"1;5r"]]!!"#), ORIGIN, ENTER_1049], 1, FIRST_ROW),
+            ORIGIN, ENTER], alternate(3), b"\x06\x1b[2;1R\x07\x1b[?2;1R"),
+        (&[(b"\x1b[2;5r", r#"!![[CSI:"2;5r"]]!!"#), ORIGIN, ENTER_1049], alternate(2), FIRST_ROW),
+        (&[REGION, ENTER_1049], alternate(1), FIRST_ROW),
+        (&[REGION, ORIGIN], normal, FIRST_ROW),
+        (&[(b"\x1b[1;5r", r#"!![[CSI:"1;5r"]]!!"#), ORIGIN, ENTER_1049], alternate(1), FIRST_ROW),
     ];
-    for &(setup, physical_row, reports) in cases {
+    for &(setup, cursor, reports) in cases {
         let mut before = Session::with_size(10, 5, 0, false, 0);
         let mut control = RecordingScript::text(setup);
         control.append_literal("Y");
         control.play(&mut before, Playback::Whole);
-        let cursor = CursorExpectation { row: physical_row, column: 2, line: "X" };
         CursorExpectation { line: "Y", ..cursor }.check(&before);
         for (&save, &restore) in SAVES.iter().zip(RESTORES) {
             let mut input = RecordingScript::text(setup);
