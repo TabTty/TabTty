@@ -46,6 +46,10 @@
       "sha256": "130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd"
     }
   },
+  "outputs": {
+    "Unicode17.bin": "062581a9d325bd62d1bbb96f156cb4512cf1a005788caa3614ada6076a9bedc6",
+    "Emoji17.bin": "a881752ab421badc5dd11647cfc87c0141027abb7f3c17757fde64f11c04ef35"
+  },
   "generation": {
     "properties": "Use inclusive ranges. Defaults are East_Asian_Width=N, Grapheme_Cluster_Break=Other, InCB=None, and false for Mn/Mc/Me membership and Extended_Pictographic.",
     "variationSelectors": "Keep all inclusive Variation_Selector ranges from PropList.txt.",

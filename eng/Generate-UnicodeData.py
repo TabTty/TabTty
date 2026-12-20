@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 """Reproduce or verify the embedded Unicode 17.0.0 property tables."""
 
-import argparse
-import hashlib
-import json
-from pathlib import Path
 import re
 import struct
 
-INPUTS = json.loads(Path(__file__).with_name("UnicodeInputs.json").read_text(encoding="utf-8"))["inputs"]
+from unicode_data import read_source, run_generator
+
 GCB = {name: index for index, name in enumerate(
     ("Other", "CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator",
      "Prepend", "SpacingMark", "L", "V", "T", "LV", "LVT")
@@ -16,10 +13,7 @@ GCB = {name: index for index, name in enumerate(
 
 
 def records(directory, name, default=None):
-    data = (directory / name).read_bytes()
-    if hashlib.sha256(data).hexdigest() != INPUTS[name]["sha256"]:
-        raise ValueError(f"{name}: pinned source hash mismatch")
-    source = data.decode("utf-8")
+    source = read_source(directory, name)
     if default is not None and f"# @missing: 0000..10FFFF; {default}" not in source:
         raise ValueError(f"{name}: unexpected default")
     for line in source.splitlines():
@@ -64,20 +58,5 @@ def generate(directory):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="Directory containing the pinned Unicode files")
-    parser.add_argument("--check", action="store_true")
-    args = parser.parse_args()
-    output = Path(__file__).resolve().parent.parent / "src/TabTty.Terminal/src/Unicode17.bin"
-    generated = generate(args.source)
-    if args.check:
-        if output.read_bytes() != generated:
-            parser.error("checked-in Unicode17.bin differs from the generated data")
-    else:
-        output.write_bytes(generated)
-    print(hashlib.sha256(generated).hexdigest())
-
-
 if __name__ == "__main__":
-    main()
+    run_generator(__doc__, "Unicode17.bin", generate)
