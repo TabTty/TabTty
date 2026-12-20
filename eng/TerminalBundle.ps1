@@ -66,8 +66,8 @@ function Assert-TerminalUnicodeInputs([System.Text.Json.JsonElement]$Record) {
     $source = Join-Path (Split-Path $PSScriptRoot -Parent) 'src/TabTty.Terminal/src'
     foreach ($table in $tables) {
         $expected = $outputs.GetProperty($table).GetString()
-        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $source $table)).Hash
-        if (![string]::Equals($actual, $expected, [StringComparison]::OrdinalIgnoreCase)) {
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $source $table)).Hash.ToLowerInvariant()
+        if (![string]::Equals($actual, $expected, [StringComparison]::Ordinal)) {
             throw "Generated Unicode table mismatch: $table"
         }
     }
@@ -105,12 +105,16 @@ function Get-TerminalLibraryHash([IO.Stream]$Stream, [string]$Configuration) {
             $null = $sources.Remove($inputFile.path)
         }
         if ($sources.Count) { throw 'Unexpected terminal source in build record.' }
+        $unicode = [System.Text.Json.JsonElement]::new()
+        if (!$record.TryGetProperty('unicode', [ref]$unicode)) { throw 'Missing Unicode inventory.' }
         $expected = [System.Text.Json.Nodes.JsonNode]::Parse((Get-TerminalUnicodeInputs))
-        $actual = [System.Text.Json.Nodes.JsonNode]::Parse($record.GetProperty('unicode').GetRawText())
+        $actual = [System.Text.Json.Nodes.JsonNode]::Parse($unicode.GetRawText())
         if (![System.Text.Json.Nodes.JsonNode]::DeepEquals($expected, $actual)) {
             throw 'Terminal Unicode input mismatch.'
         }
-        return $record.GetProperty('librarySha256').GetString()
+        $libraryHash = [System.Text.Json.JsonElement]::new()
+        if (!$record.TryGetProperty('librarySha256', [ref]$libraryHash)) { throw 'Missing librarySha256.' }
+        return $libraryHash.GetString()
     } finally { $document.Dispose() }
 }
 
