@@ -132,7 +132,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     {
         fixed (char* input = text)
         {
-            int result = Native.EncodeLegacy(page, input, checked((uint)text.Length), shiftKana ? 8U : 0U,
+            int result = Native.EncodeLegacy(page, input, checked((uint)text.Length), KanaFlags(shiftKana),
                 null, 0, out uint size);
             if (result == 1) throw new EncoderFallbackException("The selected encoding cannot represent this text exactly.");
             if (result == 2) throw new ArgumentException("Encoded terminal input exceeds 1 MiB.", nameof(text));
@@ -148,7 +148,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         fixed (char* input = text)
         fixed (byte* output = result)
         {
-            Check(Native.EncodeLegacy(page, input, checked((uint)text.Length), shiftKana ? 8U : 0U,
+            Check(Native.EncodeLegacy(page, input, checked((uint)text.Length), KanaFlags(shiftKana),
                 output, checked((uint)length), out uint size), "legacy input");
             if (size != length)
                 throw new InvalidDataException("Terminal input did not match its prepared length.");
@@ -178,13 +178,15 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         None = 0, Alt = 1, Key = 2, ShiftKana = 8, JoinCrLf = 16, Failed = 32, BreakRefused = 64
     }
 
+    private static InputFlags KanaFlags(bool shiftKana) => shiftKana ? InputFlags.ShiftKana : InputFlags.None;
+
     internal static InputProgress ResolveInput(uint page, ReadOnlySpan<char> source, byte[] payload,
         bool shiftKana, bool alt, int confirmed, int pending = 0, int echoBytes = 0, bool key = false,
         Exception? failure = null)
     {
         if (payload.Length == 0) return new(0, 0, true, []);
         var flags = InputFlags.JoinCrLf | (alt ? InputFlags.Alt : 0) | (key ? InputFlags.Key : 0)
-            | (shiftKana ? InputFlags.ShiftKana : 0);
+            | KanaFlags(shiftKana);
         flags |= failure switch { null => InputFlags.None, SerialBreakInProgressException => InputFlags.BreakRefused, _ => InputFlags.Failed };
         int* result = stackalloc int[4];
         byte* reset = stackalloc byte[MaxTransmitClosureBytes];
@@ -221,7 +223,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         fixed (byte* prepared = encoded)
         fixed (int* byteEnds = bytes, sourceEnds = source)
         {
-            var flags = InputFlags.JoinCrLf | (shiftKana ? InputFlags.ShiftKana : InputFlags.None);
+            var flags = InputFlags.JoinCrLf | KanaFlags(shiftKana);
             CheckTransmit(Native.TransmitBoundaries(page, input, (uint)text.Length, flags, prepared, (uint)encoded.Length,
                 byteEnds, sourceEnds, (uint)bytes.Length, out uint count), "transmit boundaries");
             return checked((int)count);
@@ -245,7 +247,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         {
             // The ABI requires a non-null output pointer even at zero capacity.
             byte unused = 0;
-            CheckTransmit(Native.TransmitClosure(page, input, (uint)text.Length, shiftKana ? 8U : 0U,
+            CheckTransmit(Native.TransmitClosure(page, input, (uint)text.Length, KanaFlags(shiftKana),
                 prefix, (uint)submitted.Length, suffix.IsEmpty ? &unused : output, (uint)suffix.Length,
                 out uint count), "transmit closure");
             return checked((int)count);
@@ -959,13 +961,13 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         [DllImport(Library, EntryPoint = "tc_encode_utf8", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int EncodeUtf8(char* input, uint length, byte* output, uint capacity, out uint required);
         [DllImport(Library, EntryPoint = "tc_encode_legacy", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int EncodeLegacy(uint page, char* input, uint length, uint flags,
+        internal static extern int EncodeLegacy(uint page, char* input, uint length, InputFlags flags,
             byte* output, uint capacity, out uint required);
         [DllImport(Library, EntryPoint = "tc_transmit_boundaries", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int TransmitBoundaries(uint page, char* input, uint length, InputFlags flags,
             byte* encoded, uint encodedLength, int* byteEnds, int* sourceEnds, uint capacity, out uint written);
         [DllImport(Library, EntryPoint = "tc_transmit_closure", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int TransmitClosure(uint page, char* input, uint length, uint flags, byte* prefix,
+        internal static extern int TransmitClosure(uint page, char* input, uint length, InputFlags flags, byte* prefix,
             uint prefixLength, byte* output, uint capacity, out uint written);
         [DllImport(Library, EntryPoint = "tc_decode_legacy_component", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int DecodeLegacyComponent(uint page, byte* input, uint length, char* output,
