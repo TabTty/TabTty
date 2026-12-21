@@ -546,4 +546,23 @@ mod tests {
         let (_, out) = request(Parameters::default(), &[], &[]).unwrap();
         assert_eq!(out, [1, 0, 0, 0, 3]);
     }
+
+    #[test]
+    fn init_accepts_null_empty_spans_for_measurement_and_encoding() {
+        use std::ptr::{null, null_mut};
+
+        // NativeSftpRequest pins both empty input spans as null.
+        let init = |output, capacity, plan: &mut Plan| unsafe {
+            tc_sftp_request(
+                &Parameters::default(), 0, null(), 0, null(), 0, output, capacity, plan,
+            )
+        };
+        let mut measured = Plan::default();
+        assert_eq!(init(null_mut(), 0, &mut measured), 5);
+        let mut body = [0x55; 5];
+        let mut encoded = Plan::default();
+        assert_eq!(init(body.as_mut_ptr(), body.len(), &mut encoded), 5);
+        assert_eq!(body, [1, 0, 0, 0, 3]);
+        assert_eq!(encoded, measured);
+    }
 }
