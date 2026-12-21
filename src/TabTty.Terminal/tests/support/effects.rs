@@ -58,27 +58,32 @@ pub fn expect_recording_only(expected_status: i32, call: impl FnOnce(&mut Effect
 }
 
 #[track_caller]
-unsafe fn assert_bytes(label: &str, data: *const u8, length: u32, expected: &[u8]) {
-    assert_eq!(length as usize, expected.len(), "{label} length");
+unsafe fn assert_bytes(label: &str, data: *const u8, length: u32, expected: &[u8], context: &str) {
+    assert_eq!(length as usize, expected.len(), "{label} length {context}");
     if !expected.is_empty() {
-        assert!(!data.is_null(), "missing {label} buffer");
-        assert_eq!(slice::from_raw_parts(data, expected.len()), expected, "{label} bytes");
+        assert!(!data.is_null(), "missing {label} buffer {context}");
+        assert_eq!(slice::from_raw_parts(data, expected.len()), expected, "{label} bytes {context}");
     }
 }
 
 /// Compare the borrowed reply buffer before the display's next operation.
 #[track_caller]
 pub unsafe fn assert_replies(out: &Effects, expected: &[u8]) {
-    assert_bytes("reply", out.replies, out.reply_length, expected);
+    assert_bytes("reply", out.replies, out.reply_length, expected, "");
 }
 
 /// Compare the borrowed ABI buffers before the display's next operation.
 #[track_caller]
 pub unsafe fn assert_recording(out: &Effects, text: &[u8], terminal: &str) {
-    assert_eq!(out.recording_refused, 0);
-    assert_bytes("Text", out.text, out.text_length, text);
+    assert_recording_at(out, text, terminal, "");
+}
+
+#[track_caller]
+pub unsafe fn assert_recording_at(out: &Effects, text: &[u8], terminal: &str, context: &str) {
+    assert_eq!(out.recording_refused, 0, "recording refused {context}");
+    assert_bytes("Text", out.text, out.text_length, text, context);
     let bytes: Vec<_> = terminal.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    assert_bytes("Terminal", out.terminal, out.terminal_length, &bytes);
+    assert_bytes("Terminal", out.terminal, out.terminal_length, &bytes, context);
 }
 
 #[track_caller]

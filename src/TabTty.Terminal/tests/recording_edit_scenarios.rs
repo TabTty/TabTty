@@ -57,29 +57,6 @@ struct Recording {
     interval: u32,
 }
 
-#[derive(Default)]
-struct Bodies {
-    text: Vec<u8>,
-    terminal: Vec<u8>,
-}
-
-impl Bodies {
-    // Consume each borrowed result before the next mutation of its handle.
-    fn collect(&mut self, display: Effects) {
-        assert_eq!(display.recording_refused, 0);
-        unsafe {
-            self.text.extend_from_slice(slice::from_raw_parts(display.text, display.text_length as usize));
-            self.terminal.extend_from_slice(slice::from_raw_parts(display.terminal, display.terminal_length as usize));
-        }
-    }
-
-    fn check(&self, text: &str, terminal: &str, context: &str) {
-        assert_eq!(self.text, text.as_bytes(), "Text at {context}");
-        let expected: Vec<_> = terminal.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_eq!(self.terminal, expected, "Terminal at {context}");
-    }
-}
-
 impl Recording {
     fn new(columns: i32, rows: i32, retained: i32) -> Self {
         let display = Handle::create(columns, rows, retained, 0, false);
@@ -100,26 +77,26 @@ impl Recording {
         self.active = true;
     }
 
-    fn cutoff(&mut self) -> Bodies {
+    fn cutoff(&mut self, text: &str, terminal: &str, context: &str) {
         assert!(self.active);
         let owner = self.interval;
         self.interval += 1;
         self.active = false;
-        let mut bodies = Bodies::default();
-        bodies.collect(unsafe { effects::stop(self.display.0, TERMINAL | TEXT, owner, self.interval) });
-        bodies
+        unsafe {
+            let out = effects::stop(self.display.0, TERMINAL | TEXT, owner, self.interval);
+            effects::assert_recording_at(&out, text.as_bytes(), terminal, context);
+        }
     }
 
-    fn feed(&self, source: u32, input: &[u8]) -> Bodies {
-        let mut bodies = Bodies::default();
-        bodies.collect(self.display.feed(source, input, if self.active { TERMINAL } else { 0 }, b""));
-        bodies
+    fn feed(&self, source: u32, input: &[u8], text: &str, terminal: &str, context: &str) {
+        let out = self.display.feed(source, input, if self.active { TERMINAL } else { 0 }, b"");
+        unsafe { effects::assert_recording_at(&out, text.as_bytes(), terminal, context); }
     }
 
     fn check_split(&self, source: u32, input: &[u8], first: (&str, &str), rest: (&str, &str), context: &str) {
         let (prefix, suffix) = input.split_at(1);
-        self.feed(source, prefix).check(first.0, first.1, &format!("{context}, first receive"));
-        self.feed(source, suffix).check(rest.0, rest.1, &format!("{context}, second receive"));
+        self.feed(source, prefix, first.0, first.1, &format!("{context}, first receive"));
+        self.feed(source, suffix, rest.0, rest.1, &format!("{context}, second receive"));
     }
 
     fn check_cutoff(&self, context: &str) {
@@ -136,15 +113,8 @@ impl Recording {
     fn resize(&self, columns: i32, rows: i32, expected: Option<&str>, context: &str) {
         let plan = self.display.prepare_resize(columns, rows);
         if let Some(terminal) = expected {
-            let display = plan.apply(0);
-            unsafe {
-                assert_eq!((display.recording_refused, display.text_length), (0, 0));
-                let bodies = Bodies {
-                    terminal: slice::from_raw_parts(display.terminal, display.terminal_length as usize).to_vec(),
-                    ..Bodies::default()
-                };
-                bodies.check("", terminal, context);
-            }
+            let out = plan.apply(0);
+            unsafe { effects::assert_recording_at(&out, b"", terminal, context); }
         }
     }
 }
@@ -177,19 +147,19 @@ fn run(steps: &[Step<'_>], variants: &[(i32, i32, i32, &[usize])]) {
                             let rest_text = text.strip_prefix(first_text).expect("split prefix missing from full Text expectation");
                             rec.check_split(source, input, (first_text, ""), (rest_text, terminal), &context);
                         } else {
-                            rec.feed(source, input).check(text, terminal, &context);
+                            rec.feed(source, input, text, terminal, &context);
                         }
                     }
                     SplitReceive(input, first_text, first_terminal, rest_text, rest_terminal) => {
                         if split_and_view {
                             rec.check_split(0, input, (first_text, first_terminal), (rest_text, rest_terminal), &context);
                         } else {
-                            rec.feed(0, input).check(&[first_text, rest_text].concat(),
+                            rec.feed(0, input, &[first_text, rest_text].concat(),
                                 &[first_terminal, rest_terminal].concat(), &context);
                         }
                     }
                     CheckCutoff => rec.check_cutoff(&context),
-                    Pause(text, terminal) | Stop(text, terminal) => rec.cutoff().check(text, terminal, &context),
+                    Pause(text, terminal) | Stop(text, terminal) => rec.cutoff(text, terminal, &context),
                     Resume => rec.begin(),
                     Cancel(w, h) => rec.resize(w, h, None, &context),
                     Resize(w, h, terminal) => rec.resize(w, h, Some(terminal), &context),
@@ -214,4 +184,35 @@ fn stdout_and_stderr_publish_literal_text_at_each_receive() {
     for source in [0, 1] {
         run_sequence(8, 2, 100, &[Feed(source, b"AB", "AB", ""), Stop("", "AB")]);
     }
+}
+
+#[test]
+fn only_applied_reflow_retires_the_marked_tab_before_the_next_line() {
+    run_sequence(9, 100, 100, &[
+        receive("\t\x1b[3G\u{feff}\x1b[6G\u{feff}".as_bytes(),
+            "\t!![[CHA:3]]!!\u{feff}!![[CHA:6]]!!\u{feff}", ""),
+        receive(b"\x1b[100;1HZ", "!![[CUP:100;1]]!!Z", ""),
+        CheckCutoff,
+        Cancel(4, 100),
+        CheckCutoff,
+        Resize(4, 100, "\t\u{feff}\u{feff}"),
+        Stop("", "\r\nZ"),
+    ]);
+}
+
+#[test]
+fn interleaved_receives_keep_each_parts_borrowed_effects() {
+    run_sequence(8, 3, 100, &[
+        verbatim("AB", ""),
+        Feed(1, b"CD", "CD", ""),
+        Cancel(3, 3),
+        Resize(3, 3, ""),
+        CheckCutoff,
+        Pause("", "ABCD"),
+        CheckCutoff,
+        Feed(1, b"XY", "", ""),
+        Resume,
+        Feed(1, b"EF", "EF", ""),
+        Stop("", "EF"),
+    ]);
 }
