@@ -788,15 +788,18 @@ pub extern "C" fn tc_ssh_resize(peer: u32, columns: u32, rows: u32, packet: &mut
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
-    use crate::ssh_mux::{tc_ssh_channels, tc_ssh_mux_route, tc_ssh_reserve_transfer, Channels, COMMIT, OPEN};
+    use crate::ssh_mux::{
+        channel_msg as msg, route_result as outcome, tc_ssh_channels, tc_ssh_mux_route,
+        tc_ssh_reserve_transfer, Channels, COMMIT, OPEN,
+    };
 
     fn live_channels() -> Channels {
         let mut s = Channels::default();
         assert_eq!(tc_ssh_channels(&mut s, OPEN, 0), 1);
-        assert_eq!(tc_ssh_mux_route(&mut s, 91, 0, 7, 0), CONFIRM);
+        assert_eq!(tc_ssh_mux_route(&mut s, msg::OPEN_CONFIRMATION, 0, 7, 0), outcome::CONFIRM);
         assert_eq!(tc_ssh_reserve_transfer(&mut s, 0, 0), 1);
         assert_eq!(tc_ssh_channels(&mut s, OPEN, 1), 1);
-        assert_eq!(tc_ssh_mux_route(&mut s, 91, 1, 3, 0), CONFIRM);
+        assert_eq!(tc_ssh_mux_route(&mut s, msg::OPEN_CONFIRMATION, 1, 3, 0), outcome::CONFIRM);
         s
     }
 
@@ -838,10 +841,10 @@ mod lifecycle_tests {
         for local in [0, 1] {
             let mut s = live_channels();
             let mut route = |kind| tc_ssh_mux_route(&mut s, kind, local, 1, RECEIVE_EOF);
-            assert_eq!(route(94), -1);
-            assert_eq!(route(95), -1);
-            assert_eq!(route(93), CREDIT);
-            assert_eq!(route(97), CLOSE);
+            assert_eq!(route(msg::DATA), outcome::INVALID);
+            assert_eq!(route(msg::EXTENDED_DATA), outcome::INVALID);
+            assert_eq!(route(msg::WINDOW_ADJUST), outcome::CREDIT);
+            assert_eq!(route(msg::CLOSE), outcome::CLOSE);
         }
     }
 
@@ -850,13 +853,13 @@ mod lifecycle_tests {
         for local in [0, 1] {
             let mut s = live_channels();
             let mut state = REQUEST_CLOSE;
-            assert_eq!(tc_ssh_mux_route(&mut s, 94, local, 1, state), PAYLOAD);
+            assert_eq!(tc_ssh_mux_route(&mut s, msg::DATA, local, 1, state), outcome::PAYLOAD);
             assert_eq!(tc_ssh_channel_lifetime(&mut state, PEER_CLOSED), 1);
             assert_ne!(state & RECEIVE_EOF, 0);
-            for kind in 93..=100 {
-                assert_eq!(tc_ssh_mux_route(&mut s, kind, local, 1, state), IGNORE);
+            for kind in msg::WINDOW_ADJUST..=msg::FAILURE {
+                assert_eq!(tc_ssh_mux_route(&mut s, kind, local, 1, state), outcome::IGNORE);
             }
-            assert_eq!(tc_ssh_mux_route(&mut s, 94, 2, 1, state), -1);
+            assert_eq!(tc_ssh_mux_route(&mut s, msg::DATA, 2, 1, state), outcome::INVALID);
         }
     }
 
@@ -864,17 +867,17 @@ mod lifecycle_tests {
     fn only_pending_opens_accept_confirmation_and_peer_ids_cannot_collide() {
         let s = &mut Channels::default();
         assert_eq!(tc_ssh_channels(s, OPEN, 0), 1);
-        assert_eq!(tc_ssh_mux_route(s, 91, 0, 7, 0), CONFIRM);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, 0, 7, 0), outcome::CONFIRM);
         assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), 1);
-        assert_eq!(tc_ssh_mux_route(s, 91, 1, 3, 0), -1);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, 1, 3, 0), outcome::INVALID);
         assert_eq!(tc_ssh_channels(s, OPEN, 1), 1);
-        assert_eq!(tc_ssh_mux_route(s, 91, 1, 7, 0), -1);
-        assert_eq!(tc_ssh_mux_route(s, 91, 1, 3, 0), CONFIRM);
-        assert_eq!(tc_ssh_mux_route(s, 91, 1, 3, 0), -1);
-        assert_eq!(tc_ssh_mux_route(s, 94, 1, 0, 0), PAYLOAD);
-        assert_eq!(tc_ssh_mux_route(s, 95, 1, 1, 0), DISCARD);
-        assert_eq!(tc_ssh_mux_route(s, 95, 0, 1, 0), STDERR);
-        assert_eq!(tc_ssh_mux_route(s, 95, 0, 2, 0), DISCARD);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, 1, 7, 0), outcome::INVALID);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, 1, 3, 0), outcome::CONFIRM);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, 1, 3, 0), outcome::INVALID);
+        assert_eq!(tc_ssh_mux_route(s, msg::DATA, 1, 0, 0), outcome::PAYLOAD);
+        assert_eq!(tc_ssh_mux_route(s, msg::EXTENDED_DATA, 1, 1, 0), outcome::DISCARD);
+        assert_eq!(tc_ssh_mux_route(s, msg::EXTENDED_DATA, 0, 1, 0), outcome::STDERR);
+        assert_eq!(tc_ssh_mux_route(s, msg::EXTENDED_DATA, 0, 2, 0), outcome::DISCARD);
     }
 
     fn message(command: u32, peer: u32, grant: u32, data: &[u8], out: &mut [u8]) -> i32 {
@@ -908,7 +911,11 @@ mod lifecycle_tests {
     fn channel_reply_routes_and_headers_agree() {
         let mut channels = live_channels();
         let mut bytes = [0; 32];
-        for (command, expected) in [(ACCEPT, SUCCESS), (REJECT, FAILURE), (END, CLOSE)] {
+        for (command, expected) in [
+            (ACCEPT, outcome::SUCCESS),
+            (REJECT, outcome::FAILURE),
+            (END, outcome::CLOSE),
+        ] {
             if command != END {
                 assert_eq!(tc_ssh_channels(&mut channels, COMMIT, 1), 1);
             }

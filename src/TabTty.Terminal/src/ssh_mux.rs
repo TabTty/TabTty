@@ -239,21 +239,51 @@ pub extern "C" fn tc_ssh_choose_bulk(burst: &mut u32, interactive: u32, bulk: u3
     0
 }
 
+// Keep wire messages and routing results independent of the implementation.
+#[cfg(test)]
+pub(super) mod channel_msg {
+    pub const OPEN_CONFIRMATION: u32 = 91;
+    pub const OPEN_FAILURE: u32 = 92;
+    pub const WINDOW_ADJUST: u32 = 93;
+    pub const DATA: u32 = 94;
+    pub const EXTENDED_DATA: u32 = 95;
+    pub const EOF: u32 = 96;
+    pub const CLOSE: u32 = 97;
+    pub const SUCCESS: u32 = 99;
+    pub const FAILURE: u32 = 100;
+}
+
+#[cfg(test)]
+pub(super) mod route_result {
+    pub const INVALID: i32 = -1;
+    pub const CONFIRM: i32 = 1;
+    pub const REFUSE: i32 = 2;
+    pub const CREDIT: i32 = 3;
+    pub const PAYLOAD: i32 = 4;
+    pub const DISCARD: i32 = 5;
+    pub const CLOSE: i32 = 7;
+    pub const SUCCESS: i32 = 9;
+    pub const FAILURE: i32 = 10;
+    pub const STDERR: i32 = 11;
+    pub const IGNORE: i32 = 12;
+    pub const CONFIRM_AND_CLOSE: i32 = 13;
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{channel_msg as msg, route_result as outcome, *};
 
     #[test]
     fn exhausted_transfer_ids_never_wrap_or_consume_terminal_replies() {
         let s = &mut Channels { next: u32::MAX - 1, ..Channels::default() };
         assert_eq!(tc_ssh_channels(s, OPEN, 0), 1);
-        assert_eq!(tc_ssh_mux_route(s, 91, 0, 7, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, 0, 7, 0), outcome::CONFIRM);
         assert_eq!(tc_ssh_channels(s, COMMIT, 0), 1);
         assert_eq!(tc_ssh_channels(s, 0, 0), 0); // Retired generic reservation.
         assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), i64::from(u32::MAX));
         assert_eq!(tc_ssh_channels(s, RELEASE, u32::MAX), 1);
         assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), 0);
-        assert_eq!(tc_ssh_mux_route(s, 99, 0, 0, 0), 9);
+        assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, 0, 0, 0), outcome::SUCCESS);
     }
 
     #[test]
@@ -271,35 +301,38 @@ mod tests {
     fn retired_channel_replies_do_not_tear_down_the_replacement() {
         let s = &mut Channels::default();
         assert_eq!(tc_ssh_channels(s, OPEN, 0), 1);
-        assert_eq!(tc_ssh_mux_route(s, 91, 0, 7, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, 0, 7, 0), outcome::CONFIRM);
         let old = tc_ssh_reserve_transfer(s, 0, 0) as u32;
         assert_eq!(tc_ssh_channels(s, OPEN, old), 1);
-        assert_eq!(tc_ssh_mux_route(s, 91, old, 11, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, old, 11, 0), outcome::CONFIRM);
         assert_eq!(tc_ssh_channels(s, COMMIT, old), 1);
-        assert_eq!(tc_ssh_mux_route(s, 97, old, 0, 0), 7);
+        assert_eq!(tc_ssh_mux_route(s, msg::CLOSE, old, 0, 0), outcome::CLOSE);
         assert_eq!(tc_ssh_channels(s, RELEASE, old), 1);
         let next = tc_ssh_reserve_transfer(s, 0, 0) as u32;
         assert_eq!(tc_ssh_channels(s, OPEN, next), 1);
-        assert_eq!(tc_ssh_mux_route(s, 91, next, 11, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, next, 11, 0), outcome::CONFIRM);
         assert_eq!(tc_ssh_channels(s, ROUTE, next), 1);
         assert_eq!(tc_ssh_channels(s, ROUTE, old), 0);
         assert_eq!(tc_ssh_channels(s, COMMIT, old), 0);
-        assert_eq!(tc_ssh_mux_route(s, 99, next, 0, 0), -1);
+        assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, next, 0, 0), outcome::INVALID);
         assert_eq!(tc_ssh_channels(s, ROUTE, next + 1), 0);
         for local in [0, next] {
             assert_eq!(tc_ssh_channels(s, COMMIT, local), 1);
         }
-        for kind in 91..=100 {
-            let expected = if matches!(kind, 96 | 97 | 99 | 100) { 12 } else { -1 };
+        for kind in msg::OPEN_CONFIRMATION..=msg::FAILURE {
+            let expected = match kind {
+                msg::EOF | msg::CLOSE | msg::SUCCESS | msg::FAILURE => outcome::IGNORE,
+                _ => outcome::INVALID,
+            };
             assert_eq!(tc_ssh_mux_route(s, kind, old, 11, 0), expected);
-            assert_eq!(tc_ssh_mux_route(s, kind, next + 1, 11, 0), -1);
+            assert_eq!(tc_ssh_mux_route(s, kind, next + 1, 11, 0), outcome::INVALID);
         }
         for local in [0, next] {
-            assert_eq!(tc_ssh_mux_route(s, 99, local, 0, 0), 9);
-            assert_eq!(tc_ssh_mux_route(s, 100, local, 0, 0), -1);
-            assert_eq!(tc_ssh_mux_route(s, 93, local, 12, 0), 3);
+            assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, local, 0, 0), outcome::SUCCESS);
+            assert_eq!(tc_ssh_mux_route(s, msg::FAILURE, local, 0, 0), outcome::INVALID);
+            assert_eq!(tc_ssh_mux_route(s, msg::WINDOW_ADJUST, local, 12, 0), outcome::CREDIT);
         }
-        assert_eq!(tc_ssh_mux_route(s, 94, next, 0, 0), 4);
+        assert_eq!(tc_ssh_mux_route(s, msg::DATA, next, 0, 0), outcome::PAYLOAD);
     }
 
     #[test]
@@ -324,13 +357,13 @@ mod tests {
     fn a_late_confirmation_only_closes_its_original_peer_channel() {
         let s = &mut Channels::default();
         assert_eq!(tc_ssh_channels(s, OPEN, 0), 1);
-        assert_eq!(tc_ssh_mux_route(s, 91, 0, 5, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, 0, 5, 0), outcome::CONFIRM);
         let first = tc_ssh_reserve_transfer(s, 0, 0) as u32;
-        assert_eq!(tc_ssh_mux_route(s, 91, first, 10, 0), -1);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, first, 10, 0), outcome::INVALID);
         assert_eq!(tc_ssh_channels(s, OPEN, first), 1);
         assert_eq!(tc_ssh_reserve_transfer(s, 1, 0), -1);
-        assert_eq!(tc_ssh_mux_route(s, 91, first, 5, 2), -1);
-        assert_eq!(tc_ssh_mux_route(s, 91, first, 10, 2), 13);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, first, 5, 2), outcome::INVALID);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, first, 10, 2), outcome::CONFIRM_AND_CLOSE);
         assert_eq!(s.transfer.peer, 10);
         assert_eq!(s.terminal.peer, 5);
         let mut packet = [0; 32];
@@ -340,22 +373,22 @@ mod tests {
             )
         };
         assert_eq!(&packet[..length as usize], &[97, 0, 0, 0, 10]);
-        assert_eq!(tc_ssh_mux_route(s, 91, first, 11, 2), -1);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, first, 11, 2), outcome::INVALID);
         assert_eq!(tc_ssh_reserve_transfer(s, 0, 0) as u32, 0);
-        assert_eq!(tc_ssh_mux_route(s, 97, first, 0, 2), 7);
+        assert_eq!(tc_ssh_mux_route(s, msg::CLOSE, first, 0, 2), outcome::CLOSE);
         assert_eq!(tc_ssh_channels(s, RELEASE, first), 1);
         let next = tc_ssh_reserve_transfer(s, 0, 1) as u32;
         assert_eq!(tc_ssh_channels(s, LEAVE_WAIT, 0), 1);
         assert_ne!(first, next);
         assert_eq!(tc_ssh_channels(s, OPEN, next), 1);
-        assert_eq!(tc_ssh_mux_route(s, 91, next, 10, 0), 1);
+        assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, next, 10, 0), outcome::CONFIRM);
         assert_eq!(tc_ssh_channels(s, COMMIT, next), 1);
-        assert_eq!(tc_ssh_mux_route(s, 100, first, 0, 0), 12);
-        assert_eq!(tc_ssh_mux_route(s, 99, next, 0, 0), 9);
+        assert_eq!(tc_ssh_mux_route(s, msg::FAILURE, first, 0, 0), outcome::IGNORE);
+        assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, next, 0, 0), outcome::SUCCESS);
         assert_eq!(tc_ssh_channels(s, RELEASE, first), 0);
-        assert_eq!(tc_ssh_mux_route(s, 93, first, 111, 0), -1);
-        assert_eq!(tc_ssh_mux_route(s, 93, next, 111, 0), 3);
-        assert_eq!(tc_ssh_mux_route(s, 94, 0, 0, 0), 4);
+        assert_eq!(tc_ssh_mux_route(s, msg::WINDOW_ADJUST, first, 111, 0), outcome::INVALID);
+        assert_eq!(tc_ssh_mux_route(s, msg::WINDOW_ADJUST, next, 111, 0), outcome::CREDIT);
+        assert_eq!(tc_ssh_mux_route(s, msg::DATA, 0, 0, 0), outcome::PAYLOAD);
     }
 
     #[test]
@@ -406,16 +439,19 @@ mod tests {
 
     #[test]
     fn commitment_requires_open_confirmation_for_both_channels() {
-        for decision in [91, 92] {
+        for (decision, expected) in [
+            (msg::OPEN_CONFIRMATION, outcome::CONFIRM),
+            (msg::OPEN_FAILURE, outcome::REFUSE),
+        ] {
             let s = &mut Channels::default();
             assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), 1);
             for id in [0, 1] {
                 assert_eq!(tc_ssh_channels(s, COMMIT, id), 0);
                 assert_eq!(tc_ssh_channels(s, OPEN, id), 1);
                 assert_eq!(tc_ssh_channels(s, COMMIT, id), 0);
-                assert_eq!(tc_ssh_mux_route(s, 99, id, 0, 0), -1);
-                assert_eq!(tc_ssh_mux_route(s, decision, id, 7 + id, 0), if decision == 91 { 1 } else { 2 });
-                assert_eq!(tc_ssh_channels(s, COMMIT, id), u32::from(decision == 91));
+                assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, id, 0, 0), outcome::INVALID);
+                assert_eq!(tc_ssh_mux_route(s, decision, id, 7 + id, 0), expected);
+                assert_eq!(tc_ssh_channels(s, COMMIT, id), u32::from(decision == msg::OPEN_CONFIRMATION));
             }
         }
     }
@@ -426,21 +462,21 @@ mod tests {
         assert_eq!(tc_ssh_reserve_transfer(s, 0, 0), 1);
         for id in [0, 1] {
             assert_eq!(tc_ssh_channels(s, OPEN, id), 1);
-            assert_eq!(tc_ssh_mux_route(s, 91, id, 7 + id, 0), 1);
-            assert_eq!(tc_ssh_mux_route(s, 99, id, 0, 0), -1);
-            assert_eq!(tc_ssh_mux_route(s, 100, id, 0, 0), -1);
+            assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, id, 7 + id, 0), outcome::CONFIRM);
+            assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, id, 0, 0), outcome::INVALID);
+            assert_eq!(tc_ssh_mux_route(s, msg::FAILURE, id, 0, 0), outcome::INVALID);
             assert_eq!(tc_ssh_channels(s, COMMIT, id), 1);
             assert_eq!(tc_ssh_channels(s, 3, id), 0); // Retired COMPLETE event.
             assert_eq!(tc_ssh_channels(s, COMMIT, id), 0);
         }
-        assert_eq!(tc_ssh_mux_route(s, 100, 1, 0, 0), 10);
-        assert_eq!(tc_ssh_mux_route(s, 100, 1, 0, 0), -1);
-        assert_eq!(tc_ssh_mux_route(s, 99, 1, 0, 0), -1);
+        assert_eq!(tc_ssh_mux_route(s, msg::FAILURE, 1, 0, 0), outcome::FAILURE);
+        assert_eq!(tc_ssh_mux_route(s, msg::FAILURE, 1, 0, 0), outcome::INVALID);
+        assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, 1, 0, 0), outcome::INVALID);
         assert_eq!(tc_ssh_channels(s, COMMIT, 0), 0);
         assert_eq!(tc_ssh_channels(s, COMMIT, 1), 1);
-        assert_eq!(tc_ssh_mux_route(s, 99, 0, 0, 0), 9);
-        assert_eq!(tc_ssh_mux_route(s, 99, 0, 0, 0), -1);
-        assert_eq!(tc_ssh_mux_route(s, 99, 1, 0, 0), 9);
+        assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, 0, 0, 0), outcome::SUCCESS);
+        assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, 0, 0, 0), outcome::INVALID);
+        assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, 1, 0, 0), outcome::SUCCESS);
     }
 
     #[test]
