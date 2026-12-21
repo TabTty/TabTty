@@ -2,6 +2,8 @@ use std::ptr;
 use tabtty_terminal::{tc_input_progress, tc_input_text, tc_transmit_boundaries, tc_transmit_closure};
 
 const LIMIT: u32 = 1_048_576;
+const UNDEFINED_BIT: u32 = 1 << 31;
+const FAILED_AND_BREAK_REFUSED: u32 = 32 | 64;
 
 #[test]
 fn the_alt_escape_is_outside_the_transmit_payload_limit() {
@@ -123,6 +125,33 @@ fn transmit_lengths_take_precedence_over_short_boundary_arrays() {
 }
 
 #[test]
+fn transmit_calls_apply_their_own_flag_rules_within_the_limit() {
+    let text = [0x3042u16];
+    let wire = "あ".as_bytes();
+    let (input, bytes) = (text.as_ptr(), wire.as_ptr());
+    let (mut byte_end, mut source_end, mut written) = (99, 99, 99);
+    let mut reset = [0xcc; 16];
+    let mut progress = [99; 4];
+    let mut payload = [0xcc; 5];
+    let mut echo = [0xcc; 3];
+    unsafe {
+        assert_eq!(tc_transmit_boundaries(0, input, 1, UNDEFINED_BIT, bytes, 3,
+            &mut byte_end, &mut source_end, 1, &mut written), 0);
+        assert_eq!((byte_end, source_end, written), (3, 1, 1));
+        assert_eq!(tc_transmit_closure(0, input, 1, UNDEFINED_BIT, bytes, 3,
+            reset.as_mut_ptr(), 16, &mut written), 0);
+        assert_eq!((written, reset), (0, [0xcc; 16]));
+        for flags in [UNDEFINED_BIT, FAILED_AND_BREAK_REFUSED] {
+            assert_eq!(tc_input_progress(0, input, 1, flags, bytes, 3, 0, 0, 3,
+                progress.as_mut_ptr(), reset.as_mut_ptr()), 1);
+            assert_eq!((progress, reset), ([99; 4], [0xcc; 16]));
+        }
+        assert_eq!(tc_input_text(input, 1, bytes, 3, 2, payload.as_mut_ptr(), echo.as_mut_ptr(), 3), 1);
+        assert_eq!((payload, echo), ([0xcc; 5], [0xcc; 3]));
+    }
+}
+
+#[test]
 fn transmit_rejects_bad_arguments_before_lengths_and_lengths_before_content() {
     let big = LIMIT + 1;
     let text = vec![0xd800; big as usize];
@@ -147,12 +176,16 @@ fn transmit_rejects_bad_arguments_before_lengths_and_lengths_before_content() {
                     ptr::null_mut(), 16, &mut written), 1);
                 assert_eq!(tc_input_progress(page, input, length, 0, bytes, size, size, 1, 0,
                     progress.as_mut_ptr(), reset.as_mut_ptr()), 1);
-                assert_eq!(tc_input_progress(page, input, length, 32 | 64, bytes, size, 0, 0, 0,
-                    progress.as_mut_ptr(), reset.as_mut_ptr()), 1);
-                assert_eq!(tc_transmit_boundaries(page, input, length, 0, bytes, size,
-                    ends.as_mut_ptr(), offsets.as_mut_ptr(), big, &mut written), 2);
-                assert_eq!(tc_transmit_closure(page, input, length, 0, bytes, size,
-                    reset.as_mut_ptr(), 16, &mut written), 2);
+                for flags in [UNDEFINED_BIT, FAILED_AND_BREAK_REFUSED] {
+                    assert_eq!(tc_input_progress(page, input, length, flags, bytes, size, 0, 0, 0,
+                        progress.as_mut_ptr(), reset.as_mut_ptr()), 1);
+                }
+                for flags in [0, UNDEFINED_BIT] {
+                    assert_eq!(tc_transmit_boundaries(page, input, length, flags, bytes, size,
+                        ends.as_mut_ptr(), offsets.as_mut_ptr(), big, &mut written), 2);
+                    assert_eq!(tc_transmit_closure(page, input, length, flags, bytes, size,
+                        reset.as_mut_ptr(), 16, &mut written), 2);
+                }
                 assert_eq!(tc_input_progress(page, input, length, 0, bytes, size, 0, 1, 0,
                     progress.as_mut_ptr(), reset.as_mut_ptr()), 2);
             }
