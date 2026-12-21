@@ -58,10 +58,17 @@ mod simulated_driver {
     use super::{Dcb, Handle, Overlapped};
     use std::cell::Cell;
 
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct ReadCompletion {
+        pub count: u32,
+        pub errors: u32,
+        pub status: u32,
+    }
+
     thread_local! {
         static SETTINGS: Cell<Dcb> = Cell::new(Dcb::default());
         static TIMEOUTS: Cell<[u32; 5]> = const { Cell::new([0; 5]) };
-        static READ: Cell<(u32, u32, u32)> = const { Cell::new((0, 0, 0)) };
+        static READ: Cell<ReadCompletion> = Cell::new(ReadCompletion::default());
     }
 
     pub(super) fn settings() -> Dcb { SETTINGS.get() }
@@ -82,22 +89,22 @@ mod simulated_driver {
         1
     }
 
-    pub(super) fn complete_read(count: u32, errors: u32, status: u32) {
-        READ.set((count, errors, status));
+    pub(super) fn complete_read(completion: ReadCompletion) {
+        READ.set(completion);
     }
     pub(super) fn ReadFile(_: Handle, _: *mut u8, _: u32, _: *mut u32, _: &mut Overlapped) -> i32 {
         1
     }
     pub(super) fn GetOverlappedResult(_: Handle, _: &mut Overlapped, done: &mut u32, _: i32) -> i32 {
-        *done = READ.get().0;
+        *done = READ.get().count;
         1
     }
     pub(super) unsafe fn ClearCommError(_: Handle, errors: &mut u32, _: Handle) -> i32 {
         extern "system" { fn SetLastError(error: u32); }
-        let (_, mask, status) = READ.get();
-        *errors = mask;
-        SetLastError(status);
-        i32::from(status == 0)
+        let completion = READ.get();
+        *errors = completion.errors;
+        SetLastError(completion.status);
+        i32::from(completion.status == 0)
     }
 }
 
@@ -407,6 +414,7 @@ fn break_waits_for_elapsed_time_and_closes_only_after_the_last_clear_result() {
 
 #[test]
 fn empty_com_reads_retry_and_only_faults_stop_transmission() {
+    use simulated_driver::ReadCompletion;
     let event = || unsafe {
         let handle = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
         assert!(!handle.is_null());
@@ -414,13 +422,20 @@ fn empty_com_reads_retry_and_only_faults_stop_transmission() {
     };
     let cancel = event();
     let closed = event();
-    for (count, errors, status, expected) in [
-        (0, 0, 0, -2), (3, 16, 0, -1), (2, 6, 0, 4),
-        (2, 0, 5, 2), (0, 3, 0, 0), (1, 12, 0, 1),
-        (1, 5, 0, 4), (1, 9, 0, 4), (1, 10, 0, 4), (1, 15, 0, 4),
+    for (completion, expected) in [
+        (ReadCompletion { count: 0, errors: 0, status: 0 }, -2),
+        (ReadCompletion { count: 3, errors: 16, status: 0 }, -1),
+        (ReadCompletion { count: 2, errors: 6, status: 0 }, 4),
+        (ReadCompletion { count: 2, errors: 0, status: 5 }, 2),
+        (ReadCompletion { count: 0, errors: 3, status: 0 }, 0),
+        (ReadCompletion { count: 1, errors: 12, status: 0 }, 1),
+        (ReadCompletion { count: 1, errors: 5, status: 0 }, 4),
+        (ReadCompletion { count: 1, errors: 9, status: 0 }, 4),
+        (ReadCompletion { count: 1, errors: 10, status: 0 }, 4),
+        (ReadCompletion { count: 1, errors: 15, status: 0 }, 4),
     ] {
         let gate = WriteGate::default();
-        simulated_driver::complete_read(count, errors, status);
+        simulated_driver::complete_read(completion);
         let mut data = [0; 3];
         let (mut done, mut disposition, mut error, mut issued) = (0, 0, 0, 0);
         let result = unsafe {
@@ -430,7 +445,7 @@ fn empty_com_reads_retry_and_only_faults_stop_transmission() {
                 ptr::null_mut(), ptr::null_mut(), &mut done, &mut disposition, &mut error, &mut issued,
             )
         };
-        assert_eq!((result, issued, done, disposition, error), (0, 1, count, expected, status));
+        assert_eq!((result, issued, done, disposition, error), (0, 1, completion.count, expected, completion.status));
         assert_eq!(tc_serial_write_available(&gate), (expected < 0) as i32);
     }
 }

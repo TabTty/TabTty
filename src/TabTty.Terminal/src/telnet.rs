@@ -537,10 +537,11 @@ pub unsafe extern "C" fn tc_telnet_receive(
 #[cfg(test)]
 mod send_tests {
     use super::*;
+    use crate::session_order::{tc_session_event, Session};
 
     fn receive(p: &mut Protocol, input: &[u8], status: i32) -> (Vec<u8>, Vec<i32>, Vec<u8>) {
         let mut payload = vec![0; input.len() + 1];
-        let mut events = vec![0; 513];
+        let mut events = vec![0; MAX_EVENTS];
         let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
         let mut reply = Vec::new();
         unsafe {
@@ -615,9 +616,18 @@ mod send_tests {
         }
     }
 
+    fn collect_echo_decisions(session: &mut Session, events: &[i32], decisions: &mut Vec<i64>) {
+        for &event in events {
+            if event < 0 {
+                tc_session_event(session, 8, i64::from(event == -1));
+            } else {
+                decisions.push(tc_session_event(session, 9, 2));
+            }
+        }
+    }
+
     #[test]
     fn only_remote_echo_enabled_transitions_split_delivery_across_reads() {
-        use crate::session_order::{tc_session_event, Session};
         let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0)) };
         let mut start = [0; 21];
         assert!(unsafe { tc_telnet_start(&mut p, start.as_mut_ptr(), 21) } > 0);
@@ -632,14 +642,9 @@ mod send_tests {
             &[ECHO, IAC, WILL, ECHO, b'B', IAC, IAC, IAC, WONT],
             &[ECHO, IAC, WONT, ECHO, b'C'],
         ] {
-            for event in receive(&mut p, input, 0).1 {
-                ordered.push(event);
-                if event < 0 {
-                    tc_session_event(&mut session, 8, i64::from(event == -1));
-                } else {
-                    decisions.push(tc_session_event(&mut session, 9, 2));
-                }
-            }
+            let (_, events, _) = receive(&mut p, input, 0);
+            collect_echo_decisions(&mut session, &events, &mut decisions);
+            ordered.extend(events);
         }
         assert_eq!(ordered, [1, -1, 2, -2, 1]);
         assert_eq!(decisions, [1, 0, 1]);
@@ -651,7 +656,7 @@ mod send_tests {
             let p = tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0);
             let bytes = b"A\xff\xfb\x01B\xff\xff\xff\xfc\x01C\r\xff";
             let mut body = [0; 16];
-            let mut events = [0i32; 513];
+            let mut events = [0i32; MAX_EVENTS];
             let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
             assert_eq!(tc_telnet_receive(&mut *p, bytes.as_ptr(), bytes.len() as i32,
                 body.as_mut_ptr(), events.as_mut_ptr(), &mut result), 0);
@@ -659,16 +664,9 @@ mod send_tests {
             assert_eq!(&body[..result.body as usize], b"AB\xffC");
             // Negotiation has finished, but delivery reaches each run separately.
             assert_eq!(tc_telnet_remote_echo(&*p), 0);
-            use crate::session_order::{tc_session_event, Session};
             let mut session = Session::default();
             let mut local_echo = Vec::new();
-            for &event in &events[..result.event_count as usize] {
-                if event < 0 {
-                    tc_session_event(&mut session, 8, i64::from(event == -1));
-                } else {
-                    local_echo.push(tc_session_event(&mut session, 9, 2));
-                }
-            }
+            collect_echo_decisions(&mut session, &events[..result.event_count as usize], &mut local_echo);
             assert_eq!(local_echo, [1, 0, 1]);
             assert_eq!(tc_telnet_receive(&mut *p, std::ptr::null(), 0,
                 body.as_mut_ptr(), events.as_mut_ptr(), &mut result), -6);
@@ -702,7 +700,7 @@ mod send_tests {
                     if overflow { input.extend([13, IAC, WILL, ECHO]); }
                     expected.push(if overflow { 1 } else { 0 });
                     let mut body = vec![0; input.len() + 1];
-                    let mut events = [0; 513];
+                    let mut events = [0; MAX_EVENTS];
                     let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
                     let status = tc_telnet_receive(&mut *p, input.as_ptr(), input.len() as i32,
                         body.as_mut_ptr(), events.as_mut_ptr(), &mut result);
