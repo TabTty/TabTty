@@ -64,9 +64,8 @@ impl Session {
             assert_eq!(raw, input);
             assert!(plan.display_bytes > 0);
             assert_eq!(tc_set_limit(self.display.0, plan.display_bytes), 0);
-            let out = self.display.feed(source, input, flags);
+            let out = self.display.feed(source, input, flags, replies);
             effects::assert_recording(&out, text.as_bytes(), terminal);
-            effects::assert_replies(&out, replies);
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
             plan.display_bytes
         }

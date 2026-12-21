@@ -212,7 +212,7 @@ impl Session {
             assert_eq!(plan.raw_interval, self.raw_interval());
             assert_eq!(tc_set_limit(self.display.0, plan.display_bytes), 0);
             if plan.raw_interval != 0 { self.output.raw.extend_from_slice(&raw); }
-            let result = self.display.feed(source, bytes, flags);
+            let result = self.display.feed_collecting_replies(source, bytes, flags);
             assert!(tc_quota_bytes(self.display.0) + u64::from(result.text_length) <= plan.display_bytes);
             self.collect(result);
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
@@ -333,7 +333,7 @@ fn text_is_selected_once_on_the_live_terminal_part() {
     let terminal = Handle::create(80, 5, 100, 0, false);
     unsafe {
         assert_eq!(tc_part_begin(terminal.0, TEXT, 1), 0);
-        let effect = terminal.feed(0, b"q", 0);
+        let effect = terminal.feed(0, b"q", 0, b"");
         assert_eq!(slice::from_raw_parts(effect.text, effect.text_length as usize), b"q");
     }
 }
@@ -392,7 +392,7 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
             effects::expect_empty(2, |out| tc_feed(raw, 0, bytes.as_ptr(), bytes.len() as u32, 0, out));
             assert_eq!(tc_quota_bytes(raw), before);
             assert_eq!(tc_set_limit(raw, plan.display_bytes), 0);
-            let delivered = terminal.feed(0, bytes, 0);
+            let delivered = terminal.feed(0, bytes, 0, b"");
             effects::assert_no_receive_effects(&delivered);
             let expected = if formats & TEXT != 0 { &b"A!![[SGR:31]]!!B"[..] } else { b"" };
             effects::assert_recording(&delivered, expected, "");

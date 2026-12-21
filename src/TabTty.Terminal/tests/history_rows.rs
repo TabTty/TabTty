@@ -29,7 +29,7 @@ struct SnapshotCosts {
 
 impl Handle {
     fn receive(&self, input: &str) {
-        self.feed(0, input.as_bytes(), 0);
+        self.feed(0, input.as_bytes(), 0, b"");
     }
 
     fn snapshot_costs(&self) -> SnapshotCosts {

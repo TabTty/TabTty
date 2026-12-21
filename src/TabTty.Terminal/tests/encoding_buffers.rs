@@ -119,6 +119,7 @@ fn all_profile_encodings_admit_their_declared_workspace_and_convert_the_same_inp
             assert_eq!(written, 1);
             assert_eq!(tabtty_terminal::tc_set_limit(handle, u64::MAX), 0);
             let effect = effects::expect_success(|out| tc_feed(handle, 0, bytes.as_ptr(), 1, 4, out));
+            effects::assert_replies(&effect, b"");
             assert_eq!(effect.recording_refused, 0);
             assert_eq!(effect.observation_count, 1);
             assert!(!effect.observations.is_null());

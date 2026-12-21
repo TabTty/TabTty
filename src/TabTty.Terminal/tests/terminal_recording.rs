@@ -43,7 +43,7 @@ fn direct_display_rejects_text_before_consuming_input() {
             let input = b"X\x1b[6n\n";
             effects::expect_empty(1, |out| tc_feed(display, 0, input.as_ptr(), input.len() as u32, flags, out));
             assert_eq!(tc_part_begin(display, TERMINAL, 1), 0);
-            check_selected(&owner.feed(0, b"A\n", TERMINAL), TERMINAL, b"", "A\n");
+            check_selected(&owner.feed(0, b"A\n", TERMINAL, b""), TERMINAL, b"", "A\n");
         }
     }
 }
@@ -79,10 +79,10 @@ fn only_begin_can_enable_recording() {
             }
             effects::expect_empty(1, |out| tc_feed(display, 2, b"X".as_ptr(), 1, TERMINAL, out));
             effects::end_part(display, TERMINAL | TEXT, owner - 2, owner - 1, false, PART_INACTIVE);
-            check_selected(&handle.feed(0, b"X\r", 0), 0, b"", "");
+            check_selected(&handle.feed(0, b"X\r", 0, b""), 0, b"", "");
             assert_eq!(tc_part_begin(display, TERMINAL | TEXT, owner), 0);
             assert_eq!(tc_part_begin(display, TEXT, owner), 1);
-            check_selected(&handle.feed(0, b"B\r\n", TERMINAL), TERMINAL | TEXT, b"B\r\n", "B\r\n");
+            check_selected(&handle.feed(0, b"B\r\n", TERMINAL, b""), TERMINAL | TEXT, b"B\r\n", "B\r\n");
             effects::assert_empty(&effects::stop(display, TERMINAL | TEXT, owner, owner + 1));
         }
     }
@@ -96,7 +96,7 @@ fn text_cutoff_admits_capacity_growth_before_consuming_the_fragment() {
         let display = owner.0;
         assert_eq!(tc_part_begin(display, formats, 1), 0);
         let feed = |data: &[u8], text: &[u8]| {
-            check_selected(&owner.feed(0, data, terminal), formats, text, "");
+            check_selected(&owner.feed(0, data, terminal, b""), formats, text, "");
         };
         feed(b"\x1b[0;0;0;0;0;0;0m", b"!![[SGR:0;0;0;0;0;0;0]]!!");
         feed(b"A\x1b]", b"A");
@@ -174,7 +174,7 @@ fn every_format_selection_shares_a_single_interval() {
             assert_eq!(tc_part_begin(display, flags, 1), 1);
             assert_ne!(tc_part_begin(display, RAW, 3), 0);
             check_raw(display, flags, u32::from(flags & RAW != 0));
-            let screen = owner.feed(0, b"A!", flags & TERMINAL);
+            let screen = owner.feed(0, b"A!", flags & TERMINAL, b"");
             check_selected(&screen, flags, b"A", "");
             let stopped = effects::stop(display, flags, 1, 2);
             check_selected(&stopped, flags, b"!![[FRG:hex=21]]!!", "A!");
@@ -198,7 +198,7 @@ fn recording_end_preflight_rejects_stale_owners_and_skips_inactive_parts() {
             assert_eq!(required(4, 1), (1, 0));
             assert_eq!(required(formats, 1), (PART_INACTIVE, 0));
             assert_eq!(tc_part_begin(display, formats, 1), 0);
-            check_selected(&owner.feed(0, b"A!", formats & TERMINAL), formats, b"A", "");
+            check_selected(&owner.feed(0, b"A!", formats & TERMINAL, b""), formats, b"A", "");
             let (status, peak) = required(formats, 1);
             assert_eq!(status, 0);
             assert_eq!(peak == 0, formats == RAW);
@@ -214,7 +214,7 @@ fn recording_end_preflight_rejects_stale_owners_and_skips_inactive_parts() {
             effects::end_part(display, formats, 1, 2, false, 1);
             effects::end_part(display, formats, 1, 2, true, 1);
             check_raw(display, formats, if formats & RAW != 0 { 3 } else { 0 });
-            check_selected(&owner.feed(0, b"Z!", formats & TERMINAL), formats, b"Z", "");
+            check_selected(&owner.feed(0, b"Z!", formats & TERMINAL, b""), formats, b"Z", "");
             effects::end_part(display, formats, 3, 4, true, 0);
             effects::end_part(display, formats, 3, 4, true, PART_INACTIVE);
             assert_eq!(required(formats, 3), (PART_INACTIVE, 0));
@@ -263,7 +263,7 @@ fn direct_flags_cannot_change_the_selected_recording_formats() {
             effects::expect_empty(1, |out| tc_complete(display, flags, out));
         }
         effects::end_part(display, RAW | TERMINAL, 1, 2, true, 1);
-        check_selected(&owner.feed(0, b"A\n", TERMINAL), ALL_FORMATS, b"A\n", "A\n");
+        check_selected(&owner.feed(0, b"A\n", TERMINAL, b""), ALL_FORMATS, b"A\n", "A\n");
     }
 }
 
@@ -312,7 +312,7 @@ fn receive_delivers_original_bytes_and_only_the_active_interval() {
                 output.as_mut_ptr(), 1, &mut plan), 0);
             assert_eq!(plan.raw_interval, interval);
             assert_eq!(output, if interval == 0 { [0, 0] } else { bytes });
-            check_selected(&session.feed(0, &bytes, 0), RAW, b"", "");
+            check_selected(&session.feed(0, &bytes, 0, b""), RAW, b"", "");
             if interval != 0 {
                 effects::assert_empty(&effects::stop(session.0, RAW, interval, interval + 1));
             }
@@ -366,7 +366,7 @@ impl Session {
     }
 
     fn feed(&self, flags: u32, source: u32, input: &[u8], expected: &str) {
-        unsafe { check_selected(&self.display.feed(source, input, flags), TERMINAL, b"", expected); }
+        unsafe { check_selected(&self.display.feed(source, input, flags, b""), TERMINAL, b"", expected); }
     }
 
     fn resize(&self, columns: i32, rows: i32, expected: &str) {

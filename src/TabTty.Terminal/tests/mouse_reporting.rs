@@ -28,7 +28,7 @@ fn reporting_agrees_across_receive_display_and_snapshot() {
         ("\x1b[!p", sgr | 1002, 8),
         ("\x1bc", 0, 9),
     ] {
-        let e = display.feed(0, input.as_bytes(), 0);
+        let e = display.feed(0, input.as_bytes(), 0, b"");
         unsafe {
             let mut state = MaybeUninit::uninit();
             let mut snapshot = MaybeUninit::uninit();

@@ -1211,12 +1211,9 @@ mod tests {
 
         #[track_caller]
         fn feed_effects(&mut self, bytes: &[u8], source: u32, replies: &[u8]) -> Effects {
-            let display = ptr::from_mut(&mut self.display).cast();
-            let result = test_effects::expect_success(|out| unsafe {
-                tc_feed(display, source, bytes.as_ptr(), bytes.len() as u32,
-                    self.formats & Model::RECORD_TERMINAL, out)
-            });
-            unsafe { test_effects::assert_replies(&result, replies); }
+            let flags = self.formats & Model::RECORD_TERMINAL;
+            let (status, result) = call_feed(&mut self.display, source, bytes, flags, replies);
+            assert_eq!(status, 0);
             result
         }
 
@@ -2242,16 +2239,25 @@ mod tests {
     }
 
     #[track_caller]
-    fn receive_through_abi(model: &mut Model, source: u32, payload: &[u8], flags: u32) -> (i32, Effects) {
+    fn call_feed(
+        model: &mut Model, source: u32, payload: &[u8], flags: u32, replies: &[u8],
+    ) -> (i32, Effects) {
+        let len = u32::try_from(payload.len()).unwrap();
         let (status, effects) = test_effects::call_with_sentinels(|out| unsafe {
-            tc_feed(model as *mut Model as *mut c_void, source,
-                payload.as_ptr(), payload.len() as u32, flags, out)
+            tc_feed(ptr::from_mut(model).cast(), source, payload.as_ptr(), len, flags, out)
         });
         if status == 0 {
-            assert_eq!(effects.recording_refused, 0);
+            unsafe { test_effects::assert_replies(&effects, replies); }
         } else {
             test_effects::assert_empty(&effects);
         }
+        (status, effects)
+    }
+
+    #[track_caller]
+    fn receive_through_abi(model: &mut Model, source: u32, payload: &[u8], flags: u32) -> (i32, Effects) {
+        let (status, effects) = call_feed(model, source, payload, flags, b"");
+        assert_eq!(effects.recording_refused, 0);
         (status, effects)
     }
 

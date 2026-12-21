@@ -112,7 +112,7 @@ impl Recording {
 
     fn feed(&self, source: u32, input: &[u8]) -> Bodies {
         let mut bodies = Bodies::default();
-        bodies.collect(self.display.feed(source, input, if self.active { TERMINAL } else { 0 }));
+        bodies.collect(self.display.feed(source, input, if self.active { TERMINAL } else { 0 }, b""));
         bodies
     }
 

@@ -50,7 +50,7 @@ impl Session {
             assert_eq!(tc_preflight(self.display.0, 0, 2, bytes.as_ptr(),
                 bytes.len() as u32, flags, &mut estimate), 0);
             assert_eq!(tc_set_limit(self.display.0, estimate), 0);
-            self.collect(self.display.feed(2, bytes, flags));
+            self.collect(self.display.feed(2, bytes, flags, b""));
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
         }
     }
