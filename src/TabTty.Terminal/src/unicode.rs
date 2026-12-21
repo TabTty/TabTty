@@ -123,6 +123,7 @@ impl Unicode {
     ) -> Result<[u32; 4], i32> {
         const MAX_UNITS: usize = 1024;
         let mut state = GraphemeState::decode(context);
+        let mut lookahead = None;
         let (mut length, mut completed, mut breaks) = (0, 0, 0);
         let mut chars = char::decode_utf16(text.iter().copied()).peekable();
         while let Some(value) = chars.next() {
@@ -140,8 +141,19 @@ impl Unicode {
                 return Err(1);
             }
             length += width;
-            state.push(self, c as u32);
-            if next.map_or(true, |next| !state.joins(self, next as u32)) {
+            // Commit the lookahead only after this scalar fits on the page.
+            if let Some(accepted) = lookahead.take() {
+                state = accepted;
+            } else {
+                state.push(self, c as u32);
+            }
+            let ends_grapheme = next.map_or(true, |next| {
+                let mut following = state;
+                let boundary = following.push(self, next as u32);
+                lookahead = Some(following);
+                boundary
+            });
+            if ends_grapheme {
                 // CRLF stays together, so its final scalar identifies the break.
                 let newline = matches!(c, '\r' | '\n');
                 completed += 1;
@@ -179,6 +191,28 @@ pub struct GraphemeState {
     indic: u8,
 }
 
+#[cfg(test)]
+thread_local! {
+    static JOIN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn paste_decides_each_combining_scalar_once_per_page() {
+    let text: Vec<_> = format!("e{}", "\u{301}".repeat(3000)).encode_utf16().collect();
+    let mut page = [0; 4];
+    let mut rest = &text[..];
+    JOIN_CHECKS.set(0);
+    while !rest.is_empty() {
+        assert_eq!(unsafe {
+            crate::tc_analyze_paste_page(rest.as_ptr(), rest.len() as u32, page[3], &mut page)
+        }, 0);
+        assert!(page[0] > 0);
+        rest = &rest[page[0] as usize..];
+    }
+    // The first scalar of each continuation page was also the preceding page's lookahead.
+    assert_eq!(JOIN_CHECKS.get(), 3000 + 2);
+}
+
 impl GraphemeState {
     fn encode(self) -> u32 {
         self.previous.map_or(0, |p| p as u32 + 1)
@@ -198,15 +232,13 @@ impl GraphemeState {
         }
     }
 
-    fn joins(&self, u: &Unicode, next: u32) -> bool {
+    fn joins(&self, following: u8, indic: u8, pictograph: bool) -> bool {
+        #[cfg(test)]
+        JOIN_CHECKS.set(JOIN_CHECKS.get() + 1);
         let previous = match self.previous {
             Some(previous) => previous,
             None => return false,
         };
-        if (0x20..=0x7e).contains(&next) {
-            return previous == 7;
-        }
-        let following = u.get(1, next);
         if previous == 1 && following == 2 {
             return true;
         }
@@ -218,8 +250,8 @@ impl GraphemeState {
             || (matches!(previous, 11 | 13) && following == 11)
             || matches!(following, 4 | 5 | 8)
             || previous == 7
-            || (self.indic == 2 && u.get(2, next) == 1)
-            || (self.pictograph_zwj && u.get(EXTENDED_PICTOGRAPHIC, next) != 0)
+            || (self.indic == 2 && indic == 1)
+            || (self.pictograph_zwj && pictograph)
             || (following == 6 && self.odd_ri)
     }
 
@@ -229,17 +261,18 @@ impl GraphemeState {
             *self = Self { previous: Some(0), ..Self::default() };
             return true;
         }
-        let boundary = !self.joins(u, scalar);
+        let property = u.get(1, scalar);
+        let indic = u.get(2, scalar);
+        let pictograph = u.get(EXTENDED_PICTOGRAPHIC, scalar) != 0;
+        let boundary = !self.joins(property, indic, pictograph);
         if boundary {
             *self = Self::default();
         }
-        let property = u.get(1, scalar);
         self.previous = Some(property);
         self.odd_ri = property == 6 && !self.odd_ri;
         self.pictograph_zwj = property == 5 && self.pictograph_extend;
-        self.pictograph_extend =
-            u.get(EXTENDED_PICTOGRAPHIC, scalar) != 0 || (property == 4 && self.pictograph_extend);
-        self.indic = match u.get(2, scalar) {
+        self.pictograph_extend = pictograph || (property == 4 && self.pictograph_extend);
+        self.indic = match indic {
             1 => 1,
             3 if self.indic != 0 => 2,
             2 => self.indic,
