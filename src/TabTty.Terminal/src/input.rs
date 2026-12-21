@@ -93,9 +93,14 @@ pub unsafe extern "C" fn tc_input_progress(
     })
 }
 
+#[cfg(test)]
+const JOIN_CRLF_FLAG: u32 = 16;
+
 #[test]
 #[cfg(windows)]
 fn interrupted_jis_only_resets_a_known_unissued_suffix() {
+    const FAILED: u32 = 32;
+    const BREAK_REFUSED: u32 = 64;
     let text: Vec<_> = "日本".encode_utf16().collect();
     let wire = b"\x1b$BF|K\\\x1b(B";
     let resolve = |failure, pending| {
@@ -105,9 +110,9 @@ fn interrupted_jis_only_resets_a_known_unissued_suffix() {
             wire.len() as u32, 5, pending, 6, out.as_mut_ptr(), reset.as_mut_ptr()) }, 0);
         (out, reset[..out[3] as usize].to_vec())
     };
-    assert_eq!(resolve(32, 0), ([3, 5, 0, 0], vec![]));
+    assert_eq!(resolve(FAILED, 0), ([3, 5, 0, 0], vec![]));
     assert_eq!(resolve(0, 1), ([3, 5, 0, 0], vec![]));
-    assert_eq!(resolve(64, 0), ([3, 5, 1, 3], b"\x1b(B".to_vec()));
+    assert_eq!(resolve(BREAK_REFUSED, 0), ([3, 5, 1, 3], b"\x1b(B".to_vec()));
 }
 
 #[test]
@@ -116,7 +121,7 @@ fn confirmed_echo_tracks_whole_crlf_and_checks_the_encoded_suffix() {
     let progress = |wire: &[u8], confirmed, echo| {
         let mut out = [0; 4];
         let status = unsafe {
-            tc_input_progress(0, input.as_ptr(), 4, 16, wire.as_ptr(), wire.len() as u32,
+            tc_input_progress(0, input.as_ptr(), 4, JOIN_CRLF_FLAG, wire.as_ptr(), wire.len() as u32,
                 confirmed, 0, echo, out.as_mut_ptr(), [0; 16].as_mut_ptr())
         };
         (status, out)
@@ -131,17 +136,18 @@ fn confirmed_echo_tracks_whole_crlf_and_checks_the_encoded_suffix() {
 
 #[test]
 fn interrupted_alt_text_excludes_unconfirmed_units_from_echo_and_recovery() {
+    const ALT: u32 = 1;
     let source: Vec<_> = "A😀Z".encode_utf16().collect();
     let mut payload = [0; 7];
     let mut echo = [0; 6];
-    assert_eq!(unsafe { crate::tc_input_text(source.as_ptr(), 4, "A😀Z".as_ptr(), 6, 1,
+    assert_eq!(unsafe { crate::tc_input_text(source.as_ptr(), 4, "A😀Z".as_ptr(), 6, ALT,
         payload.as_mut_ptr(), echo.as_mut_ptr(), 6) }, 0);
     assert_eq!(payload, "\x1bA😀Z".as_bytes());
     assert_eq!(echo, "A😀Z".as_bytes());
     let progress = |confirmed, pending| {
         let mut out = [0u32; 4];
         let mut suffix = [0; 16];
-        assert_eq!(unsafe { crate::tc_input_progress(0, source.as_ptr(), 4, 1,
+        assert_eq!(unsafe { crate::tc_input_progress(0, source.as_ptr(), 4, ALT,
             payload.as_ptr(), 7, confirmed, pending, 6, out.as_mut_ptr(), suffix.as_mut_ptr()) }, 0);
         out
     };
@@ -161,7 +167,7 @@ fn paste_maps_complete_scalars_and_joined_crlf_before_any_write() {
     let mut source = [0; 6];
     let mut count = 0;
     assert_eq!(unsafe {
-        crate::tc_transmit_boundaries(0, text.as_ptr(), text.len() as u32, 16,
+        crate::tc_transmit_boundaries(0, text.as_ptr(), text.len() as u32, JOIN_CRLF_FLAG,
             wire.as_ptr(), wire.len() as u32, bytes.as_mut_ptr(), source.as_mut_ptr(),
             bytes.len() as u32, &mut count)
     }, 0);
