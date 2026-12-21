@@ -77,9 +77,9 @@ impl Operation {
         matches!(self.arguments, Arguments::HandleAndCount | Arguments::HandleAndBlock)
     }
 
-    pub(super) fn valid_read_limit(&self, limit: u16) -> bool {
+    pub(super) fn valid_read_limit(&self, limit: i32) -> bool {
         match self.arguments {
-            Arguments::HandleAndCount => (1..=MAX_BLOCK as u16).contains(&limit),
+            Arguments::HandleAndCount => (1..=MAX_BLOCK as i32).contains(&limit),
             _ => limit == 0,
         }
     }
@@ -173,7 +173,7 @@ fn build(
             }
             body.bytes(&args.offset.to_be_bytes())?;
             if op.arguments == HandleAndCount {
-                if !(1..=MAX_BLOCK as i32).contains(&args.count) {
+                if !op.valid_read_limit(args.count) {
                     return Err(-5);
                 }
                 plan.read_limit = args.count;

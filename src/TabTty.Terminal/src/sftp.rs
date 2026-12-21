@@ -67,7 +67,7 @@ pub extern "C" fn tc_sftp_begin(s: &mut Session, command: i32, read_limit: u16) 
         Some(op) if s.phase == 2 => op,
         _ => return 0,
     };
-    if !op.valid_read_limit(read_limit) {
+    if !op.valid_read_limit(i32::from(read_limit)) {
         return 0;
     }
     // Request zero is reserved for INIT, including across wrap-around.
