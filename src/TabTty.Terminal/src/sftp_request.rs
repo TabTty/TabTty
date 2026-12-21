@@ -244,6 +244,10 @@ pub unsafe extern "C" fn tc_sftp_request(
 mod tests {
     use super::*;
 
+    const UNWRITTEN_PLAN: Plan = Plan { read_limit: -1, file_data: -1, mutation: -1 };
+    const CONTROL_PLAN: Plan = Plan { read_limit: 0, file_data: 0, mutation: 0 };
+    const MUTATION_PLAN: Plan = Plan { mutation: 1, ..CONTROL_PLAN };
+
     fn request(args: Parameters, target: &[u8], data: &[u8]) -> Result<(Plan, Vec<u8>), i32> {
         let make = |id, output, capacity, plan: &mut Plan| unsafe {
             tc_sftp_request(
@@ -258,8 +262,8 @@ mod tests {
                 plan,
             )
         };
-        let mut measured = Plan::default();
-        let mut plan = Plan::default();
+        let mut measured = UNWRITTEN_PLAN;
+        let mut plan = UNWRITTEN_PLAN;
         let length = make(0, std::ptr::null_mut(), 0, &mut measured);
         let id = if args.command == INIT { 0 } else { 0x01020304 };
         if length < 0 {
@@ -271,6 +275,7 @@ mod tests {
         assert_eq!(make(id, out.as_mut_ptr(), out.len() - 1, &mut plan), -1);
         assert_eq!(out.last(), Some(&0x55));
         out.fill(0);
+        plan = UNWRITTEN_PLAN;
         assert_eq!(make(id, out.as_mut_ptr(), out.len(), &mut plan), length);
         assert_eq!(plan, measured);
         Ok((plan, out))
@@ -295,7 +300,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-            assert_eq!((plan.mutation, plan.file_data), (0, 0));
+            assert_eq!(plan, CONTROL_PLAN);
             assert_eq!(
                 out,
                 [operation as u8, 1, 2, 3, 4, 0, 0, 0, 2, raw[0], raw[1]]
@@ -318,7 +323,7 @@ mod tests {
             read.1,
             [3, 1, 2, 3, 4, 0, 0, 0, 1, 97, 0, 0, 0, 1, 0, 0, 0, 0]
         );
-        assert_eq!(read.0.mutation, 0);
+        assert_eq!(read.0, CONTROL_PLAN);
         let file = request(
             Parameters {
                 command: 6,
@@ -332,7 +337,7 @@ mod tests {
             file.1,
             [3, 1, 2, 3, 4, 0, 0, 0, 1, 97, 0, 0, 0, 42, 0, 0, 0, 4, 0, 0, 1, 128]
         );
-        assert_eq!(file.0.mutation, 1);
+        assert_eq!(file.0, MUTATION_PLAN);
         let dir = request(
             Parameters {
                 command: 12,
@@ -346,7 +351,7 @@ mod tests {
             dir.1,
             [14, 1, 2, 3, 4, 0, 0, 0, 1, 97, 0, 0, 0, 4, 0, 0, 1, 192]
         );
-        assert_eq!(dir.0.mutation, 1);
+        assert_eq!(dir.0, MUTATION_PLAN);
     }
 
     #[test]
@@ -362,7 +367,7 @@ mod tests {
             out,
             [5, 1, 2, 3, 4, 0, 0, 0, 1, 104, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 0]
         );
-        assert_eq!((plan.file_data, plan.read_limit), (1, 256));
+        assert_eq!(plan, Plan { read_limit: 256, file_data: 1, mutation: 0 });
         let write = Parameters {
             command: 9,
             offset: 0x100000000,
@@ -373,7 +378,7 @@ mod tests {
             out,
             [6, 1, 2, 3, 4, 0, 0, 0, 1, 104, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 255]
         );
-        assert_eq!((plan.file_data, plan.read_limit), (1, 0));
+        assert_eq!(plan, Plan { read_limit: 0, file_data: 1, mutation: 0 });
         for count in [0, 32769] {
             assert!(request(
                 Parameters {
@@ -407,7 +412,8 @@ mod tests {
                 has_accessed,
                 ..Parameters::default()
             };
-            let (_, out) = request(time, b"h", &[]).unwrap();
+            let (plan, out) = request(time, b"h", &[]).unwrap();
+            assert_eq!(plan, CONTROL_PLAN);
             assert_eq!(
                 out,
                 [10, 1, 2, 3, 4, 0, 0, 0, 1, 104, 0, 0, 0, 8, 0, 0, 0, expected, 0, 0, 0, 2]
@@ -454,7 +460,7 @@ mod tests {
                     97
                 ]
             );
-            assert_eq!(plan.mutation, 1);
+            assert_eq!(plan, MUTATION_PLAN);
         }
         let (plan, out) = request(
             Parameters {
@@ -466,7 +472,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, [18, 1, 2, 3, 4, 0, 0, 0, 1, 97, 0, 0, 0, 1, 98]);
-        assert_eq!(plan.mutation, 1);
+        assert_eq!(plan, MUTATION_PLAN);
     }
 
     #[test]
@@ -486,7 +492,7 @@ mod tests {
             out,
             b"\xc8\x01\x02\x03\x04\0\0\0\x18posix-rename@openssh.com\0\0\0\x01a\0\0\0\x01b"
         );
-        assert_eq!(plan.mutation, 1);
+        assert_eq!(plan, MUTATION_PLAN);
     }
 
     #[test]
@@ -543,7 +549,8 @@ mod tests {
 
     #[test]
     fn init_offers_v3_without_a_request_id() {
-        let (_, out) = request(Parameters::default(), &[], &[]).unwrap();
+        let (plan, out) = request(Parameters::default(), &[], &[]).unwrap();
+        assert_eq!(plan, CONTROL_PLAN);
         assert_eq!(out, [1, 0, 0, 0, 3]);
     }
 
@@ -557,12 +564,13 @@ mod tests {
                 &Parameters::default(), 0, null(), 0, null(), 0, output, capacity, plan,
             )
         };
-        let mut measured = Plan::default();
+        let mut measured = UNWRITTEN_PLAN;
         assert_eq!(init(null_mut(), 0, &mut measured), 5);
+        assert_eq!(measured, CONTROL_PLAN);
         let mut body = [0x55; 5];
-        let mut encoded = Plan::default();
+        let mut encoded = UNWRITTEN_PLAN;
         assert_eq!(init(body.as_mut_ptr(), body.len(), &mut encoded), 5);
+        assert_eq!(encoded, CONTROL_PLAN);
         assert_eq!(body, [1, 0, 0, 0, 3]);
-        assert_eq!(encoded, measured);
     }
 }
