@@ -29,8 +29,34 @@ internal static class SessionOrderContracts
             if (gate.CurrentOrdinal != ordinal) throw new IOException("Reordered reply or input.");
         }
         gate.Release();
+        await CheckPasteEndingDuringReceiveAsync(timeout.Token);
         foreach (var kind in Enum.GetValues<Turn>())
             await CheckRegistrationFailureAsync(kind, timeout.Token);
+    }
+
+    private static async Task CheckPasteEndingDuringReceiveAsync(CancellationToken token)
+    {
+        var gate = new SessionOrderGate();
+        await gate.WaitAsync();
+        gate.BeginReceive();
+        var input = gate.WaitAsync();
+        var deferred = gate.WaitAsync(reply: true, deferred: true);
+        gate.Release(); // The paste ends before the next query in the same receive batch.
+        await deferred.WaitAsync(token);
+        if (gate.CurrentOrdinal != 2 || input.IsCompleted)
+            throw new IOException("The deferred reply lost its receive reservation.");
+        var next = gate.WaitAsync(reply: true);
+        gate.EndReceive();
+        if (next.IsCompleted || input.IsCompleted)
+            throw new IOException("A writer ran before the deferred reply finished.");
+        gate.Release();
+        await next.WaitAsync(token);
+        if (gate.CurrentOrdinal != 4 || input.IsCompleted)
+            throw new IOException("New input overtook the replacement reservation.");
+        gate.Release();
+        await input.WaitAsync(token);
+        if (gate.CurrentOrdinal != 3) throw new IOException("The queued input lost its place.");
+        gate.Release();
     }
 
     private static async Task CheckRegistrationFailureAsync(Turn kind, CancellationToken token)

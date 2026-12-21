@@ -13,6 +13,22 @@ pub struct Admission {
 }
 
 impl Admission {
+    fn issue(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    unsafe fn enter(&mut self, tickets: *mut u64, capacity: u32, wait: bool) -> i32 {
+        if self.closed != 0 {
+            return -2;
+        }
+        if self.current == 0 {
+            self.current = self.issue();
+            return 1;
+        }
+        if wait { self.enqueue(tickets, capacity, None) } else { 0 }
+    }
+
     // A deferred reply takes the receive ticket. Insert a replacement
     // reservation immediately behind it, ahead of any newer input.
     unsafe fn enqueue(&mut self, tickets: *mut u64, capacity: u32, after: Option<u64>) -> i32 {
@@ -30,10 +46,39 @@ impl Admission {
             },
         };
         queue.copy_within(at..n, at + 1);
-        self.last += 1;
-        queue[at] = self.last;
+        queue[at] = self.issue();
         self.waiting += 1;
         0
+    }
+
+    // Remove a specific waiter, or take the front when handing off a grant.
+    // An empty managed array can be pinned as a null pointer.
+    unsafe fn remove(&mut self, tickets: *mut u64, id: Option<u64>) -> Option<u64> {
+        if self.waiting == 0 {
+            return None;
+        }
+        let queue = slice::from_raw_parts_mut(tickets, self.waiting as usize);
+        let at = match id {
+            Some(id) => queue.iter().position(|&ticket| ticket == id)?,
+            None => 0,
+        };
+        let ticket = queue[at];
+        queue.copy_within(at + 1.., at);
+        self.waiting -= 1;
+        Some(ticket)
+    }
+
+    unsafe fn finish(&mut self, tickets: *mut u64, id: u64) -> u64 {
+        if id == 0 {
+            return 0;
+        }
+        if id != self.current {
+            self.remove(tickets, Some(id));
+            return 0;
+        }
+        self.current = self.remove(tickets, None).unwrap_or(0);
+        // A receive reservation has no registered writer to notify.
+        if self.current == self.receive { 0 } else { self.current }
     }
 }
 
@@ -44,18 +89,7 @@ pub unsafe extern "C" fn tc_order_enter(
     capacity: u32,
     wait: u64,
 ) -> i32 {
-    if state.closed != 0 {
-        return -2;
-    }
-    if state.current == 0 {
-        state.last += 1;
-        state.current = state.last;
-        return 1;
-    }
-    if wait == 0 {
-        return 0;
-    }
-    state.enqueue(tickets, capacity, None)
+    state.enter(tickets, capacity, wait != 0)
 }
 
 // The in-flight writer still owns its result. No queued operation was issued.
@@ -74,7 +108,7 @@ pub unsafe extern "C" fn tc_order_receive(
     tickets: *mut u64,
     capacity: u32,
 ) -> i32 {
-    let result = tc_order_enter(state, tickets, capacity, 1);
+    let result = state.enter(tickets, capacity, true);
     if result >= 0 {
         state.receive = state.last;
     }
@@ -113,42 +147,20 @@ pub extern "C" fn tc_order_reply(state: &mut Admission) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn tc_order_received(state: &mut Admission, tickets: *mut u64) -> u64 {
     let id = std::mem::take(&mut state.receive);
-    tc_order_cancel(state, tickets, id)
+    state.finish(tickets, id)
 }
 
 // Return the successor to notify if cancellation raced a grant.
 #[no_mangle]
 pub unsafe extern "C" fn tc_order_cancel(state: &mut Admission, tickets: *mut u64, id: u64) -> u64 {
-    if id == 0 { return 0; }
-    if id == state.current { return tc_order_release(state, tickets); }
-    if state.waiting == 0 {
-        return 0;
-    }
-    let queue = slice::from_raw_parts_mut(tickets, state.waiting as usize);
-    if let Some(index) = queue.iter().position(|waiting| *waiting == id) {
-        queue.copy_within(index + 1.., index);
-        state.waiting -= 1;
-    }
-    0
+    state.finish(tickets, id)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tc_order_release(state: &mut Admission, tickets: *mut u64) -> u64 {
-    if state.waiting == 0 {
-        state.current = 0;
-        return 0;
-    }
-    let queue = slice::from_raw_parts_mut(tickets, state.waiting as usize);
-    let granted = queue[0];
-    state.current = granted;
-    queue.copy_within(1.., 0);
-    state.waiting -= 1;
-    if granted == state.receive {
-        0
-    } else {
-        granted
-    }
+    state.finish(tickets, state.current)
 }
+
 #[repr(C)]
 #[derive(Default)]
 pub struct PacketProgress {
@@ -558,6 +570,27 @@ mod session_contracts {
             assert_eq!(tc_order_cancel(&mut order, queue, 2), 0);
             assert_eq!(tc_order_release(&mut order, queue), 3);
             assert_eq!(tc_order_release(&mut order, queue), 0);
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_receive_wakes_no_writer_and_close_leaves_the_grant_in_flight() {
+        let mut order = Admission::default();
+        let mut storage = [0; 3];
+        let queue = storage.as_mut_ptr();
+        unsafe {
+            assert_eq!(tc_order_enter(&mut order, queue, 3, 1), 1);
+            assert_eq!(tc_order_receive(&mut order, queue, 3), 0);
+            assert_eq!(tc_order_enter(&mut order, queue, 3, 1), 0);
+            assert_eq!(tc_order_release(&mut order, queue), 0);
+            assert_eq!(tc_order_enter(&mut order, queue, 3, 0), 0);
+            assert_eq!(tc_order_received(&mut order, queue), 3);
+            assert_eq!(tc_order_enter(&mut order, queue, 3, 1), 0);
+            tc_order_close(&mut order);
+            assert_eq!(order.current, 3); // SessionOrderGate.CurrentOrdinal
+            assert_eq!(tc_order_enter(&mut order, queue, 3, 1), -2);
+            assert_eq!(tc_order_release(&mut order, queue), 0);
+            assert_eq!(order.current, 0);
         }
     }
 
