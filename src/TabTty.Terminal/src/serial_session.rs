@@ -435,16 +435,30 @@ fn empty_com_reads_retry_and_only_faults_stop_transmission() {
     }
 }
 
-// Nonnegative results match SerialReceiveFault. Data and a line failure can
-// belong to the same completion. A timeout never means end-of-stream on COM.
-fn read_disposition(gate: &WriteGate, count: u32, errors: u32, status: u32) -> i32 {
-    let fault = match (status, errors & 3 != 0, errors & 12 != 0) {
-        (0, true, true) => 4,
-        (0, true, false) => 0,
-        (0, false, true) => 1,
-        (0, false, false) => return if count == 0 { -2 } else { -1 },
-        _ => 2,
+// Nonnegative results match SerialReceiveFault in the managed transport.
+#[repr(i32)]
+enum TransferDisposition {
+    BreakInProgress = -3,
+    Retry = -2,
+    Data = -1,
+    Overrun = 0,
+    ParityOrFraming = 1,
+    StatusQuery = 2,
+    OverrunAndParityOrFraming = 4,
+}
+
+fn read_disposition(gate: &WriteGate, count: u32, errors: u32, status: u32) -> TransferDisposition {
+    const OVERRUN: u32 = 0x0001 | 0x0002; // CE_RXOVER | CE_OVERRUN
+    const PARITY_OR_FRAMING: u32 = 0x0004 | 0x0008; // CE_RXPARITY | CE_FRAME
+    let fault = match (status, errors & OVERRUN != 0, errors & PARITY_OR_FRAMING != 0) {
+        (0, true, true) => TransferDisposition::OverrunAndParityOrFraming,
+        (0, true, false) => TransferDisposition::Overrun,
+        (0, false, true) => TransferDisposition::ParityOrFraming,
+        // A timeout never means end-of-stream on COM.
+        (0, false, false) => return if count == 0 { TransferDisposition::Retry } else { TransferDisposition::Data },
+        _ => TransferDisposition::StatusQuery,
     };
+    // Data and a line failure can belong to the same completion.
     tc_serial_write_gate_stop(gate);
     fault
 }
@@ -489,7 +503,7 @@ pub unsafe extern "C" fn tc_serial_transfer_checked(
 ) -> u32 {
     *issued = 0;
     *count = 0;
-    *disposition = -1;
+    *disposition = TransferDisposition::Data as i32;
     *status_error = 0;
     let event = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
     if event.is_null() {
@@ -505,7 +519,7 @@ pub unsafe extern "C" fn tc_serial_transfer_checked(
             return ABORTED;
         }
         if port.breaking {
-            *disposition = -3;
+            *disposition = TransferDisposition::BreakInProgress as i32;
             return ABORTED;
         }
         Some(port)
@@ -564,7 +578,7 @@ pub unsafe extern "C" fn tc_serial_transfer_checked(
         if ClearCommError(device, &mut errors, ptr::null_mut()) == 0 {
             *status_error = GetLastError();
         }
-        *disposition = read_disposition(gate, *count, errors, *status_error);
+        *disposition = read_disposition(gate, *count, errors, *status_error) as i32;
     }
     0
 }
