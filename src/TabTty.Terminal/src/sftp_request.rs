@@ -1,5 +1,6 @@
 //! SFTP v3 request bodies. The channel adapter owns the framed output.
 
+use crate::sftp_reply::Response;
 use crate::ssh_writer::Writer;
 
 #[repr(C)]
@@ -46,21 +47,14 @@ pub(super) const MAX_HANDLE: usize = 256;
 pub(super) const MAX_BLOCK: usize = 32_768;
 pub(super) const MAX_PATH: usize = 32_768;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Response {
-    Status,
-    Handle,
-    Data,
-    Directory,
-    Path,
-    Attributes,
-}
+pub(super) const POSIX_RENAME: &[u8] = b"posix-rename@openssh.com";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Arguments {
-    OnePath,
-    TwoPaths,
+    OnePath(&'static [u32]),
+    TwoPaths { extension: Option<&'static [u8]> },
     OneHandle,
+    HandleAndTimes,
     HandleAndCount,
     HandleAndBlock,
 }
@@ -91,22 +85,22 @@ pub(super) fn operation(command: i32) -> Option<Operation> {
     use Arguments::*;
     use Response::*;
     let (wire, arguments, mutation, response) = match command {
-        RESOLVE => (16, OnePath, false, Path),
-        STAT => (7, OnePath, false, Attributes),
-        OPEN_DIRECTORY => (11, OnePath, false, Handle),
+        RESOLVE => (16, OnePath(&[]), false, Path),
+        STAT => (7, OnePath(&[]), false, Attributes),
+        OPEN_DIRECTORY => (11, OnePath(&[]), false, Handle),
         READ_DIRECTORY => (12, OneHandle, false, Directory),
-        OPEN_READ => (3, OnePath, false, Handle),
-        CREATE_FILE => (3, OnePath, true, Handle),
+        OPEN_READ => (3, OnePath(&[1, 0]), false, Handle), // READ, no attributes
+        CREATE_FILE => (3, OnePath(&[2 | 8 | 32, 4, 0o600]), true, Handle), // WRITE | CREAT | EXCL
         GET_ATTRIBUTES => (8, OneHandle, false, Attributes),
         READ => (5, HandleAndCount, false, Data),
         WRITE => (6, HandleAndBlock, false, Status),
-        SET_TIME => (10, OneHandle, false, Status),
+        SET_TIME => (10, HandleAndTimes, false, Status),
         CLOSE => (4, OneHandle, false, Status),
-        CREATE_DIRECTORY => (14, OnePath, true, Status),
-        REMOVE_FILE => (13, OnePath, true, Status),
-        REMOVE_DIRECTORY => (15, OnePath, true, Status),
-        RENAME => (18, TwoPaths, true, Status),
-        REPLACE => (200, TwoPaths, true, Status),
+        CREATE_DIRECTORY => (14, OnePath(&[4, 0o700]), true, Status),
+        REMOVE_FILE => (13, OnePath(&[]), true, Status),
+        REMOVE_DIRECTORY => (15, OnePath(&[]), true, Status),
+        RENAME => (18, TwoPaths { extension: None }, true, Status),
+        REPLACE => (200, TwoPaths { extension: Some(POSIX_RENAME) }, true, Status),
         _ => return None,
     };
     Some(Operation { wire, arguments, mutation, response })
@@ -131,17 +125,23 @@ fn build(
         return body.number(3);
     }
     let op = operation.ok_or(-1)?;
-    if args.command == REPLACE && args.can_replace != 1 {
+    use Arguments::*;
+    let extension = match op.arguments {
+        TwoPaths { extension } => extension,
+        _ => None,
+    };
+    if extension.is_some() && args.can_replace != 1 {
         return Err(-3);
     }
     plan.mutation = op.mutation as i32;
     plan.file_data = op.file_data() as i32;
-    use Arguments::*;
     match op.arguments {
-        OneHandle | HandleAndCount | HandleAndBlock if target.len() > MAX_HANDLE => return Err(-1),
-        OnePath | TwoPaths if target.contains(&0) => return Err(-2),
-        TwoPaths if data.contains(&0) => return Err(-2),
-        OnePath | OneHandle | HandleAndCount if !data.is_empty() => return Err(-1),
+        OnePath(_) | TwoPaths { .. } if target.contains(&0) => return Err(-2),
+        TwoPaths { .. } if data.contains(&0) => return Err(-2),
+        OneHandle | HandleAndTimes | HandleAndCount | HandleAndBlock
+            if target.len() > MAX_HANDLE => return Err(-1),
+        TwoPaths { .. } | HandleAndBlock => (),
+        _ if !data.is_empty() => return Err(-1),
         _ => (),
     }
     body.bytes(&[op.wire])?;
@@ -149,15 +149,20 @@ fn build(
         return Err(-1);
     }
     body.number(id)?;
-    if args.command == REPLACE {
-        body.string(b"posix-rename@openssh.com")?;
+    if let Some(name) = extension {
+        body.string(name)?;
     }
     body.string(target)?;
-    if op.arguments == TwoPaths {
-        return body.string(data);
-    }
-    match args.command {
-        SET_TIME => {
+    match op.arguments {
+        OnePath(words) => {
+            for &word in words {
+                body.number(word)?;
+            }
+            Ok(())
+        }
+        TwoPaths { .. } => body.string(data),
+        OneHandle => Ok(()),
+        HandleAndTimes => {
             let accessed = if args.has_accessed != 0 {
                 args.accessed
             } else {
@@ -167,7 +172,7 @@ fn build(
             body.number(u32::try_from(accessed).map_err(|_| -6)?)?;
             body.number(u32::try_from(args.modified).map_err(|_| -6)?)
         }
-        _ if op.file_data() => {
+        HandleAndCount | HandleAndBlock => {
             if args.offset < 0 {
                 return Err(-4);
             }
@@ -185,22 +190,6 @@ fn build(
                 body.string(data)
             }
         }
-        OPEN_READ => {
-            body.number(1)?;
-            body.number(0)
-        }
-        CREATE_FILE | CREATE_DIRECTORY => {
-            if args.command == CREATE_FILE {
-                body.number(2 | 8 | 32)?; // WRITE | CREAT | EXCL
-            }
-            body.number(4)?; // SSH_FILEXFER_ATTR_PERMISSIONS
-            body.number(if args.command == CREATE_FILE {
-                0o600
-            } else {
-                0o700
-            })
-        }
-        _ => Ok(()),
     }
 }
 
@@ -599,6 +588,29 @@ mod tests {
         assert_eq!(run(CLOSE, b"h", b"extra").err(), Some(-1));
         assert_eq!(run(READ, b"h", b"extra").err(), Some(-1));
         assert_eq!(run(INIT, b"x", &[]).err(), Some(-1));
+    }
+
+    #[test]
+    fn measuring_a_numbered_request_needs_no_id_and_writing_uses_current_input() {
+        use std::ptr::{null, null_mut};
+
+        let mut plan = UNWRITTEN_PLAN;
+        let mut body = [0; 10];
+        let mut call = |command, id, path, len, output, capacity| unsafe {
+            tc_sftp_request(
+                &Parameters { command, ..Parameters::default() },
+                id, path, len, null(), 0, output, capacity, &mut plan,
+            )
+        };
+        let mut path = [b'a'];
+        assert_eq!(call(STAT, 0, path.as_ptr(), 1, null_mut(), 0), 10);
+        path[0] = b'b';
+        assert_eq!(call(STAT, 0, path.as_ptr(), 1, body.as_mut_ptr(), 10), -1);
+        assert_eq!(call(INIT, 1, null(), 0, body.as_mut_ptr(), 10), -1);
+        assert_eq!(call(STAT, 1, null(), 1, body.as_mut_ptr(), 10), -1);
+        assert_eq!(call(STAT, 1, path.as_ptr(), 1, null_mut(), 10), -1);
+        assert_eq!(call(STAT, 1, path.as_ptr(), 1, body.as_mut_ptr(), 10), 10);
+        assert_eq!(body, [7, 0, 0, 0, 1, 0, 0, 0, 1, b'b']);
     }
 
     #[test]

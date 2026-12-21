@@ -1,6 +1,106 @@
 //! SFTP v3 reply bodies. Name bytes are opaque and belong to the original frame.
-use super::sftp_request::{Response, MAX_BLOCK, MAX_BODY, MAX_HANDLE, MAX_PATH};
+use super::sftp_request::{Operation, MAX_BLOCK, MAX_BODY, MAX_HANDLE, MAX_PATH, POSIX_RENAME};
 use super::{ssh_channel::number, ssh_transport::field};
+
+// NativeSftp.Result
+pub(super) const INVALID: i32 = -1;
+const WRONG_VERSION: i32 = -2;
+const VERSION: i32 = 1;
+const REPLACE: i32 = 2;
+const OK: i32 = 3;
+const EOF: i32 = 4;
+const HANDLE: i32 = 5;
+const PAYLOAD: i32 = 6;
+const MISSING: i32 = 7;
+const DENIED: i32 = 8;
+const UNSUPPORTED: i32 = 9;
+const ERROR: i32 = 10;
+
+pub(super) const FXP_VERSION: u8 = 2;
+const STATUS: u8 = 101;
+const FXP_HANDLE: u8 = 102;
+const DATA: u8 = 103;
+const NAME: u8 = 104;
+const ATTRS: u8 = 105;
+
+pub(super) fn version(number: u32, mut fields: &[u8]) -> i32 {
+    if number != 3 {
+        return WRONG_VERSION;
+    }
+    let mut result = VERSION;
+    while !fields.is_empty() {
+        match (field(&mut fields), field(&mut fields)) {
+            (Some(POSIX_RENAME), Some(b"1")) => result = REPLACE,
+            (Some(_), Some(_)) => (),
+            _ => return INVALID,
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Response {
+    Status,
+    Handle,
+    Data,
+    Directory,
+    Path,
+    Attributes,
+}
+
+impl Operation {
+    // A possible header identifies a candidate, not a validated reply.
+    pub(super) fn possible_reply(&self, read_limit: u16, low: u32, high: u32, kind: Option<u8>) -> bool {
+        let fits = |min, max| low <= max && high >= min;
+        let accepts = |wire| kind.is_none() || kind == Some(wire);
+        // STATUS includes the status code and two length-prefixed strings.
+        if accepts(STATUS) && fits(17, if self.file_data() { 4096 } else { MAX_BODY }) {
+            return true;
+        }
+        match self.response {
+            Response::Status => false,
+            Response::Handle => accepts(FXP_HANDLE) && fits(9, 9 + MAX_HANDLE as u32),
+            Response::Data => accepts(DATA) && fits(10, 9 + u32::from(read_limit)),
+            // Count, one nonempty name, a long-name length and attribute flags.
+            Response::Directory | Response::Path => accepts(NAME) && fits(22, MAX_BODY),
+            // Fixed fields come in words. An extension needs a count and two string lengths.
+            Response::Attributes => accepts(ATTRS) &&
+                (fits(9, 9) || fits(13, 13) || fits(17, 17) || fits(21, MAX_BODY)),
+        }
+    }
+}
+
+impl Response {
+    fn status(self, mut fields: &[u8]) -> Option<i32> {
+        let code = number(&mut fields)?;
+        field(&mut fields)?;
+        field(&mut fields)?;
+        if !fields.is_empty() {
+            return None;
+        }
+        Some(match code {
+            0 if self == Self::Status => OK,
+            1 if matches!(self, Self::Data | Self::Directory) => EOF,
+            2 => MISSING,
+            3 => DENIED,
+            8 => UNSUPPORTED,
+            0 | 1 => INVALID,
+            _ => ERROR,
+        })
+    }
+
+    // The header matched this request, including the requested READ limit.
+    pub(super) fn complete(self, kind: u8, fields: &[u8]) -> i32 {
+        match kind {
+            STATUS => self.status(fields).unwrap_or(INVALID),
+            NAME if names(fields, self == Self::Path).is_some() => PAYLOAD,
+            NAME => INVALID,
+            _ if scalar(kind, fields).is_none() => INVALID,
+            FXP_HANDLE => HANDLE,
+            _ => PAYLOAD,
+        }
+    }
+}
 
 fn single_string(mut body: &[u8]) -> Option<&[u8]> {
     let bytes = field(&mut body)?;
@@ -80,16 +180,24 @@ fn names(mut fields: &[u8], resolve: bool) -> Option<()> {
     fields.is_empty().then_some(())
 }
 
-pub(super) fn valid_reply(response: Response, read_limit: u16, mut body: &[u8]) -> bool {
-    match response {
-        Response::Handle => single_string(body).map_or(false, |handle| handle.len() <= MAX_HANDLE),
-        Response::Data => single_string(body).map_or(false, |data| {
-            (1..=read_limit as usize).contains(&data.len())
-        }),
-        Response::Attributes => attributes(&mut body).is_some() && body.is_empty(),
-        Response::Directory | Response::Path => names(body, response == Response::Path).is_some(),
-        Response::Status => false,
+// Completion and subsequent views parse single values identically.
+// A DATA string must occupy the entire body, so it cannot exceed a matched READ.
+fn scalar(kind: u8, mut body: &[u8]) -> Option<Reply> {
+    if kind == ATTRS {
+        let attrs = attributes(&mut body)?;
+        return body.is_empty().then_some(attrs);
     }
+    let bytes = single_string(body)?;
+    match kind {
+        FXP_HANDLE if bytes.len() <= MAX_HANDLE => (),
+        DATA if (1..=MAX_BLOCK).contains(&bytes.len()) => (),
+        _ => return None,
+    }
+    Some(Reply {
+        offset: 9,
+        length: bytes.len() as u32,
+        ..Reply::default()
+    })
 }
 
 #[repr(C)]
@@ -119,19 +227,7 @@ pub unsafe extern "C" fn tc_sftp_reply_view(
     let frame = std::slice::from_raw_parts(bytes, size);
     let mut body = &frame[5..];
     match frame[0] {
-        102 | 103 if cursor == 0 => {
-            let response = if frame[0] == 102 { Response::Handle } else { Response::Data };
-            if !valid_reply(response, MAX_BLOCK as u16, body) {
-                return -1;
-            }
-            *output = Reply {
-                offset: 9,
-                length: (size - 9) as u32,
-                ..Reply::default()
-            };
-            1
-        }
-        104 => {
+        NAME => {
             let count = match name_count(&mut body) {
                 Some(count) => count,
                 None => return -1,
@@ -153,12 +249,12 @@ pub unsafe extern "C" fn tc_sftp_reply_view(
                 None => -1,
             }
         }
-        105 if cursor == 0 => match attributes(&mut body) {
-            Some(attrs) if body.is_empty() => {
-                *output = attrs;
+        kind if cursor == 0 => match scalar(kind, body) {
+            Some(value) => {
+                *output = value;
                 1
             }
-            _ => -1,
+            None => -1,
         },
         _ => -1,
     }
@@ -169,6 +265,25 @@ mod tests {
     use super::super::sftp::*;
 
     use super::super::sftp::test_commands::*;
+
+    #[test]
+    fn status_success_and_end_of_file_depend_on_the_original_request() {
+        for (command, limit, ok, eof) in [
+            (WRITE, 0, 3, -1), (CREATE_DIRECTORY, 0, 3, -1),
+            (READ, 1, -1, 4), (READ_DIRECTORY, 0, -1, 4),
+            (OPEN_READ, 0, -1, -1), (STAT, 0, -1, -1), (RESOLVE, 0, -1, -1),
+        ] {
+            let mut session = ready();
+            for (code, result) in [(0, ok), (1, eof), (2, 7), (3, 8), (8, 9), (42, 10)] {
+                let mut status = [0; 17];
+                status[0] = 101;
+                status[4] = request(&mut session, command, limit) as u8;
+                status[8] = code;
+                assert_eq!(complete(&mut session, &status), result, "command {command}, code {code}");
+                assert_eq!(complete(&mut session, &status), -1);
+            }
+        }
+    }
 
     #[test]
     fn fragmented_listing_preserves_non_utf8_names_and_skips_display_only_long_names() {
@@ -193,6 +308,8 @@ mod tests {
         assert_eq!((first.offset, first.length, first.kind), (13, 2, 2));
         let (_, second) = view(first.next);
         assert_eq!((second.offset, second.length, second.kind), (34, 1, 0));
+        assert_eq!(view(0).1.offset, 13);
+        assert_eq!(view(first.next).1.offset, 34);
         assert_eq!(view(second.next).0, -1);
         assert_eq!(view(u32::MAX).0, -1);
     }
