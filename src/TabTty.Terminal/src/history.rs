@@ -24,6 +24,8 @@ const CURSOR_EXPIRED: i32 = 10;
 // Count work on the calling thread without retaining terminal positions.
 std::thread_local! {
     static ENDPOINT_LOOKUPS: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    #[cfg(test)]
+    static ROW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[no_mangle]
@@ -112,7 +114,15 @@ const ENDPOINT_CAPACITY: usize = 2 * MAX_DEPENDENCIES + 1;
 
 struct HistoryEndpoints<'a> {
     model: &'a Model,
+    archive: &'a Archive,
     positions: std::cell::RefMut<'a, EndpointMap>,
+    // Only the current operation may borrow physical rows. Keep them ordered
+    // by index so different offsets and endpoint roles can share a row.
+    rows: [(usize, Option<&'a Row>); ENDPOINT_CAPACITY],
+    row_count: usize,
+    // A search can advance through more rows than there are endpoints.
+    // Only hold its current candidate until the next point is selected.
+    candidate: Option<(usize, &'a Row)>,
     protected: ProtectedSlots,
 }
 
@@ -125,16 +135,178 @@ impl Drop for HistoryEndpoints<'_> {
 
 impl<'a> HistoryEndpoints<'a> {
     fn new(model: &'a Model) -> Result<Self, i32> {
-        let positions = model.prepared_history_index()?.endpoints.try_borrow_mut().map_err(|_| BUSY)?;
-        Ok(Self { model, positions, protected: ProtectedSlots::default() })
+        let archive = model.prepared_history_index()?;
+        let positions = archive.endpoints.try_borrow_mut().map_err(|_| BUSY)?;
+        Ok(Self { model, archive, positions, rows: [(0, None); ENDPOINT_CAPACITY], row_count: 0,
+            candidate: None, protected: ProtectedSlots::default() })
+    }
+
+    fn row_slot(&self, index: usize) -> Result<usize, usize> {
+        self.rows[..self.row_count].binary_search_by_key(&index, |&(at, _)| at)
+    }
+
+    fn row(&self, index: usize) -> Result<&'a Row, i32> {
+        if let Some((at, row)) = self.candidate {
+            if at == index { return Ok(row); }
+        }
+        match self.row_slot(index) {
+            Ok(slot) => self.rows[slot].1.ok_or(1),
+            Err(_) => self.model.history_row(index),
+        }
+    }
+
+    fn remember(&mut self, index: usize, row: &'a Row) -> Result<(), i32> {
+        if let Err(slot) = self.row_slot(index) {
+            if self.row_count == self.rows.len() { return Err(RESOURCE); }
+            self.rows.copy_within(slot..self.row_count, slot + 1);
+            self.rows[slot] = (index, Some(row));
+            self.row_count += 1;
+        }
+        Ok(())
+    }
+
+    fn candidate_row(&mut self, index: usize) -> Result<&'a Row, i32> {
+        let row = self.row(index)?;
+        self.candidate = Some((index, row));
+        Ok(row)
+    }
+
+    fn line_at(&mut self, index: usize) -> Result<(usize, usize), i32> {
+        let line = self.candidate_row(index)?.logical.id;
+        self.archive.line(line)?.ok_or(RANGE_EVICTED)
+    }
+
+    fn context_start(&mut self, mut first: usize, context: usize) -> Result<usize, i32> {
+        for _ in 0..context {
+            if first == 0 { break; }
+            first = self.line_at(first - 1)?.0;
+        }
+        Ok(first)
+    }
+
+    fn point_at(&mut self, index: usize, endpoint: Endpoint) -> Result<HistoryPoint, i32> {
+        let row = self.candidate_row(index)?;
+        let offset = match endpoint {
+            Endpoint::Start => 0,
+            Endpoint::End => row.history_text().len(),
+        };
+        Ok(HistoryPoint::at(row, offset))
+    }
+
+    fn resolve_row(&mut self, index: usize, endpoint: Endpoint) -> Result<HistoryLocation, i32> {
+        let point = self.point_at(index, endpoint)?;
+        self.resolve(point, endpoint)
     }
 
     fn resolve(&mut self, point: HistoryPoint, endpoint: Endpoint) -> Result<HistoryLocation, i32> {
-        use std::collections::hash_map::Entry;
-        match self.positions.entry((point, endpoint)) {
-            Entry::Occupied(entry) => Ok(*entry.get()),
-            Entry::Vacant(entry) => Ok(*entry.insert(self.model.locate(point, endpoint)?)),
+        if let Some(location) = self.positions.get(&(point, endpoint)) { return Ok(*location); }
+        let (location, row) = self.locate(point, endpoint)?;
+        self.remember(location.row, row)?;
+        self.positions.insert((point, endpoint), location);
+        Ok(location)
+    }
+
+    fn retirement_status(&self, anchor: JoinAnchor) -> i32 {
+        // A logical line can outlive its physical head. A continuation
+        // still indexed under its physical ID is also evidence of survival.
+        match self.archive.line(anchor.row) {
+            Ok(Some((first, _))) => match self.row(first) {
+                Ok(row) if row.id == anchor.row => RANGE_CHANGED,
+                Ok(_) => RANGE_EVICTED,
+                Err(error) => error,
+            },
+            Ok(None) => RANGE_EVICTED,
+            Err(error) => error,
         }
+    }
+
+    fn locate(&self, point: HistoryPoint, endpoint: Endpoint) -> Result<(HistoryLocation, &'a Row), i32> {
+        let archive = self.archive;
+        ENDPOINT_LOOKUPS.with(|count| count.set(count.get().wrapping_add(1)));
+        let (mut first, mut last) = match archive.line(point.line) {
+            Ok(Some(bounds)) => bounds,
+            missing @ (Ok(None) | Err(RANGE_CHANGED)) => {
+                let table = self.model.history.observations().borrow();
+                if let Some(anchor) = table.head(point.line) {
+                    return Err(self.retirement_status(anchor));
+                }
+                return Err(missing.err().unwrap_or_else(|| table.missing_line_status(point.line)));
+            }
+            Err(error) => return Err(error),
+        };
+        let (line_first, line_last) = (first, last);
+        // Keep the row at the current upper bound when the search narrows.
+        let mut upper = None;
+        while first < last {
+            let middle = first + (last - first) / 2;
+            let row = self.row(middle)?;
+            let stop = row.logical.utf16 + row.history_text().len() as i64;
+            if stop < point.offset || (endpoint == Endpoint::Start && stop == point.offset) { first = middle + 1; }
+            else { last = middle; upper = Some(row); }
+        }
+        let row = match upper { Some(row) => row, None => self.row(first)? };
+        if first == line_first && point.offset < row.logical.utf16 { return Err(RANGE_EVICTED); }
+        let offset = point.offset.checked_sub(row.logical.utf16).ok_or(RANGE_CHANGED)?;
+        if !(0..=row.history_text().len() as i64).contains(&offset) { return Err(RANGE_CHANGED); }
+        let offset = offset as usize;
+        // A saved UTF-16 offset may now fall inside a replacement cluster.
+        if !row.stored_at(offset).boundary { return Err(RANGE_CHANGED); }
+        // The end belongs to the preceding fragment, but zero-length
+        // continuations can put its explicit break on the last fragment.
+        let break_revision = if endpoint == Endpoint::End && line_last + 1 < self.model.history_len() && offset == row.history_text().len() {
+            let tail = if first == line_last { row } else { self.row(line_last)? };
+            (!tail.soft && point.offset == tail.logical.utf16 + tail.history_text().len() as i64)
+                .then_some(tail.break_revision)
+        } else { None };
+        Ok((HistoryLocation { point, row: first, offset, line_first, break_revision }, row))
+    }
+
+    fn aggregate(&self, mut start: usize, end: usize) -> Result<HistoryProof, i32> {
+        let mut result = HistoryProof::EMPTY;
+        if start > end || end > self.model.history_len() {
+            return Err(1);
+        }
+        if start < self.model.history.len() {
+            let archived_end = end.min(self.model.history.len());
+            result = self.archive.archived_proof(start, archived_end);
+            start = archived_end;
+        }
+        for index in start..end {
+            result = result.append(whole(self.row(index)?, self.archive.bases));
+        }
+        Ok(result)
+    }
+
+    fn range_proof(&self, bounds: HistoryBounds, hard_end: bool)
+        -> Result<(HistoryProof, Option<JoinAnchor>), i32>
+    {
+        let (first, from) = (bounds.start.row, bounds.start.offset);
+        let (last, to) = (bounds.end.row, bounds.end.offset);
+        let bases = self.archive.bases;
+        let row = self.row(first)?;
+        let part = |row: &Row, from: usize, to: usize| {
+            if from > to || to > row.history_text().len() { return Err(1); }
+            Ok(fragment(row, bases, from, to))
+        };
+        let newline = |revision| HistoryProof::text(bases, &[10], revision);
+        let mut proof = if first > last && bounds.start.point == bounds.end.point {
+            HistoryProof::EMPTY
+        } else if first > last || first == last && from > to {
+            return Err(RANGE_CHANGED);
+        } else if first == last {
+            part(row, from, to)?
+        } else {
+            let last_row = self.row(last)?;
+            let mut leading = part(row, from, row.history_text().len())?;
+            if !row.soft { leading = leading.append(newline(row.break_revision)); }
+            let mut trailing = part(last_row, 0, to)?;
+            trailing.revision = trailing.revision.max(last_row.entry_revision);
+            leading.append(self.aggregate(first + 1, last)?).append(trailing)
+        };
+        if hard_end {
+            proof = proof.append(newline(bounds.end.break_revision.ok_or(RANGE_CHANGED)?));
+        }
+        Ok((proof, Model::occurrence_anchor(row, bounds, hard_end)))
     }
 
     fn bounds(&mut self, start: HistoryPoint, end: HistoryPoint) -> Result<HistoryBounds, i32> {
@@ -149,46 +321,50 @@ impl<'a> HistoryEndpoints<'a> {
         } else { None };
         let result = self.bounds(range.start, range.end).and_then(|bounds| {
             // Identical glyphs from one input batch also share a revision.
-            if self.model.occurrence_anchor(bounds, range.end_boundary != 0)? != observed { return Err(RANGE_CHANGED); }
-            self.model.check_history_proof(bounds, range)?;
+            let (proof, anchor) = self.range_proof(bounds, range.end_boundary != 0)?;
+            if anchor != observed || !range.proof.matches(proof) { return Err(RANGE_CHANGED); }
             Ok(bounds)
         });
         match (result, observed) {
             (Err(RANGE_CHANGED | RANGE_EVICTED | CURSOR_EXPIRED), Some(anchor)) =>
-                Err(self.model.retirement_status(anchor)),
+                Err(self.retirement_status(anchor)),
             (result, _) => result,
         }
     }
 
-    fn tail(&mut self, target: PageTarget, last: usize, end: usize, limit: usize, byte_limit: u32) -> Result<HistoryBounds, i32> {
-        let model = self.model;
-        let last_row = model.history_row(last)?;
+    fn tail(&mut self, target: PageTarget, last: usize, end: Option<usize>, limit: usize, byte_limit: u32) -> Result<HistoryBounds, i32> {
+        let last_row = self.row(last)?;
+        self.remember(last, last_row)?;
+        let end = end.unwrap_or_else(|| last_row.history_text().len());
+        let mut first = (last, last_row);
         let end_point = HistoryPoint::at(last_row, end);
         let mut start = end_point;
         let mut remaining = byte_limit;
         for index in (last.saturating_add(1).saturating_sub(limit)..=last).rev() {
-            let row = if index == last { last_row } else { model.history_row(index)? };
+            let row = if index == last { last_row } else { self.row(index)? };
             let to = if index == last { end } else { row.history_text().len() };
             let offset = suffix_start(row, to, &mut remaining);
-            if offset == 0 || offset < to {
-                start = HistoryPoint::at(row, offset);
+            let from = if offset == 0 || offset < to {
+                offset
             } else if remaining == byte_limit && HistoryPoint::at(row, to) == end_point {
                 // Only empty soft fragments follow this excluded cluster.
                 // An Earlier reference can name it for a larger request.
                 if matches!(target, PageTarget::Latest) { return Err(RESOURCE); }
-                let span = row.spans(0, to).next_back().ok_or(RESOURCE)?;
-                start = HistoryPoint::at(row, span.start);
-            }
+                row.spans(0, to).next_back().ok_or(RESOURCE)?.start
+            } else { break };
+            first = (index, row);
+            start = HistoryPoint::at(row, from);
             if offset != 0 { break; }
         }
+        self.remember(first.0, first.1)?;
         self.bounds(start, end_point)
     }
 
     fn range_from_bounds(&mut self, bounds: HistoryBounds, include_break: bool) -> Result<HistoryRange, i32> {
         let hard_end = include_break && bounds.end.break_revision.is_some();
-        let proof = self.model.range_proof(bounds, hard_end)?;
+        let (proof, anchor) = self.range_proof(bounds, hard_end)?;
         let start = bounds.start;
-        let (slot, generation) = if let Some(anchor) = self.model.occurrence_anchor(bounds, hard_end)? {
+        let (slot, generation) = if let Some(anchor) = anchor {
             let key = self.model.history.observations().borrow_mut().record_anchor(start.point, anchor, &self.protected);
             self.protected.insert(key.0);
             key
@@ -198,27 +374,25 @@ impl<'a> HistoryEndpoints<'a> {
     }
 
     fn match_context(&mut self, line: i64, context: usize, verified: HistoryBounds) -> Result<HistoryRange, i32> {
-        let model = self.model;
-        let (mut left, mut right) = model.history_line(line)?.ok_or(RANGE_EVICTED)?;
-        for _ in 0..context {
-            if left > 0 { left = model.history_line(model.history_row(left - 1)?.logical.id)?.ok_or(RANGE_EVICTED)?.0; }
-            if right < verified.end.row {
-                right = model.history_line(model.history_row(right + 1)?.logical.id)?.ok_or(RANGE_EVICTED)?.1;
-            }
-        }
+        let (first, mut right) = self.archive.line(line)?.ok_or(RANGE_EVICTED)?;
+        let left = self.context_start(first, context)?;
         // Empty soft fragments can precede the resolved start at exactly
         // the same logical point. A newly inserted prefix cannot.
         let start = if left <= verified.start.row {
-            if left < verified.start.row && model.point_at(left, 0)? != verified.start.point {
+            if left < verified.start.row && self.point_at(left, Endpoint::Start)? != verified.start.point {
                 return Err(RANGE_CHANGED);
             }
             verified.start
         } else {
-            self.resolve(model.point_at(left, 0)?, Endpoint::Start)?
+            self.resolve_row(left, Endpoint::Start)?
         };
+        for _ in 0..context {
+            if right >= verified.end.row { break; }
+            right = self.line_at(right + 1)?.1;
+        }
         let fixed_end = right >= verified.end.row;
         let end = if fixed_end { verified.end }
-            else { self.resolve(model.point_at(right, model.history_row(right)?.history_text().len())?, Endpoint::End)? };
+            else { self.resolve_row(right, Endpoint::End)? };
         self.range_from_bounds(HistoryBounds { start, end }, !fixed_end)
     }
 }
@@ -1420,6 +1594,8 @@ impl Model {
     }
 
     fn history_row(&self, index: usize) -> Result<&Row, i32> {
+        #[cfg(test)]
+        ROW_READS.set(ROW_READS.get() + 1);
         if index < self.history.len() {
             self.history.get(index)
         } else {
@@ -1433,85 +1609,9 @@ impl Model {
 
     fn history_len(&self) -> usize { self.history.len() + self.normal_rows().len() }
 
-    fn retirement_status(&self, anchor: JoinAnchor) -> i32 {
-        // A logical line can outlive its physical head. A continuation
-        // still indexed under its physical ID is also evidence of survival.
-        match self.history_line(anchor.row) {
-            Ok(Some((first, _))) => match self.history_row(first) {
-                Ok(row) if row.id == anchor.row => RANGE_CHANGED,
-                Ok(_) => RANGE_EVICTED,
-                Err(error) => error,
-            },
-            Ok(None) => RANGE_EVICTED,
-            Err(error) => error,
-        }
-    }
-
-    fn locate(&self, point: HistoryPoint, endpoint: Endpoint) -> Result<HistoryLocation, i32> {
-        ENDPOINT_LOOKUPS.with(|count| count.set(count.get().wrapping_add(1)));
-        let (mut first, mut last) = match self.history_line(point.line) {
-            Ok(Some(bounds)) => bounds,
-            missing @ (Ok(None) | Err(RANGE_CHANGED)) => {
-                let table = self.history.observations().borrow();
-                if let Some(anchor) = table.head(point.line) {
-                    return Err(self.retirement_status(anchor));
-                }
-                return Err(missing.err().unwrap_or_else(|| table.missing_line_status(point.line)));
-            }
-            Err(error) => return Err(error),
-        };
-        let (line_first, line_last) = (first, last);
-        if point.offset < self.history_row(first)?.logical.utf16 { return Err(RANGE_EVICTED); }
-        while first < last {
-            let middle = first + (last - first) / 2;
-            let row = self.history_row(middle)?;
-            let stop = row.logical.utf16 + row.history_text().len() as i64;
-            if stop < point.offset || (endpoint == Endpoint::Start && stop == point.offset) { first = middle + 1; }
-            else { last = middle; }
-        }
-        let row = self.history_row(first)?;
-        let offset = point.offset.checked_sub(row.logical.utf16).ok_or(RANGE_CHANGED)?;
-        if !(0..=row.history_text().len() as i64).contains(&offset) { return Err(RANGE_CHANGED); }
-        let offset = offset as usize;
-        // A saved UTF-16 offset may now fall inside a replacement cluster.
-        if !row.stored_at(offset).boundary { return Err(RANGE_CHANGED); }
-        // The end belongs to the preceding fragment, but zero-length
-        // continuations can put its explicit break on the last fragment.
-        let break_revision = if endpoint == Endpoint::End && line_last + 1 < self.history_len() && offset == row.history_text().len() {
-            let tail = self.history_row(line_last)?;
-            (!tail.soft && point.offset == tail.logical.utf16 + tail.history_text().len() as i64)
-                .then_some(tail.break_revision)
-        } else { None };
-        Ok(HistoryLocation { point, row: first, offset, line_first, break_revision })
-    }
-
+    #[cfg(test)]
     fn point_at(&self, row: usize, offset: usize) -> Result<HistoryPoint, i32> {
         Ok(HistoryPoint::at(self.history_row(row)?, offset))
-    }
-
-    fn range_proof(&self, bounds: HistoryBounds, hard_end: bool) -> Result<HistoryProof, i32> {
-        let (first, from) = (bounds.start.row, bounds.start.offset);
-        let (last, to) = (bounds.end.row, bounds.end.offset);
-        let bases = self.prepared_history_index()?.bases;
-        let newline = |revision| HistoryProof::text(bases, &[10], revision);
-        let mut proof = if first > last && bounds.start.point == bounds.end.point {
-            HistoryProof::EMPTY
-        } else if first > last || first == last && from > to {
-            return Err(RANGE_CHANGED);
-        } else if first == last {
-            self.history_fragment(first, from, to)?
-        } else {
-            let row = self.history_row(first)?;
-            let mut leading = self.history_fragment(first, from, row.history_text().len())?;
-            if !row.soft { leading = leading.append(newline(row.break_revision)); }
-            let mut trailing = self.history_fragment(last, 0, to)?;
-            trailing.revision = trailing.revision.max(self.history_row(last)?.entry_revision);
-            leading.append(self.history_aggregate(first + 1, last)?).append(trailing)
-        };
-        if hard_end {
-            proof = proof.append(newline(bounds.end.break_revision.ok_or(RANGE_CHANGED)?));
-        }
-        Ok(proof)
     }
 
     #[cfg(test)]
@@ -1521,22 +1621,16 @@ impl Model {
         endpoints.range_from_bounds(bounds, true)
     }
 
-    fn occurrence_anchor(&self, bounds: HistoryBounds, hard_end: bool) -> Result<Option<JoinAnchor>, i32> {
+    fn occurrence_anchor(row: &Row, bounds: HistoryBounds, hard_end: bool) -> Option<JoinAnchor> {
         let start = bounds.start;
-        if start.point == bounds.end.point && !hard_end { return Ok(None); }
-        let row = self.history_row(start.row)?;
+        if start.point == bounds.end.point && !hard_end { return None; }
         // A leading break follows the final fragment, independently of
         // changes to the length or retention of preceding text.
-        if start.offset == row.history_text().len() { return Ok(Some(JoinAnchor::hard_break(row))); }
+        if start.offset == row.history_text().len() { return Some(JoinAnchor::hard_break(row)); }
         // The logical line ID identifies the first cell, but not a
         // break on an empty continuation at the same offset.
-        if start.point.offset == 0 { return Ok(None); }
-        Ok(Some(JoinAnchor::at(row, start.offset)))
-    }
-
-    fn check_history_proof(&self, bounds: HistoryBounds, range: &HistoryRange) -> Result<(), i32> {
-        if !range.proof.matches(self.range_proof(bounds, range.end_boundary != 0)?) { return Err(RANGE_CHANGED); }
-        Ok(())
+        if start.point.offset == 0 { return None; }
+        Some(JoinAnchor::at(row, start.offset))
     }
 
     #[cfg(test)]
@@ -1548,8 +1642,8 @@ impl Model {
         cancelled: &std::sync::atomic::AtomicU32) -> Result<(), i32>
     {
         let deadline = Instant::now() + Duration::from_millis(u64::from(milliseconds));
-        if self.prepared_history_index()?.prepared_generation != self.generation { return Err(BUSY); }
         let mut endpoints = HistoryEndpoints::new(self)?;
+        if endpoints.archive.prepared_generation != self.generation { return Err(BUSY); }
         for range in ranges {
             if cancelled.load(std::sync::atomic::Ordering::Relaxed) != 0 || Instant::now() >= deadline {
                 return Err(BUSY);
@@ -1573,8 +1667,7 @@ impl Model {
         let (bounds, range) = if let Some(range) = requested {
             (endpoints.verified(range)?, *range)
         } else {
-            let end = self.history_row(count - 1)?.history_text().len();
-            let tail = endpoints.tail(PageTarget::Latest, count - 1, end, fragments.len(), byte_limit)?;
+            let tail = endpoints.tail(PageTarget::Latest, count - 1, None, fragments.len(), byte_limit)?;
             (tail, endpoints.range_from_bounds(tail, true)?)
         };
         let end_at = (bounds.end.row, bounds.end.offset);
@@ -1598,9 +1691,9 @@ impl Model {
         let mut json = output_budget;
         page.range = range;
         page.flags = PAGE_HAS_RANGE;
-        let first_retained = self.history_row(0)?.logical;
+        let first_retained = endpoints.row(0)?.logical;
         for index in first..=last {
-            let row = self.history_row(index)?;
+            let row = endpoints.row(index)?;
             let from = if index == first { offset } else { 0 };
             let to = if index == last { end } else { row.history_text().len() };
             if page.count as usize == fragments.len() || json < FRAGMENT_COST {
@@ -1635,13 +1728,13 @@ impl Model {
         // the preceding content, leaving the break with the current page.
         let start = bounds.start;
         let previous = if start.offset != 0 {
-            Some((start.row, start.offset))
+            Some((start.row, Some(start.offset)))
         } else {
             let edge = if start.row > start.line_first {
                 endpoints.resolve(start.point, Endpoint::End)?
             } else { start };
-            if edge.offset != 0 { Some((edge.row, edge.offset)) }
-            else if edge.row > 0 { Some((edge.row - 1, self.history_row(edge.row - 1)?.history_text().len())) }
+            if edge.offset != 0 { Some((edge.row, Some(edge.offset))) }
+            else if edge.row > 0 { Some((edge.row - 1, None)) }
             else { None }
         };
         if let Some((earlier, end)) = previous {
@@ -1662,24 +1755,22 @@ impl Model {
         if milliseconds == 0 { return Err(BUSY); }
         let slice_deadline = Instant::now() + Duration::from_millis(u64::from(milliseconds.min(20)));
         let last_index = self.history_len().checked_sub(1).ok_or(RANGE_EVICTED)?;
-        let (start, end) = if let Some(checkpoint) = checkpoint { (checkpoint.position, checkpoint.end) }
-            else { (self.point_at(0, 0)?, self.point_at(last_index, self.history_row(last_index)?.history_text().len())?) };
         // Search interval, context prefix and the end of the captured window.
         let mut endpoints = HistoryEndpoints::new(self)?;
         let (bounds, remaining) = if let Some(cursor) = checkpoint {
             (endpoints.verified(&cursor.range())?, cursor.remaining)
         } else {
-            let bounds = endpoints.bounds(start, end)?;
+            let bounds = HistoryBounds {
+                start: endpoints.resolve_row(0, Endpoint::Start)?,
+                end: endpoints.resolve_row(last_index, Endpoint::End)?,
+            };
             (bounds, endpoints.range_from_bounds(bounds, false)?.proof)
         };
+        let (start, end) = (bounds.start.point, bounds.end.point);
         let (first, offset) = (bounds.start.row, bounds.start.offset);
         let (last, end_offset) = (bounds.end.row, bounds.end.offset);
-        let mut context_first = bounds.start.line_first;
-        for _ in 0..context {
-            if context_first == 0 { break; }
-            context_first = self.history_line(self.history_row(context_first - 1)?.logical.id)?.ok_or(RANGE_EVICTED)?.0;
-        }
-        let context_start = self.point_at(context_first, 0)?;
+        let context_first = endpoints.context_start(bounds.start.line_first, context)?;
+        let context_start = endpoints.point_at(context_first, Endpoint::Start)?;
         let context_prefix = if context_start == start { None }
             else {
                 let prefix = endpoints.bounds(context_start, start)?;
@@ -1691,7 +1782,7 @@ impl Model {
         let mut part: Option<SearchPart> = None;
         for index in first..=last.min(first + SEARCH_ROWS - 1) {
             if index > first && Instant::now() >= slice_deadline { break; }
-            let row = self.history_row(index)?;
+            let row = endpoints.row(index)?;
             let from = if index == first { offset } else { 0 };
             let to = if index == last { end_offset } else { row.history_text().len() };
             let cut = prefix_end(row, from, to, &mut utf8, None);
@@ -1699,7 +1790,7 @@ impl Model {
             let current = part.get_or_insert_with(|| SearchPart { start: HistoryPoint::at(row, from), ..SearchPart::default() });
             current.push(row, from, cut);
             covered = HistoryPoint::at(row, cut);
-            progress = if cut < to { covered } else if index == last { end } else { self.point_at(index + 1, 0)? };
+            progress = if cut < to { covered } else if index == last { end } else { endpoints.point_at(index + 1, Endpoint::Start)? };
             overlap_start = if cut < to { (index, cut) } else { (index + 1, 0) };
             if cut == to && (!row.soft || index == last) {
                 let mut finished = part.take().unwrap();
@@ -1714,7 +1805,7 @@ impl Model {
             partial.next = progress;
             let (mut index, mut from) = overlap_start;
             while index <= last && partial.text.len() - partial.owned < query_length - 1 {
-                let row = self.history_row(index)?;
+                let row = endpoints.row(index)?;
                 if row.logical.id != partial.start.line { break; }
                 let to = if index == last { end_offset } else { row.history_text().len() };
                 let units = query_length - 1 - (partial.text.len() - partial.owned);
@@ -1820,51 +1911,27 @@ impl Model {
         })
     }
 
-    pub fn history_line(&self, line: i64) -> Result<Option<(usize, usize)>, i32> {
-        let archive = self.prepared_history_index()?;
-        let mut bounds = archive.lines.get(&line).map(LineEntry::bounds).transpose()?.map(|(first, last)| {
+    #[cfg(test)]
+    fn history_aggregate(&self, start: usize, end: usize) -> Result<HistoryProof, i32> {
+        HistoryEndpoints::new(self)?.aggregate(start, end)
+    }
+
+}
+
+impl Archive {
+    fn line(&self, line: i64) -> Result<Option<(usize, usize)>, i32> {
+        let mut bounds = self.lines.get(&line).map(LineEntry::bounds).transpose()?.map(|(first, last)| {
             (
-                (first - archive.head) as usize,
-                (last - archive.head) as usize,
+                (first - self.head) as usize,
+                (last - self.head) as usize,
             )
         });
-        if let Some(entry) = archive.page.get(&line) {
+        if let Some(entry) = self.page.get(&line) {
             let (first, last) = entry.bounds()?;
-            let count = self.history.len();
+            let count = self.count();
             bounds = Some((bounds.map_or(first + count, |old| old.0), last + count));
         }
         Ok(bounds)
-    }
-
-    fn history_aggregate(&self, mut start: usize, end: usize) -> Result<HistoryProof, i32> {
-        let archive = self.prepared_history_index()?;
-        let mut result = HistoryProof::EMPTY;
-        if start > end || end > self.history.len() + self.normal_rows().len() {
-            return Err(1);
-        }
-        if start < self.history.len() {
-            let archived_end = end.min(self.history.len());
-            result = archive.archived_proof(start, archived_end);
-            start = archived_end;
-        }
-        for index in start..end {
-            result = result.append(whole(self.history_row(index)?, archive.bases));
-        }
-        Ok(result)
-    }
-
-    fn history_fragment(
-        &self,
-        index: usize,
-        from: usize,
-        to: usize,
-    ) -> Result<HistoryProof, i32> {
-        let archive = self.prepared_history_index()?;
-        let row = self.history_row(index)?;
-        if from > to || to > row.history_text().len() {
-            return Err(1);
-        }
-        Ok(fragment(row, archive.bases, from, to))
     }
 }
 
@@ -3121,6 +3188,64 @@ mod tests {
         assert_eq!(model.verify_history_range(&range), Err(BUSY));
         model.prepare_history([31337, 65537], false).unwrap();
         assert_eq!(model.verify_history_range(&range), Err(RANGE_CHANGED));
+    }
+
+    #[test]
+    fn changed_occurrence_reuses_its_boundary_row_for_retirement() {
+        let mut model = Model::new(8, 1, 500, 1);
+        model.feed(0, b"line", 0).unwrap();
+        prepare(&mut model);
+        let range = model.history_range(model.point_at(0, 1).unwrap(), model.point_at(0, 4).unwrap()).unwrap();
+        model.feed(0, b"\x08X", 0).unwrap();
+        prepare(&mut model);
+        ROW_READS.set(0);
+        assert_eq!(model.verify_history_range(&range), Err(RANGE_CHANGED));
+        assert_eq!(ROW_READS.get(), 1);
+    }
+
+    #[test]
+    fn initial_search_reuses_its_boundary_row_for_both_points_and_text() {
+        let mut model = Model::new(8, 1, 500, 1);
+        model.feed(0, b"Q", 0).unwrap();
+        prepare(&mut model);
+        ROW_READS.set(0);
+        let window = model.capture_history_search(None, 1, 0, 100).unwrap();
+        assert_eq!(window.parts[0].text, [b'Q' as u16]);
+        assert_eq!(ROW_READS.get(), 1);
+    }
+
+    #[test]
+    fn latest_page_reuses_the_row_found_during_tail_selection() {
+        let mut model = Model::new(8, 1, 500, 1);
+        model.feed(0, b"line", 0).unwrap();
+        prepare(&mut model);
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 1];
+        ROW_READS.set(0);
+        let page = model.read_history_page(None, None, 256, 384 * 1024, &mut buffer).unwrap();
+        assert_eq!(page.count, 1);
+        assert_eq!(ROW_READS.get(), 1);
+    }
+
+    #[test]
+    fn publication_reuses_boundary_rows_for_every_occurrence_of_a_range() {
+        let mut model = Model::new(8, 6, 500, 1);
+        model.feed(0, b"line\r\nmiddle\r\nend", 0).unwrap();
+        prepare(&mut model);
+        let cancel = std::sync::atomic::AtomicU32::new(0);
+        for last in [0, 2] {
+            let start = model.point_at(0, 0).unwrap();
+            let end = model.point_at(last, 3).unwrap();
+            let range = model.history_range(start, end).unwrap();
+            for count in [1, MAX_DEPENDENCIES] {
+                ROW_READS.set(0);
+                let lookups = tc_history_endpoint_lookups();
+                model.verify_history_ranges(&[range; MAX_DEPENDENCIES][..count], 100, &cancel).unwrap();
+                assert_eq!(tc_history_endpoint_lookups() - lookups, 2);
+                // Only the middle row of the three-line range needs a read per proof.
+                let limit = if last == 0 { 1 } else { 2 + count };
+                assert!(ROW_READS.get() <= limit, "last {last}, count {count}: {} reads", ROW_READS.get());
+            }
+        }
     }
 
     #[test]
@@ -6105,7 +6230,7 @@ mod tests {
         assert!(model.history.terminal_pending().0 > 0);
         assert_scrollback_totals(&model);
         assert_eq!(model.prepare_history(bases, false), Ok(4));
-        assert_eq!(model.history_line(original[0]), Ok(Some((0, 3))));
+        assert_eq!(model.prepared_history_index().unwrap().line(original[0]), Ok(Some((0, 3))));
         model.resize(4, 4).unwrap();
         assert_eq!(model.screen.iter().map(|row| row.id).collect::<Vec<_>>(), original);
         assert_scrollback_totals(&model);

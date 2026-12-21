@@ -97,6 +97,12 @@ impl Handle {
     }
 
     fn search(&self, query: &str) -> Vec<HistoryPoint> {
+        self.search_with_context(query, || {}).into_iter().map(|(point, _)| point).collect()
+    }
+
+    fn search_with_context(&self, query: &str, mut before_completion: impl FnMut())
+        -> Vec<(HistoryPoint, HistoryRange)>
+    {
         const SEARCH_HAS_NEXT: u32 = 1 << 2;
         struct Window(*mut HistorySearchWindow);
         impl Drop for Window {
@@ -141,6 +147,7 @@ impl Handle {
                     ),
                     0
                 );
+                before_completion();
                 assert_eq!(
                     tc_history_search_complete(
                         self.0,
@@ -157,7 +164,7 @@ impl Handle {
                 for result in &results[..page.count as usize] {
                     let m = result.assume_init_ref();
                     assert_eq!(slice::from_raw_parts(m.text, m.length as usize), units);
-                    found.push(m.position);
+                    found.push((m.position, m.context));
                 }
                 if page.flags & SEARCH_HAS_NEXT == 0 {
                     return found;
@@ -341,6 +348,35 @@ fn a_prepared_reflow_rechecks_allowance_before_changing_rows_or_charges() {
     assert_eq!(after_quota - after, 20 * cell_overhead);
     assert_eq!(h.rows().iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
         ["ABCD", "EFGH", "ijkl"]);
+}
+
+#[test]
+fn repeated_multiline_verification_expires_on_overwrite() {
+    let h = Handle::create(8, 3, 100, 0, false);
+    h.receive("line\r\nmiddle\r\nend");
+    let range = h.history().view.range;
+    assert_ne!(range.start.line, range.end.line);
+    assert_eq!(verify(&h, &[range; 203]), 0);
+    h.receive("\x1b[HX");
+    assert_eq!(verify(&h, &[range]), 6);
+    let current = h.history();
+    assert_eq!(current.fragments[0].text, "Xine");
+    assert_eq!(verify(&h, &[range]), 8);
+    assert_eq!(verify(&h, &[current.view.range, range]), 8);
+    assert_eq!(verify(&h, &[current.view.range]), 0);
+}
+
+#[test]
+fn an_append_after_search_does_not_expand_the_captured_context() {
+    let h = Handle::create(8, 3, 100, 0, false);
+    h.receive("Q");
+    let original = h.history().view.range;
+    let results = h.search_with_context("Q", || h.receive("NEW"));
+    assert_eq!(results.len(), 1);
+    let (at, context) = results[0];
+    assert_eq!((at, context.end), (original.start, original.end));
+    assert_eq!(h.page(Some(&context), None, 100, 4096).unwrap().fragments[0].text, "Q");
+    assert_eq!(h.rows()[0].text, "QNEW");
 }
 
 #[test]
