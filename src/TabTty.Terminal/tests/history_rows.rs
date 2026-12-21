@@ -19,6 +19,7 @@ use tabtty_terminal::*;
 
 const MAX_HISTORY_DEPENDENCIES: usize = 203;
 const HISTORY_BUSY: i32 = 6;
+const RANGE_EVICTED: i32 = 7;
 const RANGE_CHANGED: i32 = 8;
 
 #[derive(Debug, PartialEq)]
@@ -197,7 +198,7 @@ fn recycled_row_starts_a_fresh_line_after_recording_a_wrapped_tab_and_format() {
     assert_eq!(kept.text, "B");
     assert_eq!(kept.at.line, range.start.line);
     assert_eq!((kept.at.offset, kept.stored), (6, 5));
-    assert_eq!(h.page(Some(&range), None, 100, 4096).err(), Some(7));
+    assert_eq!(h.page(Some(&range), None, 100, 4096).err(), Some(RANGE_EVICTED));
 
     write("\x1bEX", "");
     let snapshot = h.snapshot();
@@ -213,7 +214,7 @@ fn recycled_row_starts_a_fresh_line_after_recording_a_wrapped_tab_and_format() {
     assert_eq!(h.history().fragments.last(), Some(&fresh));
     effects::assert_empty(&h.prepare_resize(6, 2).apply(0));
     assert_eq!(h.history().fragments.last(), Some(&fresh));
-    assert_eq!(h.page(Some(&range), None, 100, 4096).err(), Some(7));
+    assert_eq!(h.page(Some(&range), None, 100, 4096).err(), Some(RANGE_EVICTED));
     unsafe { effects::assert_recording(&effects::stop(h.0, TERMINAL, 1, 2), b"", "\r\nX"); }
 }
 
