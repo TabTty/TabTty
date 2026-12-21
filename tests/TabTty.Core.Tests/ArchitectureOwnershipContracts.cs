@@ -1226,8 +1226,31 @@ internal static partial class ArchitectureOwnershipContracts
             throw new InvalidOperationException("The original serial device did not retire once.");
     }
 
+    private static void CheckSerialAbi()
+    {
+        Check(SerialReceiveFault.Overrun, 0);
+        Check(SerialReceiveFault.ParityOrFraming, 1);
+        Check(SerialReceiveFault.StatusQuery, 2);
+        Check(SerialReceiveFault.Read, 3);
+        Check(SerialReceiveFault.OverrunAndParityOrFraming, 4);
+        Check(SerialSignal.SetRts, 3);
+        Check(SerialSignal.ClearRts, 4);
+        Check(SerialSignal.SetDtr, 5);
+        Check(SerialSignal.ClearDtr, 6);
+        Check(SerialSignal.StartBreak, 8);
+        Check(SerialSignal.ClearBreak, 9);
+
+        static void Check(Enum value, int expected)
+        {
+            int actual = Convert.ToInt32(value);
+            if (actual != expected)
+                throw new InvalidOperationException($"{value.GetType().Name}.{value} has ABI value {actual}, expected {expected}.");
+        }
+    }
+
     internal static async Task SerialReceiveFailurePreservesAcceptedOutputAsync()
     {
+        CheckSerialAbi();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var wire = new HeldWriteWire("ready\r\n"u8.ToArray(), failReadAfterPayload: true);
         var file = new HeldRecordingFile(holdFlush: true);

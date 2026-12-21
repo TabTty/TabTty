@@ -2,7 +2,16 @@ using System.ComponentModel;
 
 namespace TabTty.Core;
 
-internal enum SerialReceiveFault { Overrun, ParityOrFraming, StatusQuery, Read, OverrunAndParityOrFraming }
+// Nonnegative tc_serial_transfer_checked dispositions, plus managed read failures.
+internal enum SerialReceiveFault
+{
+    Overrun = 0,
+    ParityOrFraming = 1,
+    StatusQuery = 2,
+    Read = 3,
+    OverrunAndParityOrFraming = 4
+}
+
 internal enum SerialOpenFault { Missing, BusyOrDenied, Configuration, Other }
 
 internal sealed class SerialLineException : IOException
@@ -34,7 +43,7 @@ internal sealed class SerialWriteException : IOException
     internal int? CompletedBytes { get; }
 }
 
-internal enum SerialSignal { SetRts = 3, ClearRts, SetDtr, ClearDtr, StartBreak = 8, ClearBreak }
+internal enum SerialSignal { SetRts = 3, ClearRts = 4, SetDtr = 5, ClearDtr = 6, StartBreak = 8, ClearBreak = 9 }
 
 internal sealed class SerialSignalException(SerialSignal signal, Win32Exception driver) : IOException(driver.Message, driver)
 {
