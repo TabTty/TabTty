@@ -12,6 +12,7 @@ const BINARY: u8 = 0;
 const ECHO: u8 = 1;
 const SGA: u8 = 3;
 const TTYPE: u8 = 24;
+const TTYPE_SEND: [u8; 2] = [TTYPE, 1];
 const NAWS: u8 = 31;
 const CONTROL_LIMIT: usize = 64 * 1024;
 const MAX_ECHO_CHANGES: usize = 256;
@@ -47,7 +48,8 @@ pub struct Protocol {
     remote: [OptionState; 256],
     terminal_type: Vec<u8>,
     size: [u16; 2],
-    sub: Vec<u8>,
+    sub_len: usize,
+    sub_matches_send: bool,
     reply: Vec<u8>,
     pending_cr: bool,
     initiate_binary: bool,
@@ -79,7 +81,8 @@ pub unsafe extern "C" fn tc_negotiation_new(
         remote: [Disabled; 256],
         size: [cols, rows],
         terminal_type: slice::from_raw_parts(name, length as usize).to_vec(),
-        sub: Vec::new(),
+        sub_len: 0,
+        sub_matches_send: false,
         reply: Vec::new(),
         pending_cr: false,
         initiate_binary: binary != 0,
@@ -377,7 +380,7 @@ impl Protocol {
             body.push(byte);
         }
     }
-    fn option(&mut self, verb: u8, option: u8, body: &mut Body) {
+    fn option(&mut self, verb: u8, option: u8, body: &mut Body) -> Result<(), i32> {
         let local = verb == DO || verb == DONT;
         let enable = verb == DO || verb == WILL;
         let (options, yes, no) = if local {
@@ -407,24 +410,26 @@ impl Protocol {
                 self.reply.extend_from_slice(&[IAC, no, option]);
             }
         }
-        if *entry != previous {
-            if !local
-                && option == BINARY
-                && *entry == Enabled
-                && std::mem::take(&mut self.pending_cr)
-            {
-                body.push(13);
-            }
-            if local && option == NAWS && *entry == Enabled {
-                window_size(self.size, &mut self.reply);
-            }
+        let enabled = *entry == Enabled;
+        if enabled == (previous == Enabled) {
+            return Ok(());
         }
+        match (local, option) {
+            (false, ECHO) => body.remote_echo(enabled)?,
+            (false, BINARY) if enabled && std::mem::take(&mut self.pending_cr) => body.push(13),
+            (true, NAWS) if enabled => window_size(self.size, &mut self.reply),
+            _ => (),
+        }
+        Ok(())
     }
     fn sub_byte(&mut self, value: u8) -> Result<(), i32> {
-        if self.sub.len() == CONTROL_LIMIT {
+        if self.sub_len == CONTROL_LIMIT {
             return Err(SUBNEGOTIATION_LIMIT);
         }
-        self.sub.push(value);
+        if self.sub_matches_send {
+            self.sub_matches_send = TTYPE_SEND.get(self.sub_len) == Some(&value);
+        }
+        self.sub_len += 1;
         Ok(())
     }
     fn parse(&mut self, input: &[u8], body: &mut Body) -> Result<(), i32> {
@@ -443,17 +448,15 @@ impl Protocol {
                     }
                     WILL | WONT | DO | DONT => State::Option(byte),
                     SB => {
-                        self.sub.clear();
+                        self.sub_len = 0;
+                        self.sub_matches_send = true;
                         State::Sub
                     }
                     236..=239 | 241..=249 => State::Data,
                     _ => return Err(MALFORMED_COMMAND),
                 },
                 State::Option(verb) => {
-                    let before = self.remote[ECHO as usize] == Enabled;
-                    self.option(verb, byte, body);
-                    let echo = self.remote[ECHO as usize] == Enabled;
-                    if before != echo { body.remote_echo(echo)?; }
+                    self.option(verb, byte, body)?;
                     if self.reply.len() > CONTROL_LIMIT {
                         return Err(REPLY_LIMIT);
                     }
@@ -468,8 +471,10 @@ impl Protocol {
                     self.sub_byte(IAC)?;
                     State::Sub
                 }
-                State::SubCommand if byte == SE && !self.sub.is_empty() => {
-                    if self.sub == [TTYPE, 1] && self.local[TTYPE as usize] == Enabled {
+                State::SubCommand if byte == SE && self.sub_len != 0 => {
+                    if self.sub_matches_send && self.sub_len == TTYPE_SEND.len()
+                        && self.local[TTYPE as usize] == Enabled
+                    {
                         self.reply.extend_from_slice(&[IAC, SB, TTYPE, 0]);
                         self.reply.extend_from_slice(&self.terminal_type);
                         self.reply.extend_from_slice(&[IAC, SE]);
@@ -477,7 +482,6 @@ impl Protocol {
                             return Err(REPLY_LIMIT);
                         }
                     }
-                    self.sub.clear();
                     State::Data
                 }
                 State::SubCommand => return Err(MALFORMED_SUBNEGOTIATION),
@@ -533,6 +537,113 @@ pub unsafe extern "C" fn tc_telnet_receive(
 #[cfg(test)]
 mod send_tests {
     use super::*;
+
+    fn receive(p: &mut Protocol, input: &[u8], status: i32) -> (Vec<u8>, Vec<i32>, Vec<u8>) {
+        let mut payload = vec![0; input.len() + 1];
+        let mut events = vec![0; 513];
+        let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
+        let mut reply = Vec::new();
+        unsafe {
+            assert_eq!(tc_telnet_receive(p, input.as_ptr(), input.len() as i32,
+                payload.as_mut_ptr(), events.as_mut_ptr(), &mut result), status);
+            if result.reply_len > 0 {
+                reply.extend_from_slice(slice::from_raw_parts(result.reply, result.reply_len as usize));
+            }
+        }
+        payload.truncate(result.body as usize);
+        events.truncate(result.event_count as usize);
+        (payload, events, reply)
+    }
+
+    #[test]
+    fn terminal_type_requires_enabled_exact_send_across_reads() {
+        let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"ansi".as_ptr(), 4, 80, 24, 0)) };
+        let send = [IAC, SB, TTYPE, 1, IAC, SE];
+        assert!(receive(&mut p, &send, 0).2.is_empty());
+        assert_eq!(receive(&mut p, &[IAC, DO, TTYPE], 0).2, [IAC, WILL, TTYPE]);
+        for bytes in [&[TTYPE][..], &[TTYPE, 0], &[SGA, 1], &[TTYPE, 1, IAC, IAC]] {
+            let mut request = vec![IAC, SB];
+            request.extend(bytes);
+            request.extend([IAC, SE]);
+            assert!(receive(&mut p, &request, 0).2.is_empty());
+        }
+        for split in 1..send.len() {
+            assert!(receive(&mut p, &send[..split], 0).2.is_empty());
+            assert_eq!(receive(&mut p, &send[split..], 0).2, b"\xff\xfa\x18\x00ansi\xff\xf0");
+        }
+    }
+
+    #[test]
+    fn subnegotiation_limit_counts_unescaped_bytes_and_flushes_pending_cr_on_error() {
+        let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0)) };
+        for overflow in [false, true] {
+            receive(&mut p, &[13, IAC, SB], 0);
+            for _ in 0..7 { receive(&mut p, &[0; 8192], 0); }
+            receive(&mut p, &[0; 8191], 0);
+            receive(&mut p, &[IAC], 0);
+            receive(&mut p, &[IAC], 0);
+            if overflow {
+                assert_eq!(receive(&mut p, &[1], -4).0, b"\r");
+            } else {
+                assert_eq!(receive(&mut p, &[IAC, SE, b'A'], 0).0, b"\rA");
+            }
+        }
+        receive(&mut p, &[IAC, SB, IAC, SE], -3);
+        receive(&mut p, &[IAC, SB, TTYPE, 1, IAC], 0);
+        receive(&mut p, &[], -6);
+    }
+
+    #[test]
+    #[ignore = "process-wide allocation counter; run alone with --ignored --test-threads=1"]
+    fn full_subnegotiation_does_not_allocate_body_storage() {
+        unsafe {
+            let mut p = Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0));
+            let mut output = [0; 8193];
+            let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
+            let mut receive = |bytes: &[u8]| {
+                assert_eq!(tc_telnet_receive(&mut p, bytes.as_ptr(), bytes.len() as i32,
+                    output.as_mut_ptr(), std::ptr::null_mut(), &mut result), 0);
+                assert_eq!((result.body, result.reply_len), (0, 0));
+            };
+            receive(&[IAC, SB]);
+            let fragment = [0; 8192];
+            let bytes = crate::model::recording_work::measure("Telnet subnegotiation", || {
+                for _ in 0..8 { receive(&fragment); }
+                receive(&[IAC, SE]);
+            });
+            assert_eq!(bytes, 0);
+        }
+    }
+
+    #[test]
+    fn only_remote_echo_enabled_transitions_split_delivery_across_reads() {
+        use crate::session_order::{tc_session_event, Session};
+        let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0)) };
+        let mut start = [0; 21];
+        assert!(unsafe { tc_telnet_start(&mut p, start.as_mut_ptr(), 21) } > 0);
+        let (_, events, _) = receive(&mut p, &[IAC, WONT, ECHO, IAC, DO, ECHO, IAC, WILL, SGA], 0);
+        assert_eq!(events, [0]);
+
+        let mut session = Session::default();
+        let mut decisions = Vec::new();
+        let mut ordered = Vec::new();
+        for input in [
+            &[b'A', IAC, WILL][..],
+            &[ECHO, IAC, WILL, ECHO, b'B', IAC, IAC, IAC, WONT],
+            &[ECHO, IAC, WONT, ECHO, b'C'],
+        ] {
+            for event in receive(&mut p, input, 0).1 {
+                ordered.push(event);
+                if event < 0 {
+                    tc_session_event(&mut session, 8, i64::from(event == -1));
+                } else {
+                    decisions.push(tc_session_event(&mut session, 9, 2));
+                }
+            }
+        }
+        assert_eq!(ordered, [1, -1, 2, -2, 1]);
+        assert_eq!(decisions, [1, 0, 1]);
+    }
 
     #[test]
     fn ordered_events_keep_echo_boundaries_and_flush_cr_even_on_truncated_iac() {

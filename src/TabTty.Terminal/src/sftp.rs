@@ -1,6 +1,6 @@
 //! SFTP v3 stream and request ledger. Positions count channel DATA bytes,
 //! including the length prefix. No borrowed payload survives a call.
-use super::sftp_request::{operation, Response, MAX_BLOCK, MAX_BODY, MAX_HANDLE};
+use super::sftp_request::{operation, Response, MAX_BODY, MAX_HANDLE};
 use super::ssh_transport::field;
 use std::slice;
 
@@ -67,11 +67,7 @@ pub extern "C" fn tc_sftp_begin(s: &mut Session, command: i32, read_limit: u16) 
         Some(op) if s.phase == 2 => op,
         _ => return 0,
     };
-    let valid_limit = match op.response {
-        Response::Data => (1..=MAX_BLOCK as u16).contains(&read_limit),
-        _ => read_limit == 0,
-    };
-    if !valid_limit {
+    if !op.valid_read_limit(read_limit) {
         return 0;
     }
     // Request zero is reserved for INIT, including across wrap-around.
@@ -81,7 +77,7 @@ pub extern "C" fn tc_sftp_begin(s: &mut Session, command: i32, read_limit: u16) 
             break;
         }
     }
-    let slots = if op.file_data {
+    let slots = if op.file_data() {
         &mut s.slots[..8]
     } else {
         &mut s.slots[8..]
@@ -128,7 +124,7 @@ fn possible_reply(request: &Slot, low: u32, high: u32, kind: Option<u8>) -> Opti
     let op = operation(i32::from(request.command))?;
     let fits = |min, max| low <= max && high >= min;
     // STATUS includes the status code and two length-prefixed strings.
-    if (kind.is_none() || kind == Some(STATUS)) && fits(17, if op.file_data { 4096 } else { MAX_BODY }) {
+    if (kind.is_none() || kind == Some(STATUS)) && fits(17, if op.file_data() { 4096 } else { MAX_BODY }) {
         return Some(op.response);
     }
     let (wire, valid_size) = match op.response {
@@ -316,6 +312,7 @@ pub(crate) mod test_commands {
     pub(crate) const OPEN_READ: i32 = 5;
     pub(crate) const GET_ATTRIBUTES: i32 = 7;
     pub(crate) const READ: i32 = 8;
+    pub(crate) const WRITE: i32 = 9;
     pub(crate) const CREATE_DIRECTORY: i32 = 12;
 }
 
@@ -337,6 +334,22 @@ mod tests {
         assert_eq!(tc_sftp_commit(&mut s, 0, 0), 1);
         assert_eq!(finish(&mut s, &[2, 0, 0, 0, 3]), VERSION);
         s
+    }
+
+    #[test]
+    fn reads_and_writes_share_eight_slots_independent_of_both_control_slots() {
+        let mut s = ready();
+        assert_eq!(tc_sftp_begin(&mut s, WRITE, 1), 0);
+        for id in 1..=8 {
+            assert_eq!(begin(&mut s, if id % 2 == 0 { WRITE } else { READ }), id);
+        }
+        assert_eq!(tc_sftp_begin(&mut s, READ, 1), 0);
+        assert_eq!(tc_sftp_begin(&mut s, WRITE, 0), 0);
+        begin(&mut s, READ_DIRECTORY);
+        begin(&mut s, CREATE_DIRECTORY);
+        assert_eq!(tc_sftp_begin(&mut s, STAT, 0), 0);
+        tc_sftp_retire(&mut s, 2);
+        assert_ne!(tc_sftp_begin(&mut s, READ, 1), 0);
     }
 
     #[test]
@@ -571,16 +584,19 @@ mod tests {
     }
 
     #[test]
-    fn directory_progress_excludes_data_larger_than_the_requested_read() {
-        for (size, expected_id) in [(4096_u32, 0), (4097, 2), (8489, 2)] {
-            let mut s = ready();
-            let read = tc_sftp_begin(&mut s, READ, 4);
-            let list = begin(&mut s, READ_DIRECTORY);
-            tc_sftp_commit(&mut s, read, 0);
-            tc_sftp_commit(&mut s, list, 0);
-            let mut step = Step::default();
-            assert!(feed(&mut s, &size.to_be_bytes(), &mut step));
-            assert_eq!(step.id, expected_id);
+    fn only_directory_progress_is_possible_above_the_file_status_cap_for_short_reads_and_writes() {
+        for (command, limit) in [(READ, 4), (WRITE, 0)] {
+            for (size, expected_id) in [(4096_u32, 0), (4097, 2), (8489, 2)] {
+                let mut s = ready();
+                let file = tc_sftp_begin(&mut s, command, limit);
+                let list = begin(&mut s, READ_DIRECTORY);
+                assert_eq!(tc_sftp_commit(&mut s, file, 0), 1);
+                assert_eq!(tc_sftp_commit(&mut s, list, 0), 1);
+                let mut step = Step::default();
+                let prefix = size.to_be_bytes();
+                assert_eq!(unsafe { tc_sftp_feed(&mut s, prefix.as_ptr(), prefix.len(), &mut step) }, 1);
+                assert_eq!(step.id, expected_id);
+            }
         }
     }
 

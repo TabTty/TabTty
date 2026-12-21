@@ -548,7 +548,7 @@ mod send_tests {
 // One channel can receive EOF without closing the reverse stream. Closing,
 // emitting CLOSE, and releasing resources each have a separate one-shot grant.
 const RECEIVE_EOF: u32 = 1;
-pub(super) const REQUEST_CLOSE: u32 = 2;
+const REQUEST_CLOSE: u32 = 2;
 const SEND_CLOSE: u32 = 4;
 const RELEASE: u32 = 8;
 const PEER_CLOSED: u32 = 16;
@@ -628,50 +628,85 @@ pub extern "C" fn tc_ssh_exit_read(
     facts.signal_len
 }
 
-pub(super) const CONFIRM: i32 = 1;
-pub(super) const REFUSE: i32 = 2;
+const CONFIRM: i32 = 1;
+const REFUSE: i32 = 2;
 const CREDIT: i32 = 3;
 const PAYLOAD: i32 = 4;
 const DISCARD: i32 = 5;
 const EOF: i32 = 6;
 const CLOSE: i32 = 7;
 const REQUEST: i32 = 8;
-pub(super) const SUCCESS: i32 = 9;
-pub(super) const FAILURE: i32 = 10;
+const SUCCESS: i32 = 9;
+const FAILURE: i32 = 10;
 const STDERR: i32 = 11;
 pub(super) const IGNORE: i32 = 12;
+const CONFIRM_AND_CLOSE: i32 = 13;
 
 // The channel table shares these u32 values with SshSessionWire.OpenState.
 pub(super) const OPEN_NOT_REQUESTED: u32 = 0;
 pub(super) const OPEN_PENDING: u32 = 1;
-pub(super) const OPEN_CONFIRMED: u32 = 2;
-pub(super) const OPEN_REFUSED: u32 = 3;
+const OPEN_CONFIRMED: u32 = 2;
+const OPEN_REFUSED: u32 = 3;
+
+#[derive(Default)]
+#[repr(C)]
+pub(super) struct Identity {
+    pub phase: u32,
+    pub peer: u32,
+}
 
 pub(super) enum Recipient {
     Terminal,
     Transfer { terminal_peer: u32 },
 }
 
-impl Recipient {
-    pub(super) fn route(&self, kind: u32, value: u32, phase: u32, lifetime: u32) -> i32 {
+pub(super) struct ResolvedChannel<'a> {
+    pub recipient: Recipient,
+    pub identity: &'a mut Identity,
+    pub pending: &'a mut u32,
+}
+
+impl ResolvedChannel<'_> {
+    pub(super) fn commit_request(self) -> bool {
+        if self.identity.phase != OPEN_CONFIRMED || *self.pending != 0 {
+            return false;
+        }
+        *self.pending = 1;
+        true
+    }
+
+    pub(super) fn dispatch(self, kind: u32, value: u32, lifetime: u32) -> i32 {
         // The reply to a peer CLOSE may still be queued during key exchange.
         if lifetime & PEER_CLOSED != 0 { return IGNORE; }
         if lifetime & RECEIVE_EOF != 0 && matches!(kind, 94 | 95) { return -1; }
-        match (phase, kind) {
-            (OPEN_PENDING, 91) => match self {
-                Self::Transfer { terminal_peer } if value == *terminal_peer => -1,
-                _ => CONFIRM,
-            },
-            (OPEN_PENDING, 92) => REFUSE,
+        match (self.identity.phase, kind) {
+            (OPEN_PENDING, 91) => {
+                if matches!(self.recipient, Recipient::Transfer { terminal_peer } if value == terminal_peer) {
+                    return -1;
+                }
+                *self.identity = Identity { phase: OPEN_CONFIRMED, peer: value };
+                // A cancelled transfer still needs CLOSE addressed to this peer.
+                if matches!(self.recipient, Recipient::Transfer { .. }) && lifetime & REQUEST_CLOSE != 0 {
+                    CONFIRM_AND_CLOSE
+                } else {
+                    CONFIRM
+                }
+            }
+            (OPEN_PENDING, 92) => {
+                self.identity.phase = OPEN_REFUSED;
+                REFUSE
+            }
             (OPEN_CONFIRMED, 93) => CREDIT,
             (OPEN_CONFIRMED, 94) => PAYLOAD,
-            (OPEN_CONFIRMED, 95) if matches!(self, Self::Terminal) && value == 1 => STDERR,
+            (OPEN_CONFIRMED, 95) if matches!(self.recipient, Recipient::Terminal) && value == 1 => STDERR,
             (OPEN_CONFIRMED, 95) => DISCARD,
             (OPEN_CONFIRMED, 96) => EOF,
             (OPEN_CONFIRMED, 97) => CLOSE,
             (OPEN_CONFIRMED, 98) => REQUEST,
-            (OPEN_CONFIRMED, 99) => SUCCESS,
-            (OPEN_CONFIRMED, 100) => FAILURE,
+            (OPEN_CONFIRMED, 99 | 100) if *self.pending != 0 => {
+                *self.pending = 0;
+                if kind == 99 { SUCCESS } else { FAILURE }
+            }
             _ => -1,
         }
     }

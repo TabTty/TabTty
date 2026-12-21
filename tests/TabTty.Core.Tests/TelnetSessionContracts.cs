@@ -42,11 +42,14 @@ internal static class TelnetSessionContracts
         var token = timeout.Token;
         long baseline = ApplicationResources.Receive.Used;
         var wire = new QueuedWritePeer();
+        var raw = new ArchitectureOwnershipContracts.HeldRecordingFile(holdFlush: true);
+        raw.CompleteFlush.SetResult();
+        var recording = new SessionRecording([RecordingFormat.Raw], TimeProvider.System, _ => raw);
         await using var session = new TerminalSession(wire,
-            ConnectionProfile.CreateTelnet("Control budget", "localhost"), null, 100);
+            ConnectionProfile.CreateTelnet("Control budget", "localhost", recordRaw: true), recording, 100);
         try
         {
-            // Hold a control reply while the parser retains 64 KiB of subnegotiation.
+            // Hold a control reply while using the full subnegotiation allowance.
             wire.Incoming = [255, 251, 99, 255, 250];
             await session.ProcessOutputAsync(token);
             await wire.Started.Task.WaitAsync(token);
@@ -64,6 +67,9 @@ internal static class TelnetSessionContracts
         finally { wire.Resume(); }
         await session.DisposeAsync();
         ExpectBytes(wire.Payload.ToArray(), [255, 254, 99]);
+        ExpectBytes(raw.Bytes.ToArray(), [65]);
+        if (session.ReceivedPayloadBytes != 1)
+            throw new IOException("Subnegotiation bytes reached the terminal payload.");
         if (ApplicationResources.Receive.Used != baseline || !(await session.GetOutputAsync(token)).Contains("A"))
             throw new IOException($"Disconnect did not release the protocol buffers while retaining output. Before {baseline}, after {ApplicationResources.Receive.Used}.");
         await session.ReleaseRetainedOutputAsync();

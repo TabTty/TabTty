@@ -96,9 +96,9 @@ internal sealed class SessionTransport
     private byte[] finalTail = [];
     private InvalidDataException? finalProtocolError;
     internal const int ReceiveWorkspace = 64 * 1024;
-    // A read can retain a full subnegotiation while assembling a reply. Allow
-    // geometric growth of the reply buffer, its last control sequence, and the
-    // contiguous reply handed to the separately charged control writer.
+    // Admission reserves the full subnegotiation allowance even though the
+    // parser only counts its bytes. Also allow geometric reply buffer growth,
+    // the final sequence and a copy for the separately charged control writer.
     private const int TelnetWorkspace = TelnetProtocol.ControlLimit +
         2 * (TelnetProtocol.ControlLimit + 70) + TelnetProtocol.ControlLimit;
     private readonly ResourceReservation receiveMemory;

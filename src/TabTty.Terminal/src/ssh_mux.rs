@@ -1,6 +1,6 @@
 //! One reader advances the transport pump. A separate short, serialized
 //! ledger correlates channel requests committed by the shared writer.
-use super::ssh_channel::{Recipient, OPEN_CONFIRMED, OPEN_NOT_REQUESTED, OPEN_PENDING, OPEN_REFUSED};
+use super::ssh_channel::{Identity, Recipient, ResolvedChannel, IGNORE, OPEN_NOT_REQUESTED, OPEN_PENDING};
 
 const TIMER: u32 = 0;
 const RECEIVED: u32 = 2;
@@ -115,13 +115,6 @@ const ROUTE: u32 = 4;
 pub(super) const OPEN: u32 = 5;
 const LEAVE_WAIT: u32 = 6;
 
-#[derive(Default)]
-#[repr(C)]
-struct Identity {
-    phase: u32,
-    peer: u32,
-}
-
 #[repr(C)]
 #[derive(Default)]
 pub struct Channels {
@@ -149,26 +142,6 @@ fn channel_offsets_match_the_managed_abi() {
         &s.terminal.phase, &s.terminal.peer, &s.transfer.phase, &s.transfer.peer, &s.waiting,
     ];
     assert_eq!(fields.map(|p| p as *const u32 as usize - base), [0, 4, 8, 12, 16, 20, 24, 28, 32]);
-}
-
-struct ResolvedChannel<'a> {
-    recipient: Recipient,
-    identity: &'a mut Identity,
-    pending: &'a mut u32,
-}
-
-impl ResolvedChannel<'_> {
-    fn commit_request(self) -> bool {
-        if self.identity.phase != OPEN_CONFIRMED || *self.pending != 0 {
-            return false;
-        }
-        *self.pending = 1;
-        true
-    }
-
-    fn take_pending_request(self) -> bool {
-        std::mem::take(self.pending) != 0
-    }
 }
 
 impl Channels {
@@ -202,7 +175,7 @@ pub extern "C" fn tc_ssh_channels(s: &mut Channels, event: u32, id: u32) -> u32 
         OPEN if channel.identity.phase == OPEN_NOT_REQUESTED => channel.identity.phase = OPEN_PENDING,
         RELEASE if matches!(channel.recipient, Recipient::Transfer { .. }) => {
             *channel.identity = Identity::default();
-            channel.take_pending_request();
+            *channel.pending = 0;
             s.active = 0;
         }
         COMMIT => return u32::from(channel.commit_request()),
@@ -234,8 +207,6 @@ pub extern "C" fn tc_ssh_reserve_transfer(s: &mut Channels, closing: i32, waiter
     -1
 }
 
-// Only the channel that committed OPEN can adopt this peer number. Keep a
-// cancelled OPEN alive until its late confirmation has received CLOSE.
 #[no_mangle]
 pub extern "C" fn tc_ssh_mux_route(
     s: &mut Channels,
@@ -244,26 +215,12 @@ pub extern "C" fn tc_ssh_mux_route(
     value: u32,
     lifetime: u32,
 ) -> i32 {
-    use super::ssh_channel::{CONFIRM, FAILURE, IGNORE, REFUSE, REQUEST_CLOSE, SUCCESS};
-    let channel = match s.resolve(id) {
-        Some(active) => active,
+    match s.resolve(id) {
+        Some(active) => active.dispatch(kind, value, lifetime),
         // Local IDs are monotone. Retired EOF, CLOSE and request replies
         // cannot refer to the active slot even if its peer number is reused.
-        None => return if id <= s.next && matches!(kind, 96 | 97 | 99 | 100) { IGNORE } else { -1 },
-    };
-    let route = channel.recipient.route(kind, value, channel.identity.phase, lifetime);
-    if route == CONFIRM {
-        channel.identity.phase = OPEN_CONFIRMED;
-        channel.identity.peer = value;
-        if matches!(channel.recipient, Recipient::Transfer { .. }) && lifetime & REQUEST_CLOSE != 0 {
-            return 13;
-        }
-    } else if route == REFUSE {
-        channel.identity.phase = OPEN_REFUSED;
-    } else if matches!(route, SUCCESS | FAILURE) && !channel.take_pending_request() {
-        return -1;
+        None => if id <= s.next && matches!(kind, 96 | 97 | 99 | 100) { IGNORE } else { INVALID },
     }
-    route
 }
 
 // Choose only between uncommitted packets. Preserve FIFO within a class
@@ -371,17 +328,30 @@ mod tests {
         let first = tc_ssh_reserve_transfer(s, 0, 0) as u32;
         assert_eq!(tc_ssh_mux_route(s, 91, first, 10, 0), -1);
         assert_eq!(tc_ssh_channels(s, OPEN, first), 1);
+        assert_eq!(tc_ssh_reserve_transfer(s, 1, 0), -1);
         assert_eq!(tc_ssh_mux_route(s, 91, first, 5, 2), -1);
         assert_eq!(tc_ssh_mux_route(s, 91, first, 10, 2), 13);
         assert_eq!(s.transfer.peer, 10);
         assert_eq!(s.terminal.peer, 5);
+        let mut packet = [0; 32];
+        let length = unsafe {
+            crate::ssh_channel::tc_ssh_channel_message(
+                3, s.transfer.peer, 0, std::ptr::null(), 0, packet.as_mut_ptr(), packet.len(),
+            )
+        };
+        assert_eq!(&packet[..length as usize], &[97, 0, 0, 0, 10]);
+        assert_eq!(tc_ssh_mux_route(s, 91, first, 11, 2), -1);
         assert_eq!(tc_ssh_reserve_transfer(s, 0, 0) as u32, 0);
         assert_eq!(tc_ssh_mux_route(s, 97, first, 0, 2), 7);
         assert_eq!(tc_ssh_channels(s, RELEASE, first), 1);
-        let next = tc_ssh_reserve_transfer(s, 0, 0) as u32;
+        let next = tc_ssh_reserve_transfer(s, 0, 1) as u32;
+        assert_eq!(tc_ssh_channels(s, LEAVE_WAIT, 0), 1);
         assert_ne!(first, next);
         assert_eq!(tc_ssh_channels(s, OPEN, next), 1);
         assert_eq!(tc_ssh_mux_route(s, 91, next, 10, 0), 1);
+        assert_eq!(tc_ssh_channels(s, COMMIT, next), 1);
+        assert_eq!(tc_ssh_mux_route(s, 100, first, 0, 0), 12);
+        assert_eq!(tc_ssh_mux_route(s, 99, next, 0, 0), 9);
         assert_eq!(tc_ssh_channels(s, RELEASE, first), 0);
         assert_eq!(tc_ssh_mux_route(s, 93, first, 111, 0), -1);
         assert_eq!(tc_ssh_mux_route(s, 93, next, 111, 0), 3);

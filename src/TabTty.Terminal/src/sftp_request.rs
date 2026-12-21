@@ -61,15 +61,28 @@ enum Arguments {
     OnePath,
     TwoPaths,
     OneHandle,
+    HandleAndCount,
     HandleAndBlock,
 }
 
 pub(super) struct Operation {
     wire: u8,
     arguments: Arguments,
-    pub file_data: bool,
     mutation: bool,
     pub response: Response,
+}
+
+impl Operation {
+    pub(super) fn file_data(&self) -> bool {
+        matches!(self.arguments, Arguments::HandleAndCount | Arguments::HandleAndBlock)
+    }
+
+    pub(super) fn valid_read_limit(&self, limit: u16) -> bool {
+        match self.arguments {
+            Arguments::HandleAndCount => (1..=MAX_BLOCK as u16).contains(&limit),
+            _ => limit == 0,
+        }
+    }
 }
 
 // Keep the adapter command in the ledger. OPEN has two meanings on the wire.
@@ -77,26 +90,26 @@ pub(super) struct Operation {
 pub(super) fn operation(command: i32) -> Option<Operation> {
     use Arguments::*;
     use Response::*;
-    let (wire, arguments, file_data, mutation, response) = match command {
-        RESOLVE => (16, OnePath, false, false, Path),
-        STAT => (7, OnePath, false, false, Attributes),
-        OPEN_DIRECTORY => (11, OnePath, false, false, Handle),
-        READ_DIRECTORY => (12, OneHandle, false, false, Directory),
-        OPEN_READ => (3, OnePath, false, false, Handle),
-        CREATE_FILE => (3, OnePath, false, true, Handle),
-        GET_ATTRIBUTES => (8, OneHandle, false, false, Attributes),
-        READ => (5, OneHandle, true, false, Data),
-        WRITE => (6, HandleAndBlock, true, false, Status),
-        SET_TIME => (10, OneHandle, false, false, Status),
-        CLOSE => (4, OneHandle, false, false, Status),
-        CREATE_DIRECTORY => (14, OnePath, false, true, Status),
-        REMOVE_FILE => (13, OnePath, false, true, Status),
-        REMOVE_DIRECTORY => (15, OnePath, false, true, Status),
-        RENAME => (18, TwoPaths, false, true, Status),
-        REPLACE => (200, TwoPaths, false, true, Status),
+    let (wire, arguments, mutation, response) = match command {
+        RESOLVE => (16, OnePath, false, Path),
+        STAT => (7, OnePath, false, Attributes),
+        OPEN_DIRECTORY => (11, OnePath, false, Handle),
+        READ_DIRECTORY => (12, OneHandle, false, Directory),
+        OPEN_READ => (3, OnePath, false, Handle),
+        CREATE_FILE => (3, OnePath, true, Handle),
+        GET_ATTRIBUTES => (8, OneHandle, false, Attributes),
+        READ => (5, HandleAndCount, false, Data),
+        WRITE => (6, HandleAndBlock, false, Status),
+        SET_TIME => (10, OneHandle, false, Status),
+        CLOSE => (4, OneHandle, false, Status),
+        CREATE_DIRECTORY => (14, OnePath, true, Status),
+        REMOVE_FILE => (13, OnePath, true, Status),
+        REMOVE_DIRECTORY => (15, OnePath, true, Status),
+        RENAME => (18, TwoPaths, true, Status),
+        REPLACE => (200, TwoPaths, true, Status),
         _ => return None,
     };
-    Some(Operation { wire, arguments, file_data, mutation, response })
+    Some(Operation { wire, arguments, mutation, response })
 }
 
 // A size pass reserves no request ID and holds no file or path bytes.
@@ -122,13 +135,13 @@ fn build(
         return Err(-3);
     }
     plan.mutation = op.mutation as i32;
-    plan.file_data = op.file_data as i32;
+    plan.file_data = op.file_data() as i32;
     use Arguments::*;
     match op.arguments {
-        OneHandle | HandleAndBlock if target.len() > MAX_HANDLE => return Err(-1),
+        OneHandle | HandleAndCount | HandleAndBlock if target.len() > MAX_HANDLE => return Err(-1),
         OnePath | TwoPaths if target.contains(&0) => return Err(-2),
         TwoPaths if data.contains(&0) => return Err(-2),
-        OnePath | OneHandle if !data.is_empty() => return Err(-1),
+        OnePath | OneHandle | HandleAndCount if !data.is_empty() => return Err(-1),
         _ => (),
     }
     body.bytes(&[op.wire])?;
@@ -154,12 +167,12 @@ fn build(
             body.number(u32::try_from(accessed).map_err(|_| -6)?)?;
             body.number(u32::try_from(args.modified).map_err(|_| -6)?)
         }
-        _ if op.file_data => {
+        _ if op.file_data() => {
             if args.offset < 0 {
                 return Err(-4);
             }
             body.bytes(&args.offset.to_be_bytes())?;
-            if op.arguments == OneHandle {
+            if op.arguments == HandleAndCount {
                 if !(1..=MAX_BLOCK as i32).contains(&args.count) {
                     return Err(-5);
                 }
@@ -584,6 +597,7 @@ mod tests {
         assert_eq!(run(STAT, b"x\0y", b"extra").err(), Some(-2));
         assert_eq!(run(STAT, b"x", b"extra").err(), Some(-1));
         assert_eq!(run(CLOSE, b"h", b"extra").err(), Some(-1));
+        assert_eq!(run(READ, b"h", b"extra").err(), Some(-1));
         assert_eq!(run(INIT, b"x", &[]).err(), Some(-1));
     }
 
