@@ -2488,14 +2488,21 @@ pub struct PreparedResize {
     required: u64,
     columns: usize,
     rows: usize,
-    page: ResizePage,
+    page: ResizePage<reflow::Reflow>,
 }
 
-enum ResizePage {
+struct ResizeEstimate {
+    rows: usize,
+    required: u64,
+    page: ResizePage<()>,
+}
+
+// Reflow storage is built only after the estimate fits the allowance.
+enum ResizePage<R> {
     Unchanged,
     Alternate,
     HeightOnly(HeightPlacement),
-    Normal(reflow::Reflow),
+    Normal(R),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3012,23 +3019,17 @@ impl Model {
     }
 
     pub fn prepare_resize(&self, columns: usize, rows: usize) -> Result<PreparedResize, i32> {
-        let (rows, required, placement) = self.resize_estimate(columns, rows);
+        let ResizeEstimate { rows, required, page } = self.resize_estimate(columns, rows);
         if required > self.limit {
             return Err(5);
         }
-        let page = if columns == self.columns && rows == self.screen_rows {
-            ResizePage::Unchanged
-        } else if self.parked.is_some() {
-            ResizePage::Alternate
-        } else if let Some(placement) = placement {
-            ResizePage::HeightOnly(placement)
-        } else {
-            ResizePage::Normal(reflow::normal(
-                self,
-                &self.screen,
-                self.reflow_cluster(),
-                columns,
-            )?)
+        let page = match page {
+            ResizePage::Unchanged => ResizePage::Unchanged,
+            ResizePage::Alternate => ResizePage::Alternate,
+            ResizePage::HeightOnly(placement) => ResizePage::HeightOnly(placement),
+            ResizePage::Normal(()) => ResizePage::Normal(reflow::normal(
+                self, &self.screen, self.reflow_cluster(), columns,
+            )?),
         };
         Ok(PreparedResize {
             owner: self.id,
@@ -3086,14 +3087,17 @@ impl Model {
     }
 
     pub fn resize_required(&self, columns: usize, rows: usize) -> u64 {
-        self.resize_estimate(columns, rows).1
+        self.resize_estimate(columns, rows).required
     }
 
-    fn resize_estimate(&self, columns: usize, rows: usize) -> (usize, u64, Option<HeightPlacement>) {
+    fn resize_estimate(&self, columns: usize, rows: usize) -> ResizeEstimate {
         let rows = rows.min(self.retained);
         let staged = self.quota + size_of::<crate::ResizePlan>() as u64;
-        if columns == self.columns && rows == self.screen_rows || self.parked.is_some() {
-            return (rows, staged, None);
+        if columns == self.columns && rows == self.screen_rows {
+            return ResizeEstimate { rows, required: staged, page: ResizePage::Unchanged };
+        }
+        if self.parked.is_some() {
+            return ResizeEstimate { rows, required: staged, page: ResizePage::Alternate };
         }
         if columns == self.columns {
             let placement = HeightPlacement::new(self.history.len(), self.screen.len(), rows);
@@ -3102,14 +3106,14 @@ impl Model {
                 && (!self.terminal_threshold_deferred || placement.moves_rows());
             let effect = if can_capture { self.height_resize_terminal_growth() } else { 0 };
             let required = staged + self.normal_height_growth(&self.screen, placement) + effect;
-            return (rows, required, Some(placement));
+            return ResizeEstimate { rows, required, page: ResizePage::HeightOnly(placement) };
         }
         let delivery = if self.recording_terminal() && (self.history.terminal_pending().1 != 0
             || self.screen.iter().any(|row| row.terminal_pending().1 != 0)) {
             self.terminal_log.peak_growth(RECORDING_EFFECT_LIMIT)
         } else { 0 };
         let required = self.reflow_required(&self.screen, columns) + size_of::<crate::ResizePlan>() as u64 + delivery;
-        (rows, required, None)
+        ResizeEstimate { rows, required, page: ResizePage::Normal(()) }
     }
 
     fn height_resize_terminal_growth(&self) -> u64 {
