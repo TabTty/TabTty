@@ -586,7 +586,7 @@ mod send_tests {
         let mut p = negotiation(b"ansi");
         let send = [IAC, SB, TTYPE, 1, IAC, SE];
         assert!(receive(&mut p, &send, RECEIVE_OK).reply.is_empty());
-        assert_eq!(receive(&mut p, &[IAC, DO, TTYPE], RECEIVE_OK).reply, [IAC, WILL, TTYPE]);
+        assert_eq!(receive(&mut p, &[IAC, DO, TTYPE], RECEIVE_OK).reply, b"\xff\xfb\x18");
         for bytes in [&[TTYPE][..], &[TTYPE, 0], &[SGA, 1], &[TTYPE, 1, IAC, IAC]] {
             let mut request = vec![IAC, SB];
             request.extend(bytes);
