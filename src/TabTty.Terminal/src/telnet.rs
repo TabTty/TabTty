@@ -539,7 +539,13 @@ mod send_tests {
     use super::*;
     use crate::session_order::{tc_session_event, Session};
 
-    fn receive(p: &mut Protocol, input: &[u8], status: i32) -> (Vec<u8>, Vec<i32>, Vec<u8>) {
+    struct Received {
+        payload: Vec<u8>,
+        events: Vec<i32>,
+        reply: Vec<u8>,
+    }
+
+    fn receive(p: &mut Protocol, input: &[u8], status: i32) -> Received {
         let mut payload = vec![0; input.len() + 1];
         let mut events = vec![0; MAX_EVENTS];
         let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
@@ -553,24 +559,24 @@ mod send_tests {
         }
         payload.truncate(result.body as usize);
         events.truncate(result.event_count as usize);
-        (payload, events, reply)
+        Received { payload, events, reply }
     }
 
     #[test]
     fn terminal_type_requires_enabled_exact_send_across_reads() {
         let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"ansi".as_ptr(), 4, 80, 24, 0)) };
         let send = [IAC, SB, TTYPE, 1, IAC, SE];
-        assert!(receive(&mut p, &send, 0).2.is_empty());
-        assert_eq!(receive(&mut p, &[IAC, DO, TTYPE], 0).2, [IAC, WILL, TTYPE]);
+        assert!(receive(&mut p, &send, 0).reply.is_empty());
+        assert_eq!(receive(&mut p, &[IAC, DO, TTYPE], 0).reply, [IAC, WILL, TTYPE]);
         for bytes in [&[TTYPE][..], &[TTYPE, 0], &[SGA, 1], &[TTYPE, 1, IAC, IAC]] {
             let mut request = vec![IAC, SB];
             request.extend(bytes);
             request.extend([IAC, SE]);
-            assert!(receive(&mut p, &request, 0).2.is_empty());
+            assert!(receive(&mut p, &request, 0).reply.is_empty());
         }
         for split in 1..send.len() {
-            assert!(receive(&mut p, &send[..split], 0).2.is_empty());
-            assert_eq!(receive(&mut p, &send[split..], 0).2, b"\xff\xfa\x18\x00ansi\xff\xf0");
+            assert!(receive(&mut p, &send[..split], 0).reply.is_empty());
+            assert_eq!(receive(&mut p, &send[split..], 0).reply, b"\xff\xfa\x18\x00ansi\xff\xf0");
         }
     }
 
@@ -584,9 +590,9 @@ mod send_tests {
             receive(&mut p, &[IAC], 0);
             receive(&mut p, &[IAC], 0);
             if overflow {
-                assert_eq!(receive(&mut p, &[1], -4).0, b"\r");
+                assert_eq!(receive(&mut p, &[1], -4).payload, b"\r");
             } else {
-                assert_eq!(receive(&mut p, &[IAC, SE, b'A'], 0).0, b"\rA");
+                assert_eq!(receive(&mut p, &[IAC, SE, b'A'], 0).payload, b"\rA");
             }
         }
         receive(&mut p, &[IAC, SB, IAC, SE], -3);
@@ -642,8 +648,8 @@ mod send_tests {
         let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0)) };
         let mut start = [0; 21];
         assert!(unsafe { tc_telnet_start(&mut p, start.as_mut_ptr(), 21) } > 0);
-        let (_, events, _) = receive(&mut p, &[IAC, WONT, ECHO, IAC, DO, ECHO, IAC, WILL, SGA], 0);
-        assert_eq!(events, [0]);
+        let initial = receive(&mut p, &[IAC, WONT, ECHO, IAC, DO, ECHO, IAC, WILL, SGA], 0);
+        assert_eq!(initial.events, [0]);
 
         let mut session = Session::default();
         let mut decisions = Vec::new();
@@ -653,7 +659,7 @@ mod send_tests {
             &[ECHO, IAC, WILL, ECHO, b'B', IAC, IAC, IAC, WONT],
             &[ECHO, IAC, WONT, ECHO, b'C'],
         ] {
-            let (_, events, _) = receive(&mut p, input, 0);
+            let events = receive(&mut p, input, 0).events;
             collect_echo_decisions(&mut session, &events, &mut decisions);
             ordered.extend(events);
         }
