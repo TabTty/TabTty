@@ -3,6 +3,21 @@
 use crate::ssh_writer::Writer;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// SSH channel message bytes, independent of ABI commands and routing results.
+pub(super) mod wire {
+    pub const OPEN: u8 = 90;
+    pub const OPEN_CONFIRMATION: u8 = 91;
+    pub const OPEN_FAILURE: u8 = 92;
+    pub const WINDOW_ADJUST: u8 = 93;
+    pub const DATA: u8 = 94;
+    pub const EXTENDED_DATA: u8 = 95;
+    pub const EOF: u8 = 96;
+    pub const CLOSE: u8 = 97;
+    pub const REQUEST: u8 = 98;
+    pub const SUCCESS: u8 = 99;
+    pub const FAILURE: u8 = 100;
+}
+
 const PTY_SENT: u32 = 3;
 const SUBSYSTEM_SENT: u32 = 4;
 const PTY_ACCEPTED: u32 = 6;
@@ -110,7 +125,7 @@ impl Writer<'_> {
     }
 
     fn request(&mut self, peer: u32, name: &[u8], want_reply: bool) -> Result<(), i32> {
-        self.channel_header(98, peer)?;
+        self.channel_header(wire::REQUEST, peer)?;
         self.string(name)?;
         self.bytes(&[want_reply as u8])
     }
@@ -138,7 +153,7 @@ impl Startup {
     ) -> Result<usize, i32> {
         match (self.phase, event) {
             (0, 0 | 1) if (event == 0) == (self.generation != 0) => {
-                packet.bytes(&[90])?;
+                packet.bytes(&[wire::OPEN])?;
                 packet.string(b"session")?;
                 for n in [channel, window, max_packet] {
                     packet.number(n)?;
@@ -590,7 +605,7 @@ impl Default for ExitFacts {
 pub unsafe extern "C" fn tc_ssh_exit_record(
     facts: &mut ExitFacts, frame: &ChannelFrame, packet: *const u8, size: usize, admitted: u64,
 ) -> i32 {
-    if frame.kind != 98 || frame.recipient != 0 { return 0; }
+    if frame.kind != u32::from(wire::REQUEST) || frame.recipient != 0 { return 0; }
     if frame.exit == EXIT_STATUS && facts.has_status == 0 {
         facts.status = frame.value;
         facts.status_at = admitted;
@@ -678,9 +693,10 @@ impl ResolvedChannel<'_> {
     pub(super) fn dispatch(self, kind: u32, value: u32, lifetime: u32) -> i32 {
         // The reply to a peer CLOSE may still be queued during key exchange.
         if lifetime & PEER_CLOSED != 0 { return IGNORE; }
-        if lifetime & RECEIVE_EOF != 0 && matches!(kind, 94 | 95) { return -1; }
+        let Ok(kind) = u8::try_from(kind) else { return -1; };
+        if lifetime & RECEIVE_EOF != 0 && matches!(kind, wire::DATA | wire::EXTENDED_DATA) { return -1; }
         match (self.identity.phase, kind) {
-            (OPEN_PENDING, 91) => {
+            (OPEN_PENDING, wire::OPEN_CONFIRMATION) => {
                 if matches!(self.recipient, Recipient::Transfer { terminal_peer } if value == terminal_peer) {
                     return -1;
                 }
@@ -692,20 +708,22 @@ impl ResolvedChannel<'_> {
                     CONFIRM
                 }
             }
-            (OPEN_PENDING, 92) => {
+            (OPEN_PENDING, wire::OPEN_FAILURE) => {
                 self.identity.phase = OPEN_REFUSED;
                 REFUSE
             }
-            (OPEN_CONFIRMED, 93) => CREDIT,
-            (OPEN_CONFIRMED, 94) => PAYLOAD,
-            (OPEN_CONFIRMED, 95) if matches!(self.recipient, Recipient::Terminal) && value == 1 => STDERR,
-            (OPEN_CONFIRMED, 95) => DISCARD,
-            (OPEN_CONFIRMED, 96) => EOF,
-            (OPEN_CONFIRMED, 97) => CLOSE,
-            (OPEN_CONFIRMED, 98) => REQUEST,
-            (OPEN_CONFIRMED, 99 | 100) if *self.pending != 0 => {
+            (OPEN_CONFIRMED, wire::WINDOW_ADJUST) => CREDIT,
+            (OPEN_CONFIRMED, wire::DATA) => PAYLOAD,
+            (OPEN_CONFIRMED, wire::EXTENDED_DATA) => match self.recipient {
+                Recipient::Terminal if value == 1 => STDERR,
+                _ => DISCARD,
+            },
+            (OPEN_CONFIRMED, wire::EOF) => EOF,
+            (OPEN_CONFIRMED, wire::CLOSE) => CLOSE,
+            (OPEN_CONFIRMED, wire::REQUEST) => REQUEST,
+            (OPEN_CONFIRMED, wire::SUCCESS | wire::FAILURE) if *self.pending != 0 => {
                 *self.pending = 0;
-                if kind == 99 { SUCCESS } else { FAILURE }
+                if kind == wire::SUCCESS { SUCCESS } else { FAILURE }
             }
             _ => -1,
         }
@@ -726,16 +744,16 @@ fn write_message(command: u32, peer: u32, grant: u32, data: &[u8], buffer: &mut 
     let mut packet = Writer::new(Some(buffer));
     match (command, data, grant) {
         (DATA, [_, ..], 0) if data.len() <= capacity - 9 => {
-            packet.channel_header(94, peer)?;
+            packet.channel_header(wire::DATA, peer)?;
             packet.string(data)?;
         }
         (ADJUST, [], 1..) => {
-            packet.channel_header(93, peer)?;
+            packet.channel_header(wire::WINDOW_ADJUST, peer)?;
             packet.number(grant)?;
         }
-        (END, [], 0) => packet.channel_header(97, peer)?,
-        (ACCEPT, [], 0) => packet.channel_header(99, peer)?,
-        (REJECT, [], 0) => packet.channel_header(100, peer)?,
+        (END, [], 0) => packet.channel_header(wire::CLOSE, peer)?,
+        (ACCEPT, [], 0) => packet.channel_header(wire::SUCCESS, peer)?,
+        (REJECT, [], 0) => packet.channel_header(wire::FAILURE, peer)?,
         (KEEPALIVE, [], 0) => {
             packet.bytes(&[80])?;
             packet.string(b"keepalive@openssh.com")?;
@@ -971,27 +989,27 @@ fn decode(packet: &[u8], frame: &mut ChannelFrame) -> Option<i32> {
     frame.recipient = number(&mut rest)?;
     let terminal = frame.recipient == 0;
     match kind {
-        91 => {
+        wire::OPEN_CONFIRMATION => {
             frame.value = number(&mut rest)?;
             frame.window = number(&mut rest)?;
             frame.maximum = number(&mut rest)?;
         }
-        92 => {
+        wire::OPEN_FAILURE => {
             number(&mut rest)?;
             field(&mut rest)?;
             field(&mut rest)?;
         }
-        93 => frame.value = number(&mut rest)?,
-        94 | 95 => {
-            if kind == 95 {
+        wire::WINDOW_ADJUST => frame.value = number(&mut rest)?,
+        wire::DATA | wire::EXTENDED_DATA => {
+            if kind == wire::EXTENDED_DATA {
                 frame.value = number(&mut rest)?;
             }
             let payload = field(&mut rest)?;
             frame.offset = (payload.as_ptr() as usize - packet.as_ptr() as usize) as u32;
             frame.length = payload.len() as u32;
         }
-        96 | 97 | 99 | 100 => (),
-        98 => {
+        wire::EOF | wire::CLOSE | wire::SUCCESS | wire::FAILURE => (),
+        wire::REQUEST => {
             let name = field(&mut rest)?;
             let reply = *rest.first()? != 0;
             rest = &rest[1..];

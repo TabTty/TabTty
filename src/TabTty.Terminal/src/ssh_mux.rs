@@ -1,6 +1,8 @@
 //! One reader advances the transport pump. A separate short, serialized
 //! ledger correlates channel requests committed by the shared writer.
-use super::ssh_channel::{Identity, Recipient, ResolvedChannel, IGNORE, OPEN_NOT_REQUESTED, OPEN_PENDING};
+use super::ssh_channel::{
+    wire, Identity, Recipient, ResolvedChannel, IGNORE, OPEN_NOT_REQUESTED, OPEN_PENDING,
+};
 
 const TIMER: u32 = 0;
 const RECEIVED: u32 = 2;
@@ -219,7 +221,10 @@ pub extern "C" fn tc_ssh_mux_route(
         Some(active) => active.dispatch(kind, value, lifetime),
         // Local IDs are monotone. Retired EOF, CLOSE and request replies
         // cannot refer to the active slot even if its peer number is reused.
-        None => if id <= s.next && matches!(kind, 96 | 97 | 99 | 100) { IGNORE } else { INVALID },
+        None => match u8::try_from(kind) {
+            Ok(wire::EOF | wire::CLOSE | wire::SUCCESS | wire::FAILURE) if id <= s.next => IGNORE,
+            _ => INVALID,
+        },
     }
 }
 

@@ -1,6 +1,7 @@
 //! Transport controls, extension fields and replies to unsolicited requests.
 //! Messages borrow the input only for the duration of the call.
-use super::{ssh_channel::number, ssh_negotiation::valid_names, ssh_transport::field};
+use super::ssh_channel::{number, wire};
+use super::{ssh_negotiation::valid_names, ssh_transport::field};
 use std::slice;
 
 const AUTHENTICATING: u32 = 1;
@@ -43,7 +44,7 @@ fn decode(packet: &[u8], phase: u32, result: &mut Result) -> Option<Action> {
     // exchange may bypass the held payloads. A terminal CLOSE cancels startup
     // immediately. On a live channel it follows the data from the same key.
     if matches!(phase, APPROVAL | STARTUP_APPROVAL) && !matches!(kind, 1 | 2 | 4 | 20) {
-        if kind == 97 {
+        if kind == wire::CLOSE {
             match super::ssh_channel::targets_terminal(packet) {
                 None => return Some(Action::InvalidChannel),
                 Some(true) if phase == STARTUP_APPROVAL => return Some(Action::StartupClosed),
@@ -98,12 +99,12 @@ fn decode(packet: &[u8], phase: u32, result: &mut Result) -> Option<Action> {
                 Action::InvalidChannel
             });
         }
-        90 if matches!(phase, CONNECTED | OPENING) => {
+        wire::OPEN if matches!(phase, CONNECTED | OPENING) => {
             field(&mut rest)?;
             let sender = number(&mut rest)?;
             number(&mut rest)?;
             number(&mut rest)?;
-            result.reply[0] = 92;
+            result.reply[0] = wire::OPEN_FAILURE;
             result.reply[1..5].copy_from_slice(&sender.to_be_bytes());
             result.reply[8] = 1; // Administratively prohibited, empty description and language.
             result.length = result.reply.len() as u32;
@@ -132,7 +133,7 @@ pub unsafe extern "C" fn tc_ssh_control(
     let input = slice::from_raw_parts(packet, length);
     let mut result = Result::default();
     let action = decode(input, phase, &mut result).unwrap_or_else(|| {
-        if matches!(phase, CONNECTED | OPENING) && input[0] == 90 {
+        if matches!(phase, CONNECTED | OPENING) && input[0] == wire::OPEN {
             Action::InvalidChannel
         } else {
             Action::Invalid

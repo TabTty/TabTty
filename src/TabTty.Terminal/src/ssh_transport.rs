@@ -1,4 +1,5 @@
 //! SSH transport operations. The adapter supplies cancellable stream I/O.
+use super::ssh_channel::wire;
 use std::slice;
 
 fn identification(line: &[u8]) -> i32 {
@@ -558,12 +559,13 @@ impl Exchange {
 
     fn receive(&mut self, packet: u32, length: u32) -> i32 {
         let invalid = if self.expected == 20 { -1 } else { -2 };
-        if self.remaining == 0 || length == 0 || length > 262144 || packet > 255 {
+        let Ok(kind) = u8::try_from(packet) else { return invalid; };
+        if self.remaining == 0 || length == 0 || length > 262144 {
             return invalid;
         }
         // Payload is bounded by channel windows and the exchange deadline.
         // Charge empty data and controls, never a positive-length payload.
-        let data = (packet == 94 && length > 9) || (packet == 95 && length > 13);
+        let data = (kind == wire::DATA && length > 9) || (kind == wire::EXTENDED_DATA && length > 13);
         if !data {
             self.remaining -= 1;
         }
@@ -582,9 +584,9 @@ impl Exchange {
         if self.remaining == 0 {
             return invalid;
         }
-        match packet {
+        match kind {
             2 | 4 if self.flags & (INITIAL | STRICT) != (INITIAL | STRICT) => READ,
-            80..=100 if self.expected == 20 && self.flags & ALLOW_IN_FLIGHT != 0 => DISPATCH,
+            80..=wire::FAILURE if self.expected == 20 && self.flags & ALLOW_IN_FLIGHT != 0 => DISPATCH,
             _ => invalid,
         }
     }
