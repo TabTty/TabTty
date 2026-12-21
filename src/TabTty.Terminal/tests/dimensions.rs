@@ -71,9 +71,7 @@ fn exact_creation_budget_and_resize_plan_ownership_are_checked_at_use() {
             assert!(result.is_null());
             assert_eq!(tc_create(8, 5, 100, 1, page, 2, cost, &mut result), 1);
             assert!(result.is_null());
-            assert_eq!(tc_create(8, 5, 100, 1, page, 0, cost, &mut result), 0);
-            assert!(!result.is_null());
-            tc_destroy(result);
+            let _display = Handle::create_with_limit(8, 5, 100, page, false, cost);
         }
 
         let owner = Handle::create(8, 5, 100, 0, false);

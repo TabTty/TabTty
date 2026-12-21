@@ -9,6 +9,12 @@ pub mod effects;
 #[cfg(windows)]
 #[path = "support/encodings.rs"]
 mod encodings;
+#[cfg(windows)]
+#[path = "support/feed.rs"]
+mod feed;
+#[cfg(windows)]
+#[path = "support/handle.rs"]
+pub mod handle;
 
 const PAGES: &[u32] = &[
     0,
@@ -88,7 +94,7 @@ fn invalid_input_and_overflow_write_no_bytes() {
 #[cfg(windows)]
 #[test]
 fn all_profile_encodings_admit_their_declared_workspace_and_convert_the_same_input() {
-    use tabtty_terminal::{tc_create, tc_create_required, tc_destroy, tc_feed, tc_quota_bytes, tc_transmit_boundaries};
+    use tabtty_terminal::{tc_create, tc_create_required, tc_quota_bytes, tc_transmit_boundaries};
     let mut utf8_cost = 0;
     let mut utf8_live = 0;
     for page in encodings::PROFILE_PAGES {
@@ -98,15 +104,15 @@ fn all_profile_encodings_admit_their_declared_workspace_and_convert_the_same_inp
             _ => 0,
         };
         let mut cost = 0;
-        let mut handle = ptr::null_mut();
+        let mut rejected = ptr::dangling_mut();
         unsafe {
             assert_eq!(tc_create_required(8, 2, 100, 1, page, &mut cost), 0);
             if page == 0 { utf8_cost = cost; }
             assert_eq!(cost, utf8_cost + workspace, "estimate for page {page}");
-            assert_eq!(tc_create(8, 2, 100, 1, page, 0, cost - 1, &mut handle), 2);
-            assert!(handle.is_null());
-            assert_eq!(tc_create(8, 2, 100, 1, page, 0, cost, &mut handle), 0);
-            let live = tc_quota_bytes(handle);
+            assert_eq!(tc_create(8, 2, 100, 1, page, 0, cost - 1, &mut rejected), 2);
+            assert!(rejected.is_null());
+            let display = handle::Handle::create_with_limit(8, 2, 100, page, false, cost);
+            let live = tc_quota_bytes(display.0);
             if page == 0 { utf8_live = live; }
             assert_eq!(live, utf8_live + workspace, "live page {page}");
             let input = [u16::from(b'A')];
@@ -117,14 +123,11 @@ fn all_profile_encodings_admit_their_declared_workspace_and_convert_the_same_inp
             assert_eq!(tc_transmit_boundaries(page, input.as_ptr(), 1, 0, bytes.as_ptr(), 1,
                 ptr::null_mut(), ptr::null_mut(), 0, &mut written), 0);
             assert_eq!(written, 1);
-            assert_eq!(tabtty_terminal::tc_set_limit(handle, u64::MAX), 0);
-            let effect = effects::expect_success(|out| tc_feed(handle, 0, bytes.as_ptr(), 1, 4, out));
-            effects::assert_replies(&effect, b"");
-            assert_eq!(effect.recording_refused, 0);
+            assert_eq!(tabtty_terminal::tc_set_limit(display.0, u64::MAX), 0);
+            let effect = display.feed(0, &bytes, 4, b"");
             assert_eq!(effect.observation_count, 1);
             assert!(!effect.observations.is_null());
             assert_eq!((*effect.observations).scalar, u32::from(b'A'));
-            tc_destroy(handle);
         }
     }
 }
