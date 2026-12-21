@@ -2502,7 +2502,7 @@ enum ResizePage<R> {
     Unchanged,
     Alternate,
     HeightOnly(HeightPlacement),
-    Normal(R),
+    Reflow(R),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2510,6 +2510,21 @@ enum NormalResize {
     Unchanged,
     HeightOnly(HeightPlacement),
     Reflow,
+}
+
+impl NormalResize {
+    fn between((old_columns, old_rows): (usize, usize), (columns, rows): (usize, usize),
+        history: usize, screen: usize) -> Self
+    {
+        if columns != old_columns {
+            Self::Reflow
+        } else if rows != old_rows {
+            Self::HeightOnly(HeightPlacement::new(history, screen, rows))
+        } else {
+            // An unfilled page does not pull in history without a resize.
+            Self::Unchanged
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3027,7 +3042,7 @@ impl Model {
             ResizePage::Unchanged => ResizePage::Unchanged,
             ResizePage::Alternate => ResizePage::Alternate,
             ResizePage::HeightOnly(placement) => ResizePage::HeightOnly(placement),
-            ResizePage::Normal(()) => ResizePage::Normal(reflow::normal(
+            ResizePage::Reflow(()) => ResizePage::Reflow(reflow::normal(
                 self, &self.screen, self.reflow_cluster(), columns,
             )?),
         };
@@ -3052,7 +3067,7 @@ impl Model {
         self.clear_effects();
         let placement_changed = !self.terminal_threshold_deferred || match &plan.page {
             ResizePage::HeightOnly(placement) => placement.moves_rows(),
-            ResizePage::Normal(reflow) => {
+            ResizePage::Reflow(reflow) => {
                 let current = self.history.iter().chain(&self.screen);
                 let placed = |(_, row): &(usize, &Row)| row.soft || row.has_text_content();
                 let mut planned = reflow.rows.iter().enumerate().filter(placed);
@@ -3067,7 +3082,7 @@ impl Model {
             ResizePage::Unchanged => return Ok(()),
             ResizePage::Alternate => { self.clip_alternate(self.columns, plan.columns, plan.rows); }
             ResizePage::HeightOnly(placement) => self.resize_normal_height(plan.rows, placement),
-            ResizePage::Normal(reflow) => { self.apply_reflow(reflow, plan.columns, plan.rows); }
+            ResizePage::Reflow(reflow) => { self.apply_reflow(reflow, plan.columns, plan.rows); }
         }
         // Only a terminal resize resets the scrolling region. An inactive
         // page may catch up later, after the host has set new margins.
@@ -3093,27 +3108,29 @@ impl Model {
     fn resize_estimate(&self, columns: usize, rows: usize) -> ResizeEstimate {
         let rows = rows.min(self.retained);
         let staged = self.quota + size_of::<crate::ResizePlan>() as u64;
-        if columns == self.columns && rows == self.screen_rows {
-            return ResizeEstimate { rows, required: staged, page: ResizePage::Unchanged };
-        }
-        if self.parked.is_some() {
-            return ResizeEstimate { rows, required: staged, page: ResizePage::Alternate };
-        }
-        if columns == self.columns {
-            let placement = HeightPlacement::new(self.history.len(), self.screen.len(), rows);
-            let can_capture = self.recording_terminal() && self.terminal_threshold != 0
-                && self.terminal_pending_bound > self.terminal_threshold
-                && (!self.terminal_threshold_deferred || placement.moves_rows());
-            let effect = if can_capture { self.height_resize_terminal_growth() } else { 0 };
-            let required = staged + self.normal_height_growth(&self.screen, placement) + effect;
-            return ResizeEstimate { rows, required, page: ResizePage::HeightOnly(placement) };
-        }
-        let delivery = if self.recording_terminal() && (self.history.terminal_pending().1 != 0
-            || self.screen.iter().any(|row| row.terminal_pending().1 != 0)) {
-            self.terminal_log.peak_growth(RECORDING_EFFECT_LIMIT)
-        } else { 0 };
-        let required = self.reflow_required(&self.screen, columns) + size_of::<crate::ResizePlan>() as u64 + delivery;
-        ResizeEstimate { rows, required, page: ResizePage::Normal(()) }
+        let resize = NormalResize::between((self.columns, self.screen_rows), (columns, rows),
+            self.history.len(), self.screen.len());
+        let (required, page) = match resize {
+            NormalResize::Unchanged => (staged, ResizePage::Unchanged),
+            _ if self.parked.is_some() => (staged, ResizePage::Alternate),
+            NormalResize::HeightOnly(placement) => {
+                let can_capture = self.recording_terminal() && self.terminal_threshold != 0
+                    && self.terminal_pending_bound > self.terminal_threshold
+                    && (!self.terminal_threshold_deferred || placement.moves_rows());
+                let effect = if can_capture { self.height_resize_terminal_growth() } else { 0 };
+                let required = staged + self.normal_height_growth(&self.screen, placement) + effect;
+                (required, ResizePage::HeightOnly(placement))
+            }
+            NormalResize::Reflow => {
+                let delivery = if self.recording_terminal() && (self.history.terminal_pending().1 != 0
+                    || self.screen.iter().any(|row| row.terminal_pending().1 != 0)) {
+                    self.terminal_log.peak_growth(RECORDING_EFFECT_LIMIT)
+                } else { 0 };
+                let required = self.reflow_required(&self.screen, columns) + size_of::<crate::ResizePlan>() as u64 + delivery;
+                (required, ResizePage::Reflow(()))
+            }
+        };
+        ResizeEstimate { rows, required, page }
     }
 
     fn height_resize_terminal_growth(&self) -> u64 {
@@ -5250,14 +5267,8 @@ impl Model {
         Ok(required)
     }
     fn parked_resize(&self, page: &Page) -> NormalResize {
-        if page.columns != self.columns {
-            NormalResize::Reflow
-        } else if page.rows != self.screen_rows {
-            NormalResize::HeightOnly(HeightPlacement::new(self.history.len(), page.screen.len(), self.screen_rows))
-        } else {
-            // An unfilled page does not pull in history without a resize.
-            NormalResize::Unchanged
-        }
+        NormalResize::between((page.columns, page.rows), (self.columns, self.screen_rows),
+            self.history.len(), page.screen.len())
     }
 
     // Only the selected page can receive a mark. A parked normal page
