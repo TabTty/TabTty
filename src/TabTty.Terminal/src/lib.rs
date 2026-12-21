@@ -1202,19 +1202,22 @@ mod tests {
         }
 
         fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-            let result = self.feed_effects(bytes, 0);
+            let result = self.feed_effects(bytes, 0, b"");
             assert_eq!(result.recording_refused, 0);
             assert_eq!(result.terminal_length, 0);
             assert!(!result.text.is_null());
             unsafe { slice::from_raw_parts(result.text, result.text_length as usize).to_vec() }
         }
 
-        fn feed_effects(&mut self, bytes: &[u8], source: u32) -> Effects {
-            let display = &mut self.display as *mut Model as *mut c_void;
-            test_effects::expect_success(|out| unsafe {
+        #[track_caller]
+        fn feed_effects(&mut self, bytes: &[u8], source: u32, replies: &[u8]) -> Effects {
+            let display = ptr::from_mut(&mut self.display).cast();
+            let result = test_effects::expect_success(|out| unsafe {
                 tc_feed(display, source, bytes.as_ptr(), bytes.len() as u32,
                     self.formats & Model::RECORD_TERMINAL, out)
-            })
+            });
+            unsafe { test_effects::assert_replies(&result, replies); }
+            result
         }
 
         fn prepare_resize(&mut self, columns: i32) -> Resize<'_> {
@@ -1239,11 +1242,8 @@ mod tests {
         #[track_caller]
         fn check_outputs(&mut self, source: u32, input: &[u8], text: &[u8], terminal: &str, replies: &[u8]) {
             assert_eq!(self.formats, Model::RECORD_TERMINAL | Model::RECORD_TEXT);
-            let out = self.feed_effects(input, source);
-            unsafe {
-                test_effects::assert_recording(&out, text, terminal);
-                test_effects::assert_replies(&out, replies);
-            }
+            let out = self.feed_effects(input, source, replies);
+            unsafe { test_effects::assert_recording(&out, text, terminal); }
         }
 
         fn check_bytewise(&mut self, script: &RecordingScript) {
@@ -2497,10 +2497,9 @@ mod tests {
         let mut session = RecordingSession::with_height(16, 4);
         session.begin_formats(1);
         assert_eq!(session.display.snapshot().unwrap().row_count, 0);
-        let first = session.feed_effects(b"A\r\n", 0);
+        let first = session.feed_effects(b"A\r\n", 0, b"");
         let first_body = unsafe {
             test_effects::assert_recording(&first, b"A\r\n", "A\r\n");
-            test_effects::assert_replies(&first, b"");
             slice::from_raw_parts(first.terminal, first.terminal_length as usize).to_vec()
         };
         session.check_recordings(b"\x1b[1;1HB", b"!![[CUP:1;1]]!!B", "");
@@ -2588,19 +2587,15 @@ mod tests {
         // An orderly cutoff would publish the unfinished CSI as a Text fragment.
         batch.extend_from_slice(b"\n\x1b[6n\x1b[");
         session.begin_part(Model::RECORD_TEXT, 1);
-        let result = session.feed_effects(&batch, 0);
+        let result = session.feed_effects(&batch, 0, b"\x08\x1b[40;65R");
         assert_eq!((result.text_length, result.terminal_length, result.recording_refused), (0, 0, 1));
-        unsafe { test_effects::assert_replies(&result, b"\x08\x1b[40;65R"); }
         check_display(&mut session.display);
 
         // Abort discards the recording tail, but the display can still complete the CSI.
         session.finish_part(2, RecordingEnd::Abort);
         check_display(&mut session.display);
-        let continued = session.feed_effects(b"6n", 0);
-        unsafe {
-            test_effects::assert_recording(&continued, b"", "");
-            test_effects::assert_replies(&continued, b"\x08\x1b[40;65R");
-        }
+        let continued = session.feed_effects(b"6n", 0, b"\x08\x1b[40;65R");
+        unsafe { test_effects::assert_recording(&continued, b"", ""); }
     }
     #[test]
     fn revisiting_tab_history_records_only_received_operations() {

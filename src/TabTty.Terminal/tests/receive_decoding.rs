@@ -291,6 +291,7 @@ impl Session {
             let display = effects::expect_success(|out| tc_complete(self.display.0, self.receive_flags(), out));
             self.collect(display);
         }
+        self.output.assert_no_pending_replies();
         self.output.check_and_clear_recording(b"", self.expected_text(text), "");
     }
 }
@@ -636,17 +637,15 @@ fn invalid_jis_bytes_are_final_before_cutoff_eof_or_other_source_input() {
         check_interrupted_jis_lead(kana, &[(b"\xff", "!![[BAD:hex=FF]]!!")], "��", "��", &[]);
         check_interrupted_jis_lead(kana, &[(b" ", "!![[BAD:hex=20]]!!")], "��", "��", &[]);
         let mut s = Session::new(50220, kana);
-        s.receive(0, b"\x1b$B$\xff");
+        s.receive_checked(0, b"\x1b$B$\xff",
+            r#"!![[ESC:"$B"]]!!!![[BAD:hex=24]]!!!![[BAD:hex=FF]]!!"#, "");
         assert_eq!(s.row(), "��");
         assert_eq!(s.output.observed, "��");
-        s.receive(1, b"X");
-        s.receive(0, b"$\"");
+        s.receive_checked(1, b"X", "X", "");
+        s.receive_checked(0, b"$\"", "あ", "");
         assert_eq!(s.row(), "��Xあ");
         let out = s.cutoff();
-        assert_eq!(out.raw, b"\x1b$B$\xffX$\"");
-        assert_eq!(String::from_utf8(out.text).unwrap(),
-            r#"!![[ESC:"$B"]]!!!![[BAD:hex=24]]!!!![[BAD:hex=FF]]!!Xあ"#);
-        assert_eq!(out.terminal, "��Xあ".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        out.check_recording(b"", "", "��Xあ");
         assert_eq!(out.observed, "��Xあ");
     }
 }
@@ -722,13 +721,12 @@ fn jis_reprocesses_invalid_trails_but_keeps_undefined_pairs_whole() {
         for byte in std::iter::once(0x20).chain(0x80..=0xff) {
             let mut s = Session::new(50220, kana);
             let input = [27, b'$', b'B', b'$', byte, b'$', b'"'];
-            s.receive(0, &input[..5]);
+            s.receive_checked(0, &input[..5],
+                &format!(r#"!![[ESC:"$B"]]!!!![[BAD:hex=24]]!!!![[BAD:hex={byte:02X}]]!!"#), "");
             assert_eq!(s.row(), "��", "byte {byte:02X}, kana {kana}");
-            s.receive(0, &input[5..]);
+            s.receive_checked(0, &input[5..], "あ", "");
             let out = s.cutoff();
-            assert_eq!(out.raw, input);
-            assert_eq!(String::from_utf8(out.text).unwrap(),
-                format!(r#"!![[ESC:"$B"]]!!!![[BAD:hex=24]]!!!![[BAD:hex={byte:02X}]]!!あ"#));
+            out.check_recording(b"", "", "��あ");
             assert_eq!(out.observed, "��あ");
             assert_eq!(s.row(), "��あ");
         }
@@ -743,19 +741,16 @@ fn jis_reprocesses_invalid_trails_but_keeps_undefined_pairs_whole() {
 fn malformed_jis_input_leaves_the_other_sources_graphics_intact() {
     for kana in [false, true] {
         let mut s = Session::new(50220, kana);
-        s.receive(1, b"\x1b(0q");
-        s.receive(0, b"\x1b$B$");
-        s.receive(1, b"q");
+        s.receive_checked(1, b"\x1b(0q", r#"!![[ESC:"(0"]]!!─"#, "");
+        s.receive_checked(0, b"\x1b$B$", r#"!![[ESC:"$B"]]!!"#, "");
+        s.receive_checked(1, b"q", "!![[FRG:hex=24]]!!─", "");
         s.reject_with_status_request(b"\xff$\"");
-        s.receive(0, b"\xff$\"");
-        s.receive(1, b"q");
+        s.receive_checked(0, b"\xff$\"", "!![[BAD:hex=FF]]!!あ", "");
+        s.receive_checked(1, b"q", "─", "");
         let out = s.cutoff();
-        assert_eq!(out.raw, b"\x1b(0q\x1b$B$q\xff$\"q");
-        assert_eq!(String::from_utf8(out.text).unwrap(),
-            r#"!![[ESC:"(0"]]!!─!![[ESC:"$B"]]!!!![[FRG:hex=24]]!!─!![[BAD:hex=FF]]!!あ─"#);
+        out.check_recording(b"", "", "──��あ─");
         assert_eq!(out.observed, "qq��あq");
         assert_eq!(s.row(), "──��あ─");
-        assert_eq!(out.terminal, "──��あ─".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
     }
 }
 
@@ -795,25 +790,22 @@ fn jis_terminal_controls_never_consume_the_next_kanji() {
 fn interleaved_jis_controls_and_escapes_retain_their_own_source_and_bytes() {
     for kana in [false, true] {
         let mut s = Session::new(50220, kana);
-        s.receive(0, b"\x1b$B$");
-        s.receive(1, b"X");
-        s.receive(0, b"\t$\"\x1b(Bq");
+        s.receive_checked(0, b"\x1b$B$", r#"!![[ESC:"$B"]]!!"#, "");
+        s.receive_checked(1, b"X", "!![[FRG:hex=24]]!!X", "");
+        s.receive_checked(0, b"\t$\"\x1b(Bq", "\tあ!![[ESC:\"(B\"]]!!q", "");
         assert_eq!(s.row(), "X�      あq");
         let out = s.cutoff();
-        assert_eq!(out.raw, b"\x1b$B$X\t$\"\x1b(Bq");
-        assert_eq!(out.text, "!![[ESC:\"$B\"]]!!!![[FRG:hex=24]]!!X\tあ!![[ESC:\"(B\"]]!!q".as_bytes());
+        out.check_recording(b"", "", "X�\tあq");
         assert_eq!(out.observed, "X�\tあq");
-        assert_eq!(out.terminal, "X�\tあq".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
 
         let mut s = Session::new(50220, kana);
-        s.receive(0, b"\x1b(0q\x1b(1q\x1b[3\x1b(");
-        s.receive(1, b"q");
-        s.receive(0, b"Bqq");
+        s.receive_checked(0, b"\x1b(0q\x1b(1q\x1b[3\x1b(",
+            r#"!![[ESC:"(0"]]!!─!![[UNK:hex=1B2831]]!!─"#, "");
+        s.receive_checked(1, b"q", "!![[FRG:hex=1B5B33]]!!!![[FRG:hex=1B28]]!!q", "");
+        s.receive_checked(0, b"Bqq", "!![[FRG:hex=42]]!!qq", "");
         let out = s.cutoff();
         assert_eq!(s.row(), "──qqq");
-        assert_eq!(out.raw, b"\x1b(0q\x1b(1q\x1b[3\x1b(qBqq");
-        assert_eq!(out.text, concat!("!![[ESC:\"(0\"]]!!─!![[UNK:hex=1B2831]]!!─",
-            "!![[FRG:hex=1B5B33]]!!!![[FRG:hex=1B28]]!!q!![[FRG:hex=42]]!!qq").as_bytes());
+        out.check_recording(b"", "", "──qqq");
         assert_eq!(out.observed, "qqqqq");
     }
 }
@@ -1084,11 +1076,16 @@ fn a_vt_sequence_never_bypasses_the_legacy_codec_for_high_bytes() {
         (932, false, 0xb1, 'ｱ'),
     ] {
         let mut session = Session::new(page, kana);
-        session.receive(0, b"\x1b)");
-        session.receive(0, &[byte]);
+        let text = if expected == '�' {
+            format!("!![[BAD:hex={byte:02X}]]!!")
+        } else {
+            expected.to_string()
+        };
+        session.receive_checked(0, b"\x1b)", "", "");
+        session.receive_checked(0, &[byte], &format!("!![[FRG:hex=1B29]]!!{text}"), "");
         let out = session.cutoff();
         assert_eq!(out.decoded.last(), Some(&(expected as u32, 0)), "page {page}, kana {kana}, byte {byte:02X}");
-        assert_eq!(out.raw, [27, b')', byte]);
+        out.check_recording(b"", "", "");
     }
 }
 

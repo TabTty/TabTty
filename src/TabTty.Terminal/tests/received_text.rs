@@ -29,7 +29,11 @@ impl Session {
     }
 
     fn from_source(&self, source: u32, bytes: &[u8], expected: &[u8]) {
-        unsafe { effects::assert_recording(&self.display.feed(source, bytes, 0), expected, ""); }
+        let out = self.display.feed(source, bytes, 0);
+        unsafe {
+            effects::assert_replies(&out, b"");
+            effects::assert_recording(&out, expected, "");
+        }
     }
 
     fn eof(&self, expected: &[u8]) {
