@@ -520,6 +520,33 @@ mod tests {
     }
 
     #[test]
+    fn read_and_write_preserve_block_lengths_at_the_boundaries() {
+        for count in [1, 32_767, 32_768] {
+            let read = Parameters { command: READ, count, ..Parameters::default() };
+            let (plan, body) = request(read, b"h", &[]).unwrap();
+            assert_eq!(plan, Plan { read_limit: count, file_data: 1, mutation: 0 });
+            let mut expected = vec![5, 1, 2, 3, 4, 0, 0, 0, 1, b'h'];
+            expected.extend_from_slice(&0u64.to_be_bytes());
+            expected.extend_from_slice(&count.to_be_bytes());
+            assert_eq!(body, expected);
+
+            let mut header = vec![6, 1, 2, 3, 4, 0, 0, 0, 3, b'h', 0, b'x'];
+            header.extend_from_slice(&0u64.to_be_bytes());
+            header.extend_from_slice(&count.to_be_bytes());
+            let pattern = (0..count).map(|i| (i + 1) as u8).collect();
+            for data in [vec![0; count as usize], pattern] {
+                // WRITE takes its length from the payload, regardless of the READ count.
+                let write = Parameters { command: WRITE, count: 1, ..Parameters::default() };
+                let (plan, body) = request(write, b"h\0x", &data).unwrap();
+                assert_eq!(plan, Plan { read_limit: 0, file_data: 1, mutation: 0 });
+                assert_eq!(body.len(), header.len() + data.len());
+                assert_eq!(body[..header.len()], header);
+                assert!(body.ends_with(&data), "WRITE changed the {count}-byte payload");
+            }
+        }
+    }
+
+    #[test]
     fn handle_block_and_argument_errors_keep_their_precedence() {
         let run = |command, target: &[u8], data: &[u8]| {
             request(Parameters { command, count: 1, ..Parameters::default() }, target, data)
@@ -531,12 +558,9 @@ mod tests {
                 assert_eq!(result.err(), (len > 256).then_some(-1));
             }
         }
-        for len in [32767, 32768, 32769] {
-            let result = run(WRITE, b"h\0x", &vec![0; len]);
-            assert_eq!(result.err(), (len > 32768).then_some(-5));
-            let read = Parameters { command: READ, count: len as i32, ..Parameters::default() };
-            assert_eq!(request(read, b"h", &[]).err(), (len > 32768).then_some(-5));
-        }
+        let read = Parameters { command: READ, count: 32_769, ..Parameters::default() };
+        assert_eq!(request(read, b"h", &[]).err(), Some(-5));
+        assert_eq!(run(WRITE, b"h\0x", &vec![0; 32_769]).err(), Some(-5));
         let long = vec![1; 32769];
         assert_eq!(run(WRITE, &long, &long).err(), Some(-5));
         assert_eq!(run(REPLACE, b"\0", &long).err(), Some(-2));
