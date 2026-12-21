@@ -14,6 +14,17 @@ const SGA: u8 = 3;
 const TTYPE: u8 = 24;
 const TTYPE_SEND: [u8; 2] = [TTYPE, 1];
 const NAWS: u8 = 31;
+// Our affirmative verb identifies the direction, including when the peer asks first.
+const SUPPORTED_OPTIONS: &[(u8, u8)] = &[
+    (WILL, TTYPE),
+    (WILL, NAWS),
+    (DO, ECHO),
+    (WILL, SGA),
+    (DO, SGA),
+    (WILL, BINARY),
+    (DO, BINARY),
+];
+const MAX_STARTUP: usize = 3 * SUPPORTED_OPTIONS.len();
 const CONTROL_LIMIT: usize = 64 * 1024;
 const MAX_ECHO_CHANGES: usize = 256;
 const MAX_EVENTS: usize = MAX_ECHO_CHANGES * 2 + 1;
@@ -95,21 +106,13 @@ pub unsafe extern "C" fn tc_telnet_start(p: &mut Protocol, buffer: *mut u8, capa
     if p.started {
         return 0;
     }
-    if capacity < 21 || buffer.is_null() {
+    if capacity < MAX_STARTUP as i32 || buffer.is_null() {
         return -1;
     }
     p.started = true;
-    let output = slice::from_raw_parts_mut(buffer, 21);
+    let output = slice::from_raw_parts_mut(buffer, MAX_STARTUP);
     let mut len = 0;
-    for (verb, option) in [
-        (WILL, TTYPE),
-        (WILL, NAWS),
-        (DO, ECHO),
-        (WILL, SGA),
-        (DO, SGA),
-        (WILL, BINARY),
-        (DO, BINARY),
-    ] {
+    for &(verb, option) in SUPPORTED_OPTIONS {
         if option == BINARY && !p.initiate_binary {
             continue;
         }
@@ -388,15 +391,10 @@ impl Protocol {
         } else {
             (&mut self.remote, DO, DONT)
         };
-        let allowed = matches!(option, BINARY | SGA)
-            || if local {
-                matches!(option, TTYPE | NAWS)
-            } else {
-                option == ECHO
-            };
         let entry = &mut options[option as usize];
         let previous = *entry;
         if enable && previous == Disabled {
+            let allowed = SUPPORTED_OPTIONS.contains(&(yes, option));
             if allowed {
                 *entry = Enabled;
             }
@@ -553,8 +551,12 @@ mod send_tests {
     }
 
     fn negotiation(terminal_type: &[u8]) -> Box<Protocol> {
+        negotiation_with_binary(terminal_type, false)
+    }
+
+    fn negotiation_with_binary(terminal_type: &[u8], initiate: bool) -> Box<Protocol> {
         let length = i32::try_from(terminal_type.len()).unwrap();
-        let raw = unsafe { tc_negotiation_new(terminal_type.as_ptr(), length, 80, 24, 0) };
+        let raw = unsafe { tc_negotiation_new(terminal_type.as_ptr(), length, 80, 24, initiate as i32) };
         assert!(!raw.is_null(), "failed to create Telnet negotiation");
         // tc_negotiation_new transfers ownership of a boxed Protocol to the caller.
         unsafe { Box::from_raw(raw) }
@@ -579,6 +581,67 @@ mod send_tests {
         payload.truncate(result.body as usize);
         events.truncate(result.event_count as usize);
         Received { payload, events, reply }
+    }
+
+    #[test]
+    fn startup_reserves_the_maximum_before_proposing_options_in_wire_order() {
+        let expected = [
+            255, 251, 24, 255, 251, 31, 255, 253, 1, 255, 251, 3, 255, 253, 3,
+            255, 251, 0, 255, 253, 0,
+        ];
+        for (initiate, length) in [(false, 15), (true, 21)] {
+            let mut p = negotiation_with_binary(b"x", initiate);
+            let mut out = [42; 21];
+            let mut start = |size| unsafe { tc_telnet_start(&mut p, out.as_mut_ptr(), size) };
+            assert_eq!(start(20), -1);
+            assert_eq!(start(21), length);
+            assert_eq!(start(21), 0);
+            assert_eq!(out[..length as usize], expected[..length as usize]);
+            assert!(out[length as usize..].iter().all(|&b| b == 42));
+        }
+    }
+
+    #[test]
+    fn peer_can_renew_binary_in_either_direction_after_refusal() {
+        for initiate in [false, true] {
+            let mut p = negotiation_with_binary(b"x", initiate);
+            let mut out = [0; 21];
+            unsafe { tc_telnet_start(&mut p, out.as_mut_ptr(), 21) };
+            let mut command = |verb, option, expected: &[u8]| {
+                for byte in [255, verb] {
+                    assert!(receive(&mut p, &[byte], RECEIVE_OK).reply.is_empty());
+                }
+                assert_eq!(receive(&mut p, &[option], RECEIVE_OK).reply, expected);
+            };
+            for (request, refuse, accept, reject, wrong) in [
+                (253, 254, 251, 252, 1), (251, 252, 253, 254, 24),
+            ] {
+                command(request, 99, &[255, reject, 99]);
+                command(request, wrong, &[255, reject, wrong]);
+                command(refuse, 0, &[]);
+                command(request, 0, &[255, accept, 0]);
+                command(request, 0, &[]);
+                command(refuse, 0, &[255, reject, 0]);
+                command(refuse, 0, &[]);
+                command(request, 0, &[255, accept, 0]);
+            }
+            assert_eq!(tc_negotiation_local_binary(&p), 1);
+            assert_eq!(receive(&mut p, b"\r\0", RECEIVE_OK).payload, b"\r\0");
+        }
+    }
+
+    #[test]
+    fn naws_replies_once_and_a_pending_cr_precedes_the_first_binary_byte() {
+        let mut p = negotiation(b"x");
+        let mut startup = [0; 21];
+        assert_eq!(unsafe { tc_telnet_start(&mut p, startup.as_mut_ptr(), 21) }, 15);
+        let size = receive(&mut p, &[255, 253, 31], RECEIVE_OK);
+        assert_eq!(size.reply, [255, 250, 31, 0, 80, 0, 24, 255, 240]);
+        assert!(receive(&mut p, &[255, 253, 31], RECEIVE_OK).reply.is_empty());
+        assert!(receive(&mut p, &[13], RECEIVE_OK).payload.is_empty());
+        let binary = receive(&mut p, &[255, 251, 0, 0], RECEIVE_OK);
+        assert_eq!(binary.reply, [255, 253, 0]);
+        assert_eq!(binary.payload, [13, 0]);
     }
 
     #[test]
