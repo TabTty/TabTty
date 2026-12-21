@@ -313,6 +313,20 @@ pub struct MouseState {
     buttons: [Press; 3],
 }
 
+impl MouseState {
+    fn presses(&self) -> &[Press] {
+        &self.buttons[..self.count as usize]
+    }
+
+    fn current(&self, generation: i32) -> impl DoubleEndedIterator<Item = (usize, &Press)> {
+        self.presses().iter().enumerate().filter(move |(_, p)| p.generation == generation)
+    }
+
+    fn held(&self, generation: i32, button: i32) -> Option<usize> {
+        self.current(generation).find(|(_, p)| p.button == button).map(|(i, _)| i)
+    }
+}
+
 // ABI values shared with ReportedMouse and TransportSubmission.
 const FIND_PRESS: u32 = 0;
 const ALLOW_REPORT: u32 = 1;
@@ -397,6 +411,34 @@ fn broadcast_release_retries_only_a_refusal_before_issue() {
 }
 
 #[test]
+fn obsolete_presses_remain_queryable_but_cannot_drive_current_reports() {
+    for complete in [COMPLETE_REPORT, COMPLETE_BROADCAST] {
+        let mut state = MouseState::default();
+        let mut p = Press { column: 4, row: 2, generation: 7, ..Press::default() };
+        for button in [0, 2] {
+            p.button = button;
+            p.modifiers = button as u32 + 1;
+            assert_eq!(tc_mouse_event(&mut state, complete, 1002, 7, &mut p, PRESS, SUBMITTED), 1);
+        }
+        let mut event = |op, mode, flags, status, button| {
+            let mut input = Press { button, generation: 8, ..Press::default() };
+            let result = tc_mouse_event(&mut state, op, mode, 8, &mut input, flags, status);
+            (result, input.button, input.generation, input.modifiers)
+        };
+        assert_eq!(event(ALLOW_REPORT, 1002, MOTION, NOT_ISSUED, 2).0, 0);
+        assert_eq!(event(SELECT_AI_BUTTON, 1002, MOTION, NOT_ISSUED, 3).1, 3);
+        assert_eq!(event(SELECT_AI_BUTTON, 1002, RELEASE, NOT_ISSUED, 0).0, 0);
+        assert_eq!(event(FIND_PRESS, 0, 0, NOT_ISSUED, 2), (1, 2, 7, 3));
+        assert_eq!(event(complete, 1002, PRESS, SUBMITTED, 2).0, 1);
+        assert_eq!(event(FIND_PRESS, 0, 0, NOT_ISSUED, 0).0, 0);
+        assert_eq!(event(SELECT_AI_BUTTON, 1002, MOTION, NOT_ISSUED, 3).1, 2);
+        assert_eq!(event(ALLOW_REPORT, 0, RELEASE, NOT_ISSUED, 2).0, 0);
+        assert_eq!(event(complete, 9, RELEASE, SUBMITTED, 2).0, 0);
+        assert_eq!(event(FIND_PRESS, 0, 0, NOT_ISSUED, 2).0, 0);
+    }
+}
+
+#[test]
 fn handoff_releases_only_confirmed_presses_in_the_current_tracking_mode() {
     let mut state = MouseState::default();
     let mut event = |op, mode, generation, button, flags, status| {
@@ -423,28 +465,24 @@ pub extern "C" fn tc_mouse_event(
     input: &mut Press, flags: u32, submission: i32,
 ) -> i32 {
     if state.count > 3 { return -1; }
-    let count = state.count as usize;
-    let index = state.buttons[..count].iter().position(|p| p.button == input.button);
     if event == FIND_PRESS {
-        if let Some(i) = index {
-            *input = state.buttons[i];
+        if let Some(press) = state.presses().iter().find(|p| p.button == input.button) {
+            *input = *press;
             return 1;
         }
         return 0;
     }
     if event == ALLOW_REPORT {
         if input.generation != generation || tracking == 0 { return 0; }
-        let held = index.map_or(false, |i| state.buttons[i].generation == generation);
-        return (flags == PRESS || input.button >= 3 || held) as i32;
+        return (flags == PRESS || input.button >= 3 || state.held(generation, input.button).is_some()) as i32;
     }
     if event == SELECT_AI_BUTTON {
         if tracking == 0 { return 0; }
         if flags == MOTION {
-            input.button = state.buttons[..count].iter().rev()
-                .find(|p| p.generation == generation).map_or(3, |p| p.button);
+            input.button = state.current(generation).next_back().map_or(3, |(_, p)| p.button);
             return 1;
         }
-        let held = index.map_or(false, |i| state.buttons[i].generation == generation);
+        let held = state.held(generation, input.button).is_some();
         return (held == (flags == RELEASE)) as i32;
     }
     let broadcast = event == COMPLETE_BROADCAST;
@@ -457,12 +495,12 @@ pub extern "C" fn tc_mouse_event(
         state.count = 0;
         return 0;
     }
-    let held = index.filter(|_| state.count != 0);
+    let held = state.held(generation, input.button);
     if flags & RELEASE != 0 {
         let i = match held { Some(i) => i, None => return 0 };
         // Retiring a release to prevent a replay does not confirm its position.
         if matches!(submission, SUBMITTED | PARTIAL | UNCERTAIN) || (broadcast && submission == ZERO_BYTE_COMPLETION) {
-            state.buttons.copy_within(i + 1..count, i);
+            state.buttons.copy_within(i + 1..state.count as usize, i);
             state.count -= 1;
         }
     } else if flags == MOTION {
