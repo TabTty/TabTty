@@ -1228,10 +1228,10 @@ internal static partial class ArchitectureOwnershipContracts
 
     private static void CheckSerialAbi()
     {
+        // Read is a managed-only failure and has no native disposition.
         Check(SerialReceiveFault.Overrun, 0);
         Check(SerialReceiveFault.ParityOrFraming, 1);
         Check(SerialReceiveFault.StatusQuery, 2);
-        Check(SerialReceiveFault.Read, 3);
         Check(SerialReceiveFault.OverrunAndParityOrFraming, 4);
         Check(SerialSignal.SetRts, 3);
         Check(SerialSignal.ClearRts, 4);
