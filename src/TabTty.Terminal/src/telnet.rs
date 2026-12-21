@@ -539,6 +539,13 @@ mod send_tests {
     use super::*;
     use crate::session_order::{tc_session_event, Session};
 
+    // Expected tc_telnet_receive ABI values, independent of the parser constants.
+    const RECEIVE_OK: i32 = 0;
+    const RECEIVE_METADATA_LIMIT: i32 = -2;
+    const RECEIVE_MALFORMED_SUBNEGOTIATION: i32 = -3;
+    const RECEIVE_SUBNEGOTIATION_LIMIT: i32 = -4;
+    const RECEIVE_INCOMPLETE: i32 = -6;
+
     struct Received {
         payload: Vec<u8>,
         events: Vec<i32>,
@@ -578,17 +585,17 @@ mod send_tests {
     fn terminal_type_requires_enabled_exact_send_across_reads() {
         let mut p = negotiation(b"ansi");
         let send = [IAC, SB, TTYPE, 1, IAC, SE];
-        assert!(receive(&mut p, &send, 0).reply.is_empty());
-        assert_eq!(receive(&mut p, &[IAC, DO, TTYPE], 0).reply, [IAC, WILL, TTYPE]);
+        assert!(receive(&mut p, &send, RECEIVE_OK).reply.is_empty());
+        assert_eq!(receive(&mut p, &[IAC, DO, TTYPE], RECEIVE_OK).reply, [IAC, WILL, TTYPE]);
         for bytes in [&[TTYPE][..], &[TTYPE, 0], &[SGA, 1], &[TTYPE, 1, IAC, IAC]] {
             let mut request = vec![IAC, SB];
             request.extend(bytes);
             request.extend([IAC, SE]);
-            assert!(receive(&mut p, &request, 0).reply.is_empty());
+            assert!(receive(&mut p, &request, RECEIVE_OK).reply.is_empty());
         }
         for split in 1..send.len() {
-            assert!(receive(&mut p, &send[..split], 0).reply.is_empty());
-            assert_eq!(receive(&mut p, &send[split..], 0).reply, b"\xff\xfa\x18\x00ansi\xff\xf0");
+            assert!(receive(&mut p, &send[..split], RECEIVE_OK).reply.is_empty());
+            assert_eq!(receive(&mut p, &send[split..], RECEIVE_OK).reply, b"\xff\xfa\x18\x00ansi\xff\xf0");
         }
     }
 
@@ -596,20 +603,20 @@ mod send_tests {
     fn subnegotiation_limit_counts_unescaped_bytes_and_flushes_pending_cr_on_error() {
         let mut p = negotiation(b"x");
         for overflow in [false, true] {
-            receive(&mut p, &[13, IAC, SB], 0);
-            for _ in 0..7 { receive(&mut p, &[0; 8192], 0); }
-            receive(&mut p, &[0; 8191], 0);
-            receive(&mut p, &[IAC], 0);
-            receive(&mut p, &[IAC], 0);
+            receive(&mut p, &[13, IAC, SB], RECEIVE_OK);
+            for _ in 0..7 { receive(&mut p, &[0; 8192], RECEIVE_OK); }
+            receive(&mut p, &[0; 8191], RECEIVE_OK);
+            receive(&mut p, &[IAC], RECEIVE_OK);
+            receive(&mut p, &[IAC], RECEIVE_OK);
             if overflow {
-                assert_eq!(receive(&mut p, &[1], -4).payload, b"\r");
+                assert_eq!(receive(&mut p, &[1], RECEIVE_SUBNEGOTIATION_LIMIT).payload, b"\r");
             } else {
-                assert_eq!(receive(&mut p, &[IAC, SE, b'A'], 0).payload, b"\rA");
+                assert_eq!(receive(&mut p, &[IAC, SE, b'A'], RECEIVE_OK).payload, b"\rA");
             }
         }
-        receive(&mut p, &[IAC, SB, IAC, SE], -3);
-        receive(&mut p, &[IAC, SB, TTYPE, 1, IAC], 0);
-        receive(&mut p, &[], -6);
+        receive(&mut p, &[IAC, SB, IAC, SE], RECEIVE_MALFORMED_SUBNEGOTIATION);
+        receive(&mut p, &[IAC, SB, TTYPE, 1, IAC], RECEIVE_OK);
+        receive(&mut p, &[], RECEIVE_INCOMPLETE);
     }
 
     #[test]
@@ -621,7 +628,7 @@ mod send_tests {
             let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
             let mut receive = |bytes: &[u8]| {
                 assert_eq!(tc_telnet_receive(&mut p, bytes.as_ptr(), bytes.len() as i32,
-                    output.as_mut_ptr(), std::ptr::null_mut(), &mut result), 0);
+                    output.as_mut_ptr(), std::ptr::null_mut(), &mut result), RECEIVE_OK);
                 assert_eq!((result.body, result.reply_len), (0, 0));
             };
             receive(&[IAC, SB]);
@@ -660,7 +667,7 @@ mod send_tests {
         let mut p = negotiation(b"x");
         let mut start = [0; 21];
         assert!(unsafe { tc_telnet_start(&mut p, start.as_mut_ptr(), 21) } > 0);
-        let initial = receive(&mut p, &[IAC, WONT, ECHO, IAC, DO, ECHO, IAC, WILL, SGA], 0);
+        let initial = receive(&mut p, &[IAC, WONT, ECHO, IAC, DO, ECHO, IAC, WILL, SGA], RECEIVE_OK);
         assert_eq!(initial.events, [0]);
 
         let mut session = Session::default();
@@ -671,7 +678,7 @@ mod send_tests {
             &[ECHO, IAC, WILL, ECHO, b'B', IAC, IAC, IAC, WONT],
             &[ECHO, IAC, WONT, ECHO, b'C'],
         ] {
-            let events = receive(&mut p, input, 0).events;
+            let events = receive(&mut p, input, RECEIVE_OK).events;
             collect_echo_decisions(&mut session, &events, &mut decisions);
             ordered.extend(events);
         }
@@ -683,7 +690,7 @@ mod send_tests {
     fn ordered_events_keep_echo_boundaries_and_flush_cr_even_on_truncated_iac() {
         let mut p = negotiation(b"x");
         let bytes = b"A\xff\xfb\x01B\xff\xff\xff\xfc\x01C\r\xff";
-        let data = receive(&mut p, bytes, 0);
+        let data = receive(&mut p, bytes, RECEIVE_OK);
         assert_eq!(data.events, [1, REMOTE_ECHO_ON, 2, REMOTE_ECHO_OFF, 1]);
         assert_eq!(data.payload, b"AB\xffC");
         // Negotiation has finished, but delivery reaches each run separately.
@@ -692,10 +699,10 @@ mod send_tests {
         let mut local_echo = Vec::new();
         collect_echo_decisions(&mut session, &data.events, &mut local_echo);
         assert_eq!(local_echo, [1, 0, 1]);
-        let eof = receive(&mut p, &[], -6);
+        let eof = receive(&mut p, &[], RECEIVE_INCOMPLETE);
         assert_eq!(eof.events, [1]);
         assert_eq!(eof.payload, b"\r");
-        assert!(receive(&mut p, &[], -6).payload.is_empty());
+        assert!(receive(&mut p, &[], RECEIVE_INCOMPLETE).payload.is_empty());
     }
 
     #[test]
@@ -717,7 +724,7 @@ mod send_tests {
                 }
                 if overflow { input.extend([13, IAC, WILL, ECHO]); }
                 expected.push(if overflow { 1 } else { 0 });
-                let data = receive(&mut p, &input, if overflow { -2 } else { 0 });
+                let data = receive(&mut p, &input, if overflow { RECEIVE_METADATA_LIMIT } else { RECEIVE_OK });
                 assert_eq!(data.events, expected);
                 assert_eq!(data.reply.len(), if overflow { 0 } else { 768 });
                 let mut payload = vec![b'A'; if interleaved { 256 } else { 0 }];
@@ -727,7 +734,7 @@ mod send_tests {
                 // An EOF without an event buffer must report no events, even an empty run.
                 let mut result = ResultInfo { body: -1, event_count: -1, reply_len: -1, reply: std::ptr::null() };
                 assert_eq!(unsafe { tc_telnet_receive(&mut p, std::ptr::null(), 0,
-                    &mut 0, std::ptr::null_mut(), &mut result) }, 0);
+                    &mut 0, std::ptr::null_mut(), &mut result) }, RECEIVE_OK);
                 assert_eq!((result.body, result.event_count, result.reply_len), (0, 0, 0));
             }
         }
@@ -751,7 +758,7 @@ mod send_tests {
             let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
             for (command, mode) in [(253, 1), (254, 0)] {
                 assert_eq!(tc_telnet_receive(&mut p, [255, command, 0].as_ptr(), 3,
-                    body.as_mut_ptr(), std::ptr::null_mut(), &mut result), 0);
+                    body.as_mut_ptr(), std::ptr::null_mut(), &mut result), RECEIVE_OK);
                 assert_eq!(admit(&mut p, 0, 4).0, -3);
                 assert_eq!(admit(&mut p, 1, 0).0, -1);
                 assert_eq!(admit(&mut p, 0, 4).0, -3);
