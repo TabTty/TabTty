@@ -134,8 +134,7 @@ struct HistoryEndpoints<'a> {
     // by index so different offsets and endpoint roles can share a row.
     rows: [(usize, Option<&'a Row>); ENDPOINT_CAPACITY],
     row_count: usize,
-    // A search can advance through more rows than there are endpoints.
-    // Only hold its current candidate until the next point is selected.
+    // Keep one candidate while searching or checking an invalidated position.
     candidate: Option<(usize, &'a Row)>,
     protected: ProtectedSlots,
 }
@@ -234,7 +233,7 @@ impl<'a> HistoryEndpoints<'a> {
         }
     }
 
-    fn locate(&self, point: HistoryPoint, endpoint: Endpoint) -> Result<(HistoryLocation, &'a Row), i32> {
+    fn locate(&mut self, point: HistoryPoint, endpoint: Endpoint) -> Result<(HistoryLocation, &'a Row), i32> {
         let archive = self.archive;
         ENDPOINT_LOOKUPS.with(|count| count.set(count.get().wrapping_add(1)));
         let (mut first, mut last) = match archive.line(point.line) {
@@ -259,6 +258,8 @@ impl<'a> HistoryEndpoints<'a> {
             else { last = middle; upper = Some(row); }
         }
         let row = match upper { Some(row) => row, None => self.row(first)? };
+        // Retirement checks can need this row even when the saved offset is no longer a boundary.
+        self.candidate = Some((first, row));
         if first == line_first && point.offset < row.logical.utf16 { return Err(RANGE_EVICTED); }
         let offset = point.offset.checked_sub(row.logical.utf16).ok_or(RANGE_CHANGED)?;
         if !(0..=row.history_text().len() as i64).contains(&offset) { return Err(RANGE_CHANGED); }
@@ -497,11 +498,12 @@ struct SearchPart {
 }
 
 impl SearchPart {
-    fn push(&mut self, row: &Row, from: usize, to: usize) {
+    fn push<'a>(&mut self, index: usize, row: &'a Row, from: usize, to: usize) -> ScannedRow<'a> {
         let offset = self.text.len();
         self.text.extend_from_slice(&row.history_text()[from..to]);
         if self.boundaries.is_empty() { self.boundaries.push(0); }
         self.boundaries.extend(row.spans(from, to).map(|span| offset + span.end - from));
+        ScannedRow { index, row, end_offset: to }
     }
 
     fn position(&self, offset: usize) -> HistoryPoint {
@@ -1798,8 +1800,7 @@ impl Model {
             let cut = prefix_end(row, from, to, &mut utf8, None);
             if cut == from && cut != to { break; }
             let current = part.get_or_insert_with(|| SearchPart { start: HistoryPoint::at(row, from), ..SearchPart::default() });
-            current.push(row, from, cut);
-            covered = Some(ScannedRow { index, row, end_offset: cut });
+            covered = Some(current.push(index, row, from, cut));
             progress = if cut < to { HistoryPoint::at(row, cut) }
                 else if index == last { end }
                 else { endpoints.point_at(index + 1, Endpoint::Start)? };
@@ -1823,8 +1824,7 @@ impl Model {
                 let units = query_length - 1 - (partial.text.len() - partial.owned);
                 let cut = row.spans(from, to).take_while(|span| span.start < from + units)
                     .last().map_or(from, |span| span.end);
-                partial.push(row, from, cut);
-                covered = Some(ScannedRow { index, row, end_offset: cut });
+                covered = Some(partial.push(index, row, from, cut));
                 if !row.soft { break; }
                 index += 1;
                 from = 0;
@@ -3208,15 +3208,18 @@ mod tests {
 
     #[test]
     fn changed_occurrence_reuses_its_boundary_row_for_retirement() {
-        let mut model = Model::new(8, 1, 500, 1);
-        model.feed(0, b"line", 0).unwrap();
-        prepare(&mut model);
-        let range = model.history_range(model.point_at(0, 1).unwrap(), model.point_at(0, 4).unwrap()).unwrap();
-        model.feed(0, b"\x08X", 0).unwrap();
-        prepare(&mut model);
-        ROW_READS.set(0);
-        assert_eq!(model.verify_history_range(&range), Err(RANGE_CHANGED));
-        assert_eq!(ROW_READS.get(), 1);
+        // Change the selected text or put its start inside a replacement grapheme.
+        for edit in ["\x08X", "\re\u{301}"] {
+            let mut model = Model::new(8, 1, 500, 1);
+            model.feed(0, b"line", 0).unwrap();
+            prepare(&mut model);
+            let range = model.history_range(model.point_at(0, 1).unwrap(), model.point_at(0, 4).unwrap()).unwrap();
+            model.feed(0, edit.as_bytes(), 0).unwrap();
+            prepare(&mut model);
+            ROW_READS.set(0);
+            assert_eq!(model.verify_history_range(&range), Err(RANGE_CHANGED));
+            assert_eq!(ROW_READS.get(), 1, "edit {edit:?}");
+        }
     }
 
     #[test]
