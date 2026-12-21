@@ -379,27 +379,6 @@ mod tests {
             [6, 1, 2, 3, 4, 0, 0, 0, 1, 104, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 255]
         );
         assert_eq!(plan, Plan { read_limit: 0, file_data: 1, mutation: 0 });
-        for count in [0, 32769] {
-            assert!(request(
-                Parameters {
-                    command: 8,
-                    count,
-                    ..Parameters::default()
-                },
-                b"h",
-                &[]
-            )
-            .is_err());
-            assert!(request(
-                Parameters {
-                    command: 9,
-                    ..Parameters::default()
-                },
-                b"h",
-                &vec![0; count as usize]
-            )
-            .is_err());
-        }
     }
 
     #[test]
@@ -496,6 +475,36 @@ mod tests {
     }
 
     #[test]
+    fn single_path_requests_preserve_paths_up_to_32_kib() {
+        for (command, wire, plan, trailing_words) in [
+            (RESOLVE, 16, CONTROL_PLAN, &[] as &[u32]),
+            (STAT, 7, CONTROL_PLAN, &[]),
+            (OPEN_DIRECTORY, 11, CONTROL_PLAN, &[]),
+            (OPEN_READ, 3, CONTROL_PLAN, &[1, 0]),
+            (CREATE_FILE, 3, MUTATION_PLAN, &[42, 4, 0o600]),
+            (CREATE_DIRECTORY, 14, MUTATION_PLAN, &[4, 0o700]),
+            (REMOVE_FILE, 13, MUTATION_PLAN, &[]),
+            (REMOVE_DIRECTORY, 15, MUTATION_PLAN, &[]),
+        ] {
+            let run = |path: &[u8]| request(Parameters { command, ..Parameters::default() }, path, &[]);
+            for len in [32_767, 32_768] {
+                let path = vec![1; len];
+                let (actual_plan, body) = run(&path).unwrap();
+                assert_eq!(actual_plan, plan);
+                let mut expected = vec![wire, 1, 2, 3, 4];
+                expected.extend_from_slice(&(len as u32).to_be_bytes());
+                expected.extend_from_slice(&path);
+                for word in trailing_words {
+                    expected.extend_from_slice(&word.to_be_bytes());
+                }
+                assert!(body == expected, "command {command}, path length {len}");
+            }
+            assert_eq!(run(&vec![1; 32_769]).err(), Some(-2));
+            assert_eq!(run(b"a\0b").err(), Some(-2));
+        }
+    }
+
+    #[test]
     fn rename_paths_share_the_path_bound_and_reject_nul() {
         for command in [RENAME, REPLACE] {
             let run = |target: &[u8], data: &[u8]| {
@@ -547,6 +556,16 @@ mod tests {
     }
 
     #[test]
+    fn read_and_write_reject_empty_and_oversized_blocks() {
+        for count in [0, 32_769] {
+            let read = Parameters { command: READ, count, ..Parameters::default() };
+            assert_eq!(request(read, b"h", &[]).err(), Some(-5));
+            let write = Parameters { command: WRITE, ..Parameters::default() };
+            assert_eq!(request(write, b"h\0x", &vec![0; count as usize]).err(), Some(-5));
+        }
+    }
+
+    #[test]
     fn handle_block_and_argument_errors_keep_their_precedence() {
         let run = |command, target: &[u8], data: &[u8]| {
             request(Parameters { command, count: 1, ..Parameters::default() }, target, data)
@@ -558,10 +577,7 @@ mod tests {
                 assert_eq!(result.err(), (len > 256).then_some(-1));
             }
         }
-        let read = Parameters { command: READ, count: 32_769, ..Parameters::default() };
-        assert_eq!(request(read, b"h", &[]).err(), Some(-5));
-        assert_eq!(run(WRITE, b"h\0x", &vec![0; 32_769]).err(), Some(-5));
-        let long = vec![1; 32769];
+        let long = vec![1; 32_769];
         assert_eq!(run(WRITE, &long, &long).err(), Some(-5));
         assert_eq!(run(REPLACE, b"\0", &long).err(), Some(-2));
         assert_eq!(run(REPLACE, b"\0", b"\0").err(), Some(-3));
