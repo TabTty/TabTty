@@ -666,7 +666,7 @@ impl<'a> RecordingScript<'a> {
     }
 
     #[track_caller]
-    fn check_cursor_at_stop(
+    fn play_and_check_cursor_across_formats(
         &self, columns: i32, masks: &[u32], stopped: &str, cursor: &CursorExpectation,
     ) {
         for &formats in masks {
@@ -702,7 +702,7 @@ fn check_restored_mode(
                     if extra_save_restore { input.append_text(&[DECSC, DECRC]); }
                     if let Some(pair) = reports { input.append_reports(pair); }
                     input.append_text(write);
-                    input.check_cursor_at_stop(4, &RECORDING_MASKS, stopped, &cursor);
+                    input.play_and_check_cursor_across_formats(4, &RECORDING_MASKS, stopped, &cursor);
                 }
             }
         }
@@ -753,7 +753,7 @@ fn screen_entry_and_return_clamp_both_ends_of_the_origin_region_before_any_resto
             input.append_text(&[save, restore]);
             input.append_reports(reports);
             input.append_literal("X");
-            input.check_cursor_at_stop(10, &[0, ALL_FORMATS], "X", &cursor);
+            input.play_and_check_cursor_across_formats(10, &[0, ALL_FORMATS], "X", &cursor);
         }
     }
 }
