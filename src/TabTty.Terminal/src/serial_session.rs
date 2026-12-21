@@ -69,6 +69,7 @@ mod simulated_driver {
         static SETTINGS: Cell<Dcb> = Cell::new(Dcb::default());
         static TIMEOUTS: Cell<[u32; 5]> = const { Cell::new([0; 5]) };
         static READ: Cell<ReadCompletion> = Cell::new(ReadCompletion::default());
+        static WRITE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     }
 
     pub(super) fn settings() -> Dcb { SETTINGS.get() }
@@ -95,7 +96,17 @@ mod simulated_driver {
     pub(super) fn ReadFile(_: Handle, _: *mut u8, _: u32, _: *mut u32, _: &mut Overlapped) -> i32 {
         1
     }
+    pub(super) fn hold_write(until: impl FnOnce() + 'static) {
+        WRITE.set(Some(Box::new(until)));
+    }
+    pub(super) fn WriteFile(_: Handle, _: *const u8, len: u32, _: *mut u32, _: &mut Overlapped) -> i32 {
+        complete_read(ReadCompletion { count: len, ..ReadCompletion::default() });
+        1
+    }
     pub(super) fn GetOverlappedResult(_: Handle, _: &mut Overlapped, done: &mut u32, _: i32) -> i32 {
+        if let Some(wait) = WRITE.take() {
+            wait();
+        }
         *done = READ.get().count;
         1
     }
@@ -123,6 +134,7 @@ extern "system" {
         done: *mut u32,
         op: *mut Overlapped,
     ) -> i32;
+    #[cfg(not(test))]
     fn WriteFile(
         handle: Handle,
         data: *const u8,
@@ -279,10 +291,55 @@ pub struct WriteGate(Mutex<Port>);
 #[derive(Default)]
 struct Port {
     stopped: bool,
-    breaking: bool,
-    asserted: bool,
-    clear_attempts: u8,
+    pulse: Break,
     issued: u32,
+}
+
+#[derive(Default, Clone, Copy)]
+enum Break {
+    #[default]
+    Idle,
+    WaitingForWrites,
+    Asserted { close_attempts: u8 },
+}
+
+impl Port {
+    fn can_write(&self) -> bool {
+        !self.stopped && matches!(self.pulse, Break::Idle)
+    }
+
+    fn pulse_event(&mut self, event: i32, value: i32) -> i32 {
+        use Break::*;
+        const SET_BREAK: i32 = 8;
+        const CLEAR_BREAK: i32 = 9;
+        const DURATION_MS: i32 = 1000;
+        const CLOSE_ATTEMPTS: u8 = 2;
+        match (event, self.pulse, value) {
+            (1, WaitingForWrites, _) if !self.stopped && self.issued == 0 => SET_BREAK,
+            (2, WaitingForWrites, 0) => {
+                self.pulse = Asserted { close_attempts: 0 };
+                DURATION_MS
+            }
+            (3, Asserted { .. }, elapsed) if elapsed >= 0 => (DURATION_MS - elapsed).max(0),
+            (4, Asserted { .. }, _) => CLEAR_BREAK,
+            (4, _, _) | (5, Asserted { .. }, 0) => {
+                self.pulse = Idle;
+                0
+            }
+            (6, Asserted { close_attempts }, _) if self.stopped && close_attempts < CLOSE_ATTEMPTS => CLEAR_BREAK,
+            (6, _, _) if self.stopped => 0,
+            (7, Asserted { close_attempts }, _) if self.stopped && close_attempts < CLOSE_ATTEMPTS => {
+                if value == 0 {
+                    self.pulse = Idle;
+                    return 0;
+                }
+                let close_attempts = close_attempts + 1;
+                self.pulse = Asserted { close_attempts };
+                if close_attempts < CLOSE_ATTEMPTS { CLEAR_BREAK } else { -1 }
+            }
+            _ => -1,
+        }
+    }
 }
 
 struct Issued<'a>(&'a WriteGate);
@@ -297,8 +354,7 @@ pub extern "C" fn tc_serial_break_gate(gate: &WriteGate, event: u32) -> i32 {
     let mut port = gate.0.lock().unwrap_or_else(|e| e.into_inner());
     match event {
         1 if port.stopped => return -2,
-        1 if port.breaking => return -1,
-        1 => port.breaking = true,
+        1 if port.can_write() => port.pulse = Break::WaitingForWrites,
         2 => (),
         _ => return -1,
     }
@@ -310,31 +366,7 @@ pub extern "C" fn tc_serial_break_gate(gate: &WriteGate, event: u32) -> i32 {
 // the adapter has to release the handle and surface the final error.
 #[no_mangle]
 pub extern "C" fn tc_serial_pulse(gate: &WriteGate, event: i32, value: i32) -> i32 {
-    let mut port = gate.0.lock().unwrap_or_else(|e| e.into_inner());
-    match event {
-        1 if port.breaking && !port.stopped && port.issued == 0 && !port.asserted => 8,
-        2 if port.breaking && !port.asserted => {
-            port.asserted = value == 0;
-            if port.asserted { 1000 } else { -1 }
-        }
-        3 if port.asserted && value >= 0 => (1000 - value).max(0),
-        4 if port.asserted => 9,
-        4 => { port.breaking = false; 0 }
-        5 if port.asserted && value == 0 => {
-            port.asserted = false;
-            port.breaking = false;
-            0
-        }
-        6 if port.stopped => if port.asserted && port.clear_attempts < 2 { 9 } else { 0 },
-        7 if port.stopped && port.asserted && port.clear_attempts < 2 => {
-            port.clear_attempts += 1;
-            if value == 0 {
-                port.asserted = false;
-                0
-            } else if port.clear_attempts < 2 { 9 } else { -1 }
-        }
-        _ => -1,
-    }
+    gate.0.lock().unwrap_or_else(|e| e.into_inner()).pulse_event(event, value)
 }
 
 #[no_mangle]
@@ -389,6 +421,69 @@ fn modem_lines_are_owned_by_the_selected_handshake() {
     for (mode, line, value) in [(4, 0, 1), (0, -1, 1), (0, 2, 1), (0, 0, 2), (0, 1, -1)] {
         assert_eq!(tc_serial_line(mode, line, value), 0);
     }
+}
+
+#[test]
+fn break_blocks_new_driver_submissions_until_cancelled_or_released() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let gate = WriteGate::default();
+    let write = || unsafe {
+        let event = || {
+            let handle = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+            assert!(!handle.is_null());
+            File::from_raw_handle(handle)
+        };
+        let (cancel, closed) = (event(), event());
+        let c = cancel.as_raw_handle();
+        let (mut done, mut disposition, mut error, mut issued) = (0, 0, 0, 0);
+        let status = tc_serial_transfer_checked(
+            &gate, ptr::null_mut(), &mut 42u8, 1, 1, c, closed.as_raw_handle(),
+            c, c, c, &mut done, &mut disposition, &mut error, &mut issued,
+        );
+        (status, issued, done, disposition)
+    };
+    std::thread::scope(|scope| {
+        let mut writes = Vec::new();
+        for _ in 0..2 {
+            let (started, issued) = channel();
+            let (finish, pending) = channel();
+            let task = scope.spawn(move || {
+                hold_write(move || {
+                    // Avoid unwinding through the C ABI if the observer times out.
+                    let _ = started.send(());
+                    let _ = pending.recv_timeout(Duration::from_secs(5));
+                });
+                write()
+            });
+            issued.recv_timeout(Duration::from_secs(5)).unwrap();
+            writes.push((finish, task));
+        }
+        assert_eq!(tc_serial_break_gate(&gate, 1), 0);
+        assert_eq!(tc_serial_break_gate(&gate, 1), -1);
+        assert_eq!(tc_serial_write_available(&gate), 0);
+        assert_eq!(write(), (995, 0, 0, -3));
+        assert_eq!(tc_serial_pulse(&gate, 4, 0), 0); // Cancel without CLRBREAK.
+        assert_eq!(tc_serial_write_available(&gate), 1);
+        assert_eq!(tc_serial_break_gate(&gate, 1), 0);
+        for (finish, task) in writes {
+            assert_eq!(tc_serial_pulse(&gate, 1, 0), -1);
+            finish.send(()).unwrap();
+            assert_eq!(task.join().unwrap(), (0, 1, 1, -1));
+        }
+    });
+    assert_eq!(tc_serial_break_gate(&gate, 2), 1);
+    assert_eq!(tc_serial_pulse(&gate, 1, 0), 8);
+    assert_eq!(tc_serial_pulse(&gate, 2, 0), 1000);
+    assert_eq!(tc_serial_pulse(&gate, 4, 0), 9);
+    assert_eq!(tc_serial_pulse(&gate, 5, 31), -1);
+    assert_eq!(write(), (995, 0, 0, -3));
+    tc_serial_write_gate_stop(&gate);
+    assert_eq!(tc_serial_pulse(&gate, 6, 0), 9);
+    assert_eq!(tc_serial_pulse(&gate, 7, 0), 0);
+    assert_eq!(tc_serial_pulse(&gate, 6, 0), 0);
+    assert_eq!(write(), (995, 0, 0, -1));
 }
 
 #[test]
@@ -498,7 +593,7 @@ fn read_disposition(gate: &WriteGate, count: u32, errors: u32, status: u32) -> T
 #[no_mangle]
 pub extern "C" fn tc_serial_write_available(gate: &WriteGate) -> i32 {
     let port = gate.0.lock().unwrap_or_else(|e| e.into_inner());
-    (!port.stopped && !port.breaking) as i32
+    port.can_write() as i32
 }
 
 #[no_mangle]
@@ -547,11 +642,10 @@ pub unsafe extern "C" fn tc_serial_transfer_checked(
     let events = [event, cancel, closed];
     let mut admission = if write != 0 {
         let port = gate.0.lock().unwrap_or_else(|e| e.into_inner());
-        if port.stopped {
-            return ABORTED;
-        }
-        if port.breaking {
-            *disposition = TransferDisposition::BreakInProgress as i32;
+        if !port.can_write() {
+            if !port.stopped {
+                *disposition = TransferDisposition::BreakInProgress as i32;
+            }
             return ABORTED;
         }
         Some(port)
