@@ -3422,7 +3422,7 @@ impl Model {
         };
     }
 
-    fn clear_cluster(&mut self) {
+    fn clear_cluster_and_projected_cursor(&mut self) {
         self.projected_cursor = None;
         self.cluster_location = ClusterLocation::None;
     }
@@ -4087,7 +4087,7 @@ impl Model {
             Unit::Graphic => return self.print(source, c),
         }
         if matches!(c, 8 | 9 | 13) {
-            self.clear_cluster();
+            self.clear_cluster_and_projected_cursor();
             self.wrap_pending = false;
         }
         match c {
@@ -4123,7 +4123,7 @@ impl Model {
     fn print(&mut self, source: &mut Stream, c: u32) -> Result<(), i32> {
         source.previous.push(&self.unicode, c);
         if c == 0xfeff {
-            self.clear_cluster();
+            self.clear_cluster_and_projected_cursor();
             self.ensure_cursor();
             let recording = self.recording_terminal() && self.parked.is_none();
             let row = &mut self.screen[self.cursor_row];
@@ -4154,7 +4154,7 @@ impl Model {
                 }
             };
         }
-        self.clear_cluster();
+        self.clear_cluster_and_projected_cursor();
         self.cluster.clear();
         self.cluster.push(c);
         let width = self.unicode.width(&self.cluster, self.ambiguous);
@@ -4485,7 +4485,7 @@ impl Model {
     }
 
     fn move_down(&mut self, left: bool) {
-        self.clear_cluster();
+        self.clear_cluster_and_projected_cursor();
         self.advance(false);
         if left {
             self.column = 0;
@@ -4534,7 +4534,7 @@ impl Model {
     }
 
     fn restore_position(&mut self, saved: SavedPosition) {
-        self.clear_cluster();
+        self.clear_cluster_and_projected_cursor();
         let screen = saved.screen();
         if self.parked.is_none() {
             let resolved = saved.resolve(&self.history);
@@ -4569,7 +4569,7 @@ impl Model {
     }
 
     fn reset(&mut self, hard: bool) {
-        self.clear_cluster();
+        self.clear_cluster_and_projected_cursor();
         self.invalidate_layout();
         self.style = Style::default();
         self.insert = false;
@@ -4629,7 +4629,7 @@ impl Model {
         match command {
             Escape::Index(left) => self.move_down(left),
             Escape::ReverseIndex => {
-                self.clear_cluster();
+                self.clear_cluster_and_projected_cursor();
                 self.wrap_pending = false;
                 match reverse_index_row(self.cursor_row, self.margin_top) {
                     Some(row) => self.cursor_row = row,
@@ -4713,14 +4713,14 @@ impl Model {
                     else { relative_cursor_coordinate(self.column, columns, (0, self.columns - 1)) };
             }
             Edit::EraseRow(range) => {
-                self.clear_cluster();
+                self.clear_cluster_and_projected_cursor();
                 self.ensure_cursor();
                 let (start, end) = range.columns(self.column, self.columns);
                 self.erase_recording_cells(start, end);
                 return;
             }
             Edit::EraseScreen(EraseRange::All) => {
-                self.clear_cluster();
+                self.clear_cluster_and_projected_cursor();
                 while self.screen.len() < self.screen_rows {
                     let row = self.new_row();
                     self.screen.push_back(row);
@@ -4812,7 +4812,7 @@ impl Model {
                 return;
             }
         }
-        self.clear_cluster();
+        self.clear_cluster_and_projected_cursor();
         self.wrap_pending = false;
     }
 
@@ -6073,7 +6073,7 @@ impl CursorCommands for Model {
                 self.mouse.update(self.mouse.tracking, set);
             }
             DisplayMode::Origin => {
-                self.clear_cluster();
+                self.clear_cluster_and_projected_cursor();
                 self.origin = set;
                 self.cursor_row = if set { self.margin_top } else { 0 };
                 self.column = 0;
