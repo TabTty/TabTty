@@ -380,6 +380,7 @@
   <data name="TerminalInputControl" xml:space="preserve"><value>端末に送信する文字列に制御文字が含まれています。</value></data>
   <data name="TerminalInputSize" xml:space="preserve"><value>端末に送信する文字列がサイズの上限を超えています。</value></data>
   <data name="TerminalInputBudget" xml:space="preserve"><value>端末入力用のメモリが上限に達しました。</value></data>
+  <data name="TerminalInputEncoding" xml:space="preserve"><value>選択した文字コードでは入力した文字列を送信できません。</value></data>
   <data name="ClosingConnection" xml:space="preserve"><value>接続を終了しています</value></data>
   <data name="RecordingCleanupCapacity" xml:space="preserve"><value>以前の録画ファイルの解放が続いています。この録画の完了を引き続きお待ちください。</value></data>
   <data name="CleanupPending" xml:space="preserve"><value>終了処理を待機中</value></data>
@@ -958,6 +959,7 @@ AI アプリは個別の確認なしでキーや複数行のコマンドを入�
   <data name="PasteDeliveryUncertain" xml:space="preserve"><value>貼り付けた内容の一部が接続先に届いた可能性があります。</value></data>
   <data name="InputDeliveryUncertain" xml:space="preserve"><value>入力の一部が接続先に届いた可能性があります。再送信する前に接続先の状態を確認してください。</value></data>
   <data name="SshAuthenticationReply" xml:space="preserve"><value>SSH の認証応答が正しくありません。</value></data>
+  <data name="SshAuthenticationInputEncoding" xml:space="preserve"><value>SSH 認証の入力に無効な文字が含まれています。</value></data>
   <data name="SshPasswordLimit" xml:space="preserve"><value>SSH パスワードが UTF-8 で 16,384 バイトの上限を超えました。</value></data>
   <data name="SshInteractiveAnswerLimit" xml:space="preserve"><value>SSH 対話認証の回答が UTF-8 で 1 件あたり 8,192 バイトまたは合計 65,536 バイトの上限を超えました。</value></data>
   <data name="SshInteractiveRoundLimit" xml:space="preserve"><value>SSH の対話認証の応答回数が上限を超えました。</value></data>

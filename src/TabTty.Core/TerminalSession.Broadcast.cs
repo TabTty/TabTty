@@ -173,7 +173,7 @@ public sealed partial class TerminalSession
                     if (input.Kind == TerminalInputKind.Text)
                     {
                         ValidateTransmitText(input.Text, null);
-                        memory.Resize(StrictUtf8.GetByteCount(input.Text));
+                        memory.Resize(EchoByteCount(input.Text));
                     }
                     prepared = EncodeOperation(input);
                 }

@@ -228,7 +228,7 @@ public sealed partial class TerminalSession
                 int length = transmitter.GetByteCount(input.Text, profile.TransmitSevenBitKana);
                 int alt = input.Alt ? 1 : 0;
                 int closure = transmitter.CanClosePrefix ? NativeTerminalCore.MaxTransmitClosureBytes : 0;
-                memory.Resize(StrictUtf8.GetByteCount(input.Text) + (length + alt + closure) * (IsTelnet ? 3L : 1L) + alt * length);
+                memory.Resize(EchoByteCount(input.Text) + (length + alt + closure) * (IsTelnet ? 3L : 1L) + alt * length);
                 (payload, echo) = EncodeOperation(input, length);
                 cutoff = CreateTextCutoff(input.Text, payload, alt, attempt.StopSignals(pending));
             }

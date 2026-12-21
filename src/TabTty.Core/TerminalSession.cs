@@ -706,6 +706,15 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         if (text.Any(char.IsControl)) throw new TerminalInputControlException(parameter);
     }
 
+    private static int EchoByteCount(string text)
+    {
+        try { return StrictUtf8.GetByteCount(text); }
+        catch (EncoderFallbackException)
+        {
+            throw SessionProtocolErrors.EncodingFailure(SessionProtocolError.TerminalInputEncoding);
+        }
+    }
+
     private Task SendTextCoreAsync(string text, CancellationToken cancellationToken, bool altPrefix,
         Action<TransportSendResult>? recordSubmission)
     {
@@ -722,7 +731,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
             }
             catch { memory.Dispose(); throw; }
         }
-        var echoMemory = inputBytes.Reserve(StrictUtf8.GetByteCount(text));
+        var echoMemory = inputBytes.Reserve(EchoByteCount(text));
         try { return SendAsync(() =>
         {
             byte[] encoded = EncodeText(text);

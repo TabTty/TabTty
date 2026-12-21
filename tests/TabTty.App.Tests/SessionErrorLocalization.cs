@@ -51,13 +51,21 @@ internal static partial class Program
             "Terminal input exceeds the size limit.";
         string budget = language == "ja" ? "端末入力用のメモリが上限に達しました。" :
             "The terminal input memory limit was reached.";
-        foreach (var (encoding, text, expected) in new[]
+        string unencodable = language == "ja" ? "選択した文字コードでは入力した文字列を送信できません。" :
+            "The input text cannot be sent using the selected encoding.";
+        string queue = language == "ja" ? "端末入力の待ち行列が上限に達しました。" :
+            "The terminal input queue reached its limit.";
+        foreach (var (encoding, text, expected, broadcast) in new[]
         {
-            ("utf-8", "x\u001b", control),
-            ("utf-8", new string('a', limit + 1), size),
-            ("utf-8", new string('あ', limit / 3 + 1), size),
-            ("cp932", new string('あ', limit / 2 + 1), size),
-            ("cp932", new string('あ', 2 * limit / 3 + 1), budget),
+            ("utf-8", "x\u001b", control, control),
+            ("utf-8", new string('a', limit + 1), size, queue),
+            ("utf-8", new string('あ', limit / 3 + 1), size, size),
+            ("utf-8", new string('あ', 699_051), size, budget),
+            ("cp932", new string('あ', limit / 2 + 1), size, size),
+            ("cp932", new string('あ', 699_051), budget, budget),
+            ("cp932", "😀", unencodable, unencodable),
+            ("cp932", "\ud800", unencodable, unencodable),
+            ("utf-8", "\ud800", unencodable, unencodable),
         })
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -76,15 +84,45 @@ internal static partial class Program
                 await Task.Delay(10);
             }
 
-            // Broadcast reserves its pending UTF-16 text before preparing any target.
             app.Broadcast.Start(fixture.Host);
             var input = new TerminalInput(TerminalInputKind.Text, text);
-            string reason = text.Length > limit ? App.Text("InputQueueFull") : expected;
             if (await app.Broadcast.Send(fixture.Host, input, deadline.Token)! || wire.Started.Task.IsCompleted ||
                 !app.StatusReports.Pending(fixture.Host).Single().Content.Fields.Contains(
-                    new(App.Text("OperationReportReason"), reason)))
+                    new(App.Text("OperationReportReason"), broadcast)))
                 throw new IOException($"Incorrect {language} broadcast rejection for {encoding}, {text.Length} units.");
         }
+    }
+
+    private static async Task CheckSshAnswerEncodingAsync(App app, TerminalTab tab, string language)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var challenge = new SshChallenge(SshDestination.Parse("test.example", 22), "", "", [new("Code", false)]);
+        var response = tab.RequestSshChallengeAsync(challenge, deadline.Token);
+        MainWindow.FormWindow? dialog;
+        while ((dialog = app.Windows.OfType<MainWindow.FormWindow>().SingleOrDefault(window =>
+            window.IsVisible && window.Title == App.Text("KeyboardInteractive"))) is null)
+            await Task.Delay(10, deadline.Token);
+        var answer = FindControls<PasswordBox>(dialog).Single();
+        answer.Password = "fixture\ud800";
+        FindControls<Button>(dialog).Single(button => Equals(button.Content, App.Text("SendSshAnswers")))
+            .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        try
+        {
+            foreach (var secret in await response ?? []) secret.Dispose();
+        }
+        catch (Exception error) when (error is ArgumentException or IOException)
+        {
+            tab.ShowConnectionFailure(error, false);
+            string expected = language == "ja" ? "SSH 認証の入力に無効な文字が含まれています。" :
+                "The SSH authentication input contains invalid characters.";
+            ExpectSessionFailure(tab, language, expected);
+            using var cleared = answer.SecurePassword;
+            if (cleared.Length != 0 || TerminalTab.FailureDetail(error) != expected ||
+                error.InnerException is not null || error.Message.Contains("fixture"))
+                throw new IOException("Invalid SSH input was retained or exposed.");
+            return;
+        }
+        throw new IOException("The SSH prompt accepted invalid Unicode.");
     }
 
     private static Task CheckSessionErrorLocalizationAsync(App app, string directory) =>
@@ -141,6 +179,10 @@ internal static partial class Program
             }
             tab.ShowConnectionCommandFailure(new TransportClosedException());
             Expect(language == "ja" ? "端末セッションは終了しました。" : "The terminal session has ended.");
+            await CheckSshAnswerEncodingAsync(app, tab, language);
+            var unrelated = new System.Text.EncoderFallbackException("Unrelated conversion failure.");
+            if (TerminalTab.FailureDetail(unrelated) != unrelated.Message)
+                throw new IOException("An unrelated encoding failure was classified as terminal input.");
             await CheckRejectedTerminalInputAsync(app, directory, language);
 
             void Expect(string reason) => ExpectSessionFailure(tab, language, reason);

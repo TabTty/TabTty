@@ -854,6 +854,11 @@ internal sealed partial class TerminalTab : UserControl
                 throw;
             }
         }
+        catch (EncoderFallbackException)
+        {
+            // The original exception can describe characters from the secret.
+            throw SessionProtocolErrors.EncodingFailure(SessionProtocolError.SshAuthenticationInputEncoding);
+        }
         finally { Array.Clear(characters); }
     }
 

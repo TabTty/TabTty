@@ -40,6 +40,8 @@ internal enum SessionProtocolError
     SshLivenessFailed,
     SshApprovalLimit,
     SshControlLimit,
+    SshAuthenticationInputEncoding,
+    TerminalInputEncoding,
 }
 
 internal static class SessionProtocolErrors
@@ -48,7 +50,9 @@ internal static class SessionProtocolErrors
     {
         [SessionProtocolError.TerminalReplyTimeout] = "The terminal reply timed out.",
         [SessionProtocolError.TerminalReplyLimit] = "Terminal reply queue exceeds its size limit.",
+        [SessionProtocolError.TerminalInputEncoding] = "The input text cannot be sent using the selected encoding.",
         [SessionProtocolError.SshAuthenticationReply] = "Invalid SSH authentication reply.",
+        [SessionProtocolError.SshAuthenticationInputEncoding] = "The SSH authentication input contains invalid characters.",
         [SessionProtocolError.SshPasswordLimit] = "The SSH password exceeds its size limit.",
         [SessionProtocolError.SshInteractiveAnswerLimit] = "SSH keyboard-interactive response exceeds its size limit.",
         [SessionProtocolError.SshInteractiveRoundLimit] = "SSH keyboard-interactive exceeded its round limit.",
@@ -93,6 +97,9 @@ internal static class SessionProtocolErrors
 
     internal static IOException Connection(SessionProtocolError code) =>
         Classify(new IOException(Descriptions[code]), code);
+
+    internal static System.Text.EncoderFallbackException EncodingFailure(SessionProtocolError code) =>
+        Classify(new System.Text.EncoderFallbackException(Descriptions[code]), code);
 
     internal static System.Security.Cryptography.CryptographicException ProtectionFailure(Exception? cause = null) =>
         Classify(new System.Security.Cryptography.CryptographicException(Descriptions[SessionProtocolError.SshPacketProtection], cause),

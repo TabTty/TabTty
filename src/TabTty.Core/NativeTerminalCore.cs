@@ -103,15 +103,20 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         }
     }
 
+    private static int CheckInputSize(int status, uint bytes, string operation)
+    {
+        if (status == 1) throw SessionProtocolErrors.EncodingFailure(SessionProtocolError.TerminalInputEncoding);
+        if (status == 2) throw new TerminalInputSizeException("text");
+        Check(status, operation);
+        return checked((int)bytes);
+    }
+
     internal static int CheckUtf8Input(ReadOnlySpan<char> text)
     {
         fixed (char* input = text)
         {
             int result = Native.EncodeUtf8(input, checked((uint)text.Length), null, 0, out uint bytes);
-            if (result == 1) throw new System.Text.EncoderFallbackException("The terminal input contains invalid Unicode.");
-            if (result == 2) throw new TerminalInputSizeException(nameof(text));
-            Check(result, "UTF-8 input preflight");
-            return checked((int)bytes);
+            return CheckInputSize(result, bytes, "UTF-8 input preflight");
         }
     }
 
@@ -134,10 +139,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         {
             int result = Native.EncodeLegacy(page, input, checked((uint)text.Length), KanaFlags(shiftKana),
                 null, 0, out uint size);
-            if (result == 1) throw new EncoderFallbackException("The selected encoding cannot represent this text exactly.");
-            if (result == 2) throw new TerminalInputSizeException(nameof(text));
-            Check(result, "legacy input preflight");
-            return checked((int)size);
+            return CheckInputSize(result, size, "legacy input preflight");
         }
     }
 

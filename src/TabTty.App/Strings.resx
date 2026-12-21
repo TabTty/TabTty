@@ -380,6 +380,7 @@
   <data name="TerminalInputControl" xml:space="preserve"><value>Terminal input contains a control character.</value></data>
   <data name="TerminalInputSize" xml:space="preserve"><value>Terminal input exceeds the size limit.</value></data>
   <data name="TerminalInputBudget" xml:space="preserve"><value>The terminal input memory limit was reached.</value></data>
+  <data name="TerminalInputEncoding" xml:space="preserve"><value>The input text cannot be sent using the selected encoding.</value></data>
   <data name="ClosingConnection" xml:space="preserve"><value>Closing connection</value></data>
   <data name="RecordingCleanupCapacity" xml:space="preserve"><value>The application is still releasing earlier recording files. Continue waiting for this recording.</value></data>
   <data name="CleanupPending" xml:space="preserve"><value>Cleanup pending</value></data>
@@ -958,6 +959,7 @@ The AI app can send keys and multiple lines of commands without asking again, us
   <data name="PasteDeliveryUncertain" xml:space="preserve"><value>The terminal may have received part of the attempted paste unit.</value></data>
   <data name="InputDeliveryUncertain" xml:space="preserve"><value>Some input may have reached the terminal. Check its state before sending again.</value></data>
   <data name="SshAuthenticationReply" xml:space="preserve"><value>Invalid SSH authentication reply.</value></data>
+  <data name="SshAuthenticationInputEncoding" xml:space="preserve"><value>The SSH authentication input contains invalid characters.</value></data>
   <data name="SshPasswordLimit" xml:space="preserve"><value>The SSH password exceeds the 16,384-byte UTF-8 limit.</value></data>
   <data name="SshInteractiveAnswerLimit" xml:space="preserve"><value>SSH keyboard-interactive answers exceed the UTF-8 limit of 8,192 bytes per answer or 65,536 bytes in total.</value></data>
   <data name="SshInteractiveRoundLimit" xml:space="preserve"><value>SSH keyboard-interactive exceeded its round limit.</value></data>
