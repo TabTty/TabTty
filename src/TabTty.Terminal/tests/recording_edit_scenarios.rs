@@ -51,6 +51,19 @@ fn both_record(input: &str) -> Step<'_> {
     verbatim(input, input)
 }
 
+struct ExpectedRecording<'a> {
+    text: &'a str,
+    terminal: &'a str,
+}
+
+impl ExpectedRecording<'_> {
+    // The display must still own the buffers from this operation.
+    #[track_caller]
+    unsafe fn check(self, out: &Effects, context: &str) {
+        effects::assert_recording_at(out, self.text.as_bytes(), self.terminal, context);
+    }
+}
+
 struct Recording {
     display: Handle,
     active: bool,
@@ -77,26 +90,28 @@ impl Recording {
         self.active = true;
     }
 
-    fn cutoff(&mut self, text: &str, terminal: &str, context: &str) {
+    fn cutoff(&mut self, expected: ExpectedRecording<'_>, context: &str) {
         assert!(self.active);
         let owner = self.interval;
         self.interval += 1;
         self.active = false;
         unsafe {
             let out = effects::stop(self.display.0, TERMINAL | TEXT, owner, self.interval);
-            effects::assert_recording_at(&out, text.as_bytes(), terminal, context);
+            expected.check(&out, context);
         }
     }
 
-    fn feed(&self, source: u32, input: &[u8], text: &str, terminal: &str, context: &str) {
+    fn feed(&self, source: u32, input: &[u8], expected: ExpectedRecording<'_>, context: &str) {
         let out = self.display.feed(source, input, if self.active { TERMINAL } else { 0 }, b"");
-        unsafe { effects::assert_recording_at(&out, text.as_bytes(), terminal, context); }
+        unsafe { expected.check(&out, context); }
     }
 
-    fn check_split(&self, source: u32, input: &[u8], first: (&str, &str), rest: (&str, &str), context: &str) {
+    fn check_split(
+        &self, source: u32, input: &[u8], first: ExpectedRecording<'_>, rest: ExpectedRecording<'_>, context: &str,
+    ) {
         let (prefix, suffix) = input.split_at(1);
-        self.feed(source, prefix, first.0, first.1, &format!("{context}, first receive"));
-        self.feed(source, suffix, rest.0, rest.1, &format!("{context}, second receive"));
+        self.feed(source, prefix, first, &format!("{context}, first receive"));
+        self.feed(source, suffix, rest, &format!("{context}, second receive"));
     }
 
     fn check_cutoff(&self, context: &str) {
@@ -114,7 +129,7 @@ impl Recording {
         let plan = self.display.prepare_resize(columns, rows);
         if let Some(terminal) = expected {
             let out = plan.apply(0);
-            unsafe { effects::assert_recording_at(&out, b"", terminal, context); }
+            unsafe { ExpectedRecording { text: "", terminal }.check(&out, context); }
         }
     }
 }
@@ -145,21 +160,29 @@ fn run(steps: &[Step<'_>], variants: &[(i32, i32, i32, &[usize])]) {
                                 std::str::from_utf8(&input[..1]).unwrap()
                             } else { "" };
                             let rest_text = text.strip_prefix(first_text).expect("split prefix missing from full Text expectation");
-                            rec.check_split(source, input, (first_text, ""), (rest_text, terminal), &context);
+                            let first = ExpectedRecording { text: first_text, terminal: "" };
+                            let rest = ExpectedRecording { text: rest_text, terminal };
+                            rec.check_split(source, input, first, rest, &context);
                         } else {
-                            rec.feed(source, input, text, terminal, &context);
+                            rec.feed(source, input, ExpectedRecording { text, terminal }, &context);
                         }
                     }
                     SplitReceive(input, first_text, first_terminal, rest_text, rest_terminal) => {
                         if split_and_view {
-                            rec.check_split(0, input, (first_text, first_terminal), (rest_text, rest_terminal), &context);
+                            let first = ExpectedRecording { text: first_text, terminal: first_terminal };
+                            let rest = ExpectedRecording { text: rest_text, terminal: rest_terminal };
+                            rec.check_split(0, input, first, rest, &context);
                         } else {
-                            rec.feed(0, input, &[first_text, rest_text].concat(),
-                                &[first_terminal, rest_terminal].concat(), &context);
+                            rec.feed(0, input, ExpectedRecording {
+                                text: &[first_text, rest_text].concat(),
+                                terminal: &[first_terminal, rest_terminal].concat(),
+                            }, &context);
                         }
                     }
                     CheckCutoff => rec.check_cutoff(&context),
-                    Pause(text, terminal) | Stop(text, terminal) => rec.cutoff(text, terminal, &context),
+                    Pause(text, terminal) | Stop(text, terminal) => {
+                        rec.cutoff(ExpectedRecording { text, terminal }, &context);
+                    }
                     Resume => rec.begin(),
                     Cancel(w, h) => rec.resize(w, h, None, &context),
                     Resize(w, h, terminal) => rec.resize(w, h, Some(terminal), &context),
