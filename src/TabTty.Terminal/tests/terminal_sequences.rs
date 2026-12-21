@@ -17,6 +17,8 @@ use formats::{ALL_FORMATS, TERMINAL};
 mod display;
 #[path = "support/recording.rs"]
 mod recording;
+#[path = "support/receive.rs"]
+mod receive;
 use recording::Session;
 #[path = "support/recording_script.rs"]
 mod recording_script;
@@ -35,33 +37,11 @@ impl Session {
     #[track_caller]
     fn receive_step(&self, source: u32, pending: u32, step: ExpectedReceive) -> u64 {
         let input = step.input;
-        unsafe {
-            let flags = TERMINAL | pending << 8;
-            let mut plan = ReceivePlan::default();
-            let mut raw = vec![0; input.len()];
-            let len = input.len() as u32;
-            assert_eq!(
-                tc_receive_plan(
-                    self.display.0,
-                    source,
-                    input.as_ptr(),
-                    len,
-                    flags,
-                    raw.as_mut_ptr(),
-                    1,
-                    &mut plan
-                ),
-                0
-            );
-            assert_eq!(plan.raw_interval, 1);
-            assert_eq!(raw, input);
-            assert!(plan.display_bytes > 0);
-            assert_eq!(tc_set_limit(self.display.0, plan.display_bytes), 0);
+        let flags = TERMINAL | pending << 8;
+        self.display.with_receive_plan(source, input, flags, 1, |_, _| {
             let out = self.display.feed(source, input, flags, &step.replies);
-            effects::assert_recording(&out, &step.text, &step.terminal);
-            assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
-            plan.display_bytes
-        }
+            unsafe { effects::assert_recording(&out, &step.text, &step.terminal); }
+        })
     }
 
     #[track_caller]
@@ -201,25 +181,7 @@ fn queries_reserve_reply_slots_before_any_display_edit() {
     let input = b"X\x1b[005n";
     for (pending, input) in [(128, input.as_slice()), (127, b"X\x1b[6n\x1b[005n")] {
         let flags = TERMINAL | (pending << 8);
-        unsafe {
-            let mut plan = ReceivePlan::default();
-            let mut raw = vec![0; input.len()];
-            let len = input.len() as u32;
-            assert_eq!(
-                tc_receive_plan(
-                    session.display.0,
-                    0,
-                    input.as_ptr(),
-                    len,
-                    flags,
-                    raw.as_mut_ptr(),
-                    1,
-                    &mut plan
-                ),
-                4
-            );
-            assert_eq!((plan.raw_interval, raw.as_slice()), (1, input));
-        }
+        session.display.plan_receive(0, input, flags, 1, 4);
         session.assert_feed_rejected(input, flags, 4);
         let view = session.display.snapshot();
         assert_eq!((view.row_count, view.cursor_column), (0, 0));
@@ -695,6 +657,29 @@ fn cursor_tab_commands_move_between_stops_without_recording_tabs() {
     session.receive_text(b"A\x1b[2I\x1b[ZX", "A!![[CHT:2]]!!!![[CBT]]!!X");
     assert_eq!(session.first_row(), "A       X");
     session.stop("A       X");
+}
+
+#[test]
+fn erasing_from_a_wide_trailing_cell_keeps_the_preceding_tab_and_following_column() {
+    for (edit, marker) in [("X", "ECH"), ("3X", "ECH:3"), ("K", "EL")] {
+        let session = Session::all(13, 3);
+        session.receive_text("a\t界\x1b[1;13HZ\x1b[1;10H".as_bytes(),
+            "a\t界!![[CUP:1;13]]!!Z!![[CUP:1;10]]!!");
+        session.receive_text(format!("\x1b[{edit}").as_bytes(), &format!("!![[{marker}]]!!"));
+        let row = session.first_snapshot_row();
+        let cells = unsafe { slice::from_raw_parts(row.cells, row.cell_count as usize) };
+        assert!(cells.iter().skip(8).take(2).all(|cell| cell.width == 0));
+        for columns in [7, 13] {
+            effects::assert_empty(&session.display.prepare_resize(columns, 3).apply(0));
+        }
+        if edit == "K" {
+            check_history(&session.display, 0, &[("a", 0, 0)]);
+            session.stop("a\t");
+        } else {
+            check_history(&session.display, 0, &[("a           Z", 0, 0)]);
+            session.stop("a\t    Z");
+        }
+    }
 }
 
 #[test]

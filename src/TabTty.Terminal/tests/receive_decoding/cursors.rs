@@ -51,7 +51,7 @@ impl Session {
             assert_eq!(tc_preflight(self.display.0, 0, 2, bytes.as_ptr(),
                 bytes.len() as u32, flags, &mut estimate), 0);
             assert_eq!(tc_set_limit(self.display.0, estimate), 0);
-            self.collect(self.display.feed(2, bytes, flags, b""));
+            self.output.collect(self.display.feed(2, bytes, flags, b""));
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
         }
     }
@@ -121,7 +121,7 @@ impl Session {
             assert_eq!(tc_resize_required(handle, columns, rows, &mut required), 0);
             assert_eq!(tc_set_limit(handle, required), 0);
             let effects = self.display.prepare_resize(columns, rows).apply(0);
-            self.collect(effects);
+            self.output.collect(effects);
             assert_eq!(tc_set_limit(handle, u64::MAX), 0);
         }
     }
@@ -1237,6 +1237,35 @@ fn a_saved_styled_blank_after_a_wide_wrap_keeps_its_column() {
         RestoreExpectation {
             reported: (2, 2), cursor: (2, 3), lines: &["ABC", " X"], stopped: "ABC X",
         }.restore_and_write(&mut s, "X");
+    }
+}
+
+#[test]
+fn a_saved_row_follows_retirement_until_evicted_then_stays_at_its_screen_coordinate() {
+    for (retired, restored_row) in [(2, 97), (99, 2)] {
+        let mut s = Session::with_size(4, 3, 0, false, 0);
+        s.receive(0, &b"q\r\n".repeat(97));
+        s.receive(0, b"a\r\nB\r\nc\x1b[2;3H\x1b[s");
+        s.resize_without_output(4, 1);
+        s.receive(0, &b"\r\n".repeat(retired));
+        s.receive(0, b"\x1b[?47h\x1b[1;4H\x1b[s");
+        s.resize_without_output(5, 100);
+        s.receive(0, b"\x1b[H\x1b[u");
+        check_cursor_position(&s.display.snapshot(), 1, 4);
+        s.receive(0, b"\x1b[?47l\x1b[u");
+        let view = s.display.snapshot();
+        check_screen_view(&view, 0, false);
+        check_cursor_position(&view, restored_row, 3);
+        if retired == 2 {
+            assert_eq!(unsafe { snapshot_line(&view, 96) }.0, "B");
+        }
+
+        s.receive(0, b"\x1b[3;4H\x1b[s\x1b[H");
+        s.resize_without_output(5, 1);
+        s.receive(0, b"\r\n");
+        s.resize_without_output(4, 100);
+        s.receive(0, b"\x1b[u");
+        check_cursor_position(&s.display.snapshot(), 2, 4);
     }
 }
 

@@ -11,6 +11,8 @@ use handle::Handle;
 
 #[path = "support/display.rs"]
 mod display;
+#[path = "support/receive.rs"]
+mod receive;
 
 #[cfg(windows)]
 #[path = "support/encodings.rs"]
@@ -205,41 +207,38 @@ impl Session {
     fn receive(&mut self, source: u32, bytes: &[u8]) {
         self.output.assert_no_pending_replies();
         if bytes.is_empty() { return; }
-        let mut raw = vec![0; bytes.len()];
-        let mut plan = ReceivePlan::default();
         let flags = self.receive_flags();
-        unsafe {
-            assert_eq!(tc_receive_plan(self.display.0, source,
-                bytes.as_ptr(), bytes.len() as u32, flags, raw.as_mut_ptr(), 1, &mut plan), 0);
-            assert_eq!(plan.raw_interval, self.raw_interval());
-            assert_eq!(tc_set_limit(self.display.0, plan.display_bytes), 0);
-            if plan.raw_interval != 0 { self.output.raw.extend_from_slice(&raw); }
+        self.display.with_receive_plan(source, bytes, flags, self.raw_interval(), |limit, raw| unsafe {
+            self.output.raw.extend_from_slice(raw);
             let result = self.display.feed_collecting_replies(source, bytes, flags);
-            assert!(tc_quota_bytes(self.display.0) + u64::from(result.text_length) <= plan.display_bytes);
-            self.collect(result);
-            assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
-        }
+            assert!(tc_quota_bytes(self.display.0) + u64::from(result.text_length) <= limit);
+            self.output.collect(result);
+        });
     }
+}
 
+impl Output {
     unsafe fn collect(&mut self, display: Effects) {
         assert_eq!(display.recording_refused, 0);
         assert!(!display.replies.is_null() && !display.text.is_null());
         assert!(!display.terminal.is_null() && !display.observations.is_null());
-        self.output.bells += display.reserved0 >> 8;
-        self.output.replies.extend_from_slice(slice::from_raw_parts(display.replies, display.reply_length as usize));
-        self.output.text.extend_from_slice(slice::from_raw_parts(display.text, display.text_length as usize));
-        self.output.terminal.extend_from_slice(slice::from_raw_parts(display.terminal, display.terminal_length as usize));
+        self.bells += display.reserved0 >> 8;
+        self.replies.extend_from_slice(slice::from_raw_parts(display.replies, display.reply_length as usize));
+        self.text.extend_from_slice(slice::from_raw_parts(display.text, display.text_length as usize));
+        self.terminal.extend_from_slice(slice::from_raw_parts(display.terminal, display.terminal_length as usize));
         for item in slice::from_raw_parts(display.observations, display.observation_count as usize) {
-            self.output.decoded.push((item.scalar, item.flags));
+            self.decoded.push((item.scalar, item.flags));
             if item.flags & OBSERVED_CHARACTER != 0 && (item.scalar < 32 || item.scalar == 127) && item.scalar != 27 {
-                self.output.controls.push(item.scalar);
+                self.controls.push(item.scalar);
             }
             if item.flags & OBSERVED_CHARACTER != 0 && (item.scalar >= 32 || matches!(item.scalar, 9 | 10)) {
-                self.output.observed.push(char::from_u32(item.scalar).unwrap());
+                self.observed.push(char::from_u32(item.scalar).unwrap());
             }
         }
     }
+}
 
+impl Session {
     fn row(&self) -> String {
         unsafe { cursors::snapshot_line(&self.display.snapshot(), 0) }.0
     }
@@ -262,20 +261,14 @@ impl Session {
 
     #[track_caller]
     fn expect_rejection(&self, rejected: &[u8], pending_replies: u32, status: i32) {
-        let mut raw = vec![0; rejected.len()];
-        let mut plan = ReceivePlan::default();
         let flags = (pending_replies << 8) | self.receive_flags();
-        assert_eq!(unsafe { tc_receive_plan(self.display.0, 0,
-            rejected.as_ptr(), rejected.len() as u32, flags,
-            raw.as_mut_ptr(), 1, &mut plan) }, status);
-        assert_eq!(plan.raw_interval, self.raw_interval());
-        if plan.raw_interval != 0 { assert_eq!(raw, rejected); }
+        self.display.plan_receive(0, rejected, flags, self.raw_interval(), status);
     }
 
     #[track_caller]
     fn cutoff(&mut self) -> Output {
         unsafe {
-            self.collect(effects::stop(self.display.0, self.formats, self.part, self.part + 1));
+            self.output.collect(effects::stop(self.display.0, self.formats, self.part, self.part + 1));
         }
         self.part = 0;
         self.take_output()
@@ -291,10 +284,36 @@ impl Session {
     fn eof_checked(&mut self, text: &str) {
         unsafe {
             let display = effects::expect_success(|out| tc_complete(self.display.0, self.receive_flags(), out));
-            self.collect(display);
+            self.output.collect(display);
         }
         self.output.assert_no_pending_replies();
         self.output.check_and_clear_recording(b"", self.expected_text(text.as_bytes()), "");
+    }
+}
+
+#[test]
+fn literal_marker_lookahead_spans_remote_sources_until_cutoff() {
+    for complete in [true, false] {
+        let mut s = Session::new(0, false);
+        s.receive_checked(0, b"!", "", "");
+        s.receive_checked(1, b"![", "", "");
+        let mut required = 0;
+        unsafe {
+            let before = tc_quota_bytes(s.display.0);
+            assert_eq!(tc_part_end_required(s.display.0, s.formats, s.part, &mut required), 0);
+            assert_eq!(tc_quota_bytes(s.display.0), before);
+            if !complete {
+                assert_eq!(tc_set_limit(s.display.0, required - 1), 0);
+                effects::end_part(s.display.0, s.formats, s.part, 2, false, 2);
+                assert_eq!(tc_set_limit(s.display.0, required), 0);
+            }
+        }
+        if complete {
+            s.receive_checked(0, b"[", "!![[!![[]]!!", "");
+            s.cutoff().check_recording(b"", "", "!![[");
+        } else {
+            s.cutoff().check_recording(b"", "!![[FRG:hex=21215B]]!!", "!![");
+        }
     }
 }
 
@@ -310,14 +329,26 @@ fn pauses_inside_a_character_and_csi_keep_each_parts_eligible_bytes() {
         check_stop(s.cutoff(), "!![[FRG:hex=E3]]!!", "");
         s.receive_checked(0, b"\x81", "", "");
         s.begin(3);
+        s.expect_rejection(b"\x82\x1b[6n", 128, 4);
         s.receive_checked(0, b"\x82\x1b[", "!![[FRG:hex=82]]!!", "");
         check_stop(s.cutoff(), "!![[FRG:hex=1B5B]]!!", "あ");
         s.receive_checked(0, b"3", "", "");
         s.begin(5);
+        s.expect_rejection(b"1mB\x1b[6n", 128, 4);
         s.receive_checked(0, b"1mB", "!![[FRG:hex=316D]]!!B", "");
         check_stop(s.cutoff(), "", "B");
         assert_eq!(s.row(), "あB");
     }
+}
+
+#[test]
+fn planned_receive_restores_the_allowance_for_the_next_feed() {
+    let mut s = Session::new(0, false);
+    s.receive_checked(0, b"A", "A", "");
+    let next = "B".repeat(512);
+    let out = s.display.feed(0, next.as_bytes(), s.receive_flags(), b"");
+    unsafe { effects::assert_recording(&out, next.as_bytes(), ""); }
+    s.cutoff().check_recording(b"", "", &format!("A{next}"));
 }
 
 #[test]
@@ -348,6 +379,33 @@ fn csi_split_by_another_source_or_a_control_logs_only_fragments_until_a_new_esca
         s.receive_checked(source, b"\x1b[3\x07", "!![[FRG:hex=1B5B33]]!!!![[BEL]]!!", "");
         s.receive_checked(source, b"1mB\x1b[m", "!![[FRG:hex=316D]]!!B!![[SGR]]!!", "");
         s.cutoff().check_recording(b"", "", "AB");
+    }
+}
+
+#[test]
+fn interrupted_lead_is_rejected_once_before_a_resumed_csi() {
+    for (page, lead, fragment) in [
+        (0, 0xe3, "!![[FRG:hex=E3]]!!S"),
+        #[cfg(windows)]
+        (932, 0x82, "!![[FRG:hex=82]]!!S"),
+    ] {
+        let csi = RecordingScript::text(&[(b"\x1b[31m", "!![[SGR:31]]!!"), (b"X", "X")]);
+        for split in csi.splits_and_bytewise() {
+            let mut s = Session::new(page, false);
+            s.receive_checked(0, &[lead], "", "");
+            s.receive_checked(1, b"S", fragment, "");
+            assert_eq!(s.row(), "S");
+            s.cutoff().check_recording(b"", "", "S");
+            s.begin(3);
+            s.expect_rejection(b"\x1b[31mX\x1b[6n", 128, 4);
+            assert_eq!(s.row(), "S");
+            csi.play(&mut s, split);
+            s.check_repeated_eof("");
+            assert_eq!(s.row(), "S�X");
+            let out = s.cutoff();
+            out.check_recording(b"", "", "�X");
+            assert_eq!(out.observed, "�X");
+        }
     }
 }
 
@@ -410,21 +468,16 @@ fn text_selection_preserves_echo_resize_cursor_replies_and_the_retained_screen_a
 fn incremental_text_admission_and_storage_are_independent_of_history_capacity() {
     fn charges(retained: i32, formats: u32) -> [u64; 4] {
         let bytes = b"A\x1b[31mB\x1b[3";
-        let mut copied = [0; 10];
-        let mut plan = ReceivePlan::default();
         unsafe {
             let terminal = Handle::create(80, 5, retained, 0, false);
             let raw = terminal.0;
             assert_eq!(tc_part_begin(raw, formats, 1), 0);
             let before = tc_quota_bytes(raw);
-            assert_eq!(tc_receive_plan(raw, 0, bytes.as_ptr(), bytes.len() as u32, 0,
-                copied.as_mut_ptr(), 1, &mut plan), 0);
-            assert_eq!(plan.raw_interval, 1);
-            assert_eq!(&copied, bytes);
-            assert_eq!(tc_set_limit(raw, plan.display_bytes - 1), 0);
+            let (display_bytes, _) = terminal.plan_receive(0, bytes, 0, 1, 0);
+            assert_eq!(tc_set_limit(raw, display_bytes - 1), 0);
             effects::expect_empty(2, |out| tc_feed(raw, 0, bytes.as_ptr(), bytes.len() as u32, 0, out));
             assert_eq!(tc_quota_bytes(raw), before);
-            assert_eq!(tc_set_limit(raw, plan.display_bytes), 0);
+            assert_eq!(tc_set_limit(raw, display_bytes), 0);
             let delivered = terminal.feed(0, bytes, 0, b"");
             effects::assert_no_receive_effects(&delivered);
             let expected = if formats & TEXT != 0 { &b"A!![[SGR:31]]!!B"[..] } else { b"" };
@@ -433,7 +486,7 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
             assert_eq!(tc_stats(raw, stats.as_mut_ptr()), 0);
             let stats = stats.assume_init();
             assert_eq!((stats.feed_batches, stats.feed_bytes), (1, bytes.len() as u64));
-            assert!(stats.peak_owned_bytes + u64::from(delivered.text_length) <= plan.display_bytes);
+            assert!(stats.peak_owned_bytes + u64::from(delivered.text_length) <= display_bytes);
             let mut cutoff = 0;
             assert_eq!(tc_part_end_required(raw, formats, 1, &mut cutoff), 0);
             if formats == RAW {
@@ -447,7 +500,7 @@ fn incremental_text_admission_and_storage_are_independent_of_history_capacity() 
             let stopped = tc_quota_bytes(raw);
             assert!(stopped + u64::from(tail.text_length) <= cutoff);
             effects::end_part(raw, formats, 1, 2, false, PART_INACTIVE);
-            [plan.display_bytes, stats.peak_owned_bytes, cutoff, stopped]
+            [display_bytes, stats.peak_owned_bytes, cutoff, stopped]
         }
     }
     let increment = |retained| {
