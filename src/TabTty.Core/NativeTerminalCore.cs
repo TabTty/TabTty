@@ -243,8 +243,11 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         fixed (char* input = text)
         fixed (byte* prefix = submitted, output = suffix)
         {
+            // The ABI requires a non-null output pointer even at zero capacity.
+            byte unused = 0;
             CheckTransmit(Native.TransmitClosure(page, input, (uint)text.Length, shiftKana ? 8U : 0U,
-                prefix, (uint)submitted.Length, output, (uint)suffix.Length, out uint count), "transmit closure");
+                prefix, (uint)submitted.Length, suffix.IsEmpty ? &unused : output, (uint)suffix.Length,
+                out uint count), "transmit closure");
             return checked((int)count);
         }
     }

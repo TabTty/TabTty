@@ -64,10 +64,25 @@ internal static class NativeTerminalContracts
         CapacityError(() => NativeTerminalCore.InputText(oversized, wire, alt: true, utf8: true));
         CapacityError(() => NativeTerminalCore.ResolveInput(0, oversized, wire, false, false, 0));
         CapacityError(() => NativeTerminalCore.InputText("aa", [97], alt: true, utf8: true));
-        byte[] shortReset = [0xcc, 0xcc];
-        CapacityError(() => NativeTerminalCore.TransmitClosure(50220, "あ", "\x1b$B$\""u8, false, shortReset));
-        if (shortReset[0] != 0xcc || shortReset[1] != 0xcc)
-            throw new InvalidOperationException("A partial JIS reset was written.");
+        byte[] reset = new byte[NativeTerminalCore.MaxTransmitClosureBytes];
+        foreach (int capacity in new[] { 0, 1, 2, 3, reset.Length })
+        {
+            Array.Fill(reset, (byte)0xcc);
+            int Close() => NativeTerminalCore.TransmitClosure(50220, "あ", "\x1b$B$\""u8, false,
+                reset.AsSpan(0, capacity));
+            if (capacity < 3)
+            {
+                CapacityError(() => Close());
+                if (reset.AsSpan().ContainsAnyExcept((byte)0xcc))
+                    throw new InvalidOperationException($"A partial JIS reset was written at capacity {capacity}.");
+            }
+            else if (Close() != 3 || !reset.AsSpan(0, 3).SequenceEqual("\x1b(B"u8) ||
+                reset.AsSpan(3).ContainsAnyExcept((byte)0xcc))
+                throw new InvalidOperationException($"Incorrect JIS reset at capacity {capacity}.");
+        }
+        if (NativeTerminalCore.TransmitClosure(50220, "あ", "\x1b$B$\"\x1b(B"u8, false, []) != 0 ||
+            NativeTerminalCore.TransmitClosure(0, "x", "x"u8, false, []) != 0)
+            throw new InvalidOperationException("A completed payload required more closure bytes.");
         foreach (uint page in new uint[] { 0, 932, 51932, 50220 })
         {
             try
