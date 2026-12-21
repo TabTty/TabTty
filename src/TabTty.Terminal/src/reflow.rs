@@ -6,9 +6,7 @@ pub(super) struct Reflow {
     pub cursor_retained: bool,
     pub saved_cursor: Option<CursorAnchor>,
     pub cluster: Option<CellAnchor>,
-    pub(super) terminal: RecordingBuffer,
-    pub(super) terminal_spacing: TerminalSpacing,
-    pub(super) terminal_last_line: Option<i64>,
+    pub(super) terminal: TerminalLog,
 }
 
 struct CursorProjection {
@@ -131,9 +129,7 @@ impl<'a> Builder<'a> {
                 cursor_retained: true,
                 saved_cursor: None,
                 cluster: None,
-                terminal: RecordingBuffer::new(),
-                terminal_spacing: TerminalSpacing::default(),
-                terminal_last_line: model.terminal_last_line,
+                terminal: model.terminal_log.for_reflow(),
             },
             placed: 0,
             current: Row::new(0, 0),
@@ -145,7 +141,8 @@ impl<'a> Builder<'a> {
             // in the capacity preview as well as the actual layout.
             cursors: [
                 Some(CursorProjection::new(active, model.auto_wrap)),
-                model.saved_resize_position().map(|saved| CursorProjection::new(saved, model.saved.normal.auto_wrap)),
+                model.saved.normal.position.resolve(&model.history)
+                    .map(|saved| CursorProjection::new(saved, model.saved.normal.auto_wrap)),
             ],
         }
     }
@@ -195,10 +192,9 @@ impl<'a> Builder<'a> {
         if self.result.rows.len() > self.model.retained {
             let mut expired = self.result.rows.pop_front().unwrap();
             self.retired_prefix.retire(&mut expired);
-            if self.model.recording_terminal() && (self.result.terminal_spacing.line.is_some() || expired.terminal_pending().1 != 0) {
+            if self.model.recording_terminal() && (self.result.terminal.state.spacing.line.is_some() || expired.terminal_pending().1 != 0) {
                 let line = expired.logical.id;
-                Model::collect_terminal_row(&mut expired, line, &mut self.result.terminal,
-                    &mut self.result.terminal_last_line, &mut self.result.terminal_spacing, TerminalCapture::SUBMIT);
+                self.result.terminal.collect_row(&mut expired, line, TerminalCapture::SUBMIT);
             }
         }
     }

@@ -138,6 +138,68 @@ fn receive_limits_only_publish_accepted_raw_bytes() {
 }
 
 #[test]
+fn interleaved_estimates_recheck_the_current_allowance_before_execution() {
+    let display = Handle::create(8, 3, 100, 0, false);
+    let h = display.0;
+    unsafe {
+        let stats = || {
+            let mut out = MaybeUninit::uninit();
+            assert_eq!(tc_stats(h, out.as_mut_ptr()), 0);
+            let s = out.assume_init();
+            (s.feed_batches, s.feed_bytes, s.snapshot_exports, s.unsupported, s.rows)
+        };
+        let cursor = || {
+            let mut out = MaybeUninit::uninit();
+            assert_eq!(tc_screen_state(h, out.as_mut_ptr()), 0);
+            out.assume_init().cursor_column
+        };
+        let estimate = |operation| {
+            let mut need = 0;
+            assert_eq!(tc_preflight(h, operation, 0, ptr::null(), 0, 0, &mut need), 0);
+            need
+        };
+        let bytes = b"Q\xe3";
+        let mut raw = [0; 2];
+        let mut plan = ReceivePlan::default();
+        assert_eq!(tc_part_begin(h, RAW | TEXT, 7), 0);
+        assert_eq!(tc_receive_plan(h, 0, bytes.as_ptr(), 2, 0, raw.as_mut_ptr(), 1, &mut plan), 0);
+        assert_eq!(plan.raw_interval, 7);
+        assert_eq!(&raw, bytes);
+        let before = stats();
+        let snapshot = estimate(3);
+        let mut view = MaybeUninit::uninit();
+        assert_eq!(tc_set_limit(h, snapshot - 1), 0);
+        assert_eq!(tc_snapshot(h, view.as_mut_ptr()), 2);
+        assert_eq!(view.assume_init_ref().row_count, 0);
+        assert_eq!(tc_set_limit(h, plan.display_bytes - 1), 0);
+        expect_empty(2, |out| tc_feed(h, 0, bytes.as_ptr(), 2, 0, out));
+        assert_eq!(stats(), before);
+        assert_eq!(cursor(), 0);
+        assert_eq!(tc_set_limit(h, plan.display_bytes), 0);
+        let accepted = effects::expect_success(|out| tc_feed(h, 0, bytes.as_ptr(), 2, 0, out));
+        effects::assert_recording(&accepted, b"Q", "");
+        assert_eq!(cursor(), 1);
+        assert_eq!((stats().0, stats().1), (1, 2));
+        let snapshot = estimate(3);
+        assert_eq!(tc_set_limit(h, snapshot), 0);
+        assert_eq!(tc_snapshot(h, view.as_mut_ptr()), 0);
+        assert_eq!(stats().2, 1);
+        let finish = estimate(1);
+        let before = stats();
+        assert_eq!(tc_set_limit(h, finish - 1), 0);
+        expect_empty(2, |out| tc_complete(h, 0, out));
+        assert_eq!(stats(), before);
+        assert_eq!(cursor(), 1);
+        assert_eq!(tc_set_limit(h, finish), 0);
+        let tail = effects::expect_success(|out| tc_complete(h, 0, out));
+        effects::assert_recording(&tail, b"!![[FRG:hex=E3]]!!", "");
+        assert_eq!(cursor(), 2);
+        assert_eq!(tc_set_limit(h, estimate(1)), 0);
+        expect_empty(0, |out| tc_complete(h, 0, out));
+    }
+}
+
+#[test]
 fn recording_boundaries_invalidate_a_prepared_feed() {
     let display = Handle::create(80, 5, 100, 0, false);
     let h = display.0;

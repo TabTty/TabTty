@@ -21,6 +21,11 @@ impl SourceBytes {
         &self.data[self.skipped..self.len]
     }
 
+    // A source or part change ends eligibility without consuming decoder input.
+    pub fn skip_recorded(&mut self) {
+        self.skipped = self.len;
+    }
+
     pub fn take_prefix(&mut self, length: usize) -> Self {
         let prefix = Self { data: self.data, len: length, skipped: self.skipped.min(length) };
         self.data.copy_within(length..self.len, 0);

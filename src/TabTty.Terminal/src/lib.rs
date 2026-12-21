@@ -686,10 +686,7 @@ pub unsafe extern "C" fn tc_feed(
         }
         check_receive_length(length as usize)?;
         let bytes = if length == 0 { &[] } else { slice::from_raw_parts(data, length as usize) };
-        let terminal = model(handle)?;
-        terminal.admit(0, source as usize, bytes, flags)?;
-        terminal.feed(source as usize, bytes, flags)?;
-        out.write(terminal.effects());
+        out.write(model(handle)?.receive(source as usize, bytes, flags)?);
         Ok(())
     })
 }
@@ -699,10 +696,7 @@ pub unsafe extern "C" fn tc_complete(handle: *mut c_void, flags: u32, out: *mut 
     if !valid(out) { return 1; }
     ptr::write_bytes(out, 0, 1);
     run(|| {
-        let terminal = model(handle)?;
-        terminal.admit(1, 0, &[], flags)?;
-        terminal.complete(flags)?;
-        out.write(terminal.effects());
+        out.write(model(handle)?.end_input(flags)?);
         Ok(())
     })
 }
@@ -963,9 +957,7 @@ pub unsafe extern "C" fn tc_snapshot(handle: *mut c_void, out: *mut SnapshotView
     }
     ptr::write_bytes(out, 0, 1);
     run(|| {
-        let t = model(handle)?;
-        t.admit(3, 0, &[], 0)?;
-        out.write(t.snapshot()?);
+        out.write(model(handle)?.export_snapshot()?);
         Ok(())
     })
 }
@@ -1839,6 +1831,24 @@ mod tests {
     }
 
     #[test]
+    fn an_archived_grapheme_can_widen_back_onto_the_screen_and_keep_extending() {
+        let mut session = RecordingSession::with_height(4, 2);
+        session.begin_formats(1);
+        session.check_recordings(b"abcdefgh", b"abcdefgh", "");
+        session.check_recordings("\x1b[1;4H❤".as_bytes(), "!![[CUP:1;4]]!!❤".as_bytes(), "");
+        session.rows = 1;
+        session.resize(4, "");
+        for scalar in ["\u{fe0f}", "\u{301}"] {
+            session.check_recordings(scalar.as_bytes(), scalar.as_bytes(), "");
+        }
+        session.rows = 2;
+        session.resize(4, "");
+        assert_eq!(row_text(&mut session.display, 0), "abc");
+        assert_eq!(row_text(&mut session.display, 1), "❤\u{fe0f}\u{301}gh");
+        session.end_formats(2, b"", "abc❤\u{fe0f}\u{301}gh");
+    }
+
+    #[test]
     fn a_width_growing_grapheme_can_wrap_from_an_archived_row() {
         let alternate = b"\x1b[?1049h\x1b[?1049l";
         for (position, received, expected) in [("\x1b[3G❤", "!![[CHA:3]]!!❤", "ab❤️Yghij"), ("\x1b[6G❤", "!![[CHA:6]]!!❤", "abcde❤️Yj")] {
@@ -2663,20 +2673,6 @@ mod tests {
         t.feed(0, b"\x18after", 0).unwrap();
         assert_eq!(row_text(&mut t, 0), "beforeafter");
     }
-    #[test]
-    fn history_keeps_logical_offsets_after_retirement() {
-        let mut t = Model::new(4, 1, 100, 1);
-        let text = "e\u{301}ABC".repeat(130);
-        t.feed(0, text.as_bytes(), 0).unwrap();
-        assert_eq!(t.prepare_history([101, 103], true).unwrap(), 100);
-        let first = t.history_row_view(0).unwrap();
-        assert!(first.offset > 0);
-        assert!(first.cluster_offset > 0);
-        assert_eq!(first.offset * 4, first.cluster_offset * 5);
-        let retained = unsafe { slice::from_raw_parts(first.text, first.length as usize) };
-        assert_eq!(String::from_utf16(retained).unwrap(), "e\u{301}ABC");
-    }
-
     #[test]
     fn independent_models_have_disjoint_negative_row_ids() {
         let mut first = Model::new(16, 4, 100, 1);

@@ -89,10 +89,7 @@ fn export(model: &mut Model, label: &str) {
     let before = model.quota_bytes();
     let required = model.preflight(3, 0, &[], 0).unwrap();
     model.set_limit(required).unwrap();
-    measure(label, || {
-        model.admit(3, 0, &[], 0).unwrap();
-        model.snapshot().unwrap();
-    });
+    measure(label, || { model.export_snapshot().unwrap(); });
     let upper_bound = PEAK_DELTA_UPPER_BOUND.load(Relaxed);
     let retained = model.quota_bytes() as isize - before as isize;
     let budget = required - before;
@@ -125,6 +122,28 @@ fn snapshot_reads_each_stored_column_at_most_once() {
         reads.sort_unstable();
         reads.dedup();
         assert_eq!(count, reads.len(), "repeated cell read for {input:?}");
+    }
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
+fn measuring_interrupted_jis_at_cutoff_allocates_nothing_and_keeps_both_fragments() {
+    let mut model = Model::new(16, 2, 100, 1);
+    model.use_legacy_decoder(crate::encoding::LegacyEncoding::select(50220).unwrap(), false);
+    model.begin_part(Model::RECORD_TEXT, 1).unwrap();
+    let received = model.receive(0, b"\x1b[3\x1b(", 0).unwrap();
+    crate::test_effects::assert_empty(&received);
+    let mut required = 0;
+    measure("interrupted JIS cutoff estimate", || {
+        required = model.part_end_required(Model::RECORD_TEXT, 1).unwrap().unwrap();
+    });
+    assert_eq!(ALLOCATIONS.load(Relaxed), 0);
+    crate::test_effects::assert_empty(&model.effects());
+    model.set_limit(required).unwrap();
+    assert!(model.end_part(Model::RECORD_TEXT, 1, false).unwrap());
+    unsafe {
+        crate::test_effects::assert_recording(&model.effects(), b"!![[FRG:hex=1B5B33]]!!!![[FRG:hex=1B28]]!!", "");
     }
 }
 

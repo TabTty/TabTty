@@ -115,6 +115,12 @@ the saved character set to the input requesting the restore and leaves the
 save available for reuse. The default saved cursor is at home with default
 rendition and character sets, origin off, autowrap on and no pending wrap.
 
+When resizing puts a saved normal-screen position in scrollback, follow
+the retained row across reflow and retirement of earlier rows. If the row
+is evicted, restore the saved screen coordinate within current bounds.
+Further resizes cannot attach that save to a replacement row. A new save
+starts tracking again. Alternate-screen saves use screen coordinates.
+
 | Operation | Effect |
 | --- | --- |
 | `ESC 7`, parameterless `CSI s`, `CSI ?1048h` | Save the full cursor on the active screen. |

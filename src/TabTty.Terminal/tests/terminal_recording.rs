@@ -398,6 +398,25 @@ fn logical_spacing_continues_from_history_onto_the_screen() {
 }
 
 #[test]
+fn a_tab_after_a_full_terminal_effect_refuses_the_entire_body() {
+    let display = Handle::create(1024, 130, 200, 0, false);
+    let mut input = b"A\x1b[1022GZ\r\n".repeat(128);
+    let expected = format!("A{}Z\r\n", " ".repeat(1020)).repeat(128);
+    unsafe {
+        assert_eq!(tc_part_begin(display.0, TERMINAL, 1), 0);
+        let full = display.feed(0, &input, TERMINAL, b"");
+        effects::assert_recording(&full, b"", &expected);
+        // Switching screens submits the tab without an extra line ending.
+        input.extend_from_slice(b"\t\x1b[?1049h");
+        let refused = effects::expect_success(|out| {
+            tc_feed(display.0, 0, input.as_ptr(), input.len() as u32, TERMINAL, out)
+        });
+        assert_eq!((refused.recording_refused, refused.terminal_length, refused.text_length), (1, 0, 0));
+        effects::end_part(display.0, TERMINAL, 1, 2, true, 0);
+    }
+}
+
+#[test]
 fn wrapped_tab_keeps_its_interior_marks_when_complete_or_partially_erased() {
     for erase in [false, true] {
         let s = Session::grid(16, 6);

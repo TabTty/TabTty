@@ -34,7 +34,7 @@ std::thread_local! {
 
 #[cfg(all(test, windows))]
 fn check_eof_converter(source: &Source, walk: EofConverterWalk) -> Result<(), i32> {
-    if source.legacy.as_ref().map_or(false, Receiver::requires_apartment) {
+    if matches!(&source.decoder.codec, Codec::Legacy(receiver) if receiver.requires_apartment()) {
         FAIL_EOF_CONVERTER_WALK.with(|failure| {
             if failure.get() == Some(walk) {
                 failure.set(None);
@@ -115,30 +115,39 @@ enum RetirementRemainder {
     BelowMargin { bottom: usize, wrap_line: i64, wrap_spacing: TerminalSpacing, first_suffix_line: Option<i64> },
 }
 
-struct TerminalRetirement {
-    remainder: RetirementRemainder,
+#[derive(Default)]
+struct TerminalOutput {
+    last_line: Option<i64>,
+    pending_tab: Option<PendingTerminalTab>,
     spacing: TerminalSpacing,
 }
 
-struct RecordingBuffer {
-    bytes: Vec<u8>,
-    refused: bool,
-    pending_terminal_tab: Option<PendingTerminalTab>,
+#[derive(Default)]
+struct LiteralPrefix {
+    len: usize,
 }
 
-impl RecordingBuffer {
+type TerminalLog = RecordingBuffer<TerminalOutput>;
+type TextLog = RecordingBuffer<LiteralPrefix>;
+
+struct RecordingBuffer<T> {
+    state: T,
+    bytes: Vec<u8>,
+    refused: bool,
+}
+
+impl<T: Default> RecordingBuffer<T> {
     fn new() -> Self {
         Self {
+            state: T::default(),
             bytes: Vec::new(),
             refused: false,
-            pending_terminal_tab: None,
         }
     }
 
     fn clear(&mut self) {
         self.bytes.clear();
         self.refused = false;
-        self.pending_terminal_tab = None;
     }
 
     // The last Vec growth can double any capacity below the output bound.
@@ -154,7 +163,6 @@ impl RecordingBuffer {
     }
 
     fn append(&mut self, bytes: &[u8]) {
-        self.finish_terminal_tab();
         if self.refused {
             return;
         }
@@ -168,7 +176,30 @@ impl RecordingBuffer {
     fn refuse(&mut self) {
         self.bytes.clear();
         self.refused = true;
-        self.pending_terminal_tab = None;
+    }
+}
+
+impl TerminalLog {
+    fn for_reflow(&self) -> Self {
+        let mut plan = Self::new();
+        plan.state.last_line = self.state.last_line;
+        plan
+    }
+
+    fn has_capture(&self) -> bool {
+        !self.bytes.is_empty() || self.state.pending_tab.is_some()
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.finish_terminal_tab();
+        self.append(bytes);
+    }
+
+    fn start_body(&mut self, line: i64) {
+        if self.state.last_line.is_some_and(|prior| prior != line) { self.write(b"\r\0\n\0"); }
+        self.state.last_line = Some(line);
+        self.state.spacing.line = Some(line);
+        for _ in 0..std::mem::take(&mut self.state.spacing.gap) { self.write(b" \0"); }
     }
 
     fn finish_terminal_tab(&mut self) {
@@ -176,7 +207,7 @@ impl RecordingBuffer {
     }
 
     fn resolve_terminal_tab(&mut self, intact: bool) {
-        let tab = match self.pending_terminal_tab.take() { Some(tab) => tab, None => return };
+        let tab = match self.state.pending_tab.take() { Some(tab) => tab, None => return };
         let width = usize::from(tab.columns);
         let units = if intact { 1 } else { width };
         if units * 2 > RECORDING_EFFECT_LIMIT - self.bytes.len() {
@@ -208,10 +239,11 @@ impl RecordingBuffer {
     }
 
     fn terminal_mark(&mut self, span: Option<TabSpan>, column: usize) {
-        if let Some(pending) = &mut self.pending_terminal_tab {
+        if let Some(pending) = &mut self.state.pending_tab {
             if span.map_or(false, |tab| tab.origin == pending.origin &&
                 usize::from(pending.columns) == usize::from(tab.offset) + column - usize::from(tab.start)) {
                 if self.bytes.len() + 2 > RECORDING_EFFECT_LIMIT {
+                    self.state.pending_tab = None;
                     self.refuse();
                 } else {
                     self.bytes.extend_from_slice(&pending.columns.to_le_bytes());
@@ -220,31 +252,117 @@ impl RecordingBuffer {
                 return;
             }
         }
-        self.append(&0xfeffu16.to_le_bytes());
+        self.write(&0xfeffu16.to_le_bytes());
     }
 
     fn terminal_tab(&mut self, tab: TabSpan) {
         let width = tab.end - tab.start;
-        let continues = self.pending_terminal_tab.map_or(false, |p| p.origin == tab.origin && p.columns == tab.offset);
+        let continues = self.state.pending_tab.map_or(false, |p| p.origin == tab.origin && p.columns == tab.offset);
         if !continues { self.finish_terminal_tab(); }
         if self.refused { return; }
         if tab.offset == 0 || continues {
-            let pending = self.pending_terminal_tab.get_or_insert(PendingTerminalTab { origin: tab.origin, columns: 0, marks: 0 });
+            let pending = self.state.pending_tab.get_or_insert(PendingTerminalTab { origin: tab.origin, columns: 0, marks: 0 });
             pending.columns += width;
             if pending.columns == tab.width { self.resolve_terminal_tab(true); }
         } else {
-            for _ in 0..width { self.append(b" \0"); }
+            for _ in 0..width { self.write(b" \0"); }
+        }
+    }
+}
+
+const TEXT_OPEN: &[u8] = b"!![[";
+const TEXT_CLOSE: &[u8] = b"]]!!";
+
+fn hex_pair(byte: u8) -> [u8; 2] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]
+}
+
+// Measurement follows the same marker structure without walking or copying payload bytes.
+trait TextMarker {
+    fn literal(&mut self, bytes: &[u8]);
+    fn hex(&mut self, bytes: &[u8]);
+
+    fn hex_marker(&mut self, name: &[u8], parts: &[&[u8]]) {
+        self.literal(TEXT_OPEN);
+        self.literal(name);
+        self.literal(b":hex=");
+        for part in parts { self.hex(part); }
+        self.literal(TEXT_CLOSE);
+    }
+
+    fn fragment(&mut self, first: &[u8], second: &[u8]) {
+        if !first.is_empty() || !second.is_empty() {
+            self.hex_marker(b"FRG", &[first, second]);
+        }
+    }
+}
+
+#[derive(Default)]
+struct MarkerSize(usize);
+
+impl TextMarker for MarkerSize {
+    fn literal(&mut self, bytes: &[u8]) { self.0 += bytes.len(); }
+    fn hex(&mut self, bytes: &[u8]) { self.0 += bytes.len() * hex_pair(0).len(); }
+}
+
+impl TextMarker for TextLog {
+    fn literal(&mut self, bytes: &[u8]) { self.append(bytes); }
+    fn hex(&mut self, bytes: &[u8]) {
+        for &byte in bytes { self.append(&hex_pair(byte)); }
+    }
+}
+
+impl TextLog {
+    fn ordinary_text(&mut self, c: u32) {
+        let mut pending = &TEXT_OPEN[..self.state.len];
+        while !pending.is_empty() && !(TEXT_OPEN.starts_with(pending) && c == u32::from(TEXT_OPEN[pending.len()])) {
+            self.append(&pending[..1]);
+            pending = &pending[1..];
+        }
+        if c == u32::from(TEXT_OPEN[pending.len()]) {
+            self.state.len = pending.len() + 1;
+            if self.state.len == TEXT_OPEN.len() {
+                self.marker(TEXT_OPEN, b"");
+                self.state.len = 0;
+            }
+        } else {
+            self.scalar(c);
+            self.state.len = 0;
         }
     }
 
+    fn release_text_prefix(&mut self) {
+        if self.state.len != 0 {
+            self.append(&TEXT_OPEN[..self.state.len]);
+            self.state.len = 0;
+        }
+    }
+
+    fn finish_text_prefix(&mut self) {
+        if self.state.len != 0 {
+            self.fragment(&TEXT_OPEN[..self.state.len], &[]);
+            self.state.len = 0;
+        }
+    }
+
+    fn cutoff_growth(&self, sources: &[Source]) -> u64 {
+        let mut size = MarkerSize::default();
+        size.fragment(&TEXT_OPEN[..self.state.len], &[]);
+        for source in sources {
+            source.visit_text_fragments(|first, second| size.fragment(first, second));
+        }
+        self.peak_growth(size.0.min(RECORDING_EFFECT_LIMIT))
+    }
+
     fn marker(&mut self, name: &[u8], argument: &[u8]) {
-        self.append(b"!![[");
+        self.append(TEXT_OPEN);
         self.append(name);
         if !argument.is_empty() {
             self.append(b":");
             self.append(argument);
         }
-        self.append(b"]]!!");
+        self.append(TEXT_CLOSE);
     }
 
     fn single_control(&mut self, c: u32) {
@@ -256,40 +374,28 @@ impl RecordingBuffer {
         ];
         match c {
             9 | 10 | 13 => self.scalar(c),
-            17..=20 => self.marker(b"CTL", &[b'h', b'e', b'x', b'=', b'1', b'0' + (c - 16) as u8]),
+            17..=20 => self.hex_marker(b"CTL", &[&[c as u8]]),
             127 => self.marker(b"DEL", b""),
             _ => self.marker(NAMES[c as usize], b""),
         }
-    }
-
-    fn hex_marker(&mut self, name: &[u8], parts: &[&[u8]]) {
-        const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-        self.append(b"!![[");
-        self.append(name);
-        self.append(b":hex=");
-        for &part in parts {
-            for &byte in part {
-                self.append(&[DIGITS[(byte >> 4) as usize], DIGITS[(byte & 15) as usize]]);
-            }
-        }
-        self.append(b"]]!!");
     }
 
     fn csi_marker(&mut self, marker: &csi::Marker, p: &[u8], f: u8) {
         match marker {
             csi::Marker::Named(name) => self.marker(name, p),
             csi::Marker::Quoted => {
-                self.append(b"!![[CSI:\"");
+                self.append(TEXT_OPEN);
+                self.append(b"CSI:\"");
                 self.append(p);
                 self.append(&[f]);
-                self.append(b"\"]]!!");
+                self.append(b"\"");
+                self.append(TEXT_CLOSE);
             }
             csi::Marker::Unknown => self.hex_marker(b"UNK", &[b"\x1b[", p, &[f]]),
         }
     }
 
     fn quoted(&mut self, value: &str) {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
         self.append(b"\"");
         for c in value.chars() {
             match c {
@@ -299,8 +405,8 @@ impl RecordingBuffer {
                 '\n' => self.append(br"\n"),
                 '\t' => self.append(br"\t"),
                 '[' | ']' | '\0'..='\x1f' | '\x7f'..='\u{9f}' => {
-                    let n = c as usize;
-                    self.append(&[b'\\', b'u', b'0', b'0', HEX[n >> 4], HEX[n & 15]]);
+                    let [hi, lo] = hex_pair(c as u8);
+                    self.append(&[b'\\', b'u', b'0', b'0', hi, lo]);
                 }
                 _ => self.scalar(c as u32),
             }
@@ -310,16 +416,17 @@ impl RecordingBuffer {
 
     fn escape_marker(&mut self, sequence: &[u8]) -> Result<(), i32> {
         let spelling = sequence.strip_prefix(&[27]).ok_or(RESOURCE)?;
-        self.append(b"!![[ESC:");
+        self.append(TEXT_OPEN);
+        self.append(b"ESC:");
         self.quoted(std::str::from_utf8(spelling).map_err(|_| RESOURCE)?);
-        self.append(b"]]!!");
+        self.append(TEXT_CLOSE);
         Ok(())
     }
 
     fn string_marker(&mut self, sequence: &[u8], family: StringFamily, end: StringEnd) {
         let bel = matches!(end, StringEnd::Bel);
         let mut body = &sequence[2..sequence.len() - if bel { 1 } else { 2 }];
-        self.append(b"!![[");
+        self.append(TEXT_OPEN);
         self.append(match family {
             StringFamily::Osc => b"OSC",
             StringFamily::Dcs => b"DCS",
@@ -338,7 +445,8 @@ impl RecordingBuffer {
             }
         }
         self.quoted(std::str::from_utf8(body).expect("decoded string scalars"));
-        self.append(if bel { b",end=BEL]]!!" } else { b",end=ST]]!!" });
+        self.append(if bel { b",end=BEL" } else { b",end=ST" });
+        self.append(TEXT_CLOSE);
     }
 
     fn scalar(&mut self, scalar: u32) {
@@ -1945,6 +2053,8 @@ impl Row {
     fn spans(&self, from: usize, to: usize) -> impl DoubleEndedIterator<Item = Range<usize>> + '_ {
         let first = self.stored_at(from).index;
         (first..self.stored_before(to)).map(move |index| {
+            #[cfg(test)]
+            history::SPAN_VISITS.set(history::SPAN_VISITS.get() + 1);
             let Some(pos) = self.positions.get(index) else { return index..index + 1; };
             from.max(pos.start as usize)..to.min(pos.end as usize)
         })
@@ -2224,28 +2334,47 @@ impl PreviousGraphic {
 
 #[derive(Default)]
 struct Source {
-    #[cfg(windows)]
-    legacy: Option<Receiver>,
+    decoder: Decoder,
+    stream: Stream,
+}
+
+#[derive(Default)]
+struct Decoder {
     pending: SourceBytes,
-    started: bool,
+    codec: Codec,
+}
+
+enum Codec {
+    Utf8 { started: bool },
+    #[cfg(windows)]
+    Legacy(Receiver),
+}
+
+impl Default for Codec {
+    fn default() -> Self { Self::Utf8 { started: false } }
+}
+
+#[derive(Default)]
+struct Stream {
     parser: ControlParser,
     parameters: Vec<u8>,
     previous: PreviousGraphic,
     text_sequence: Vec<u8>,
-    decoded_sequence: Vec<u8>,
+    // Legacy string payloads need a second spelling in UTF-8.
+    decoded_sequence: Option<Vec<u8>>,
     text_sequence_split: bool,
 }
 
-impl Source {
+impl Stream {
     fn clear_text_sequence(&mut self, split: bool) {
         self.text_sequence.clear();
-        self.decoded_sequence.clear();
+        if let Some(decoded) = &mut self.decoded_sequence { decoded.clear(); }
         self.text_sequence_split = split;
     }
 
     // A scalar other than backslash, an invalid unit or a codec operation
     // rules out ST. Keep the ESC only if it belongs to this recording interval.
-    fn separate_string_escape(&mut self, log: &mut RecordingBuffer, legacy: bool) {
+    fn separate_string_escape(&mut self, log: &mut TextLog) {
         let recorded = self.text_sequence.last() == Some(&27);
         if recorded { self.text_sequence.pop(); }
         if !self.text_sequence.is_empty() {
@@ -2254,17 +2383,19 @@ impl Source {
         self.clear_text_sequence(!recorded);
         if recorded {
             self.text_sequence.push(27);
-            if legacy { self.decoded_sequence.push(27); }
+            if let Some(decoded) = &mut self.decoded_sequence { decoded.push(27); }
         }
     }
+}
 
+impl Source {
     fn visit_text_fragments(&self, mut emit: impl FnMut(&[u8], &[u8])) {
-        let pending = self.pending_bytes();
+        let pending = &self.decoder.pending;
         let suffix = pending.eligible();
-        let mut sequence = self.text_sequence.as_slice();
+        let mut sequence = self.stream.text_sequence.as_slice();
         // A multibyte lead following ESC already rules out the ASCII ST
         // terminator, even if no scalar has reached the parser at cutoff.
-        if matches!(self.parser.escape, ParserState::StringEscape(_)) && pending.len != 0 && sequence.len() > 1 && sequence.last() == Some(&27) {
+        if matches!(self.stream.parser.escape, ParserState::StringEscape(_)) && pending.len != 0 && sequence.len() > 1 && sequence.last() == Some(&27) {
             let (string, escape) = sequence.split_at(sequence.len() - 1);
             emit(string, &[]);
             sequence = escape;
@@ -2272,28 +2403,13 @@ impl Source {
         // A pending JIS ESC starts a different operation. A bare ESC in a
         // string may still be the first byte of ST. Pending character bytes
         // otherwise continue the same unfinished unit as the parser prefix.
-        let new_escape = pending.raw().starts_with(&[27]) && !(matches!(self.parser.escape, ParserState::String(_)) && pending.len == 1);
+        let new_escape = pending.raw().starts_with(&[27]) && !(matches!(self.stream.parser.escape, ParserState::String(_)) && pending.len == 1);
         if new_escape && !sequence.is_empty() && !suffix.is_empty() {
             emit(sequence, &[]);
             emit(suffix, &[]);
         } else if !sequence.is_empty() || !suffix.is_empty() {
             emit(sequence, suffix);
         }
-    }
-
-    fn pending_bytes(&self) -> &SourceBytes {
-        #[cfg(windows)]
-        if let Some(receiver) = &self.legacy { return &receiver.pending; }
-        &self.pending
-    }
-
-    fn interrupt_bytes(&mut self) {
-        #[cfg(windows)]
-        if let Some(receiver) = &mut self.legacy {
-            receiver.pending.skipped = receiver.pending.len;
-            return;
-        }
-        self.pending.skipped = self.pending.len;
     }
 }
 
@@ -2338,6 +2454,42 @@ struct PositionedSpace {
     revision: i64,
     witness: usize,
     checked: usize,
+}
+
+// Only the erased row changes. The same continuation governs both the
+// original padding and any restoration after the edit.
+#[derive(Clone, Copy, Default)]
+struct WrapContinuation {
+    preserves_columns: bool,
+    graphic_after_gap: bool,
+    has_text: bool,
+    starts_wide: bool,
+    anchors_margin: bool,
+    has_mark: bool,
+}
+
+impl WrapContinuation {
+    fn from_row(row: Option<&Row>) -> Self {
+        let Some(row) = row else { return Self::default() };
+        let first = row.cells.first();
+        Self {
+            preserves_columns: row.preserves_preceding_columns(),
+            graphic_after_gap: row.has_live_graphic() && first.map_or(true, |cell| cell.width == 0),
+            has_text: row.has_text_content(),
+            starts_wide: first.is_some_and(|cell| cell.width == 2),
+            anchors_margin: first.is_some_and(|cell| cell.width > 0 && cell.anchors_wrap_padding),
+            has_mark: !row.format_views().is_empty(),
+        }
+    }
+}
+
+struct RowErase {
+    requested: Range<usize>,
+    glyph: Range<usize>,
+    revision: (i64, u64),
+    extent: u16,
+    starts_line: bool,
+    next: WrapContinuation,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2391,22 +2543,58 @@ struct CellAnchor {
     column: usize,
 }
 
-#[derive(Clone, Copy)]
-struct RetainedCursor {
-    anchor: CursorAnchor,
-    row_id: i64,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClusterLocation {
+    None,
+    Screen(i64),
+    Retained(usize),
 }
 
 #[derive(Clone, Copy, Default)]
-struct SavedPosition {
-    screen: CursorAnchor,
-    archived: Option<RetainedCursor>,
-    archive_lost: bool,
+enum SavedPosition {
+    #[default]
+    Unsaved,
+    Visible(CursorAnchor),
+    Retained { screen: CursorAnchor, anchor: CursorAnchor, row_id: i64 },
+    Lost(CursorAnchor),
 }
 
 impl SavedPosition {
-    fn screen_anchor(self, archived: usize) -> CursorAnchor {
-        CursorAnchor { row: archived + self.screen.row, ..self.screen }
+    fn screen(self) -> CursorAnchor {
+        match self {
+            Self::Unsaved => CursorAnchor::default(),
+            Self::Visible(screen) | Self::Retained { screen, .. } | Self::Lost(screen) => screen,
+        }
+    }
+
+    fn resolve(self, history: &history::Scrollback) -> Option<CursorAnchor> {
+        match self {
+            Self::Visible(screen) => Some(CursorAnchor { row: history.len() + screen.row, ..screen }),
+            Self::Retained { anchor, row_id, .. } => history.get(anchor.row)
+                .filter(|row| row.id == row_id).map(|_| anchor),
+            Self::Unsaved | Self::Lost(_) => None,
+        }
+    }
+
+    fn remap(&mut self, mapped: Option<CursorAnchor>, history: &history::Scrollback) {
+        if matches!(self, Self::Unsaved | Self::Lost(_)) { return; }
+        *self = match mapped {
+            Some(anchor) if anchor.row < history.len() => Self::Retained {
+                screen: self.screen(), anchor, row_id: history[anchor.row].id,
+            },
+            // A visible save uses a screen coordinate, even if the text scrolls.
+            Some(anchor) => Self::Visible(CursorAnchor { row: anchor.row - history.len(), ..anchor }),
+            None => Self::Lost(self.screen()),
+        };
+    }
+
+    fn retire(&mut self, removed: RemovedRows) {
+        if let Self::Retained { screen, anchor, row_id } = *self {
+            *self = match removed.cursor(anchor) {
+                Some(anchor) => Self::Retained { screen, anchor, row_id },
+                None => Self::Lost(screen),
+            };
+        }
     }
 }
 
@@ -2454,7 +2642,7 @@ const DEFAULT_TABS: [u64; 16] = [
 
 #[derive(Clone, Copy)]
 struct SavedCursor {
-    position: Option<SavedPosition>,
+    position: SavedPosition,
     style: Style,
     origin: bool,
     auto_wrap: bool,
@@ -2464,7 +2652,7 @@ struct SavedCursor {
 impl Default for SavedCursor {
     fn default() -> Self {
         Self {
-            position: None,
+            position: SavedPosition::Unsaved,
             style: Style::default(),
             origin: false,
             auto_wrap: true,
@@ -2614,12 +2802,11 @@ pub struct Model {
     wrap_pending: bool,
     // Keep retained positions outside the viewport until input replaces them.
     projected_cursor: Option<CursorAnchor>,
-    archived_cluster: Option<CellAnchor>,
     style: Style,
     cluster: Vec<u32>,
     cluster_breaks: GraphemeState,
     layout_epoch: i64,
-    cluster_row: i64,
+    cluster_location: ClusterLocation,
     cluster_column: usize,
     cluster_width: usize,
     cluster_style: Style,
@@ -2648,17 +2835,15 @@ pub struct Model {
     cursor_blink: bool,
     cursor_shape: u32,
     bells: u32,
-    terminal_log: RecordingBuffer,
-    text_log: RecordingBuffer,
-    text_prefix_len: usize,
-    terminal_last_line: Option<i64>,
+    terminal_log: TerminalLog,
+    text_log: TextLog,
     terminal_previous_cr: bool,
     pub(crate) terminal_threshold: u64,
     terminal_pending_bound: u64,
     terminal_threshold_deferred: bool,
     terminal_threshold_checked: bool,
     retirement_capture: bool,
-    terminal_retirement: Option<TerminalRetirement>,
+    terminal_retirement: Option<RetirementRemainder>,
     observe: bool,
     observations: Vec<ReceiveObservation>,
     replies: Vec<u8>,
@@ -2702,12 +2887,11 @@ impl Model {
             column: 0,
             wrap_pending: false,
             projected_cursor: None,
-            archived_cluster: None,
             style: Style::default(),
             cluster: Vec::with_capacity(256),
             cluster_breaks: GraphemeState::default(),
             layout_epoch: 0,
-            cluster_row: 0,
+            cluster_location: ClusterLocation::None,
             cluster_column: 0,
             cluster_width: 0,
             cluster_style: Style::default(),
@@ -2716,7 +2900,7 @@ impl Model {
                 Source::default(),
                 Source::default(),
                 Source {
-                    started: true,
+                    decoder: Decoder { codec: Codec::Utf8 { started: true }, ..Decoder::default() },
                     ..Source::default()
                 },
             ],
@@ -2742,10 +2926,8 @@ impl Model {
             cursor_blink: true,
             cursor_shape: 0,
             bells: 0,
-            terminal_log: RecordingBuffer::new(),
-            text_log: RecordingBuffer::new(),
-            text_prefix_len: 0,
-            terminal_last_line: None,
+            terminal_log: TerminalLog::new(),
+            text_log: TextLog::new(),
             terminal_previous_cr: false,
             terminal_threshold: 10_240,
             terminal_pending_bound: 0,
@@ -2794,7 +2976,8 @@ impl Model {
             + self
                 .sources
                 .iter()
-                .map(|s| s.parameters.capacity() + s.text_sequence.capacity() + s.decoded_sequence.capacity())
+                .map(|s| &s.stream)
+                .map(|s| s.parameters.capacity() + s.text_sequence.capacity() + s.decoded_sequence.as_ref().map_or(0, Vec::capacity))
                 .sum::<usize>()
             + self.terminal_log.bytes.capacity()
             + self.text_log.bytes.capacity()
@@ -2809,8 +2992,8 @@ impl Model {
     #[cfg(windows)]
     pub fn use_legacy_decoder(&mut self, encoding: crate::encoding::LegacyEncoding, shift_kana: bool) {
         for index in REMOTE_SOURCES {
-            self.sources[index].legacy = Some(Receiver::new(encoding, shift_kana));
-            self.sources[index].started = true;
+            self.sources[index].decoder.codec = Codec::Legacy(Receiver::new(encoding, shift_kana));
+            self.sources[index].stream.decoded_sequence = Some(Vec::new());
         }
         self.decoder_workspace = encoding.workspace_bytes();
         self.update_accounting();
@@ -2917,7 +3100,7 @@ impl Model {
             return Ok(());
         }
         let mut result = Ok(());
-        if self.recording_text() { self.finish_text_prefix(); }
+        if self.recording_text() { self.text_log.finish_text_prefix(); }
         for index in REMOTE_SOURCES {
             self.active_source = index;
             #[cfg(all(test, windows))]
@@ -2976,7 +3159,7 @@ impl Model {
             return Err(1);
         }
         self.part = Some(RecordingPart::new(formats, owner)?);
-        self.terminal_last_line = None;
+        self.terminal_log.state = TerminalOutput::default();
         self.terminal_previous_cr = false;
         // Decoding and parsing continue between parts. Any open unit at
         // activation has a prefix outside this part.
@@ -3004,12 +3187,7 @@ impl Model {
             self.terminal_log.peak_growth(RECORDING_EFFECT_LIMIT)
         } else { 0 };
         let text = if self.recording_text() {
-            let fragment = |n| if n == 0 { 0 } else { b"!![[FRG:hex=]]!!".len() + 2 * n };
-            let mut pending = fragment(self.text_prefix_len);
-            for source in &self.sources[..2] {
-                source.visit_text_fragments(|first, second| pending += fragment(first.len() + second.len()));
-            }
-            self.text_log.peak_growth(pending.min(RECORDING_EFFECT_LIMIT))
+            self.text_log.cutoff_growth(&self.sources[..2])
         } else { 0 };
         Ok(self.quota + terminal + text)
     }
@@ -3018,11 +3196,11 @@ impl Model {
         let Some(part) = self.check_part_end(formats, owner)? else { return Ok(false) };
         if abort || part.formats == Self::RECORD_RAW {
             self.clear_effects();
-            self.text_prefix_len = 0;
+            self.text_log.state = LiteralPrefix::default();
         } else {
             if self.cutoff_required(part)? > self.limit { return Err(UNSUPPORTED); }
             self.start_call(part.formats & Self::RECORD_TERMINAL)?;
-            if self.recording_text() { self.finish_text_prefix(); }
+            if self.recording_text() { self.text_log.finish_text_prefix(); }
         }
         if self.recording_text() { self.interrupt_text_sequences(None, !abort); }
         if self.recording_terminal() && (!abort || self.parked.is_none()) {
@@ -3167,7 +3345,7 @@ impl Model {
     fn resize_normal_height(&mut self, rows: usize, placement: HeightPlacement) {
         let cursor = self.reflow_cursor();
         let cluster = self.reflow_cluster();
-        let saved_cursor = self.saved_resize_position();
+        let saved_cursor = self.saved.normal.position.resolve(&self.history);
         let HeightPlacement { into_history, returned, .. } = placement;
         let index_is_current = self.history.index_is_current();
         // Reserve the final destination while its old buffer is still
@@ -3187,7 +3365,7 @@ impl Model {
         self.screen_rows = rows;
         self.place_reflow_cursor(cursor, true);
         self.place_reflow_cluster(cluster);
-        self.remap_saved_position(saved_cursor);
+        self.saved.normal.position.remap(saved_cursor, &self.history);
     }
 
     fn screen_cursor(&self) -> CursorAnchor {
@@ -3202,44 +3380,21 @@ impl Model {
         projected.unwrap_or(CursorAnchor { row: self.history.len() + cursor.row, ..cursor })
     }
 
-    fn position_after_reflow(&self, mut saved: SavedPosition, mapped: Option<CursorAnchor>) -> SavedPosition {
-        saved.archived = None;
-        saved.archive_lost = mapped.is_none();
-        if let Some(anchor) = mapped {
-            if anchor.row < self.history.len() {
-                saved.archived = Some(RetainedCursor { anchor, row_id: self.history[anchor.row].id });
-            } else {
-                // A visible save uses a screen coordinate, even if the text scrolls.
-                saved.screen = CursorAnchor { row: anchor.row - self.history.len(), ..anchor };
-            }
+    fn cluster_screen_row(&self, id: i64) -> Option<usize> {
+        if self.screen.get(self.cursor_row).is_some_and(|row| row.id == id) {
+            Some(self.cursor_row)
+        } else {
+            self.screen.iter().position(|row| row.id == id)
         }
-        saved
-    }
-
-    // Only the normal screen participates in retained history and reflow.
-    fn remap_saved_position(&mut self, mapped: Option<CursorAnchor>) {
-        self.saved.normal.position = self.saved.normal.position
-            .map(|saved| self.position_after_reflow(saved, mapped));
-    }
-
-    fn resolve_saved_position(&self, saved: SavedPosition) -> Option<CursorAnchor> {
-        if saved.archive_lost { return None; }
-        if let Some(archived) = saved.archived {
-            return self.history.get(archived.anchor.row).filter(|row| row.id == archived.row_id)
-                .map(|_| archived.anchor);
-        }
-        Some(saved.screen_anchor(self.history.len()))
-    }
-
-    fn saved_resize_position(&self) -> Option<CursorAnchor> {
-        self.saved.normal.position.and_then(|saved| self.resolve_saved_position(saved))
     }
 
     fn reflow_cluster(&self) -> Option<CellAnchor> {
-        if let Some(archived) = self.archived_cluster { return Some(archived); }
-        if self.cluster_row == 0 { return None; }
-        let index = self.screen.iter().position(|row| row.id == self.cluster_row)?;
-        Some(CellAnchor { row: self.history.len() + index, column: self.cluster_column })
+        let row = match self.cluster_location {
+            ClusterLocation::None => return None,
+            ClusterLocation::Screen(id) => self.history.len() + self.cluster_screen_row(id)?,
+            ClusterLocation::Retained(index) => index,
+        };
+        Some(CellAnchor { row, column: self.cluster_column })
     }
 
     fn place_reflow_cursor(&mut self, cursor: CursorAnchor, retained: bool) {
@@ -3254,23 +3409,22 @@ impl Model {
     }
 
     fn place_reflow_cluster(&mut self, cluster: Option<CellAnchor>) {
-        self.cluster_row = 0;
-        self.archived_cluster = None;
-        if let Some(anchor) = cluster {
-            if let Some(index) = anchor.row.checked_sub(self.history.len()) {
-                if let Some(row) = self.screen.get(index) {
-                    self.cluster_row = row.id;
-                    self.cluster_column = anchor.column;
+        self.cluster_location = match cluster {
+            None => ClusterLocation::None,
+            Some(anchor) => {
+                self.cluster_column = anchor.column;
+                match anchor.row.checked_sub(self.history.len()) {
+                    None => ClusterLocation::Retained(anchor.row),
+                    Some(index) => self.screen.get(index)
+                        .map_or(ClusterLocation::None, |row| ClusterLocation::Screen(row.id)),
                 }
-            } else {
-                self.archived_cluster = Some(anchor);
             }
-        }
+        };
     }
 
-    fn clear_archived_anchors(&mut self) {
+    fn clear_cluster(&mut self) {
         self.projected_cursor = None;
-        self.archived_cluster = None;
+        self.cluster_location = ClusterLocation::None;
     }
 
     fn reflow_required(&self, screen: &VecDeque<Row>, columns: usize) -> u64 {
@@ -3302,17 +3456,15 @@ impl Model {
         self.history.replace(planned.rows);
         if planned.terminal.refused {
             self.terminal_log.refuse();
-        } else if !planned.terminal.bytes.is_empty() || planned.terminal.pending_terminal_tab.is_some() {
-            self.terminal_log.append(&planned.terminal.bytes);
-            if !self.terminal_log.refused { self.terminal_log.pending_terminal_tab = planned.terminal.pending_terminal_tab; }
-            self.terminal_last_line = planned.terminal_last_line;
-            self.terminal_retirement = Some(TerminalRetirement { remainder: RetirementRemainder::RetainedPrefix(self.history.len()), spacing: planned.terminal_spacing });
+        } else if planned.terminal.has_capture() {
+            self.terminal_log = planned.terminal;
+            self.terminal_retirement = Some(RetirementRemainder::RetainedPrefix(self.history.len()));
         }
         self.columns = columns;
         self.screen_rows = rows;
         self.place_reflow_cursor(planned.cursor, planned.cursor_retained);
         self.place_reflow_cluster(planned.cluster);
-        self.remap_saved_position(planned.saved_cursor);
+        self.saved.normal.position.remap(planned.saved_cursor, &self.history);
     }
 
     fn clip_alternate(&mut self, old_columns: usize, columns: usize, rows: usize) {
@@ -3331,12 +3483,14 @@ impl Model {
         if old_columns != columns || cursor_clipped {
             self.wrap_pending = false;
         }
-        let adjacent_cluster = self.cluster_column + self.cluster_width == self.column
-            && self.screen.get(self.cursor_row).map_or(false, |row| row.id == self.cluster_row);
-        if cursor_clipped || (old_columns != columns && !adjacent_cluster) {
-            self.cluster_row = 0;
-        } else if truncated && !self.screen.iter().any(|row| row.id == self.cluster_row) {
-            self.cluster_row = 0;
+        if let ClusterLocation::Screen(id) = self.cluster_location {
+            let adjacent = self.cluster_column + self.cluster_width == self.column
+                && self.screen.get(self.cursor_row).is_some_and(|row| row.id == id);
+            if cursor_clipped || old_columns != columns && !adjacent
+                || truncated && self.cluster_screen_row(id).is_none()
+            {
+                self.cluster_location = ClusterLocation::None;
+            }
         }
         self.cursor_row = self.cursor_row.min(rows - 1);
         self.column = self.column.min(columns - 1);
@@ -3350,60 +3504,63 @@ impl Model {
             // form one fragment. The display still processes its own EOF.
             Self::interrupt_text_source(source, &mut self.text_log, recording);
         }
-        #[cfg(windows)]
-        if let Some(mut receiver) = source.legacy.take() {
-            let batch = LegacyBatch::Live(&mut receiver, recording);
-            let result = batch.decode(payload, flush, source.parser.escape, |event, offset| {
-                match event {
-                    Event::Character(unit) => self.apply_scalar(source, unit, true, &payload[..offset])?,
-                    Event::Codec(bytes) | Event::Fragment(bytes) => {
-                        // A shift or a new prefix breaks CRLF adjacency on this
-                        // source. Flushing a prefix at EOF adds no input.
-                        if offset < payload.len() && self.observe && self.active_source < 2 {
-                            self.observations.push(ReceiveObservation {
-                                scalar: u32::from(bytes.data[0]),
-                                flags: self.active_source as u32,
-                            });
+        let Source { decoder, stream: source } = source;
+        let Decoder { pending, codec } = decoder;
+        let started = match codec {
+            Codec::Utf8 { started } => started,
+            #[cfg(windows)]
+            Codec::Legacy(receiver) => return LegacyBatch::Live(receiver, pending, recording)
+                .decode(payload, flush, source.parser.escape, |event, offset| {
+                    match event {
+                        Event::Character(unit) => self.apply_scalar(source, unit, &payload[..offset])?,
+                        Event::Codec(bytes) | Event::Fragment(bytes) => {
+                            // A shift or a new prefix breaks CRLF adjacency on this
+                            // source. Flushing a prefix at EOF adds no input.
+                            if offset < payload.len() && self.observe && self.active_source < 2 {
+                                self.observations.push(ReceiveObservation {
+                                    scalar: u32::from(bytes.data[0]),
+                                    flags: self.active_source as u32,
+                                });
+                            }
+                            self.apply_codec_operation(source, bytes, matches!(event, Event::Fragment(_)))?;
                         }
-                        self.apply_codec_operation(source, bytes, matches!(event, Event::Fragment(_)))?;
                     }
-                }
-                Ok(source.parser.escape)
-            });
-            source.legacy = Some(receiver);
-            return result;
-        }
+                    Ok(source.parser.escape)
+                }),
+        };
         for (offset, &byte) in payload.iter().enumerate() {
-            for unit in source.pending.utf8_byte(byte, recording) {
-                let signature = suppress_initial_bom(&mut source.started, unit.scalar());
+            for unit in pending.utf8_byte(byte, recording) {
+                let signature = suppress_initial_bom(started, unit.scalar());
                 if signature {
                     // Earlier bytes may already have been submitted as fragments.
                     if recording && unit.bytes.skipped != 0 && !unit.bytes.eligible().is_empty() {
-                        self.release_text_prefix();
+                        self.text_log.release_text_prefix();
                         self.text_log.hex_marker(b"FRG", &[unit.bytes.eligible()]);
                     }
                 } else {
-                    self.apply_scalar(source, unit, false, &payload[..offset])?;
+                    self.apply_scalar(source, unit, &payload[..offset])?;
                 }
             }
         }
-        if flush && source.pending.len != 0 {
-            let bytes = std::mem::take(&mut source.pending);
-            self.apply_scalar(source, DecodedUnit { value: None, bytes }, false, &[])?;
+        if flush && pending.len != 0 {
+            let bytes = std::mem::take(pending);
+            self.apply_scalar(source, DecodedUnit { value: None, bytes }, &[])?;
         }
         Ok(())
     }
 
     #[cfg(windows)]
-    fn apply_codec_operation(&mut self, source: &mut Source, bytes: SourceBytes, interrupted: bool) -> Result<(), i32> {
+    fn apply_codec_operation(&mut self, source: &mut Stream, bytes: SourceBytes, interrupted: bool) -> Result<(), i32> {
         let raw = bytes.eligible();
         if !raw.is_empty() {
-            self.release_text_prefix();
-            if matches!(source.parser.escape, ParserState::StringEscape(_)) { source.separate_string_escape(&mut self.text_log, true); }
+            self.text_log.release_text_prefix();
+            if matches!(source.parser.escape, ParserState::StringEscape(_)) { source.separate_string_escape(&mut self.text_log); }
         }
         if source.parser.escape != ParserState::Ground {
             apply_codec_control(bytes, &mut source.parser.escape, Parameters::Live(&mut source.parameters));
-            Self::interrupt_text_source(source, &mut self.text_log, !raw.is_empty());
+            // This event interrupts the parser only. A JIS designation can still be in progress.
+            if !raw.is_empty() { self.text_log.fragment(&source.text_sequence, &[]); }
+            source.clear_text_sequence(source.parser.escape != ParserState::Ground);
         }
         if raw.is_empty() { return Ok(()); }
         if interrupted || bytes.skipped != 0 {
@@ -3443,39 +3600,37 @@ impl Model {
         }
 
         let mut first_line = None;
-        let (history_rows, screen_rows, mut spacing) = match self.terminal_retirement.take() {
-            Some(TerminalRetirement { remainder: RetirementRemainder::RetainedPrefix(end), spacing }) => {
+        let (history_rows, screen_rows) = match self.terminal_retirement.take() {
+            Some(RetirementRemainder::RetainedPrefix(end)) => {
                 let end = end.max(threshold_end);
-                (end.min(archived), 0..end.saturating_sub(archived), spacing)
+                (end.min(archived), 0..end.saturating_sub(archived))
             }
-            Some(TerminalRetirement { remainder: RetirementRemainder::BelowMargin { bottom, wrap_line, wrap_spacing, first_suffix_line }, mut spacing }) => {
+            Some(RetirementRemainder::BelowMargin { bottom, wrap_line, wrap_spacing, first_suffix_line }) => {
                 if threshold_end > archived {
                     // Insert the newly selected write in content order. The
                     // old suffix keeps its pre-retirement line and spacing.
-                    spacing = wrap_spacing;
-                    Self::collect_terminal_columns(&mut self.screen[bottom], wrap_line, &mut self.terminal_log,
-                        &mut self.terminal_last_line, &mut spacing, TerminalCapture::SUBMIT, 0..usize::MAX);
+                    self.terminal_log.state.spacing = wrap_spacing;
+                    self.terminal_log.collect_columns(&mut self.screen[bottom], wrap_line, TerminalCapture::SUBMIT, 0..usize::MAX);
                 }
                 first_line = first_suffix_line;
-                (0, bottom + 1..self.screen.len(), spacing)
+                (0, bottom + 1..self.screen.len())
             }
             None if threshold_end == 0 => return,
-            None => (archived, 0..threshold_end - archived, TerminalSpacing::default()),
+            None => (archived, 0..threshold_end - archived),
         };
         if self.terminal_threshold_deferred && !screen_rows.is_empty() {
             self.terminal_pending_bound = self.screen.iter().skip(screen_rows.end).map(|row| row.terminal_pending().0).sum();
             self.terminal_threshold_deferred = self.terminal_pending_bound > self.terminal_threshold;
         }
         let end_of_scope = if screen_rows.is_empty() { history_rows } else { archived + screen_rows.end };
-        self.collect_terminal_rows(CaptureAction::Submit, history_rows, screen_rows, &mut spacing, first_line);
-        self.finish_selected_tab(end_of_scope, &mut spacing, false);
+        self.collect_terminal_rows(CaptureAction::Submit, history_rows, screen_rows, first_line);
+        self.finish_capture(end_of_scope, false);
     }
 
     fn capture_terminal_rows(&mut self, action: CaptureAction, screen_rows: Range<usize>) {
-        let mut spacing = TerminalSpacing::default();
         let end = self.history.len() + screen_rows.end;
-        self.collect_terminal_rows(action, self.history.len(), screen_rows, &mut spacing, None);
-        self.finish_selected_tab(end, &mut spacing, matches!(action, CaptureAction::Retire));
+        self.collect_terminal_rows(action, self.history.len(), screen_rows, None);
+        self.finish_capture(end, matches!(action, CaptureAction::Retire));
     }
 
     fn terminal_screen_line(&self, row: usize) -> i64 {
@@ -3488,16 +3643,15 @@ impl Model {
     }
 
     fn collect_terminal_rows(&mut self, action: CaptureAction, history_rows: usize, screen_rows: Range<usize>,
-        spacing: &mut TerminalSpacing, first_line: Option<i64>) {
+        first_line: Option<i64>) {
         let alternate = self.parked.is_some();
         let capture = TerminalCapture { alternate, action };
         let retiring = matches!(action, CaptureAction::Retire);
-        let spacing_continues = spacing.line.is_some();
+        let spacing_continues = self.terminal_log.state.spacing.line.is_some();
         if !alternate {
             let buffer = &mut self.terminal_log;
-            let last = &mut self.terminal_last_line;
             self.history.edit_terminal_pending(history_rows, spacing_continues, |row, line| {
-                Self::collect_terminal_row(row, line, buffer, last, spacing, capture)
+                buffer.collect_row(row, line, capture)
             });
         }
         if !screen_rows.is_empty() {
@@ -3507,7 +3661,9 @@ impl Model {
             if retiring && screen_rows.start != 0 && !alternate {
                 // A margin can retire a middle fragment with other pending rows
                 // still in history. Finish each selected interval in content order.
-                self.finish_selected_tab(history_rows, spacing, retiring);
+                self.collect_intact_tab_suffix(history_rows, retiring);
+                self.terminal_log.finish_terminal_tab();
+                let spacing = &mut self.terminal_log.state.spacing;
                 if spacing.line == Some(first_line) && self.screen.range(..screen_rows.start).all(|row| row.soft) {
                     for row in self.screen.range(..screen_rows.start) {
                         let end = row.recording_end(true);
@@ -3516,13 +3672,12 @@ impl Model {
                         spacing.gap += end - glyphs - tabs;
                     }
                 }
-                self.collect_tab_before_margin(self.history.len() + screen_rows.start, first_line, spacing);
+                self.collect_tab_before_margin(self.history.len() + screen_rows.start, first_line);
             }
             let mut continuation = Some(first_line);
             for row in self.screen.range_mut(screen_rows) {
                 let line = continuation.unwrap_or(row.id);
-                Self::collect_terminal_row(row, line, &mut self.terminal_log, &mut self.terminal_last_line,
-                    spacing, capture);
+                self.terminal_log.collect_row(row, line, capture);
                 continuation = row.soft.then_some(line);
             }
         }
@@ -3545,10 +3700,9 @@ impl Model {
         None
     }
 
-    fn collect_tab_fragment(&mut self, index: usize, tab: TabSpan, line: i64, spacing: &mut TerminalSpacing, retiring: bool) {
+    fn collect_tab_fragment(&mut self, index: usize, tab: TabSpan, line: i64, retiring: bool) {
         let buffer = &mut self.terminal_log;
-        let last = &mut self.terminal_last_line;
-        let mut collect = |row: &mut Row| Self::collect_terminal_columns(row, line, buffer, last, spacing,
+        let mut collect = |row: &mut Row| buffer.collect_columns(row, line,
             if retiring { TerminalCapture::RETIRE } else { TerminalCapture::SUBMIT },
             usize::from(tab.start)..usize::from(tab.end));
         let archived = self.history.len();
@@ -3556,16 +3710,18 @@ impl Model {
         else { collect(&mut self.screen[index - archived]); }
     }
 
-    fn finish_selected_tab(&mut self, next: usize, spacing: &mut TerminalSpacing, retiring: bool) {
-        self.collect_intact_tab_suffix(next, spacing, retiring);
+    fn finish_capture(&mut self, next: usize, retiring: bool) {
+        self.collect_intact_tab_suffix(next, retiring);
         self.terminal_log.finish_terminal_tab();
+        self.terminal_log.state.spacing = TerminalSpacing::default();
     }
 
-    fn collect_intact_tab_suffix(&mut self, next: usize, spacing: &mut TerminalSpacing, retiring: bool) {
-        if let (Some(tab), Some(line), 0) = (self.terminal_log.pending_terminal_tab, spacing.line, spacing.gap) {
+    fn collect_intact_tab_suffix(&mut self, next: usize, retiring: bool) {
+        let state = &self.terminal_log.state;
+        if let (Some(tab), Some(line), 0) = (state.pending_tab, state.spacing.line, state.spacing.gap) {
             if let Some(end) = self.intact_tab_suffix_end(next, tab.origin, tab.columns) {
                 for index in next..end {
-                    self.collect_tab_fragment(index, self.normal_row(index).tabs[0], line, spacing, retiring);
+                    self.collect_tab_fragment(index, self.normal_row(index).tabs[0], line, retiring);
                 }
                 // The post-scroll scope decision counts even the surviving cells
                 // of a TAB already emitted by this retirement.
@@ -3574,7 +3730,7 @@ impl Model {
         }
     }
 
-    fn collect_tab_before_margin(&mut self, start: usize, line: i64, spacing: &mut TerminalSpacing) {
+    fn collect_tab_before_margin(&mut self, start: usize, line: i64) {
         let first = match self.normal_row(start).tabs.first() {
             Some(tab) if tab.offset != 0 && tab.start == 0 => *tab,
             _ => return,
@@ -3594,34 +3750,29 @@ impl Model {
             offset = tab.offset;
         }
         for index in head..start {
-            self.collect_tab_fragment(index, *self.normal_row(index).tabs.last().unwrap(), line, spacing, true);
+            self.collect_tab_fragment(index, *self.normal_row(index).tabs.last().unwrap(), line, true);
         }
     }
 
-    fn collect_terminal_row(row: &mut Row, line: i64, buffer: &mut RecordingBuffer, last_line: &mut Option<i64>,
-        spacing: &mut TerminalSpacing, capture: TerminalCapture) {
-        Self::collect_terminal_columns(row, line, buffer, last_line, spacing, capture, 0..usize::MAX);
-        if !row.soft { *spacing = TerminalSpacing::default(); }
+}
+
+impl TerminalLog {
+    fn collect_row(&mut self, row: &mut Row, line: i64, capture: TerminalCapture) {
+        self.collect_columns(row, line, capture, 0..usize::MAX);
+        if !row.soft { self.state.spacing = TerminalSpacing::default(); }
     }
 
-    fn collect_terminal_columns(row: &mut Row, line: i64, buffer: &mut RecordingBuffer, last_line: &mut Option<i64>,
-        spacing: &mut TerminalSpacing, capture: TerminalCapture, columns: Range<usize>) {
+    fn collect_columns(&mut self, row: &mut Row, line: i64, capture: TerminalCapture, columns: Range<usize>) {
         #[cfg(test)]
         recording_work::visit(&recording_work::CAPTURE);
         let TerminalCapture { alternate, action } = capture;
         let submit = !matches!(action, CaptureAction::Discard);
         let retiring = matches!(action, CaptureAction::Retire);
-        if spacing.line != Some(line) { *spacing = TerminalSpacing::default(); }
+        if self.state.spacing.line != Some(line) { self.state.spacing = TerminalSpacing::default(); }
         let mut tab_index = row.tabs.partition_point(|tab| usize::from(tab.end) <= columns.start);
         let mut mark_index = row.format_views().partition_point(|mark| (mark.column as usize) < columns.start);
         let extent = row.recording_end(row.soft);
         let end = extent.max(row.format_views().last().map_or(0, |mark| mark.column as usize + 1)).min(columns.end);
-        let start_body = |buffer: &mut RecordingBuffer, last: &mut Option<i64>, line: i64, gap: &mut usize| {
-            if last.map_or(false, |prior| prior != line) { buffer.append(b"\r\0\n\0"); }
-            *last = Some(line);
-            for _ in 0..*gap { buffer.append(b" \0"); }
-            *gap = 0;
-        };
         let mut column = columns.start;
         while column < end {
             let at = column;
@@ -3634,9 +3785,8 @@ impl Model {
                         if retiring { *flags |= RETIRING_FORMAT; }
                     }
                     if submit {
-                        start_body(buffer, last_line, line, &mut spacing.gap);
-                        buffer.terminal_mark(tab, at);
-                        spacing.line = Some(line);
+                        self.start_body(line);
+                        self.terminal_mark(tab, at);
                     }
                 }
                 mark_index += 1;
@@ -3655,20 +3805,22 @@ impl Model {
                 if !alternate && cell.glyph_flags & CellView::UNWRITTEN == 0 { continue; }
                 row.cells[at].glyph_flags = cell.glyph_flags & !CellView::UNWRITTEN | disposition;
             } else {
-                if at < extent && spacing.line.is_some() && cell.map_or(true, |c| c.width == 0) { spacing.gap += 1; }
+                if at < extent && self.state.spacing.line.is_some() && cell.map_or(true, |c| c.width == 0) { self.state.spacing.gap += 1; }
                 continue;
             }
             if !submit { continue; }
-            start_body(buffer, last_line, line, &mut spacing.gap);
-            spacing.line = Some(line);
+            self.start_body(line);
             if let Some(tab) = tab {
                 let offset = tab.offset + (at as u16 - tab.start);
-                buffer.terminal_tab(TabSpan { start: at as u16, end: column as u16, offset, ..tab });
+                self.terminal_tab(TabSpan { start: at as u16, end: column as u16, offset, ..tab });
             } else if let Some(cell) = cell {
-                for unit in row.text(cell) { buffer.append(&unit.to_le_bytes()); }
+                for unit in row.text(cell) { self.write(&unit.to_le_bytes()); }
             }
         }
     }
+}
+
+impl Model {
 
     fn before_terminal_displacement(&mut self, displaced: Range<usize>, archives_rows: bool, wrapping_margin: Option<usize>) {
         let has_unwritten = |row: &Row| row.cells.iter().any(|cell| cell.glyph_flags & CellView::UNWRITTEN != 0)
@@ -3682,33 +3834,31 @@ impl Model {
             // expiring prefix here. A gap or part of a TAB may reach into
             // either scope after the scroll, even across the history edge.
             let selected_end = if has_outside { archived.max(displaced.end) } else { archived + self.screen.len() };
-            let mut spacing = TerminalSpacing::default();
-            self.collect_terminal_rows(CaptureAction::Submit, displaced.end.min(archived), 0..displaced.end.saturating_sub(archived), &mut spacing, None);
-            self.collect_intact_tab_suffix(displaced.end, &mut spacing, true);
-            self.terminal_retirement = Some(TerminalRetirement { remainder: RetirementRemainder::RetainedPrefix(selected_end - displaced.end), spacing });
+            self.collect_terminal_rows(CaptureAction::Submit, displaced.end.min(archived), 0..displaced.end.saturating_sub(archived), None);
+            self.collect_intact_tab_suffix(displaced.end, true);
+            self.terminal_retirement = Some(RetirementRemainder::RetainedPrefix(selected_end - displaced.end));
             return;
         }
         if let Some(bottom) = wrapping_margin.filter(|_| !has_outside && self.terminal_threshold != 0) {
             // The glyph that caused this wrap will be written above the
             // unaffected rows below the margin. Serialize those rows last.
-            let mut spacing = TerminalSpacing::default();
             let wrap_line = self.terminal_screen_line(bottom);
             let first_suffix_line = self.screen.get(bottom + 1).map(|row| if self.screen[bottom].soft { wrap_line } else { row.id });
-            self.collect_terminal_rows(CaptureAction::Retire, archived, 0..bottom, &mut spacing, None);
+            self.collect_terminal_rows(CaptureAction::Retire, archived, 0..bottom, None);
             let row = &mut self.screen[bottom];
-            Self::collect_terminal_columns(row, wrap_line, &mut self.terminal_log, &mut self.terminal_last_line,
-                &mut spacing, TerminalCapture::RETIRE, 0..usize::MAX);
+            self.terminal_log.collect_columns(row, wrap_line, TerminalCapture::RETIRE, 0..usize::MAX);
             // Only the post-update selection can join the new glyph at the
             // wrap position. Keep the pre-scroll suffix's original boundary.
             let content_end = row.recording_end(false);
             let old_end = if row.soft { content_end.max(usize::from(row.wrapped_columns)) } else { content_end };
             let new_end = content_end.max(self.column);
+            let spacing = &mut self.terminal_log.state.spacing;
             let wrap_spacing = TerminalSpacing { line: spacing.line,
                 gap: spacing.gap.saturating_sub(old_end.saturating_sub(new_end)) + new_end.saturating_sub(old_end) };
-            if !row.soft { spacing = TerminalSpacing::default(); }
-            self.collect_intact_tab_suffix(archived + bottom + 1, &mut spacing, true);
+            if !row.soft { *spacing = TerminalSpacing::default(); }
+            self.collect_intact_tab_suffix(archived + bottom + 1, true);
             self.retirement_capture = true;
-            self.terminal_retirement = Some(TerminalRetirement { remainder: RetirementRemainder::BelowMargin { bottom, wrap_line, wrap_spacing, first_suffix_line }, spacing });
+            self.terminal_retirement = Some(RetirementRemainder::BelowMargin { bottom, wrap_line, wrap_spacing, first_suffix_line });
             return;
         }
         let selected = if has_outside {
@@ -3722,42 +3872,11 @@ impl Model {
         self.retirement_capture = true;
     }
 
-    fn ordinary_text(&mut self, c: u32) {
-        const PREFIX: &[u8] = b"!![[";
-        let mut pending = &PREFIX[..self.text_prefix_len];
-        while !pending.is_empty() && !(PREFIX.starts_with(pending) && c == u32::from(PREFIX[pending.len()])) {
-            self.text_log.append(&pending[..1]);
-            pending = &pending[1..];
-        }
-        if c == u32::from(PREFIX[pending.len()]) {
-            self.text_prefix_len = pending.len() + 1;
-            if self.text_prefix_len == PREFIX.len() {
-                self.text_log.append(b"!![[!![[]]!!");
-                self.text_prefix_len = 0;
-            }
-        } else {
-            self.text_log.scalar(c);
-            self.text_prefix_len = 0;
-        }
-    }
-
-    fn release_text_prefix(&mut self) {
-        self.text_log.append(&b"!![["[..self.text_prefix_len]);
-        self.text_prefix_len = 0;
-    }
-
-    fn finish_text_prefix(&mut self) {
-        if self.text_prefix_len != 0 {
-            self.text_log.hex_marker(b"FRG", &[&b"!![["[..self.text_prefix_len]]);
-            self.text_prefix_len = 0;
-        }
-    }
-
     fn interrupt_text_sequences(&mut self, keep: Option<usize>, submit: bool) {
         if submit && keep.is_some() && self.sources[..2].iter().enumerate().any(|(i, source)| {
-            keep != Some(i) && (!source.text_sequence.is_empty() || !source.pending_bytes().eligible().is_empty())
+            keep != Some(i) && (!source.stream.text_sequence.is_empty() || !source.decoder.pending.eligible().is_empty())
         }) {
-            self.release_text_prefix();
+            self.text_log.release_text_prefix();
         }
         for (index, source) in self.sources[..2].iter_mut().enumerate() {
             if keep == Some(index) { continue; }
@@ -3765,12 +3884,12 @@ impl Model {
         }
     }
 
-    fn interrupt_text_source(source: &mut Source, log: &mut RecordingBuffer, submit: bool) {
+    fn interrupt_text_source(source: &mut Source, log: &mut TextLog, submit: bool) {
         if submit {
-            source.visit_text_fragments(|first, second| log.hex_marker(b"FRG", &[first, second]));
+            source.visit_text_fragments(|first, second| log.fragment(first, second));
         }
-        source.clear_text_sequence(source.parser.escape != ParserState::Ground);
-        source.interrupt_bytes();
+        source.stream.clear_text_sequence(source.stream.parser.escape != ParserState::Ground);
+        source.decoder.pending.skip_recorded();
     }
 
     fn clear_terminal_retirement_flags(&mut self) {
@@ -3788,17 +3907,17 @@ impl Model {
         }
     }
 
-    fn record_received_unit(&mut self, source: &mut Source, unit: &Unit, decoded: &DecodedUnit,
-        legacy: bool, prior_escape: ParserState, resolved: u32) -> Result<(), i32>
+    fn record_received_unit(&mut self, source: &mut Stream, unit: &Unit, decoded: &DecodedUnit,
+        prior_escape: ParserState, resolved: u32) -> Result<(), i32>
     {
         use ParserState::{Csi, Escape, Ground, Intermediate, String, StringEscape};
         let c = decoded.scalar();
         let prior_escape = if matches!(prior_escape, StringEscape(_)) && !matches!(unit, Unit::StringEnd(..)) {
-            source.separate_string_escape(&mut self.text_log, legacy);
+            source.separate_string_escape(&mut self.text_log);
             Escape
         } else { prior_escape };
         if decoded.value.is_none() || decoded.bytes.skipped != 0 {
-            self.release_text_prefix();
+            self.text_log.release_text_prefix();
             let suffix = decoded.bytes.eligible();
             if matches!(source.parser.escape, String(_)) && decoded.value.is_some() {
                 source.text_sequence.extend_from_slice(suffix);
@@ -3828,13 +3947,13 @@ impl Model {
         let sequence_byte = in_sequence && (!interrupted || c == 27);
         if sequence_byte {
             source.text_sequence.extend_from_slice(decoded.bytes.eligible());
-            if legacy && !source.text_sequence_split {
+            if let (Some(sequence), false) = (&mut source.decoded_sequence, source.text_sequence_split) {
                 let mut bytes = [0; 4];
-                source.decoded_sequence.extend_from_slice(char::from_u32(c).unwrap().encode_utf8(&mut bytes).as_bytes());
+                sequence.extend_from_slice(char::from_u32(c).unwrap().encode_utf8(&mut bytes).as_bytes());
             }
         }
-        if (!matches!(unit, Unit::Graphic) || (0x80..=0x9f).contains(&c)) && self.text_prefix_len != 0 {
-            self.release_text_prefix();
+        if !matches!(unit, Unit::Graphic) || (0x80..=0x9f).contains(&c) {
+            self.text_log.release_text_prefix();
         }
         match unit {
             _ if sequence_byte && source.text_sequence_split => {
@@ -3845,9 +3964,9 @@ impl Model {
             _ if (!in_string || interrupted) && (0x80..=0x9f).contains(&c) => {
                 self.text_log.hex_marker(b"CTL", &[decoded.bytes.eligible()]);
             }
-            Unit::InterruptedGraphic => self.ordinary_text(c),
+            Unit::InterruptedGraphic => self.text_log.ordinary_text(c),
             Unit::StringEnd(family, end) => {
-                let sequence = if legacy { &source.decoded_sequence } else { &source.text_sequence };
+                let sequence = source.decoded_sequence.as_ref().unwrap_or(&source.text_sequence);
                 self.text_log.string_marker(sequence, *family, *end);
             }
             Unit::Escape(_) | Unit::Modes(_, _, None) if prior_escape != Csi => {
@@ -3856,7 +3975,7 @@ impl Model {
             Unit::Ignored if sequence_byte && source.parser.escape == Ground && matches!(prior_escape, Escape | Intermediate) => {
                 self.text_log.hex_marker(b"UNK", &[&source.text_sequence]);
             }
-            Unit::Graphic => self.ordinary_text(resolved),
+            Unit::Graphic => self.text_log.ordinary_text(resolved),
             _ if (!in_string || interrupted) && (c < 32 && c != 27 || c == 127) => {
                 self.text_log.single_control(c);
             }
@@ -3873,9 +3992,7 @@ impl Model {
         &mut self.charsets[charset_slot(self.active_source)]
     }
 
-    fn apply_scalar(&mut self, source: &mut Source, decoded: DecodedUnit, legacy: bool,
-        preceding: &[u8]) -> Result<(), i32>
-    {
+    fn apply_scalar(&mut self, source: &mut Stream, decoded: DecodedUnit, preceding: &[u8]) -> Result<(), i32> {
         let c = decoded.scalar();
         if is_control(c) {
             source.previous.interrupt();
@@ -3901,7 +4018,7 @@ impl Model {
         // pre-edit character set. Macro observations use the decoded scalar.
         let resolved = if matches!(unit, Unit::Graphic) { self.current_charset().graphic(c) } else { c };
         if self.active_source < 2 && self.recording_text() {
-            self.record_received_unit(source, &unit, &decoded, legacy, prior_escape, resolved)?;
+            self.record_received_unit(source, &unit, &decoded, prior_escape, resolved)?;
         }
         // Writes account for themselves. Only completed placement or erase
         // operations need a before/after comparison of deferred content.
@@ -3945,7 +4062,7 @@ impl Model {
         result
     }
 
-    fn apply_display_unit(&mut self, source: &mut Source, unit: Unit, c: u32, previous_cr: bool) -> Result<(), i32> {
+    fn apply_display_unit(&mut self, source: &mut Stream, unit: Unit, c: u32, previous_cr: bool) -> Result<(), i32> {
         match unit {
             Unit::Ignored | Unit::StringEnd(..) | Unit::Cancel | Unit::InterruptedGraphic => {
                 return Ok(());
@@ -3970,8 +4087,7 @@ impl Model {
             Unit::Graphic => return self.print(source, c),
         }
         if matches!(c, 8 | 9 | 13) {
-            self.clear_archived_anchors();
-            self.cluster_row = 0;
+            self.clear_cluster();
             self.wrap_pending = false;
         }
         match c {
@@ -3989,9 +4105,9 @@ impl Model {
             10 | 11 | 12 => {
                 if c == 10 && self.recording_terminal() && self.parked.is_none() {
                     self.capture_terminal(true);
-                    if previous_cr { self.terminal_log.append(b"\r\0"); }
-                    self.terminal_log.append(b"\n\0");
-                    self.terminal_last_line = None;
+                    if previous_cr { self.terminal_log.write(b"\r\0"); }
+                    self.terminal_log.write(b"\n\0");
+                    self.terminal_log.state.last_line = None;
                 }
                 self.move_down(self.line_feed_returns);
                 return Ok(());
@@ -4004,11 +4120,10 @@ impl Model {
         }
         Ok(())
     }
-    fn print(&mut self, source: &mut Source, c: u32) -> Result<(), i32> {
+    fn print(&mut self, source: &mut Stream, c: u32) -> Result<(), i32> {
         source.previous.push(&self.unicode, c);
         if c == 0xfeff {
-            self.clear_archived_anchors();
-            self.cluster_row = 0;
+            self.clear_cluster();
             self.ensure_cursor();
             let recording = self.recording_terminal() && self.parked.is_none();
             let row = &mut self.screen[self.cursor_row];
@@ -4020,28 +4135,26 @@ impl Model {
             if recording { self.check_terminal_threshold(0); }
             return Ok(());
         }
-        if self.cluster_row == 0 && self.archived_cluster.is_none() {
+        if self.cluster_location == ClusterLocation::None {
             self.cluster_breaks = GraphemeState::default();
         }
         if !self.cluster_breaks.push(&self.unicode, c) {
-            if let Some(anchor) = self.archived_cluster {
-                if self.cluster.len() == 256 { return Ok(()); }
-                self.cluster.push(c);
-                return self.extend_archived_cluster(anchor);
-            }
-            let row = if self.screen.get(self.cursor_row).map_or(false, |row| row.id == self.cluster_row) {
-                self.cursor_row
-            } else {
-                self.screen.iter().position(|row| row.id == self.cluster_row).ok_or(RESOURCE)?
-            };
             if self.cluster.len() == 256 {
                 return Ok(());
             }
             self.cluster.push(c);
-            self.projected_cursor = None;
-            return self.extend_cluster(row);
+            return match self.cluster_location {
+                ClusterLocation::None => Err(RESOURCE),
+                ClusterLocation::Screen(id) => {
+                    self.projected_cursor = None;
+                    self.extend_cluster(self.cluster_screen_row(id).ok_or(RESOURCE)?)
+                }
+                ClusterLocation::Retained(row) => {
+                    self.extend_archived_cluster(CellAnchor { row, column: self.cluster_column })
+                }
+            };
         }
-        self.clear_archived_anchors();
+        self.clear_cluster();
         self.cluster.clear();
         self.cluster.push(c);
         let width = self.unicode.width(&self.cluster, self.ambiguous);
@@ -4059,7 +4172,7 @@ impl Model {
         self.ensure_cursor();
         let mut text = [0u16; 2];
         let value = char::from_u32(c).unwrap().encode_utf16(&mut text);
-        self.cluster_row = self.screen[self.cursor_row].id;
+        self.cluster_location = ClusterLocation::Screen(self.screen[self.cursor_row].id);
         self.cluster_column = self.column;
         self.cluster_width = width;
         self.cluster_style = self.style;
@@ -4154,7 +4267,7 @@ impl Model {
         if crosses_margin {
             if self.auto_wrap {
                 self.advance(true);
-                self.cluster_row = self.screen[self.cursor_row].id;
+                self.cluster_location = ClusterLocation::Screen(self.screen[self.cursor_row].id);
                 self.cluster_column = 0;
             } else {
                 self.cluster_column = self.columns - width;
@@ -4190,13 +4303,7 @@ impl Model {
             anchor.column = anchor.column.min(self.columns - width);
         }
         self.write_extended_cluster(anchor, width, !wrap && covered_input_space)?;
-        self.cluster_column = anchor.column;
-        if anchor.row < self.history.len() {
-            self.archived_cluster = Some(anchor);
-        } else {
-            self.archived_cluster = None;
-            self.cluster_row = self.screen[anchor.row - self.history.len()].id;
-        }
+        self.place_reflow_cluster(Some(anchor));
         let (column, wrap_pending) = self.cursor_after_cluster();
         self.place_reflow_cursor(CursorAnchor::at(anchor.row, column, wrap_pending), true);
         Ok(())
@@ -4321,7 +4428,9 @@ impl Model {
     fn scroll_region(&mut self, top: usize, bottom: usize, count: usize, down: bool, shift: RowShift) {
         let normal = self.parked.is_none();
         let archives_rows = normal && shift.archives(top, bottom, self.screen_rows, down);
-        self.cluster_row = 0;
+        if matches!(self.cluster_location, ClusterLocation::Screen(_)) {
+            self.cluster_location = ClusterLocation::None;
+        }
         while self.screen.len() <= bottom {
             let row = self.new_row();
             self.screen.push_back(row);
@@ -4376,8 +4485,7 @@ impl Model {
     }
 
     fn move_down(&mut self, left: bool) {
-        self.clear_archived_anchors();
-        self.cluster_row = 0;
+        self.clear_cluster();
         self.advance(false);
         if left {
             self.column = 0;
@@ -4387,14 +4495,10 @@ impl Model {
 
     fn adjust_retained_positions(&mut self, removed: RemovedRows) {
         self.projected_cursor = self.projected_cursor.and_then(|cursor| removed.cursor(cursor));
-        self.archived_cluster = self.archived_cluster.and_then(|cell| removed.cell(cell));
-        if let Some(saved) = &mut self.saved.normal.position {
-            if let Some(archived) = saved.archived {
-                saved.archived = removed.cursor(archived.anchor)
-                    .map(|anchor| RetainedCursor { anchor, ..archived });
-                saved.archive_lost = saved.archived.is_none();
-            }
+        if let ClusterLocation::Retained(index) = self.cluster_location {
+            self.cluster_location = removed.row(index).map_or(ClusterLocation::None, ClusterLocation::Retained);
         }
+        self.saved.normal.position.retire(removed);
     }
 
     fn retire(&mut self) {
@@ -4422,28 +4526,24 @@ impl Model {
     }
 
     fn capture_position(&self) -> SavedPosition {
-        let saved = SavedPosition {
-            screen: self.screen_cursor(),
-            ..SavedPosition::default()
-        };
+        let mut saved = SavedPosition::Visible(self.screen_cursor());
         if self.parked.is_none() {
-            self.position_after_reflow(saved, Some(self.reflow_cursor()))
-        } else {
-            saved
+            saved.remap(Some(self.reflow_cursor()), &self.history);
         }
+        saved
     }
 
     fn restore_position(&mut self, saved: SavedPosition) {
-        self.clear_archived_anchors();
-        self.cluster_row = 0;
+        self.clear_cluster();
+        let screen = saved.screen();
         if self.parked.is_none() {
-            let resolved = self.resolve_saved_position(saved);
-            let cursor = resolved.unwrap_or_else(|| saved.screen_anchor(self.history.len()));
+            let resolved = saved.resolve(&self.history);
+            let cursor = resolved.unwrap_or(CursorAnchor { row: self.history.len() + screen.row, ..screen });
             self.place_reflow_cursor(cursor, resolved.is_some());
         } else {
-            self.cursor_row = saved.screen.row.min(self.screen_rows - 1);
-            self.column = saved.screen.column.min(self.columns - 1);
-            self.wrap_pending = saved.screen.after_cell() && self.column == self.columns - 1;
+            self.cursor_row = screen.row.min(self.screen_rows - 1);
+            self.column = screen.column.min(self.columns - 1);
+            self.wrap_pending = screen.after_cell() && self.column == self.columns - 1;
         }
         self.reconcile_cursor_modes();
     }
@@ -4469,9 +4569,8 @@ impl Model {
     }
 
     fn reset(&mut self, hard: bool) {
-        self.clear_archived_anchors();
+        self.clear_cluster();
         self.invalidate_layout();
-        self.cluster_row = 0;
         self.style = Style::default();
         self.insert = false;
         self.origin = false;
@@ -4530,8 +4629,7 @@ impl Model {
         match command {
             Escape::Index(left) => self.move_down(left),
             Escape::ReverseIndex => {
-                self.clear_archived_anchors();
-                self.cluster_row = 0;
+                self.clear_cluster();
                 self.wrap_pending = false;
                 match reverse_index_row(self.cursor_row, self.margin_top) {
                     Some(row) => self.cursor_row = row,
@@ -4615,16 +4713,14 @@ impl Model {
                     else { relative_cursor_coordinate(self.column, columns, (0, self.columns - 1)) };
             }
             Edit::EraseRow(range) => {
-                self.clear_archived_anchors();
-                self.cluster_row = 0;
+                self.clear_cluster();
                 self.ensure_cursor();
                 let (start, end) = range.columns(self.column, self.columns);
                 self.erase_recording_cells(start, end);
                 return;
             }
             Edit::EraseScreen(EraseRange::All) => {
-                self.clear_archived_anchors();
-                self.cluster_row = 0;
+                self.clear_cluster();
                 while self.screen.len() < self.screen_rows {
                     let row = self.new_row();
                     self.screen.push_back(row);
@@ -4685,7 +4781,9 @@ impl Model {
                     row.recorded_wrap_padding = omitted..wrap_extent;
                     row.set_promoted_wrap_padding(false);
                 }
-                if !insert && moves_content { self.restore_promoted_wrap_padding(); }
+                if !insert && moves_content {
+                    self.restore_promoted_wrap_padding(WrapContinuation::from_row(self.screen.get(self.cursor_row + 1)));
+                }
                 self.update_history_tails(self.cursor_row..self.cursor_row + 1);
             }
             Edit::ShiftRows { count, shift, down } => {
@@ -4714,8 +4812,7 @@ impl Model {
                 return;
             }
         }
-        self.clear_archived_anchors();
-        self.cluster_row = 0;
+        self.clear_cluster();
         self.wrap_pending = false;
     }
 
@@ -4888,11 +4985,11 @@ impl Model {
         self.prepared.valid = false;
     }
 
-    fn restore_promoted_wrap_padding(&mut self) -> bool {
+    fn restore_promoted_wrap_padding(&mut self, next: WrapContinuation) -> bool {
         let index = self.history.len() + self.cursor_row;
         if self.screen[self.cursor_row].positioned_wrap_anchors.retains_following()
             && self.screen[self.cursor_row].soft
-            && self.screen.get(self.cursor_row + 1).map_or(false, Row::preserves_preceding_columns) {
+            && next.preserves_columns {
             return false;
         }
         let preceding = index > 0 && (self.cursor_row > 0 || self.history.has_erased_wraps())
@@ -4911,7 +5008,7 @@ impl Model {
             && current.format_views().get(current.format_views().partition_point(|mark|
                 mark.column <= u32::from(current.recorded_wrap_padding.start)))
                 .map_or(true, |mark| mark.column >= u32::from(current.recorded_wrap_padding.end))
-            && !(current.soft && self.screen.get(self.cursor_row + 1).map_or(false, Row::preserves_preceding_columns))
+            && !(current.soft && next.preserves_columns)
             && current.has_positioned_graphic(0..usize::from(current.recorded_wrap_padding.start))
             && !current.has_positioned_graphic(usize::from(current.recorded_wrap_padding.start)..current.cells.len())
         {
@@ -4927,7 +5024,7 @@ impl Model {
             return false;
         }
         if self.screen[self.cursor_row].promoted_wrap_padding() && self.screen[self.cursor_row].soft
-            && self.screen.get(self.cursor_row + 1).map_or(false, Row::has_text_content) { return false; }
+            && next.has_text { return false; }
         let anchored_prefix = preceding && {
             let prior = self.normal_row(index - 1);
             let last = prior.graphics.extent().saturating_sub(1);
@@ -4995,27 +5092,31 @@ impl Model {
 
     fn erase_recording_cells(&mut self, requested_start: usize, requested_end: usize) {
         let row = &self.screen[self.cursor_row];
-        let Range { start, end } = row.glyph_columns(requested_start, requested_end);
         let starts_line = self.cursor_row.checked_sub(1).and_then(|i| self.screen.get(i))
             .or_else(|| self.history.back()).map_or(true, |previous| !previous.soft);
         let extent = row.wrapped_columns.max(row.recorded_wrap_padding.end);
-        let continuation = self.screen.get(self.cursor_row + 1);
-        let revision = (row.content_revision, row.tab_revision);
-        let promoted_position = row.promoted_wrap_padding() && row.has_positioned_space_before(end, &mut self.positioned_space);
-        let following_position = continuation.map_or(false, |next| next.preserves_preceding_columns()
-            || promoted_position && next.has_live_graphic()
-                && next.cells.first().map_or(true, |cell| cell.width == 0));
+        let erase = RowErase {
+            requested: requested_start..requested_end,
+            glyph: row.glyph_columns(requested_start, requested_end),
+            revision: (row.content_revision, row.tab_revision),
+            extent,
+            starts_line,
+            next: WrapContinuation::from_row(self.screen.get(self.cursor_row + 1)),
+        };
+        let glyph = &erase.glyph;
+        let promoted_position = row.promoted_wrap_padding() && row.has_positioned_space_before(glyph.end, &mut self.positioned_space);
+        let following_position = erase.next.preserves_columns || promoted_position && erase.next.graphic_after_gap;
         let inherited_position = following_position && (promoted_position || row.positioned_wrap_anchors.retains_following());
         let retained_following_position = inherited_position || following_position
             && row.text_end() < usize::from(extent) && !row.positioned_wrap_anchors.is_empty();
-        let retained_space = retained_following_position && row.has_positioned_space_before(start, &mut self.positioned_space);
+        let retained_space = retained_following_position && row.has_positioned_space_before(glyph.start, &mut self.positioned_space);
         let interior_graphic = !retained_space && retained_following_position && row.promoted_wrap_padding()
             && row.graphics.extent() > usize::from(row.recorded_wrap_padding.start)
-            && row.cells.iter().take(start.min(row.graphics.extent()))
+            && row.cells.iter().take(glyph.start.min(row.graphics.extent()))
                 .skip(usize::from(row.recorded_wrap_padding.start)).rev().any(|cell| cell.width > 0);
         self.screen[self.cursor_row].positioned_wrap_anchors.set_retains_following(inherited_position);
-        self.apply_recording_erase(requested_start, requested_end, start..end, starts_line);
-        self.update_positioned_space_after_edit(revision.0, start..end);
+        self.apply_recording_erase(&erase);
+        self.update_positioned_space_after_edit(erase.revision.0, erase.glyph);
         if retained_following_position && self.screen[self.cursor_row].soft {
             let row = &mut self.screen[self.cursor_row];
             row.wrapped_columns = row.wrapped_columns.max(extent);
@@ -5068,25 +5169,22 @@ impl Model {
         }
     }
 
-    fn apply_recording_erase(&mut self, start: usize, end: usize, glyph: Range<usize>, starts_line: bool) {
+    fn apply_recording_erase(&mut self, erase: &RowErase) {
+        let RowErase { requested: Range { start, end }, ref glyph, revision, extent, starts_line, next } = *erase;
         let row = &self.screen[self.cursor_row];
         let empty = !row.has_items_in(start..end);
         let effective_end = glyph.end;
-        let mut wrap_extent = row.wrapped_columns.max(row.recorded_wrap_padding.end);
+        let mut wrap_extent = extent;
         if row.cells.get(end - 1).map_or(false, |c| c.width > 0 && c.blank.after_tab()) {
             wrap_extent = wrap_extent.max(row.display_wrap_columns);
         }
-        let next = self.screen.get(self.cursor_row + 1);
         let unused_before_wide_wrap = row.soft && start + 1 == self.columns
             && row.cells.get(start).map_or(true, |cell| cell.width == 0)
-            && next.and_then(|next| next.cells.first()).map_or(false, |cell| cell.width == 2);
+            && next.starts_wide;
         let before_wide_wrap = row.soft && usize::from(row.display_wrap_columns) + 1 == self.columns
-            && next.and_then(|next| next.cells.first()).map_or(false, |cell| cell.width == 2);
-        let continuation_at_margin = next.and_then(|r| r.cells.first())
-            .map_or(false, |cell| cell.width > 0 && cell.anchors_wrap_padding);
-        let continuation_mark = next.map_or(false, |r| !r.format_views().is_empty());
-        let edited_continuation = !unused_before_wide_wrap && row.promoted_wrap_padding()
-            && row.soft && next.map_or(false, Row::has_text_content);
+            && next.starts_wide;
+        let continuation_at_margin = next.anchors_margin;
+        let edited_continuation = !unused_before_wide_wrap && row.promoted_wrap_padding() && row.soft && next.has_text;
         let row = &mut self.screen[self.cursor_row];
         let promoted = row.promoted_wrap_padding();
         // Erasing a submitted explicit space can shorten the current body
@@ -5096,12 +5194,7 @@ impl Model {
             && row.cells.get(start).map_or(false, |c| c.width == 1 && row.text(*c) == [32]);
         let wide_at_tab_end = row.cells.get(glyph.start).map_or(false, |c| c.width == 2)
             && row.tabs.last().map_or(false, |tab| usize::from(tab.end) == glyph.start);
-        let short_recorded_wrap = space_before_margin_glyph || row.wrapped_columns < wrap_extent
-            && wide_at_tab_end
-            && row.cells.get(glyph.start).map_or(false, |cell| cell.width > 0 && (row.text(*cell) == [32]
-                || cell.width == 2 && !row.tabs.is_empty() || effective_end > glyph.start + cell.width as usize
-                || cell.width == 1 && row.text_end() == glyph.start + 1 && !cell.blank.replaced_tab_slot()
-                || !row.tabs.last().map_or(false, |tab| usize::from(tab.end) == glyph.start)));
+        let short_recorded_wrap = space_before_margin_glyph || row.wrapped_columns < wrap_extent && wide_at_tab_end;
         // The glyph which clipped the tab determines the newly exposed span.
         // Empty cells included in the same ECH do not move its endpoint.
         let clips_tab_slot = wide_at_tab_end && row.cells[glyph.start].blank.replaced_tab_slot();
@@ -5113,7 +5206,7 @@ impl Model {
         let clipped_prefix = clipped_wide.filter(|&column| !empty && column + 2 <= glyph.start
             && !row.cells[column].blank.erased_tab_follower());
         let cleared_tab_suffix = clips_tab_slot && next_glyph.map_or(false, |cell| cell.width == 2);
-        let exposed_tail = (row.soft && row.display_wrap_columns > row.wrapped_columns && !continuation_mark).then(|| {
+        let exposed_tail = (row.soft && row.display_wrap_columns > row.wrapped_columns && !next.has_mark).then(|| {
             let i = (glyph.start..effective_end.min(row.cells.len())).rev().find(|&i| row.cells[i].width > 0)?;
             let tail = i + row.cells[i].width as usize;
             let clipped_tab = (row.cells[i].width == 2
@@ -5138,7 +5231,6 @@ impl Model {
         let erased_format = mark_end.checked_sub(1).map(|i| marks[i].column as usize)
             .filter(|&column| column >= glyph.start);
         let erased_mark = erased_format.is_some();
-        let revision = (row.content_revision, row.tab_revision);
         let promoted_suffix = promoted && start > usize::from(row.recorded_wrap_padding.start)
             && (start < usize::from(row.recorded_wrap_padding.end)
                 || row.soft && end == self.columns && start == usize::from(row.recorded_wrap_padding.end) + 1)
@@ -5219,7 +5311,7 @@ impl Model {
             return;
         }
         if promoted && !short_recorded_wrap && content_changed {
-            let restored = self.restore_promoted_wrap_padding();
+            let restored = self.restore_promoted_wrap_padding(next);
             let row = &mut self.screen[self.cursor_row];
             if row.recording_end(false) <= start && row.recording_end(false) <= usize::from(wrap_extent) {
                 // Preserve the display slots at the wrap boundary. The gap
@@ -5233,7 +5325,7 @@ impl Model {
         if !row.cells.get(self.columns.saturating_sub(2)).map_or(false, |cell| cell.width == 2)
             || effective_end >= self.columns - 1
         {
-            self.restore_promoted_wrap_padding();
+            self.restore_promoted_wrap_padding(next);
         }
     }
     pub fn preflight(
@@ -5393,6 +5485,23 @@ impl Model {
             owned + growth + 128 * 1024
         };
         Ok(required)
+    }
+
+    pub fn receive(&mut self, source: usize, payload: &[u8], flags: u32) -> Result<Effects, i32> {
+        self.admit(0, source, payload, flags)?;
+        self.feed(source, payload, flags)?;
+        Ok(self.effects())
+    }
+
+    pub fn end_input(&mut self, flags: u32) -> Result<Effects, i32> {
+        self.admit(1, 0, &[], flags)?;
+        self.complete(flags)?;
+        Ok(self.effects())
+    }
+
+    pub fn export_snapshot(&mut self) -> Result<SnapshotView, i32> {
+        self.admit(3, 0, &[], 0)?;
+        self.snapshot()
     }
 
     pub fn admit(
@@ -5633,8 +5742,8 @@ fn apply_codec_control(bytes: SourceBytes, escape: &mut ParserState, mut paramet
 
 #[cfg(windows)]
 enum LegacyBatch<'a> {
-    Live(&'a mut Receiver, bool),
-    Estimate(&'a Receiver),
+    Live(&'a mut Receiver, &'a mut SourceBytes, bool),
+    Estimate(&'a Receiver, SourceBytes),
 }
 
 #[cfg(windows)]
@@ -5648,16 +5757,18 @@ impl LegacyBatch<'_> {
     ) -> Result<(), i32> {
         let requires_apartment = match &self {
             Self::Live(receiver, ..) => receiver.requires_apartment(),
-            Self::Estimate(receiver) => receiver.requires_apartment(),
+            Self::Estimate(receiver, ..) => receiver.requires_apartment(),
         };
         let batch = || {
             // Clone and release the preview inside the same ICU apartment.
             let mut preview;
-            let (receiver, recording) = match self {
-                Self::Live(receiver, recording) => (receiver, recording),
-                Self::Estimate(receiver) => {
+            let mut prefix;
+            let (mut receiver, recording) = match self {
+                Self::Live(receiver, pending, recording) => (receiver.with_pending(pending), recording),
+                Self::Estimate(receiver, pending) => {
+                    prefix = pending;
                     preview = receiver.clone_state()?;
-                    (&mut preview, false)
+                    (preview.with_pending(&mut prefix), false)
                 }
             };
             let mut converter = BatchConverter::default();
@@ -5753,12 +5864,12 @@ impl<'a> Probe<'a> {
 
     fn select_source(&mut self, index: usize) -> &'a Source {
         let source = &self.model.sources[index];
-        self.pending = source.pending;
-        self.started = source.started;
-        self.parser = source.parser;
-        self.parameter_count = source.parameters.len();
-        self.parameters[..self.parameter_count].copy_from_slice(&source.parameters);
-        self.previous = source.previous;
+        self.pending = source.decoder.pending;
+        self.started = !matches!(source.decoder.codec, Codec::Utf8 { started: false });
+        self.parser = source.stream.parser;
+        self.parameter_count = source.stream.parameters.len();
+        self.parameters[..self.parameter_count].copy_from_slice(&source.stream.parameters);
+        self.previous = source.stream.previous;
         self.charset = self.model.charsets[charset_slot(index)];
         source
     }
@@ -5783,8 +5894,8 @@ impl<'a> Probe<'a> {
         #[cfg(not(windows))]
         let _ = source;
         #[cfg(windows)]
-        if let Some(legacy) = &source.legacy {
-            return LegacyBatch::Estimate(legacy).decode(payload, flush, self.parser.escape, |event, _| {
+        if let Codec::Legacy(legacy) = &source.decoder.codec {
+            return LegacyBatch::Estimate(legacy, self.pending).decode(payload, flush, self.parser.escape, |event, _| {
                 match event {
                     Event::Character(unit) => self.emit(unit.scalar())?,
                     Event::Codec(bytes) | Event::Fragment(bytes) => {
@@ -5962,11 +6073,10 @@ impl CursorCommands for Model {
                 self.mouse.update(self.mouse.tracking, set);
             }
             DisplayMode::Origin => {
-                self.clear_archived_anchors();
+                self.clear_cluster();
                 self.origin = set;
                 self.cursor_row = if set { self.margin_top } else { 0 };
                 self.column = 0;
-                self.cluster_row = 0;
                 self.wrap_pending = false;
             }
         }
@@ -5974,7 +6084,7 @@ impl CursorCommands for Model {
 
     fn save_cursor(&mut self) {
         *self.saved.active(self.parked.is_some()) = SavedCursor {
-            position: Some(self.capture_position()),
+            position: self.capture_position(),
             style: self.style,
             origin: self.origin,
             auto_wrap: self.auto_wrap,
@@ -5988,7 +6098,7 @@ impl CursorCommands for Model {
         self.origin = saved.origin;
         self.auto_wrap = saved.auto_wrap;
         *self.current_charset() = saved.charset;
-        self.restore_position(saved.position.unwrap_or_default());
+        self.restore_position(saved.position);
     }
 
     fn switch_screen(&mut self, enable: bool, clear_alternate: bool) -> Result<(), i32> {
@@ -6004,8 +6114,7 @@ impl CursorCommands for Model {
         if self.recording_terminal() {
             self.capture_terminal(true);
         }
-        self.cluster_row = 0;
-        self.archived_cluster = None;
+        self.cluster_location = ClusterLocation::None;
         if enable {
             if clear_alternate { self.alternate = None; }
             self.parked = Some(self.take_page());

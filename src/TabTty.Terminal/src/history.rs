@@ -26,6 +26,8 @@ std::thread_local! {
     static ENDPOINT_LOOKUPS: std::cell::Cell<u64> = std::cell::Cell::new(0);
     #[cfg(test)]
     static ROW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    pub(super) static SPAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[no_mangle]
@@ -497,13 +499,37 @@ struct SearchPart {
     owned: usize,
 }
 
+enum SearchExtent<'a> {
+    Window(&'a mut u32),
+    Overlap(usize),
+}
+
 impl SearchPart {
-    fn push<'a>(&mut self, index: usize, row: &'a Row, from: usize, to: usize) -> ScannedRow<'a> {
+    fn push<'a>(&mut self, index: usize, row: &'a Row, from: usize, to: usize,
+        extent: SearchExtent<'_>) -> ScannedRow<'a>
+    {
         let offset = self.text.len();
-        self.text.extend_from_slice(&row.history_text()[from..to]);
         if self.boundaries.is_empty() { self.boundaries.push(0); }
-        self.boundaries.extend(row.spans(from, to).map(|span| offset + span.end - from));
-        ScannedRow { index, row, end_offset: to }
+        let mut record = |end| self.boundaries.push(offset + (end - from));
+        let end_offset = match extent {
+            SearchExtent::Window(utf8) => prefix_end(row, from, to, utf8, None, record),
+            SearchExtent::Overlap(units) => {
+                let mut end = from;
+                for span in row.spans(from, to) {
+                    end = span.end;
+                    record(end);
+                    if end - from >= units { break; }
+                }
+                end
+            }
+        };
+        self.text.extend_from_slice(&row.history_text()[from..end_offset]);
+        ScannedRow { index, row, end_offset }
+    }
+
+    fn set_progress(&mut self, next: HistoryPoint) {
+        self.owned = self.text.len();
+        self.next = next;
     }
 
     fn position(&self, offset: usize) -> HistoryPoint {
@@ -618,24 +644,15 @@ impl HistoryProof {
     }
 }
 
-#[repr(C)]
-#[cfg(test)]
-pub struct HistoryRowView {
-    pub logical_id: i64,
-    pub offset: i64,
-    pub cluster_offset: i64,
-    pub text: *const u16,
-    pub length: i32,
-    pub soft_wrap: u32,
-}
-
 fn utf8_bytes(text: &[u16]) -> u32 {
     char::decode_utf16(text.iter().copied())
         .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8() as u32)
         .sum()
 }
 
-fn prefix_end(row: &Row, from: usize, to: usize, utf8: &mut u32, mut json: Option<&mut u32>) -> usize {
+fn prefix_end(row: &Row, from: usize, to: usize, utf8: &mut u32, mut json: Option<&mut u32>,
+    mut record: impl FnMut(usize)) -> usize
+{
     let text = row.history_text();
     for span in row.spans(from, to) {
         let cluster = &text[span.clone()];
@@ -647,6 +664,7 @@ fn prefix_end(row: &Row, from: usize, to: usize, utf8: &mut u32, mut json: Optio
             *remaining -= cost;
         }
         *utf8 -= size;
+        record(span.end);
     }
     to
 }
@@ -1713,7 +1731,7 @@ impl Model {
                 break;
             }
             json -= FRAGMENT_COST;
-            let cut = prefix_end(row, from, to, &mut utf8, Some(&mut json));
+            let cut = prefix_end(row, from, to, &mut utf8, Some(&mut json), |_| {});
             if cut == from && to != from && page.count == 0 { return Err(RESOURCE); }
             if cut != from || to == from {
                 let line_end = cut == row.history_text().len() && (index < last && !row.soft || index == last && range.end_boundary != 0);
@@ -1797,34 +1815,34 @@ impl Model {
             let row = endpoints.row(index)?;
             let from = if index == first { offset } else { 0 };
             let to = if index == last { end_offset } else { row.history_text().len() };
-            let cut = prefix_end(row, from, to, &mut utf8, None);
-            if cut == from && cut != to { break; }
+            let starts_part = part.is_none();
             let current = part.get_or_insert_with(|| SearchPart { start: HistoryPoint::at(row, from), ..SearchPart::default() });
-            covered = Some(current.push(index, row, from, cut));
+            let scanned = current.push(index, row, from, to, SearchExtent::Window(&mut utf8));
+            let cut = scanned.end_offset;
+            if cut == from && cut != to {
+                if starts_part { part = None; }
+                break;
+            }
+            covered = Some(scanned);
             progress = if cut < to { HistoryPoint::at(row, cut) }
                 else if index == last { end }
                 else { endpoints.point_at(index + 1, Endpoint::Start)? };
             overlap_start = if cut < to { (index, cut) } else { (index + 1, 0) };
             if cut == to && (!row.soft || index == last) {
-                let mut finished = part.take().unwrap();
-                finished.owned = finished.text.len();
-                finished.next = progress;
-                parts.push(finished);
+                current.set_progress(progress);
+                parts.push(part.take().unwrap());
             }
             if cut < to || utf8 == 0 { break; }
         }
         if let Some(mut partial) = part {
-            partial.owned = partial.text.len();
-            partial.next = progress;
+            partial.set_progress(progress);
             let (mut index, mut from) = overlap_start;
             while index <= last && partial.text.len() - partial.owned < query_length - 1 {
                 let row = endpoints.row(index)?;
                 if row.logical.id != partial.start.line { break; }
                 let to = if index == last { end_offset } else { row.history_text().len() };
                 let units = query_length - 1 - (partial.text.len() - partial.owned);
-                let cut = row.spans(from, to).take_while(|span| span.start < from + units)
-                    .last().map_or(from, |span| span.end);
-                covered = Some(partial.push(index, row, from, cut));
+                covered = Some(partial.push(index, row, from, to, SearchExtent::Overlap(units)));
                 if !row.soft { break; }
                 index += 1;
                 from = 0;
@@ -1915,19 +1933,6 @@ impl Model {
     }
 
     #[cfg(test)]
-    pub fn history_row_view(&self, index: usize) -> Result<HistoryRowView, i32> {
-        let row = self.history_row(index)?;
-        Ok(HistoryRowView {
-            logical_id: row.logical.id,
-            offset: row.logical.utf16,
-            cluster_offset: row.logical.stored,
-            text: row.history_text().as_ptr(),
-            length: row.history_text().len() as i32,
-            soft_wrap: row.soft as u32,
-        })
-    }
-
-    #[cfg(test)]
     fn history_aggregate(&self, start: usize, end: usize) -> Result<HistoryProof, i32> {
         HistoryEndpoints::new(self)?.aggregate(start, end)
     }
@@ -1958,6 +1963,34 @@ mod tests {
 
     fn prepare(model: &mut Model) {
         model.prepare_history([31337, 65537], true).unwrap();
+    }
+
+    fn check_retained_prefix(model: &Model, line: i64, expected: &[(i64, i64, &str)]) {
+        let mut fragments = [const { std::mem::MaybeUninit::uninit() }; 100];
+        let page = model.read_history_page(None, None, 256 * 1024, 384 * 1024, &mut fragments).unwrap();
+        assert_eq!(page.count as usize, model.history_len());
+        assert!(expected.len() <= page.count as usize);
+        for (slot, &(offset, stored, text)) in fragments.iter().zip(expected) {
+            // The prepared page remains borrowed until the next model mutation.
+            let fragment = unsafe { slot.assume_init_ref() };
+            assert_eq!(fragment.position, HistoryPoint { line, offset });
+            assert_eq!(fragment.cluster_offset, stored);
+            assert_eq!(fragment.length as usize, text.encode_utf16().count());
+            assert!(!fragment.text.is_null());
+            let actual = unsafe { std::slice::from_raw_parts(fragment.text, fragment.length as usize) };
+            assert_eq!(String::from_utf16(actual).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn history_keeps_logical_offsets_after_retirement() {
+        let mut model = Model::new(4, 1, 100, 1);
+        let line = model.screen[0].id;
+        let row = "e\u{301}ABC";
+        model.feed(0, row.repeat(130).as_bytes(), 0).unwrap();
+        assert_eq!(model.prepare_history([101, 103], true).unwrap(), 100);
+        let expected: Vec<_> = (0..100).map(|i| (150 + 5 * i, 120 + 4 * i, row)).collect();
+        check_retained_prefix(&model, line, &expected);
     }
 
     fn observed_second_line(input: &[u8]) -> (Model, HistoryRange) {
@@ -3231,6 +3264,53 @@ mod tests {
         let window = model.capture_history_search(None, 1, 0, 100).unwrap();
         assert_eq!(window.parts[0].text, [b'Q' as u16]);
         assert_eq!(ROW_READS.get(), 1);
+    }
+
+    #[test]
+    fn search_visits_each_grapheme_once_in_the_window_and_overlap() {
+        let mut model = Model::new(4, 2, 2000, 1);
+        let input = format!("{}e\u{301}🍀Z", "a".repeat(4 * 1024));
+        model.feed(0, input.as_bytes(), 0).unwrap();
+        prepare(&mut model);
+        SPAN_VISITS.set(0);
+        let window = model.capture_history_search(None, 4, 0, 20).unwrap();
+        let part = &window.parts[0];
+        // A time-limited window can end before the row cap.
+        let at_row_limit = part.owned == 4 * 1024;
+        let lookahead = if at_row_limit { "e\u{301}🍀" } else { "aaa" };
+        assert!(part.owned > 0 && part.owned <= 4 * 1024);
+        assert!(part.text[part.owned..].iter().copied().eq(lookahead.encode_utf16()));
+        assert_eq!(SPAN_VISITS.get(), part.owned + if at_row_limit { 2 } else { 3 });
+    }
+
+    #[test]
+    fn editing_the_overlap_of_a_byte_limited_search_invalidates_its_match() {
+        let mut model = Model::new(600, 2, 100, 1);
+        // 257 clusters of 1,020 UTF-8 bytes and three ASCII bytes leave one byte for B.
+        let cluster = format!("x{}\u{20dd}", "\u{e0100}".repeat(254));
+        let prefix = format!("{cluster}\x1b[256bxxx");
+        let needle = "Be\u{301}🍀";
+        let query: Vec<_> = needle.encode_utf16().collect();
+        model.feed(0, format!("{prefix}{needle}Z").as_bytes(), 0).unwrap();
+        prepare(&mut model);
+        let mut window = model.capture_history_search(None, query.len(), 0, 20).unwrap();
+        window.scan(&query, true, 2, 4096, 20, ordinal_equals).unwrap();
+        let mut results = [const { std::mem::MaybeUninit::uninit() }; 2];
+        let page = model.complete_history_search(&window, 0, 100, &mut results).unwrap();
+        assert_eq!(page.count, 1);
+        let at = 257 * 510 + 3;
+        assert_eq!(unsafe { results[0].assume_init_ref() }.position.offset, at);
+        assert_eq!(page.scanned.end.offset, at + 1);
+        assert_eq!(page.covered.end.offset, at + 5);
+        assert_ne!(page.flags & SEARCH_HAS_NEXT, 0);
+        let mut next = model.capture_history_search(Some(&page.next), query.len(), 0, 20).unwrap();
+        next.scan(&query, true, 2, 4096, 20, ordinal_equals).unwrap();
+        assert_eq!(model.complete_history_search(&next, 0, 100, &mut results).unwrap().count, 0);
+        model.feed(0, b"\x1b[262GZ", 0).unwrap();
+        prepare(&mut model);
+        assert_eq!(model.verify_history_range(&page.scanned), Ok(()));
+        assert_eq!(model.verify_history_range(&page.covered), Err(RANGE_CHANGED));
+        assert!(matches!(model.complete_history_search(&window, 0, 100, &mut results), Err(RANGE_CHANGED)));
     }
 
     #[test]
@@ -6121,29 +6201,13 @@ mod tests {
     }
 
     #[test]
-    fn saved_archived_cursor_still_resolves_after_front_retirement() {
-        let mut model = Model::new(10, 2, 6, 1);
-        model.feed(0, b"a\r\nb\r\nc\r\nd\r\ne\x1b[1;2H\x1b[s", 0).unwrap();
-        let row_id = model.screen[0].id;
-        model.resize(10, 1).unwrap();
-        let before = model.saved.normal.position.unwrap().archived.unwrap();
-        assert_eq!(before.row_id, row_id);
-
-        model.feed(0, b"\x1bE\x1bE\x1b[u", 0).unwrap();
-
-        let restored = model.projected_cursor.unwrap();
-        assert_eq!((restored.row, restored.column), (before.anchor.row - 1, 1));
-        assert_eq!(model.history[restored.row].id, row_id);
-    }
-
-    #[test]
     fn combining_into_an_archived_row_keeps_the_indexed_prefix() {
         let mut model = Model::new(10, 2, 100, 1);
         model.begin_part(1, 1).unwrap();
         let bases = [257, 263];
         model.feed(0, b"earlier\x1bEabcdefghij\x1b[2;1He", 1).unwrap();
         model.resize(3, 2).unwrap();
-        let index = model.archived_cluster.unwrap().row;
+        let index = model.reflow_cluster().unwrap().row;
         assert!(index > 0);
         model.prepare_history(bases, true).unwrap();
         let prefix = model.history_aggregate(0, index).unwrap();
@@ -6177,11 +6241,7 @@ mod tests {
             model.feed(0, b"\x1b[2;1H", 0).unwrap();
             model.feed(0, &b"\x1bE".repeat(97), 0).unwrap();
             model.prepare_history(bases, true).unwrap();
-            for (index, (expected, utf16, stored)) in [("def", 4, 3), ("ghi", 7, 6), ("j", 10, 9)].into_iter().enumerate() {
-                let row = model.history_row_view(index).unwrap();
-                assert_eq!((row.logical_id, row.offset, row.cluster_offset), (line, utf16, stored));
-                assert_eq!(String::from_utf16(&model.history[index].plain).unwrap(), expected);
-            }
+            check_retained_prefix(&model, line, &[(4, 3, "def"), (7, 6, "ghi"), (10, 9, "j")]);
             assert_scrollback_totals(&model);
         }
     }
@@ -6203,9 +6263,7 @@ mod tests {
             model.feed(0, b"\x1b[3;1H", 0).unwrap();
             model.feed(0, &b"\x1bE".repeat(99), 0).unwrap();
             model.prepare_history(bases, true).unwrap();
-            let row = model.history_row_view(0).unwrap();
-            assert_eq!(String::from_utf16(&model.history[0].plain).unwrap(), "def");
-            assert_eq!((row.logical_id, row.offset, row.cluster_offset), (model.history[0].id, 0, 0));
+            check_retained_prefix(&model, model.history[0].id, &[(0, 0, "def")]);
             let mut fragments = [std::mem::MaybeUninit::uninit()];
             assert!(matches!(model.read_history_page(None, Some(old), 64, 256, &mut fragments), Err(RANGE_EVICTED)));
         }
@@ -6227,9 +6285,7 @@ mod tests {
             }
             model.feed(0, b"\x1b[2S\x1b[3J", 0).unwrap();
             model.prepare_history(bases, true).unwrap();
-            let row = model.history_row_view(0).unwrap();
-            assert_eq!(String::from_utf16(&model.screen[0].plain).unwrap(), "def");
-            assert_eq!((row.logical_id, row.offset, row.cluster_offset), (model.screen[0].id, 0, 0));
+            check_retained_prefix(&model, model.screen[0].id, &[(0, 0, "def")]);
             let mut fragments = [std::mem::MaybeUninit::uninit()];
             assert!(matches!(model.read_history_page(None, Some(old), 64, 256, &mut fragments), Err(RANGE_EVICTED)));
 
@@ -6245,10 +6301,7 @@ mod tests {
             }
             model.feed(0, b"\x1b[3J", 0).unwrap();
             model.prepare_history(bases, true).unwrap();
-            for (index, (utf16, stored)) in [(7, 6), (10, 9)].into_iter().enumerate() {
-                let row = model.history_row_view(index).unwrap();
-                assert_eq!((row.logical_id, row.offset, row.cluster_offset), (line, utf16, stored));
-            }
+            check_retained_prefix(&model, line, &[(7, 6, "ghi"), (10, 9, "j")]);
         }
     }
 

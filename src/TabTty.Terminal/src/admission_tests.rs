@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn recording_growth_covers_the_managed_chunk_contract() {
-    let empty = RecordingBuffer::new();
+    let empty = TextLog::new();
     for line in include_str!("../../../tests/fixtures/recording-chunks.txt").lines() {
         let (bytes, chunks) = line.split_once(' ').unwrap();
         let bytes = bytes.parse::<usize>().unwrap();
@@ -96,7 +96,7 @@ fn prepared_payload_is_owned_and_compared_exactly() {
     payload.copy_from_slice(b"\x1b[6nXY");
     assert_eq!(model.admit(0, 0, &payload, flags), Err(4));
     assert_eq!(model.feed_bytes, 6);
-    assert_eq!(model.sources[0].parser.escape, super::ParserState::Ground);
+    assert_eq!(model.sources[0].stream.parser.escape, super::ParserState::Ground);
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn prepared_admission_rechecks_allowance_source_and_flags() {
     assert_eq!(model.admit(0, 1, b"n", flags), Err(4));
     model.preflight(0, 0, b"n", flags).unwrap();
     assert_eq!(model.admit(0, 0, b"n", flags | 1), Err(1));
-    assert_eq!(model.sources[1].parser.escape, super::ParserState::Csi);
+    assert_eq!(model.sources[1].stream.parser.escape, super::ParserState::Csi);
 }
 
 #[test]
