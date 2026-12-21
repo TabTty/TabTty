@@ -1,8 +1,6 @@
 //! One reader advances the transport pump. A separate short, serialized
 //! ledger correlates channel requests committed by the shared writer.
-use super::ssh_channel::{
-    wire, Identity, Recipient, ResolvedChannel, IGNORE, OPEN_NOT_REQUESTED, OPEN_PENDING,
-};
+use super::ssh_channel::{wire, Identity, Recipient, ResolvedChannel, IGNORE};
 
 const TIMER: u32 = 0;
 const RECEIVED: u32 = 2;
@@ -174,17 +172,16 @@ pub extern "C" fn tc_ssh_channels(s: &mut Channels, event: u32, id: u32) -> u32 
     }
     let Some(channel) = s.resolve(id) else { return 0 };
     match event {
-        OPEN if channel.identity.phase == OPEN_NOT_REQUESTED => channel.identity.phase = OPEN_PENDING,
-        RELEASE if matches!(channel.recipient, Recipient::Transfer { .. }) => {
-            *channel.identity = Identity::default();
-            *channel.pending = 0;
+        OPEN => u32::from(channel.request_open()),
+        RELEASE => {
+            if !channel.release_transfer() { return 0; }
             s.active = 0;
+            1
         }
-        COMMIT => return u32::from(channel.commit_request()),
-        ROUTE => (),
-        _ => return 0,
+        COMMIT => u32::from(channel.commit_request()),
+        ROUTE => 1,
+        _ => 0,
     }
-    1
 }
 
 // One successor can wait while the old parser, writer and memory lease
@@ -313,6 +310,7 @@ mod tests {
         assert_eq!(tc_ssh_channels(s, COMMIT, old), 1);
         assert_eq!(tc_ssh_mux_route(s, msg::CLOSE, old, 0, 0), outcome::CLOSE);
         assert_eq!(tc_ssh_channels(s, RELEASE, old), 1);
+        assert_eq!(s.transfer.peer, 0);
         let next = tc_ssh_reserve_transfer(s, 0, 0) as u32;
         assert_eq!(tc_ssh_channels(s, OPEN, next), 1);
         assert_eq!(tc_ssh_mux_route(s, msg::OPEN_CONFIRMATION, next, 11, 0), outcome::CONFIRM);
@@ -453,9 +451,11 @@ mod tests {
             for id in [0, 1] {
                 assert_eq!(tc_ssh_channels(s, COMMIT, id), 0);
                 assert_eq!(tc_ssh_channels(s, OPEN, id), 1);
+                assert_eq!(tc_ssh_channels(s, OPEN, id), 0);
                 assert_eq!(tc_ssh_channels(s, COMMIT, id), 0);
                 assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, id, 0, 0), outcome::INVALID);
                 assert_eq!(tc_ssh_mux_route(s, decision, id, 7 + id, 0), expected);
+                assert_eq!(tc_ssh_channels(s, OPEN, id), 0);
                 assert_eq!(tc_ssh_channels(s, COMMIT, id), u32::from(decision == msg::OPEN_CONFIRMATION));
             }
         }
@@ -474,6 +474,7 @@ mod tests {
             assert_eq!(tc_ssh_channels(s, 3, id), 0); // Retired COMPLETE event.
             assert_eq!(tc_ssh_channels(s, COMMIT, id), 0);
         }
+        assert_eq!(tc_ssh_channels(s, RELEASE, 0), 0);
         assert_eq!(tc_ssh_mux_route(s, msg::FAILURE, 1, 0, 0), outcome::FAILURE);
         assert_eq!(tc_ssh_mux_route(s, msg::FAILURE, 1, 0, 0), outcome::INVALID);
         assert_eq!(tc_ssh_mux_route(s, msg::SUCCESS, 1, 0, 0), outcome::INVALID);

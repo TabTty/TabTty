@@ -658,8 +658,8 @@ pub(super) const IGNORE: i32 = 12;
 const CONFIRM_AND_CLOSE: i32 = 13;
 
 // The channel table shares these u32 values with SshSessionWire.OpenState.
-pub(super) const OPEN_NOT_REQUESTED: u32 = 0;
-pub(super) const OPEN_PENDING: u32 = 1;
+const OPEN_NOT_REQUESTED: u32 = 0;
+const OPEN_PENDING: u32 = 1;
 const OPEN_CONFIRMED: u32 = 2;
 const OPEN_REFUSED: u32 = 3;
 
@@ -682,6 +682,23 @@ pub(super) struct ResolvedChannel<'a> {
 }
 
 impl ResolvedChannel<'_> {
+    pub(super) fn request_open(self) -> bool {
+        if self.identity.phase != OPEN_NOT_REQUESTED {
+            return false;
+        }
+        self.identity.phase = OPEN_PENDING;
+        true
+    }
+
+    pub(super) fn release_transfer(self) -> bool {
+        if !matches!(self.recipient, Recipient::Transfer { .. }) {
+            return false;
+        }
+        *self.identity = Identity::default();
+        *self.pending = 0;
+        true
+    }
+
     pub(super) fn commit_request(self) -> bool {
         if self.identity.phase != OPEN_CONFIRMED || *self.pending != 0 {
             return false;
