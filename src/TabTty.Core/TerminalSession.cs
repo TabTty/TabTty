@@ -690,11 +690,17 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
         finally { state.Release(); }
     }
 
+    private static void ValidateTransmitText(string text, string? parameter)
+    {
+        const int maxSourceUnits = 1_048_576;
+        if (text.Length > maxSourceUnits || text.Any(char.IsControl))
+            throw new ArgumentException("Terminal text contains a control character or exceeds its size limit.", parameter);
+    }
+
     private Task SendTextCoreAsync(string text, CancellationToken cancellationToken, bool altPrefix,
         Action<TransportSendResult>? recordSubmission)
     {
-        if (text.Length > 1024 * 1024 || text.Any(char.IsControl))
-            throw new ArgumentException("Terminal text contains a control character or exceeds its size limit.", nameof(text));
+        ValidateTransmitText(text, nameof(text));
         if (transmitter.IsUtf8)
         {
             int size = NativeTerminalCore.CheckUtf8Input(text);

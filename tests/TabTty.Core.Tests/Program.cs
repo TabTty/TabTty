@@ -316,6 +316,8 @@ try
     if (args is ["--terminal-contracts"])
     {
         NativeTerminalContracts.Run();
+        await ArchitectureOwnershipContracts.LegacyInputChecksEchoBudgetBeforeEncodingAsync();
+        await ArchitectureOwnershipContracts.BroadcastPasteReservesEveryStartBeforeSubmissionAsync();
         await ArchitectureOwnershipContracts.PasteDeliveryPreservesPreviewBoundariesAsync();
         await ArchitectureOwnershipContracts.FinalUnencodablePageRefusesEveryBroadcastTargetAsync();
         TextRecordingAllocationContracts.Run();

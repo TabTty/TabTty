@@ -165,7 +165,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         fixed (byte* bytes = encoded)
         fixed (byte* wire = payload)
         fixed (byte* local = echo)
-            Check(Native.InputText(input, (uint)text.Length, bytes, (uint)encoded.Length, alt ? 1U : 0U,
+            CheckTransmit(Native.InputText(input, (uint)text.Length, bytes, (uint)encoded.Length, alt ? 1U : 0U,
                 wire, local, (uint)echo.Length), "terminal text and echo");
         return (payload, echo);
     }
@@ -190,7 +190,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         byte* reset = stackalloc byte[MaxTransmitClosureBytes];
         fixed (char* input = source)
         fixed (byte* bytes = payload)
-            Check(Native.InputProgress(page, input, source.Length, flags, bytes, payload.Length,
+            CheckTransmit(Native.InputProgress(page, input, source.Length, flags, bytes, payload.Length,
                 confirmed, pending, echoBytes, result, reset), "confirmed input");
         return new(result[0], result[1], result[2] != 0, new ReadOnlySpan<byte>(reset, result[3]).ToArray());
     }
@@ -222,7 +222,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         fixed (int* byteEnds = bytes, sourceEnds = source)
         {
             var flags = InputFlags.JoinCrLf | (shiftKana ? InputFlags.ShiftKana : InputFlags.None);
-            Check(Native.TransmitBoundaries(page, input, (uint)text.Length, flags, prepared, (uint)encoded.Length,
+            CheckTransmit(Native.TransmitBoundaries(page, input, (uint)text.Length, flags, prepared, (uint)encoded.Length,
                 byteEnds, sourceEnds, (uint)bytes.Length, out uint count), "transmit boundaries");
             return checked((int)count);
         }
@@ -233,12 +233,19 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     internal static byte[] TransmitClosure(uint page, ReadOnlySpan<char> text, ReadOnlySpan<byte> submitted, bool shiftKana)
     {
         Span<byte> suffix = stackalloc byte[MaxTransmitClosureBytes];
+        int count = TransmitClosure(page, text, submitted, shiftKana, suffix);
+        return suffix[..count].ToArray();
+    }
+
+    internal static int TransmitClosure(uint page, ReadOnlySpan<char> text, ReadOnlySpan<byte> submitted,
+        bool shiftKana, Span<byte> suffix)
+    {
         fixed (char* input = text)
         fixed (byte* prefix = submitted, output = suffix)
         {
-            Check(Native.TransmitClosure(page, input, (uint)text.Length, shiftKana ? 8U : 0U,
+            CheckTransmit(Native.TransmitClosure(page, input, (uint)text.Length, shiftKana ? 8U : 0U,
                 prefix, (uint)submitted.Length, output, (uint)suffix.Length, out uint count), "transmit closure");
-            return suffix[..checked((int)count)].ToArray();
+            return checked((int)count);
         }
     }
 
@@ -774,6 +781,13 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     {
         Interlocked.Increment(ref NativeTerminalCoreDiagnostics.UnsupportedErrors);
         return new InvalidDataException("Native terminal does not support " + operation + ".");
+    }
+
+    private static void CheckTransmit(int status, string operation)
+    {
+        if (status == 2)
+            throw new InvalidDataException($"Native terminal {operation} failed a size or capacity check.");
+        Check(status, operation);
     }
 
     private static void Check(int status, string operation)

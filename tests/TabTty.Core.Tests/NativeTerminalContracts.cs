@@ -12,6 +12,7 @@ internal static class NativeTerminalContracts
     internal static void Run()
     {
         CheckBundle();
+        TransmitCapacityIsNotAnUnsupportedOperation();
         VerifyRecordingChunkContract();
         RejectedOperationPublishesNothingAndOwnedSnapshotSurvives();
         RefusedCreationDoesNotStartAManagedTerminal();
@@ -42,6 +43,43 @@ internal static class NativeTerminalContracts
         PastePreviewCarriesStateAcrossBoundedPages();
         ObserversSeeOnlyNewInput();
         LegacyEncodingsUseNativeModels();
+    }
+
+    private static void TransmitCapacityIsNotAnUnsupportedOperation()
+    {
+        const int limit = 1_048_576;
+        string oversized = new('a', limit + 1);
+        byte[] wire = Encoding.ASCII.GetBytes(oversized);
+        long before = NativeTerminalCoreDiagnostics.UnsupportedErrors;
+
+        static void CapacityError(Action call)
+        {
+            try { call(); }
+            catch (InvalidDataException e) when (e.Message.Contains("capacity", StringComparison.Ordinal)) { return; }
+            throw new InvalidOperationException("Expected a transmit capacity error.");
+        }
+
+        CapacityError(() => NativeTerminalCore.TransmitBoundaries(0, oversized, wire, false, [], []));
+        CapacityError(() => NativeTerminalCore.TransmitClosure(0, "x", wire, false));
+        CapacityError(() => NativeTerminalCore.InputText(oversized, wire, alt: true, utf8: true));
+        CapacityError(() => NativeTerminalCore.ResolveInput(0, oversized, wire, false, false, 0));
+        CapacityError(() => NativeTerminalCore.InputText("aa", [97], alt: true, utf8: true));
+        byte[] shortReset = [0xcc, 0xcc];
+        CapacityError(() => NativeTerminalCore.TransmitClosure(50220, "あ", "\x1b$B$\""u8, false, shortReset));
+        if (shortReset[0] != 0xcc || shortReset[1] != 0xcc)
+            throw new InvalidOperationException("A partial JIS reset was written.");
+        foreach (uint page in new uint[] { 0, 932, 51932, 50220 })
+        {
+            try
+            {
+                _ = page == 0 ? NativeTerminalCore.CheckUtf8Input(oversized)
+                    : NativeTerminalCore.CheckLegacyInput(page, oversized, false);
+                throw new InvalidOperationException("Oversized text passed preflight.");
+            }
+            catch (ArgumentException e) when (e.ParamName == "text" && e is not EncoderFallbackException) { }
+        }
+        if (NativeTerminalCoreDiagnostics.UnsupportedErrors != before)
+            throw new InvalidOperationException("Transmit limits changed unsupported-operation diagnostics.");
     }
 
     internal static void CheckBundle()

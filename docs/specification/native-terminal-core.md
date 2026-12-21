@@ -244,12 +244,45 @@ the next safe boundary, confirmed echo, and whether the encoder can be reused
 or needs closure. Uncertain progress never authorizes echo or a resend.
 
 For paste, `tc_transmit_boundaries` maps encoded byte ends to source offsets.
+Zero capacity selects measurement. With nonzero capacity, both boundary
+array pointers are required. Check them before the transmit length limits.
+After the lengths pass, a nonzero capacity smaller than the UTF-16 source
+length returns status 1. These rejections leave both arrays and `written`
+unchanged.
+
 The map is independent of submission progress. Its interface has neither a
 `confirmed` input nor a `source_prefix` result. At a stop, the caller uses
 the map and actual progress to find the complete source prefix. Both paths
 use the same Rust transmit-unit rules, including JIS closure at a safe boundary.
 `tc_transmit_closure` returns zero bytes for a supported encoding that needs
-no reset. An unsupported code page returns invalid argument (1).
+no reset. At a complete transmit unit the same walk also gives the cumulative
+UTF-8 echo length. A joined CRLF is one unit. The Alt prefix contributes to
+wire progress only.
+
+Each transmit call accepts up to 1,048,576 UTF-16 units and 1,048,576
+encoded payload bytes, including any final JIS shift and excluding the Alt
+ESC. Check required pointers, flag consistency and progress invariants first
+(status 1). Then reject excessive declared source or payload lengths with
+status 2 before touching any output. After those length checks,
+`tc_input_text` rejects an echo capacity above 3,145,728 bytes with status 1,
+also without touching any output. Only then check the encoding and content.
+Where a code page is checked, an unsupported page alone returns 1. The size
+limit also applies when encoding reveals the actual length. For JIS closure,
+count the submitted payload plus only the remaining bytes of the final
+shift. If the sum exceeds the limit, return 2 without writing the suffix
+or its length. Keep the measurement and short-buffer rules above.
+
+For `tc_transmit_boundaries`, `tc_transmit_closure`, `tc_input_text` and
+`tc_input_progress`, C# maps status 2 to a size or capacity
+`InvalidDataException` without increasing `UnsupportedErrors`. This includes
+insufficient closure space. In `tc_input_text`, an echo capacity within
+the allowed range that differs from the required UTF-8 output length
+also returns 2. During partial transmission,
+`tc_input_progress` returns 1 for inconsistent progress if the confirmed
+echo exceeds its nonzero declared length. Encoding preflight reports
+oversize input as `ArgumentException` when it detects the excess. These per-call
+limits leave the local echo budget, session reservations and overall paste
+limit unchanged. A larger valid paste is sent in chunks.
 
 ## Shared grapheme operations
 

@@ -585,6 +585,17 @@ Queue automatic terminal replies after this closure. Later peer mode changes
 apply to the next paste. Further interactive terminal input is rejected while
 paste owns sending; Cancel/Disconnect remain usable.
 
+Apply the [native transmit limits](native-terminal-core.md) to each encoded
+chunk. For ordinary input, encoder preflight raises `ArgumentException`
+when it detects a size limit violation. An earlier reservation for UTF-8
+local echo can exhaust the session budget and raise `ResourceLimitException`
+before the encoder runs.
+C# maps status 2 from `tc_transmit_boundaries`, `tc_transmit_closure`,
+`tc_input_text` and `tc_input_progress` to a size or capacity
+`InvalidDataException` without incrementing `UnsupportedErrors`. This rule
+applies only to these four calls. UTF-8 and legacy encoder output buffers
+retain the shared error handling. Preserve whole-paste admission and session budgets.
+
 The Rust transmit encoder supplies source-unit positions, encoded byte
 boundaries and the required codec closure for the current paste chunk. Stop
 uses these boundaries after transport framing. On healthy JIS `日本語`, a stop

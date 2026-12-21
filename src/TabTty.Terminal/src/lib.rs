@@ -345,9 +345,7 @@ unsafe fn encode_input(
         return 1;
     }
     run(|| {
-        if length as usize > legacy_encode::LIMIT {
-            return Err(2);
-        }
+        legacy_encode::check_lengths(length, 0)?;
         let input = if length == 0 {
             &[]
         } else {
@@ -425,13 +423,15 @@ pub unsafe extern "C" fn tc_transmit_boundaries(
     if !valid(input)
         || !valid(encoded)
         || !valid(written)
-        || (capacity != 0 && (capacity < length || !valid(byte_ends) || !valid(source_ends)))
-        || encoded_length > 1024 * 1024
-        || length > 1024 * 1024
+        || (capacity != 0 && (!valid(byte_ends) || !valid(source_ends)))
     {
         return 1;
     }
     run(|| {
+        legacy_encode::check_lengths(length, encoded_length)?;
+        if capacity != 0 && capacity < length {
+            return Err(1);
+        }
         let mut count = 0;
         legacy_encode::visit_transmit_units(
             page,
@@ -467,12 +467,11 @@ pub unsafe extern "C" fn tc_transmit_closure(
         || !valid(prefix)
         || !valid(output)
         || !valid(written)
-        || length > 1024 * 1024
-        || prefix_length > 1024 * 1024
     {
         return 1;
     }
     run(|| {
+        legacy_encode::check_lengths(length, prefix_length)?;
         let size = legacy_encode::closure(
             page,
             slice::from_raw_parts(input, length as usize),

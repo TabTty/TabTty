@@ -172,8 +172,7 @@ public sealed partial class TerminalSession
                 {
                     if (input.Kind == TerminalInputKind.Text)
                     {
-                        if (input.Text.Length > 1024 * 1024 || input.Text.Any(char.IsControl))
-                            throw new ArgumentException("Terminal text contains a control character or exceeds its size limit.");
+                        ValidateTransmitText(input.Text, null);
                         memory.Resize(StrictUtf8.GetByteCount(input.Text));
                     }
                     prepared = EncodeOperation(input);

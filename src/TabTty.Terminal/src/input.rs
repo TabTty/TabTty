@@ -5,11 +5,12 @@ pub unsafe extern "C" fn tc_input_text(
     text: *const u16, length: u32, bytes: *const u8, size: u32, alt: u32,
     payload: *mut u8, echo: *mut u8, echo_size: u32,
 ) -> i32 {
-    if alt > 1 || !crate::valid(text) || bytes.is_null() || payload.is_null() || echo.is_null()
-        || length > 1 << 20 || size > 1 << 20 || echo_size > 3 << 20 {
+    if alt > 1 || !crate::valid(text) || bytes.is_null() || payload.is_null() || echo.is_null() {
         return 1;
     }
     crate::run(|| {
+        crate::legacy_encode::check_lengths(length, size)?;
+        if echo_size as usize > 3 * crate::legacy_encode::LIMIT { return Err(1); }
         let source = std::slice::from_raw_parts(text, length as usize);
         payload.add(alt as usize).copy_from(bytes, size as usize);
         if alt != 0 { payload.write(27); }
@@ -42,18 +43,20 @@ pub unsafe extern "C" fn tc_input_progress(
     let failed = flags & FAILED != 0;
     let refused = flags & BREAK_REFUSED != 0;
     if flags & !VALID != 0 || failed && refused || (length != 0 && !crate::valid(text)) || bytes.is_null()
-        || !crate::valid(out) || reset.is_null() || length > 1 << 20 || size < alt
-        || size - alt > 1 << 20 || confirmed > size || pending > size - confirmed {
+        || !crate::valid(out) || reset.is_null() || size < alt
+        || confirmed > size || pending > size - confirmed {
         return 1;
     }
+    let partial_text = !key && confirmed != size && (confirmed != 0 || pending != 0);
+    if partial_text && length == 0 { return 1; }
     crate::run(|| {
+        crate::legacy_encode::check_lengths(length, size - alt)?;
         let mut next = if confirmed == 0 { 0 } else { size };
         let mut echo = if confirmed == size { echo_size } else { 0 };
         let mut boundary = confirmed == 0 || confirmed == size;
         let mut possible = 0;
         let mut suffix = 0;
-        if !key && confirmed != size && (confirmed != 0 || pending != 0) {
-            if length == 0 { return Err(1); }
+        if partial_text {
             let input = std::slice::from_raw_parts(text, length as usize);
             let payload = std::slice::from_raw_parts(bytes, size as usize);
             let encoded = &payload[alt as usize..];

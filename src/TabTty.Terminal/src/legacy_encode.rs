@@ -6,6 +6,13 @@ pub(crate) const LIMIT: usize = 1024 * 1024;
 pub(crate) const SHIFT_KANA: u32 = 8;
 pub(crate) const JOIN_CRLF: u32 = 16;
 
+pub(crate) fn check_lengths(source_units: u32, payload_bytes: u32) -> Result<(), i32> {
+    if source_units as usize > LIMIT || payload_bytes as usize > LIMIT {
+        return Err(2);
+    }
+    Ok(())
+}
+
 struct WipeOnDrop<'a, T: Copy + Default>(&'a mut [T]);
 
 impl<T: Copy + Default> Drop for WipeOnDrop<'_, T> {
@@ -164,6 +171,8 @@ pub(crate) fn closure(
                 remaining = remaining.strip_prefix(bytes).ok_or(3)?;
             } else {
                 let tail = bytes.strip_prefix(remaining).ok_or(3)?;
+                // The prefix can already include part of the closing shift.
+                if prefix.len() + tail.len() > LIMIT { return Err(2); }
                 output.get_mut(..tail.len()).ok_or(2)?.copy_from_slice(tail);
                 written = tail.len();
             }

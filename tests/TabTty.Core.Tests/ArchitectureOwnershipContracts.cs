@@ -905,6 +905,32 @@ internal static partial class ArchitectureOwnershipContracts
         order.Release();
     }
 
+    internal static async Task LegacyInputChecksEchoBudgetBeforeEncodingAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var wire = new HeldWriteWire([]);
+        var profile = ConnectionProfile.CreateTelnet("CP932", "localhost", transmitEncoding: "cp932");
+        await using var session = new TerminalSession(wire, profile, null, 100);
+        Task Send(int count) => session.DeliverInputAsync(
+            new(TerminalInputKind.Text, new string('あ', count)), deadline.Token);
+
+        // Each character costs three UTF-8 echo bytes and two CP932 payload bytes.
+        try
+        {
+            await Send(2 * 1024 * 1024 / 3 + 1);
+            throw new InvalidOperationException("Input exceeded the session echo budget.");
+        }
+        catch (ResourceLimitException) { }
+        try
+        {
+            await Send(1024 * 1024 / 2 + 1);
+            throw new InvalidOperationException("Input exceeded the encoder payload limit.");
+        }
+        catch (ArgumentException e) when (e is not EncoderFallbackException) { }
+        if (wire.WriteStarted.Task.IsCompleted)
+            throw new InvalidOperationException("Rejected input reached the transport.");
+    }
+
     internal static async Task FinalUnencodablePageRefusesEveryBroadcastTargetAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -2812,7 +2838,7 @@ internal static partial class ArchitectureOwnershipContracts
         }
     }
 
-    private static async Task BroadcastPasteReservesEveryStartBeforeSubmissionAsync()
+    internal static async Task BroadcastPasteReservesEveryStartBeforeSubmissionAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var firstWire = new HeldWriteWire("\u001b[?2004h"u8.ToArray());

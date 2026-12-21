@@ -157,6 +157,29 @@ fn unsupported_pages_fail_admission_encoding_and_transmit_validation() {
 
 #[cfg(windows)]
 #[test]
+fn source_and_encoded_limits_include_the_complete_shift_back_to_ascii() {
+    const LIMIT: usize = 1_048_576;
+    let ascii = vec![65u16; LIMIT + 1];
+    for (page, scalar_bytes, shifts) in [(0, 3, 0), (932, 2, 0), (51932, 2, 0), (50220, 2, 6)] {
+        for length in [LIMIT - 1, LIMIT] {
+            assert_eq!(encode(page, &ascii[..length], None), (0, length as u32));
+        }
+        assert_eq!(encode(page, &ascii, None).0, 2);
+        let count = (LIMIT - shifts) / scalar_bytes;
+        let mut text = vec![0x3042; count];
+        text.resize(count + LIMIT - shifts - count * scalar_bytes, 65);
+        assert_eq!(encode(page, &text, None), (0, LIMIT as u32), "page {page}");
+        text.push(65);
+        assert_eq!(encode(page, &text, None).0, 2, "page {page}");
+        let mut bytes = [0xcc; 8];
+        assert_eq!(encode(page, &text, Some(&mut bytes)).0, 2);
+        assert_eq!(bytes, [0xcc; 8]);
+    }
+    assert_eq!(encode(u32::MAX, &ascii, None).0, 2);
+}
+
+#[cfg(windows)]
+#[test]
 fn a_prior_measurement_never_admits_a_different_icu_input() {
     for page in [51932, 50220, 28600, 28601, 28604] {
         assert_eq!(encode(page, &[65, 66], None), (0, 2));
