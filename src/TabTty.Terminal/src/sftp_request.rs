@@ -50,30 +50,37 @@ pub(super) const MAX_PATH: usize = 32_768;
 pub(super) const POSIX_RENAME: &[u8] = b"posix-rename@openssh.com";
 
 #[derive(Clone, Copy, PartialEq)]
-enum Arguments {
-    OnePath(&'static [u32]),
-    TwoPaths { extension: Option<&'static [u8]> },
-    OneHandle,
-    HandleAndTimes,
-    HandleAndCount,
-    HandleAndBlock,
+enum Target {
+    Path,
+    Handle,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tail {
+    Words(&'static [u32]),
+    SecondPath,
+    Times,
+    Count,
+    Block,
 }
 
 pub(super) struct Operation {
     wire: u8,
-    arguments: Arguments,
+    target: Target,
+    extension: Option<&'static [u8]>,
+    tail: Tail,
     mutation: bool,
     pub response: Response,
 }
 
 impl Operation {
     pub(super) fn file_data(&self) -> bool {
-        matches!(self.arguments, Arguments::HandleAndCount | Arguments::HandleAndBlock)
+        matches!(self.tail, Tail::Count | Tail::Block)
     }
 
     pub(super) fn valid_read_limit(&self, limit: i32) -> bool {
-        match self.arguments {
-            Arguments::HandleAndCount => (1..=MAX_BLOCK as i32).contains(&limit),
+        match self.tail {
+            Tail::Count => (1..=MAX_BLOCK as i32).contains(&limit),
             _ => limit == 0,
         }
     }
@@ -82,28 +89,32 @@ impl Operation {
 // Keep the adapter command in the ledger. OPEN has two meanings on the wire.
 // Only namespace mutations require an unknown-outcome decision on a lost reply.
 pub(super) fn operation(command: i32) -> Option<Operation> {
-    use Arguments::*;
     use Response::*;
-    let (wire, arguments, mutation, response) = match command {
-        RESOLVE => (16, OnePath(&[]), false, Path),
-        STAT => (7, OnePath(&[]), false, Attributes),
-        OPEN_DIRECTORY => (11, OnePath(&[]), false, Handle),
-        READ_DIRECTORY => (12, OneHandle, false, Directory),
-        OPEN_READ => (3, OnePath(&[1, 0]), false, Handle), // READ, no attributes
-        CREATE_FILE => (3, OnePath(&[2 | 8 | 32, 4, 0o600]), true, Handle), // WRITE | CREAT | EXCL
-        GET_ATTRIBUTES => (8, OneHandle, false, Attributes),
-        READ => (5, HandleAndCount, false, Data),
-        WRITE => (6, HandleAndBlock, false, Status),
-        SET_TIME => (10, HandleAndTimes, false, Status),
-        CLOSE => (4, OneHandle, false, Status),
-        CREATE_DIRECTORY => (14, OnePath(&[4, 0o700]), true, Status),
-        REMOVE_FILE => (13, OnePath(&[]), true, Status),
-        REMOVE_DIRECTORY => (15, OnePath(&[]), true, Status),
-        RENAME => (18, TwoPaths { extension: None }, true, Status),
-        REPLACE => (200, TwoPaths { extension: Some(POSIX_RENAME) }, true, Status),
+    use Tail::*;
+    let path = |words| (Target::Path, None, Words(words));
+    let handle = |tail| (Target::Handle, None, tail);
+    let one_handle = handle(Words(&[]));
+    let rename = |extension| (Target::Path, extension, SecondPath);
+    let (wire, (target, extension, tail), mutation, response) = match command {
+        RESOLVE => (16, path(&[]), false, Path),
+        STAT => (7, path(&[]), false, Attributes),
+        OPEN_DIRECTORY => (11, path(&[]), false, Handle),
+        READ_DIRECTORY => (12, one_handle, false, Directory),
+        OPEN_READ => (3, path(&[1, 0]), false, Handle), // READ, no attributes
+        CREATE_FILE => (3, path(&[2 | 8 | 32, 4, 0o600]), true, Handle), // WRITE | CREAT | EXCL
+        GET_ATTRIBUTES => (8, one_handle, false, Attributes),
+        READ => (5, handle(Count), false, Data),
+        WRITE => (6, handle(Block), false, Status),
+        SET_TIME => (10, handle(Times), false, Status),
+        CLOSE => (4, one_handle, false, Status),
+        CREATE_DIRECTORY => (14, path(&[4, 0o700]), true, Status),
+        REMOVE_FILE => (13, path(&[]), true, Status),
+        REMOVE_DIRECTORY => (15, path(&[]), true, Status),
+        RENAME => (18, rename(None), true, Status),
+        REPLACE => (200, rename(Some(POSIX_RENAME)), true, Status),
         _ => return None,
     };
-    Some(Operation { wire, arguments, mutation, response })
+    Some(Operation { wire, target, extension, tail, mutation, response })
 }
 
 // A size pass reserves no request ID and holds no file or path bytes.
@@ -125,44 +136,70 @@ fn build(
         return body.number(3);
     }
     let op = operation.ok_or(-1)?;
-    use Arguments::*;
-    let extension = match op.arguments {
-        TwoPaths { extension } => extension,
-        _ => None,
-    };
-    if extension.is_some() && args.can_replace != 1 {
+    use Tail::*;
+    if op.extension.is_some() && args.can_replace != 1 {
         return Err(-3);
     }
     plan.mutation = op.mutation as i32;
     plan.file_data = op.file_data() as i32;
-    match op.arguments {
-        OnePath(_) | TwoPaths { .. } if target.contains(&0) => return Err(-2),
-        TwoPaths { .. } if data.contains(&0) => return Err(-2),
-        OneHandle | HandleAndTimes | HandleAndCount | HandleAndBlock
-            if target.len() > MAX_HANDLE => return Err(-1),
-        TwoPaths { .. } | HandleAndBlock => (),
-        _ if !data.is_empty() => return Err(-1),
-        _ => (),
+    match op.target {
+        Target::Path if target.contains(&0) => return Err(-2),
+        Target::Handle if target.len() > MAX_HANDLE => return Err(-1),
+        _ => {}
     }
-    body.bytes(&[op.wire])?;
-    if id == 0 && !body.is_measuring() {
-        return Err(-1);
-    }
-    body.number(id)?;
-    if let Some(name) = extension {
-        body.string(name)?;
-    }
-    body.string(target)?;
-    match op.arguments {
-        OnePath(words) => {
+    // Validate the second input before touching the output. File offsets
+    // and counts are checked only after their preceding fields fit.
+    let header = |body: &mut Writer<'_>| {
+        body.bytes(&[op.wire])?;
+        if id == 0 && !body.is_measuring() {
+            return Err(-1);
+        }
+        body.number(id)?;
+        if let Some(name) = op.extension {
+            body.string(name)?;
+        }
+        body.string(target)
+    };
+    let file_header = |body: &mut Writer<'_>| {
+        header(body)?;
+        if args.offset < 0 {
+            return Err(-4);
+        }
+        body.bytes(&args.offset.to_be_bytes())
+    };
+    match op.tail {
+        SecondPath => {
+            if data.contains(&0) {
+                return Err(-2);
+            }
+            header(body)?;
+            body.string(data)
+        }
+        Block => {
+            file_header(body)?;
+            if data.is_empty() {
+                return Err(-5);
+            }
+            body.string(data)
+        }
+        _ if !data.is_empty() => Err(-1),
+        Count => {
+            file_header(body)?;
+            if !op.valid_read_limit(args.count) {
+                return Err(-5);
+            }
+            plan.read_limit = args.count;
+            body.number(args.count as u32)
+        }
+        Words(words) => {
+            header(body)?;
             for &word in words {
                 body.number(word)?;
             }
             Ok(())
         }
-        TwoPaths { .. } => body.string(data),
-        OneHandle => Ok(()),
-        HandleAndTimes => {
+        Times => {
+            header(body)?;
             let accessed = if args.has_accessed != 0 {
                 args.accessed
             } else {
@@ -171,24 +208,6 @@ fn build(
             body.number(8)?; // SSH_FILEXFER_ATTR_ACMODTIME
             body.number(u32::try_from(accessed).map_err(|_| -6)?)?;
             body.number(u32::try_from(args.modified).map_err(|_| -6)?)
-        }
-        HandleAndCount | HandleAndBlock => {
-            if args.offset < 0 {
-                return Err(-4);
-            }
-            body.bytes(&args.offset.to_be_bytes())?;
-            if op.arguments == HandleAndCount {
-                if !op.valid_read_limit(args.count) {
-                    return Err(-5);
-                }
-                plan.read_limit = args.count;
-                body.number(args.count as u32)
-            } else {
-                if data.is_empty() {
-                    return Err(-5);
-                }
-                body.string(data)
-            }
         }
     }
 }
@@ -206,7 +225,7 @@ pub unsafe extern "C" fn tc_sftp_request(
     plan: &mut Plan,
 ) -> i32 {
     let op = operation(args.command);
-    if op.as_ref().is_some_and(|o| o.arguments == Arguments::HandleAndBlock) {
+    if op.as_ref().is_some_and(|o| o.tail == Tail::Block) {
         if data_len > MAX_BLOCK {
             return -5;
         }
@@ -564,6 +583,19 @@ mod tests {
             assert_eq!(request(read, b"h", &[]).err(), Some(-5));
             let write = Parameters { command: WRITE, ..Parameters::default() };
             assert_eq!(request(write, b"h\0x", &vec![0; count as usize]).err(), Some(-5));
+        }
+    }
+
+    #[test]
+    fn file_offsets_are_checked_after_the_handle_and_before_count_or_empty_block() {
+        for command in [READ, WRITE] {
+            let run = |target: &[u8], data: &[u8]| {
+                request(Parameters { command, offset: -1, ..Parameters::default() }, target, data)
+            };
+            assert_eq!(run(&[0; 257], &[]).err(), Some(-1));
+            assert_eq!(run(b"h", &[]).err(), Some(-4));
+            let expected = if command == READ { -1 } else { -4 };
+            assert_eq!(run(b"h", b"data").err(), Some(expected));
         }
     }
 
