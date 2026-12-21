@@ -1777,7 +1777,9 @@ impl Model {
                 Some(endpoints.range_from_bounds(prefix, true)?)
             };
         let mut parts = Vec::new();
-        let (mut progress, mut covered, mut utf8) = (start, start, SEARCH_BYTES);
+        let (mut progress, mut utf8) = (start, SEARCH_BYTES);
+        // Progress can point to the next row while coverage ends on this one.
+        let mut covered = None;
         let mut overlap_start = (first, offset);
         let mut part: Option<SearchPart> = None;
         for index in first..=last.min(first + SEARCH_ROWS - 1) {
@@ -1789,8 +1791,10 @@ impl Model {
             if cut == from && cut != to { break; }
             let current = part.get_or_insert_with(|| SearchPart { start: HistoryPoint::at(row, from), ..SearchPart::default() });
             current.push(row, from, cut);
-            covered = HistoryPoint::at(row, cut);
-            progress = if cut < to { covered } else if index == last { end } else { endpoints.point_at(index + 1, Endpoint::Start)? };
+            covered = Some((index, row, cut));
+            progress = if cut < to { HistoryPoint::at(row, cut) }
+                else if index == last { end }
+                else { endpoints.point_at(index + 1, Endpoint::Start)? };
             overlap_start = if cut < to { (index, cut) } else { (index + 1, 0) };
             if cut == to && (!row.soft || index == last) {
                 let mut finished = part.take().unwrap();
@@ -1812,13 +1816,17 @@ impl Model {
                 let cut = row.spans(from, to).take_while(|span| span.start < from + units)
                     .last().map_or(from, |span| span.end);
                 partial.push(row, from, cut);
-                covered = HistoryPoint::at(row, cut);
+                covered = Some((index, row, cut));
                 if !row.soft { break; }
                 index += 1;
                 from = 0;
             }
             parts.push(partial);
         }
+        let covered = if let Some((index, row, cut)) = covered {
+            endpoints.remember(index, row)?;
+            HistoryPoint::at(row, cut)
+        } else { start };
         let coverage = if start == covered {
             None
         } else if covered == end {
@@ -3212,6 +3220,22 @@ mod tests {
         let window = model.capture_history_search(None, 1, 0, 100).unwrap();
         assert_eq!(window.parts[0].text, [b'Q' as u16]);
         assert_eq!(ROW_READS.get(), 1);
+    }
+
+    #[test]
+    fn partial_search_reuses_the_last_scanned_row_for_coverage() {
+        let mut model = Model::new(8, 1, 2_000, 1);
+        model.feed(0, &b"Q\r\n".repeat(1_030), 0).unwrap();
+        prepare(&mut model);
+        ROW_READS.set(0);
+        let window = model.capture_history_search(None, 1, 0, 100).unwrap();
+        let last = window.parts.last().unwrap();
+        let covered = window.covered.unwrap().end;
+        assert_eq!((covered.line, covered.offset), (last.start.line, 1));
+        // The deadline can shorten the window. Beyond the scanned rows only
+        // the search end and the next row for progress need to be fetched.
+        assert!(ROW_READS.get() <= window.parts.len() + 2,
+            "{} reads for {} rows", ROW_READS.get(), window.parts.len());
     }
 
     #[test]

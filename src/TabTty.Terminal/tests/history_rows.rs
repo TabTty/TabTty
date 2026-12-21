@@ -17,6 +17,10 @@ use history::Fragment;
 use std::{mem::MaybeUninit, ptr, slice};
 use tabtty_terminal::*;
 
+const MAX_HISTORY_DEPENDENCIES: usize = 203;
+const HISTORY_BUSY: i32 = 6;
+const RANGE_CHANGED: i32 = 8;
+
 #[derive(Debug, PartialEq)]
 struct SnapshotRow {
     text: String,
@@ -257,8 +261,8 @@ fn a_saved_offset_inside_a_new_grapheme_is_no_longer_a_history_boundary() {
     assert_eq!(saved.end.offset, 1);
     h.receive("\u{301}ABCD");
     let page = h.history();
-    assert_eq!(verify(&h, &[saved]), 8);
-    assert_eq!(h.page(Some(&page.view.range), Some(&saved.end), 100, 4096).err(), Some(8));
+    assert_eq!(verify(&h, &[saved]), RANGE_CHANGED);
+    assert_eq!(h.page(Some(&page.view.range), Some(&saved.end), 100, 4096).err(), Some(RANGE_CHANGED));
     assert_eq!(verify(&h, &[page.view.range]), 0);
     let last = &page.fragments[1];
     assert_eq!((last.at.offset, last.stored), (5, 4));
@@ -356,13 +360,13 @@ fn repeated_multiline_verification_expires_on_overwrite() {
     h.receive("line\r\nmiddle\r\nend");
     let range = h.history().view.range;
     assert_ne!(range.start.line, range.end.line);
-    assert_eq!(verify(&h, &[range; 203]), 0);
+    assert_eq!(verify(&h, &[range; MAX_HISTORY_DEPENDENCIES]), 0);
     h.receive("\x1b[HX");
-    assert_eq!(verify(&h, &[range]), 6);
+    assert_eq!(verify(&h, &[range]), HISTORY_BUSY);
     let current = h.history();
     assert_eq!(current.fragments[0].text, "Xine");
-    assert_eq!(verify(&h, &[range]), 8);
-    assert_eq!(verify(&h, &[current.view.range, range]), 8);
+    assert_eq!(verify(&h, &[range]), RANGE_CHANGED);
+    assert_eq!(verify(&h, &[current.view.range, range]), RANGE_CHANGED);
     assert_eq!(verify(&h, &[current.view.range]), 0);
 }
 
