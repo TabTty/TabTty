@@ -28,28 +28,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Fetch the Unicode sources from the validated inventory
+      - name: Fetch Unicode sources and grapheme break tests
         shell: pwsh
         run: |
           . ./eng/TerminalBundle.ps1
-          $pins = Get-TerminalUnicodeInputs | ConvertFrom-Json -AsHashtable
+          $files = (Get-TerminalUnicodeInputs | ConvertFrom-Json -AsHashtable).inputs
+          $files['GraphemeBreakTest.txt'] = @{
+              url = 'https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakTest.txt'
+              sha256 = 'e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec'
+          }
           $source = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'unicode')
-          foreach ($file in $pins.inputs.GetEnumerator()) {
+          foreach ($file in $files.GetEnumerator()) {
               $path = Join-Path $source.FullName $file.Key
               Invoke-WebRequest -Uri $file.Value.url -OutFile $path -MaximumRedirection 0 -MaximumRetryCount 2
+              if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $file.Value.sha256) {
+                  throw "Unicode checksum mismatch for $($file.Key)."
+              }
           }
       - name: Verify Unicode properties
         run: python3 eng/Generate-UnicodeData.py "$RUNNER_TEMP/unicode" --check
       - name: Verify Emoji sequences
         run: python3 eng/Generate-EmojiData.py "$RUNNER_TEMP/unicode" --check
       - name: Check Unicode 17 grapheme boundaries through the terminal ABI
-        shell: pwsh
-        run: |
-          $url = 'https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakTest.txt'
-          $sha256 = 'e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec'
-          $env:GRAPHEME_BREAK_TEST = Join-Path $env:RUNNER_TEMP 'unicode/GraphemeBreakTest.txt'
-          Invoke-WebRequest -Uri $url -OutFile $env:GRAPHEME_BREAK_TEST -MaximumRedirection 0 -MaximumRetryCount 2
-          if ((Get-FileHash -LiteralPath $env:GRAPHEME_BREAK_TEST -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha256) {
-              throw 'Unicode 17.0.0 GraphemeBreakTest.txt checksum mismatch.'
-          }
-          cargo test --locked --manifest-path src/TabTty.Terminal/Cargo.toml --test grapheme_break -- --include-ignored
+        env:
+          GRAPHEME_BREAK_TEST: ${{ runner.temp }}/unicode/GraphemeBreakTest.txt
+        run: cargo test --locked --manifest-path src/TabTty.Terminal/Cargo.toml --test grapheme_break -- --include-ignored
