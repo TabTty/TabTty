@@ -10,9 +10,6 @@ internal sealed class SerialLineException : IOException
     internal SerialReceiveFault Fault { get; }
     private const string Overrun = "COM receive overrun. Some input was lost.";
     private const string ParityOrFraming = "COM parity or framing error.";
-    [System.Runtime.InteropServices.DllImport("tabtty_terminal", EntryPoint = "tc_serial_read_fault")]
-    private static extern SerialReceiveFault Classify(uint errors);
-    internal SerialLineException(uint errors) : this(Classify(errors)) { }
 
     internal SerialLineException(SerialReceiveFault fault) : base(fault switch
     {

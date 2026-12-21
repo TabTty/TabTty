@@ -33,22 +33,22 @@ internal static partial class Program
             tab.ShowConnectionFailure(new SerialOpenException(port, cause, configuring: true), false);
             Expect(language == "ja" ? $"{port} に指定した設定をドライバーに適用または確認できませんでした。" :
                 $"The driver could not apply or verify the requested settings for {port}.");
-            tab.ShowConnectionFailure(new SerialLineException(2), true);
+            tab.ShowConnectionFailure(new SerialLineException(SerialReceiveFault.Overrun), true);
             Expect(language == "ja" ? "COM ポートで受信オーバーランが発生し、一部のデータが失われました。" :
                 "COM receive overrun. Some input was lost.");
             CheckConcurrentRecordingFailure(tab, language);
-            foreach (uint mask in new uint[] { 6, 10 })
-            {
-                tab.ShowConnectionFailure(new SerialLineException(mask), true);
-                Expect(App.Text("SerialReceiveOverrun"));
-                Expect(App.Text("SerialReceiveParityOrFraming"));
-            }
+            tab.ShowConnectionFailure(new SerialLineException(SerialReceiveFault.ParityOrFraming), true);
+            Expect(language == "ja" ? "COM ポートでパリティエラーまたはフレーミングエラーが発生しました。" :
+                "The COM driver reported a parity or framing error.");
+            tab.ShowConnectionFailure(new SerialLineException(SerialReceiveFault.OverrunAndParityOrFraming), true);
+            Expect(App.Text("SerialReceiveOverrun"));
+            Expect(App.Text("SerialReceiveParityOrFraming"));
             var broken = new System.ComponentModel.Win32Exception(109);
             tab.ShowConnectionFailure(new SerialLineException(broken, SerialReceiveFault.Read), true);
             Expect((language == "ja" ? "COM ポートの読み取りに失敗しました。" :
                 "Could not read from the COM port.") + " " + broken.Message);
             var driver = new System.ComponentModel.Win32Exception(1);
-            tab.ShowConnectionFailure(new AggregateException(new SerialLineException(6),
+            tab.ShowConnectionFailure(new AggregateException(new SerialLineException(SerialReceiveFault.OverrunAndParityOrFraming),
                 new SerialSignalException(SerialSignal.ClearBreak, driver)), true);
             Expect(App.Text("SerialReceiveOverrun"));
             Expect(App.Text("SerialReceiveParityOrFraming"));
@@ -83,7 +83,7 @@ internal static partial class Program
             {
                 CheckConcurrentRecordingFailure(tab, language);
                 var driver = new System.ComponentModel.Win32Exception(31, "private driver detail");
-                var loss = new SerialLineException(6);
+                var loss = new SerialLineException(SerialReceiveFault.OverrunAndParityOrFraming);
                 foreach (var failure in new Exception[] { loss,
                     new AggregateException(loss, new SerialSignalException(SerialSignal.ClearBreak, driver)) })
                 {
@@ -115,7 +115,7 @@ internal static partial class Program
 
     private static void CheckConcurrentRecordingFailure(TerminalTab tab, string language)
     {
-        var receive = new SerialLineException(6);
+        var receive = new SerialLineException(SerialReceiveFault.OverrunAndParityOrFraming);
         var driver = new System.ComponentModel.Win32Exception(31, "private release detail");
         tab.ShowRecordingStartFailure("disk full", new AggregateException(receive,
             new SerialSignalException(SerialSignal.ClearBreak, driver)));

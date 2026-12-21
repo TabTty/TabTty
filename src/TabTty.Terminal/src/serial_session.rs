@@ -1,8 +1,7 @@
 //! Configured, exclusive Windows COM handles and cancellable overlapped transfers.
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::mem::{size_of, zeroed};
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::ptr;
 use std::sync::Mutex;
@@ -42,15 +41,74 @@ struct Overlapped {
 }
 
 #[link(name = "kernel32")]
+#[cfg(not(test))]
 extern "system" {
-    fn GetLastError() -> u32;
     fn GetCommState(handle: Handle, state: *mut Dcb) -> i32;
     fn SetCommState(handle: Handle, state: *const Dcb) -> i32;
     fn SetCommTimeouts(handle: Handle, timeouts: *const u32) -> i32;
     fn GetCommTimeouts(handle: Handle, timeouts: *mut u32) -> i32;
+}
+
+#[cfg(test)]
+use simulated_driver::*;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod simulated_driver {
+    use super::{Dcb, Handle, Overlapped};
+    use std::cell::Cell;
+
+    thread_local! {
+        static SETTINGS: Cell<Dcb> = Cell::new(Dcb::default());
+        static TIMEOUTS: Cell<[u32; 5]> = const { Cell::new([0; 5]) };
+        static READ: Cell<(u32, u32, u32)> = const { Cell::new((0, 0, 0)) };
+    }
+
+    pub(super) fn settings() -> Dcb { SETTINGS.get() }
+    pub(super) fn GetCommState(_: Handle, state: &mut Dcb) -> i32 {
+        *state = settings();
+        1
+    }
+    pub(super) fn SetCommState(_: Handle, state: &Dcb) -> i32 {
+        SETTINGS.set(*state);
+        1
+    }
+    pub(super) unsafe fn SetCommTimeouts(_: Handle, timeouts: *const u32) -> i32 {
+        TIMEOUTS.set(*timeouts.cast::<[u32; 5]>());
+        1
+    }
+    pub(super) unsafe fn GetCommTimeouts(_: Handle, timeouts: *mut u32) -> i32 {
+        *timeouts.cast::<[u32; 5]>() = TIMEOUTS.get();
+        1
+    }
+
+    pub(super) fn complete_read(count: u32, errors: u32, status: u32) {
+        READ.set((count, errors, status));
+    }
+    pub(super) fn ReadFile(_: Handle, _: *mut u8, _: u32, _: *mut u32, _: &mut Overlapped) -> i32 {
+        1
+    }
+    pub(super) fn GetOverlappedResult(_: Handle, _: &mut Overlapped, done: &mut u32, _: i32) -> i32 {
+        *done = READ.get().0;
+        1
+    }
+    pub(super) unsafe fn ClearCommError(_: Handle, errors: &mut u32, _: Handle) -> i32 {
+        extern "system" { fn SetLastError(error: u32); }
+        let (_, mask, status) = READ.get();
+        *errors = mask;
+        SetLastError(status);
+        i32::from(status == 0)
+    }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLastError() -> u32;
     fn EscapeCommFunction(handle: Handle, command: u32) -> i32;
+    #[cfg(not(test))]
     fn ClearCommError(handle: Handle, errors: *mut u32, status: Handle) -> i32;
     fn CreateEventW(attributes: Handle, manual: i32, initial: i32, name: *const u16) -> Handle;
+    #[cfg(not(test))]
     fn ReadFile(
         handle: Handle,
         data: *mut u8,
@@ -66,8 +124,35 @@ extern "system" {
         op: *mut Overlapped,
     ) -> i32;
     fn WaitForMultipleObjects(count: u32, events: *const Handle, all: i32, timeout: u32) -> u32;
+    #[cfg(not(test))]
     fn GetOverlappedResult(handle: Handle, op: *mut Overlapped, done: *mut u32, wait: i32) -> i32;
     fn CancelIoEx(handle: Handle, op: *mut Overlapped) -> i32;
+}
+
+enum Flow {
+    None,
+    RtsCts,
+    DsrDtr,
+    XonXoff,
+}
+
+#[derive(Clone, Copy)]
+enum Line { Rts, Dtr }
+
+impl Flow {
+    fn from_mode(mode: u8) -> Option<Self> {
+        match mode {
+            0 => Some(Self::None),
+            1 => Some(Self::RtsCts),
+            2 => Some(Self::DsrDtr),
+            3 => Some(Self::XonXoff),
+            _ => None,
+        }
+    }
+
+    fn owns(&self, line: Line) -> bool {
+        matches!((self, line), (Self::RtsCts, Line::Rts) | (Self::DsrDtr, Line::Dtr))
+    }
 }
 
 #[no_mangle]
@@ -83,16 +168,21 @@ pub unsafe extern "C" fn tc_serial_open_with_stage(
     configuring: &mut u32,
 ) -> u32 {
     *configuring = 0;
+    let Some(flow) = Flow::from_mode(flow) else { return INVALID };
     if port == 0
         || baud == 0
         || !(5..=8).contains(&data)
         || parity > 4
         || !(1..=2).contains(&stops)
-        || flow > 3
     {
         return INVALID;
     }
-    let device = match OpenOptions::new()
+    #[cfg(test)]
+    let device = File::open("NUL").unwrap();
+    #[cfg(not(test))]
+    use std::os::windows::fs::OpenOptionsExt;
+    #[cfg(not(test))]
+    let device = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .share_mode(0)
@@ -115,23 +205,24 @@ pub unsafe extern "C" fn tc_serial_open_with_stage(
     state.data = data;
     state.parity = parity;
     state.stop = if stops == 2 { 2 } else { 0 };
+    let software = matches!(flow, Flow::XonXoff);
     state.flags = 1
         | if parity != 0 { 2 } else { 0 }
-        | if flow == 1 {
+        | if flow.owns(Line::Rts) {
             (1 << 2) | (2 << 12)
         } else if lines & 2 != 0 {
             1 << 12
         } else {
             0
         }
-        | if flow == 2 {
+        | if flow.owns(Line::Dtr) {
             (1 << 3) | (2 << 4)
         } else if lines & 1 != 0 {
             1 << 4
         } else {
             0
         }
-        | if flow == 3 { 3 << 8 } else { 0 };
+        | if software { 3 << 8 } else { 0 };
     state.xon = 0x11;
     state.xoff = 0x13;
     if SetCommState(handle, &state) == 0 {
@@ -153,7 +244,7 @@ pub unsafe extern "C" fn tc_serial_open_with_stage(
         actual.parity,
         actual.stop,
         actual.flags & 0x7fff,
-    ) || (flow == 3 && (actual.xon, actual.xoff) != (state.xon, state.xoff))
+    ) || (software && (actual.xon, actual.xoff) != (state.xon, state.xoff))
     {
         return INVALID;
     }
@@ -241,23 +332,55 @@ pub extern "C" fn tc_serial_pulse(gate: &WriteGate, event: i32, value: i32) -> i
 
 #[no_mangle]
 pub extern "C" fn tc_serial_line(flow: u8, dtr: i32, enabled: i32) -> u32 {
-    match (flow, dtr, enabled) {
-        (1, 0, _) | (2, 1, _) => 0,
-        (0..=3, 0, 1) => 3,
-        (0..=3, 0, 0) => 4,
-        (0..=3, 1, 1) => 5,
-        (0..=3, 1, 0) => 6,
+    let Some(flow) = Flow::from_mode(flow) else { return 0 };
+    let line = match dtr {
+        0 => Line::Rts,
+        1 => Line::Dtr,
+        _ => return 0,
+    };
+    if flow.owns(line) { return 0; }
+    match (line, enabled) {
+        (Line::Rts, 1) => 3,
+        (Line::Rts, 0) => 4,
+        (Line::Dtr, 1) => 5,
+        (Line::Dtr, 0) => 6,
         _ => 0,
     }
 }
 
 #[test]
 fn modem_lines_are_owned_by_the_selected_handshake() {
-    for (flow, values) in [
-        (0, [3, 4, 5, 6]), (1, [0, 0, 5, 6]), (2, [3, 4, 0, 0]), (3, [3, 4, 5, 6]),
+    // Columns are neither asserted, DTR, RTS, then both. A handshake ignores
+    // the initial value of its line and rejects both manual commands for it.
+    for (flow, flags, commands) in [
+        (0, [0x0001, 0x0011, 0x1001, 0x1011], [3, 4, 5, 6]),
+        (1, [0x2005, 0x2015, 0x2005, 0x2015], [0, 0, 5, 6]),
+        (2, [0x0029, 0x0029, 0x1029, 0x1029], [3, 4, 0, 0]),
+        (3, [0x0301, 0x0311, 0x1301, 0x1311], [3, 4, 5, 6]),
     ] {
-        assert_eq!([tc_serial_line(flow, 0, 1), tc_serial_line(flow, 0, 0),
-            tc_serial_line(flow, 1, 1), tc_serial_line(flow, 1, 0)], values);
+        for (lines, expected) in flags.into_iter().enumerate() {
+            let mut handle = ptr::null_mut();
+            let mut configuring = 0;
+            unsafe {
+                assert_eq!(tc_serial_open_with_stage(
+                    1, 9600, 8, 0, 1, flow, lines as u8, &mut handle, &mut configuring,
+                ), 0);
+                drop(File::from_raw_handle(handle));
+            }
+            let applied = simulated_driver::settings();
+            assert_eq!(applied.flags, expected, "flow {flow}, initial lines {lines}");
+            assert_eq!((applied.xon, applied.xoff), (0x11, 0x13));
+            assert_eq!([tc_serial_line(flow, 0, 1), tc_serial_line(flow, 0, 0),
+                tc_serial_line(flow, 1, 1), tc_serial_line(flow, 1, 0)], commands);
+        }
+    }
+    let mut configuring = 1;
+    assert_eq!(unsafe { tc_serial_open_with_stage(
+        1, 9600, 8, 0, 1, 4, 0, &mut ptr::null_mut(), &mut configuring,
+    ) }, INVALID);
+    assert_eq!(configuring, 0);
+    for (mode, line, value) in [(4, 0, 1), (0, -1, 1), (0, 2, 1), (0, 0, 2), (0, 1, -1)] {
+        assert_eq!(tc_serial_line(mode, line, value), 0);
     }
 }
 
@@ -284,35 +407,46 @@ fn break_waits_for_elapsed_time_and_closes_only_after_the_last_clear_result() {
 
 #[test]
 fn empty_com_reads_retry_and_only_faults_stop_transmission() {
+    let event = || unsafe {
+        let handle = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+        assert!(!handle.is_null());
+        File::from_raw_handle(handle)
+    };
+    let cancel = event();
+    let closed = event();
     for (count, errors, status, expected) in [
         (0, 0, 0, -2), (3, 16, 0, -1), (2, 6, 0, 4),
         (2, 0, 5, 2), (0, 3, 0, 0), (1, 12, 0, 1),
+        (1, 5, 0, 4), (1, 9, 0, 4), (1, 10, 0, 4), (1, 15, 0, 4),
     ] {
         let gate = WriteGate::default();
-        assert_eq!(read_disposition(&gate, count, errors, status), expected);
+        simulated_driver::complete_read(count, errors, status);
+        let mut data = [0; 3];
+        let (mut done, mut disposition, mut error, mut issued) = (0, 0, 0, 0);
+        let result = unsafe {
+            tc_serial_transfer_checked(
+                &gate, ptr::null_mut(), data.as_mut_ptr(), data.len() as u32, 0,
+                cancel.as_raw_handle(), closed.as_raw_handle(), ptr::null_mut(),
+                ptr::null_mut(), ptr::null_mut(), &mut done, &mut disposition, &mut error, &mut issued,
+            )
+        };
+        assert_eq!((result, issued, done, disposition, error), (0, 1, count, expected, status));
         assert_eq!(tc_serial_write_available(&gate), (expected < 0) as i32);
     }
 }
 
 // Nonnegative results match SerialReceiveFault. Data and a line failure can
 // belong to the same completion. A timeout never means end-of-stream on COM.
-#[no_mangle]
-pub extern "C" fn tc_serial_read_fault(errors: u32) -> i32 {
-    match (errors & 3 != 0, errors & 12 != 0) {
-        (true, true) => 4,
-        (true, false) => 0,
-        (false, true) => 1,
-        _ => -1,
-    }
-}
-
 fn read_disposition(gate: &WriteGate, count: u32, errors: u32, status: u32) -> i32 {
-    let fault = if status != 0 { 2 } else { tc_serial_read_fault(errors) };
-    if fault >= 0 {
-        tc_serial_write_gate_stop(gate);
-        return fault;
-    }
-    if count == 0 { -2 } else { -1 }
+    let fault = match (status, errors & 3 != 0, errors & 12 != 0) {
+        (0, true, true) => 4,
+        (0, true, false) => 0,
+        (0, false, true) => 1,
+        (0, false, false) => return if count == 0 { -2 } else { -1 },
+        _ => 2,
+    };
+    tc_serial_write_gate_stop(gate);
+    fault
 }
 
 #[no_mangle]

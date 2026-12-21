@@ -1223,9 +1223,9 @@ internal static partial class ArchitectureOwnershipContracts
             throw new InvalidOperationException("A serial error discarded already accepted recording or hid the error.");
         await CheckDriverCompletionAsync(paused: false);
         await CheckDriverCompletionAsync(paused: true);
-        foreach (uint mask in new uint[] { 0x06, 0x0A, 0x05, 0x09, 0x0F })
-            await CheckDriverCompletionAsync(paused: false, mask);
-        await CheckDriverCompletionAsync(false, 6, failFlush: true);
+        await CheckDriverCompletionAsync(false, SerialReceiveFault.ParityOrFraming);
+        await CheckDriverCompletionAsync(false, SerialReceiveFault.OverrunAndParityOrFraming);
+        await CheckDriverCompletionAsync(false, SerialReceiveFault.OverrunAndParityOrFraming, failFlush: true);
     }
 
     internal static async Task MalformedTelnetTailPreservesCrAsync(bool peerEof)
@@ -1301,10 +1301,11 @@ internal static partial class ArchitectureOwnershipContracts
         await session.ReleaseRetainedOutputAsync();
     }
 
-    private static async Task CheckDriverCompletionAsync(bool paused, uint mask = 2, bool failFlush = false)
+    private static async Task CheckDriverCompletionAsync(bool paused,
+        SerialReceiveFault fault = SerialReceiveFault.Overrun, bool failFlush = false)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        using var wire = new SerialCompletionWithLoss(mask);
+        using var wire = new SerialCompletionWithLoss(fault);
         var files = Enum.GetValues<RecordingFormat>().ToDictionary(kind => kind, _ => new HeldRecordingFile(holdFlush: true));
         var file = files[RecordingFormat.Raw];
         foreach (var log in files.Values)
@@ -1321,7 +1322,8 @@ internal static partial class ArchitectureOwnershipContracts
         }
         catch (SerialLineException error)
         {
-            if (mask != 2) CheckBothErrors(error.Message);
+            if (error.Fault != fault) throw;
+            if (fault == SerialReceiveFault.OverrunAndParityOrFraming) CheckBothErrors(error.Message);
             if (failFlush) file.CompleteFlush.TrySetException(new IOException("Fixture disk failure."));
         }
         await session.DisposeAsync().AsTask().WaitAsync(deadline.Token);
@@ -1344,7 +1346,7 @@ internal static partial class ArchitectureOwnershipContracts
         if (!files[RecordingFormat.Text].Bytes.ToArray().SequenceEqual(Encoding.UTF8.GetBytes(saved)) ||
             !files[RecordingFormat.Terminal].Bytes.ToArray().SequenceEqual(Encoding.Unicode.GetBytes(saved)))
             throw new IOException("A simultaneous COM fault changed a saved projection.");
-        if (mask != 2)
+        if (fault == SerialReceiveFault.OverrunAndParityOrFraming)
         {
             CheckBothErrors(session.RecordingStatus.Failure!.Message);
             CheckBothErrors(session.DrainRecordingNotices().Single().Failure.Message);
@@ -1359,11 +1361,11 @@ internal static partial class ArchitectureOwnershipContracts
         void CheckBothErrors(string message)
         {
             if (!message.Contains("overrun") || !message.Contains("parity or framing"))
-                throw new IOException($"Missing simultaneous COM errors for 0x{mask:X}: {message}");
+                throw new IOException($"Missing simultaneous COM errors: {message}");
         }
     }
 
-    private sealed class SerialCompletionWithLoss(uint mask) : ISerialSessionWire
+    private sealed class SerialCompletionWithLoss(SerialReceiveFault fault) : ISerialSessionWire
     {
         private int reads;
         public IOException? ReceiveError { get; private set; }
@@ -1372,7 +1374,7 @@ internal static partial class ArchitectureOwnershipContracts
             if (++reads > 2) throw new IOException("Read again after serial loss.");
             ReadOnlySpan<byte> payload = reads == 1 ? "A"u8 : "BC"u8;
             payload.CopyTo(buffer.Span);
-            if (reads == 2) ReceiveError = new SerialLineException(mask);
+            if (reads == 2) ReceiveError = new SerialLineException(fault);
             return ValueTask.FromResult(payload.Length);
         }
         public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token) => throw new NotSupportedException();

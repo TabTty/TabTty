@@ -44,7 +44,7 @@ internal static class SerialPendingIo
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var token = timeout.Token;
-        var peer = new BreakPeer { FailRead = !overrun, ReceiveError = overrun ? new SerialLineException(2u) : null };
+        var peer = new BreakPeer { FailRead = !overrun, ReceiveError = overrun ? new SerialLineException(SerialReceiveFault.Overrun) : null };
         var entered = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var transport = new SessionTransport(peer, ConnectionProfile.CreateSerial("Fault", new("COM1")),
