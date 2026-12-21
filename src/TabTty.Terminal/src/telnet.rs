@@ -545,6 +545,14 @@ mod send_tests {
         reply: Vec<u8>,
     }
 
+    fn negotiation(terminal_type: &[u8]) -> Box<Protocol> {
+        let length = i32::try_from(terminal_type.len()).unwrap();
+        let raw = unsafe { tc_negotiation_new(terminal_type.as_ptr(), length, 80, 24, 0) };
+        assert!(!raw.is_null(), "failed to create Telnet negotiation");
+        // tc_negotiation_new transfers ownership of a boxed Protocol to the caller.
+        unsafe { Box::from_raw(raw) }
+    }
+
     fn receive(p: &mut Protocol, input: &[u8], status: i32) -> Received {
         let mut payload = vec![0; input.len() + 1];
         let mut events = vec![0; MAX_EVENTS];
@@ -568,7 +576,7 @@ mod send_tests {
 
     #[test]
     fn terminal_type_requires_enabled_exact_send_across_reads() {
-        let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"ansi".as_ptr(), 4, 80, 24, 0)) };
+        let mut p = negotiation(b"ansi");
         let send = [IAC, SB, TTYPE, 1, IAC, SE];
         assert!(receive(&mut p, &send, 0).reply.is_empty());
         assert_eq!(receive(&mut p, &[IAC, DO, TTYPE], 0).reply, [IAC, WILL, TTYPE]);
@@ -586,7 +594,7 @@ mod send_tests {
 
     #[test]
     fn subnegotiation_limit_counts_unescaped_bytes_and_flushes_pending_cr_on_error() {
-        let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0)) };
+        let mut p = negotiation(b"x");
         for overflow in [false, true] {
             receive(&mut p, &[13, IAC, SB], 0);
             for _ in 0..7 { receive(&mut p, &[0; 8192], 0); }
@@ -608,7 +616,7 @@ mod send_tests {
     #[ignore = "process-wide allocation counter; run alone with --ignored --test-threads=1"]
     fn full_subnegotiation_does_not_allocate_body_storage() {
         unsafe {
-            let mut p = Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0));
+            let mut p = negotiation(b"x");
             let mut output = [0; 8193];
             let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
             let mut receive = |bytes: &[u8]| {
@@ -649,7 +657,7 @@ mod send_tests {
 
     #[test]
     fn only_remote_echo_enabled_transitions_split_delivery_across_reads() {
-        let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0)) };
+        let mut p = negotiation(b"x");
         let mut start = [0; 21];
         assert!(unsafe { tc_telnet_start(&mut p, start.as_mut_ptr(), 21) } > 0);
         let initial = receive(&mut p, &[IAC, WONT, ECHO, IAC, DO, ECHO, IAC, WILL, SGA], 0);
@@ -673,7 +681,7 @@ mod send_tests {
 
     #[test]
     fn ordered_events_keep_echo_boundaries_and_flush_cr_even_on_truncated_iac() {
-        let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0)) };
+        let mut p = negotiation(b"x");
         let bytes = b"A\xff\xfb\x01B\xff\xff\xff\xfc\x01C\r\xff";
         let data = receive(&mut p, bytes, 0);
         assert_eq!(data.events, [1, REMOTE_ECHO_ON, 2, REMOTE_ECHO_OFF, 1]);
@@ -694,7 +702,7 @@ mod send_tests {
     fn ordered_receive_counts_changes_independently_of_payload_runs() {
         for interleaved in [false, true] {
             for overflow in [false, true] {
-                let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0)) };
+                let mut p = negotiation(b"x");
                 let mut input = Vec::new();
                 let mut expected = Vec::new();
                 for _ in 0..128 {
@@ -729,31 +737,31 @@ mod send_tests {
     fn binary_order_reserves_the_reply_before_exposing_the_new_payload_mode() {
         use crate::session_order::{Admission, tc_order_release};
         unsafe {
-            let p = tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0);
+            let mut p = negotiation(b"x");
             let mut state = Admission::default();
             let mut tickets = [0; 4];
             let mut binary = -1;
-            let mut admit = |p: *mut Protocol, reply, capacity| {
-                let granted = tc_telnet_writer(&mut *p, &mut state, tickets.as_mut_ptr(),
+            let mut admit = |p: &mut Protocol, reply, capacity| {
+                let granted = tc_telnet_writer(p, &mut state, tickets.as_mut_ptr(),
                     capacity, reply, &mut binary);
                 (granted, binary)
             };
-            assert_eq!(admit(p, 0, 4), (1, 0));
+            assert_eq!(admit(&mut p, 0, 4), (1, 0));
             let mut body = [0; 4];
             let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
             for (command, mode) in [(253, 1), (254, 0)] {
-                assert_eq!(tc_telnet_receive(&mut *p, [255, command, 0].as_ptr(), 3,
+                assert_eq!(tc_telnet_receive(&mut p, [255, command, 0].as_ptr(), 3,
                     body.as_mut_ptr(), std::ptr::null_mut(), &mut result), 0);
-                assert_eq!(admit(p, 0, 4).0, -3);
-                assert_eq!(admit(p, 1, 0).0, -1);
-                assert_eq!(admit(p, 0, 4).0, -3);
-                assert_eq!(admit(p, 1, 4).0, 0);
-                assert_eq!(admit(p, 0, 4), (0, mode));
+                assert_eq!(admit(&mut p, 0, 4).0, -3);
+                assert_eq!(admit(&mut p, 1, 0).0, -1);
+                assert_eq!(admit(&mut p, 0, 4).0, -3);
+                assert_eq!(admit(&mut p, 1, 4).0, 0);
+                assert_eq!(admit(&mut p, 0, 4), (0, mode));
             }
             for id in 2..=5 {
                 assert_eq!(tc_order_release(&mut state, tickets.as_mut_ptr()), id);
             }
-            tc_negotiation_drop(p);
+            tc_negotiation_drop(Box::into_raw(p));
         }
     }
 
