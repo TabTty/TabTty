@@ -624,11 +624,16 @@ mod send_tests {
         const QUERY_LOCAL_ECHO: u32 = 9;
         const FOLLOW_REMOTE: i64 = 2;
         for &event in events {
-            if event < 0 {
-                tc_session_event(session, SET_REMOTE_ECHO, i64::from(event == REMOTE_ECHO_ON));
-            } else {
-                decisions.push(tc_session_event(session, QUERY_LOCAL_ECHO, FOLLOW_REMOTE));
-            }
+            let enabled = match event {
+                REMOTE_ECHO_ON => true,
+                REMOTE_ECHO_OFF => false,
+                0.. => {
+                    decisions.push(tc_session_event(session, QUERY_LOCAL_ECHO, FOLLOW_REMOTE));
+                    continue;
+                }
+                _ => panic!("unexpected Telnet event {event}"),
+            };
+            tc_session_event(session, SET_REMOTE_ECHO, i64::from(enabled));
         }
     }
 
