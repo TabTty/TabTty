@@ -261,8 +261,11 @@ wire progress only.
 
 Each transmit call accepts up to 1,048,576 UTF-16 units and 1,048,576
 encoded payload bytes, including any final JIS shift and excluding the Alt
-ESC. Check required pointers, flag consistency and progress invariants first
-(status 1). Then reject excessive declared source or payload lengths with
+ESC. First check required pointers, the consistency of the flags defined
+for each call, and progress invariants (status 1). `tc_input_text` accepts
+only 0 or 1 for Alt. `tc_input_progress` rejects undefined flag bits.
+`tc_transmit_boundaries` and `tc_transmit_closure` ignore bits they do not use.
+Then reject excessive declared source or payload lengths with
 status 2 before touching any output. After those length checks,
 `tc_input_text` rejects an echo capacity above 3,145,728 bytes with status 1,
 also without touching any output. Only then check the encoding and content.
