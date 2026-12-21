@@ -99,6 +99,20 @@ struct HistoryBounds {
     end: HistoryLocation,
 }
 
+impl HistoryBounds {
+    fn occurrence_anchor(&self, row: &Row, hard_end: bool) -> Option<JoinAnchor> {
+        let start = self.start;
+        if start.point == self.end.point && !hard_end { return None; }
+        // A leading break follows the final fragment, independently of
+        // changes to the length or retention of preceding text.
+        if start.offset == row.history_text().len() { return Some(JoinAnchor::hard_break(row)); }
+        // The logical line ID identifies the first cell, but not a
+        // break on an empty continuation at the same offset.
+        if start.point.offset == 0 { return None; }
+        Some(JoinAnchor::at(row, start.offset))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Endpoint {
     Start,
@@ -306,7 +320,7 @@ impl<'a> HistoryEndpoints<'a> {
         if hard_end {
             proof = proof.append(newline(bounds.end.break_revision.ok_or(RANGE_CHANGED)?));
         }
-        Ok((proof, Model::occurrence_anchor(row, bounds, hard_end)))
+        Ok((proof, bounds.occurrence_anchor(row, hard_end)))
     }
 
     fn bounds(&mut self, start: HistoryPoint, end: HistoryPoint) -> Result<HistoryBounds, i32> {
@@ -465,6 +479,12 @@ pub struct HistorySearchPageView {
     pub scanned: HistoryRange,
     pub count: u32,
     pub flags: u32,
+}
+
+struct ScannedRow<'a> {
+    index: usize,
+    row: &'a Row,
+    end_offset: usize,
 }
 
 #[derive(Default)]
@@ -1621,18 +1641,6 @@ impl Model {
         endpoints.range_from_bounds(bounds, true)
     }
 
-    fn occurrence_anchor(row: &Row, bounds: HistoryBounds, hard_end: bool) -> Option<JoinAnchor> {
-        let start = bounds.start;
-        if start.point == bounds.end.point && !hard_end { return None; }
-        // A leading break follows the final fragment, independently of
-        // changes to the length or retention of preceding text.
-        if start.offset == row.history_text().len() { return Some(JoinAnchor::hard_break(row)); }
-        // The logical line ID identifies the first cell, but not a
-        // break on an empty continuation at the same offset.
-        if start.point.offset == 0 { return None; }
-        Some(JoinAnchor::at(row, start.offset))
-    }
-
     #[cfg(test)]
     fn verify_history_range(&self, range: &HistoryRange) -> Result<(), i32> {
         self.verify_history_ranges(std::slice::from_ref(range), 100, &std::sync::atomic::AtomicU32::new(0))
@@ -1791,7 +1799,7 @@ impl Model {
             if cut == from && cut != to { break; }
             let current = part.get_or_insert_with(|| SearchPart { start: HistoryPoint::at(row, from), ..SearchPart::default() });
             current.push(row, from, cut);
-            covered = Some((index, row, cut));
+            covered = Some(ScannedRow { index, row, end_offset: cut });
             progress = if cut < to { HistoryPoint::at(row, cut) }
                 else if index == last { end }
                 else { endpoints.point_at(index + 1, Endpoint::Start)? };
@@ -1816,16 +1824,16 @@ impl Model {
                 let cut = row.spans(from, to).take_while(|span| span.start < from + units)
                     .last().map_or(from, |span| span.end);
                 partial.push(row, from, cut);
-                covered = Some((index, row, cut));
+                covered = Some(ScannedRow { index, row, end_offset: cut });
                 if !row.soft { break; }
                 index += 1;
                 from = 0;
             }
             parts.push(partial);
         }
-        let covered = if let Some((index, row, cut)) = covered {
-            endpoints.remember(index, row)?;
-            HistoryPoint::at(row, cut)
+        let covered = if let Some(scanned) = covered {
+            endpoints.remember(scanned.index, scanned.row)?;
+            HistoryPoint::at(scanned.row, scanned.end_offset)
         } else { start };
         let coverage = if start == covered {
             None
