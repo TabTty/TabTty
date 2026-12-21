@@ -254,8 +254,14 @@ The map is independent of submission progress. Its interface has neither a
 `confirmed` input nor a `source_prefix` result. At a stop, the caller uses
 the map and actual progress to find the complete source prefix. Both paths
 use the same Rust transmit-unit rules, including JIS closure at a safe boundary.
-`tc_transmit_closure` returns zero bytes for a supported encoding that needs
-no reset. At a complete transmit unit the same walk also gives the cumulative
+`tc_transmit_closure` requires a non-null output pointer even at zero
+capacity. A null pointer returns status 1. Zero capacity provides no
+measurement mode. With valid inputs and a non-null pointer, if reset bytes
+are still needed, zero capacity returns status 2 and leaves the output
+buffer and `written` unchanged. If no reset bytes remain, the call succeeds
+(status 0) and sets `written` to zero.
+
+At a complete transmit unit the same walk also gives the cumulative
 UTF-8 echo length. A joined CRLF is one unit. The Alt prefix contributes to
 wire progress only.
 
