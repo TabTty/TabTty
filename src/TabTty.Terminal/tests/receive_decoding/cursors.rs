@@ -1,6 +1,7 @@
 use super::*;
 
 const SNAPSHOT_ALTERNATE_SCREEN: u32 = 4;
+const CURSOR_PLAYBACKS: [Playback; 2] = [Playback::Whole, Playback::Bytewise];
 
 #[track_caller]
 fn check_screen_view(view: &SnapshotView, history: i32, alternate: bool) {
@@ -508,7 +509,7 @@ fn cursor_modes_before_and_after_a_screen_change_run_in_wire_order() {
         (b"\x1b8", r#"!![[ESC:"8"]]!!"#, ""),
         (b"q", "─", ""),
     ]);
-    for playback in [Playback::Whole, Playback::Bytewise] {
+    for playback in CURSOR_PLAYBACKS {
         let mut s = Session::new(0, false);
         normal.play(&mut s, playback);
         assert_eq!(s.row(), "A─");
@@ -663,6 +664,19 @@ impl<'a> RecordingScript<'a> {
             self.append_query(query, reply);
         }
     }
+
+    #[track_caller]
+    fn check_cursor_at_stop(
+        &self, columns: i32, masks: &[u32], stopped: &str, cursor: &CursorExpectation,
+    ) {
+        for &formats in masks {
+            for playback in CURSOR_PLAYBACKS {
+                let mut session = Session::with_size(columns, 5, 0, false, formats);
+                self.play(&mut session, playback);
+                session.check_stop_at(stopped, cursor);
+            }
+        }
+    }
 }
 
 const ORIGIN: TextUnit = (b"\x1b[?6h", "!![[SM:?6]]!!");
@@ -688,13 +702,7 @@ fn check_restored_mode(
                     if extra_save_restore { input.append_text(&[DECSC, DECRC]); }
                     if let Some(pair) = reports { input.append_reports(pair); }
                     input.append_text(write);
-                    for formats in RECORDING_MASKS {
-                        for playback in [Playback::Whole, Playback::Bytewise] {
-                            let mut s = Session::with_size(4, 5, 0, false, formats);
-                            input.play(&mut s, playback);
-                            s.check_stop_at(stopped, &cursor);
-                        }
-                    }
+                    input.check_cursor_at_stop(4, &RECORDING_MASKS, stopped, &cursor);
                 }
             }
         }
@@ -745,13 +753,7 @@ fn screen_entry_and_return_clamp_both_ends_of_the_origin_region_before_any_resto
             input.append_text(&[save, restore]);
             input.append_reports(reports);
             input.append_literal("X");
-            for formats in [0, ALL_FORMATS] {
-                for playback in [Playback::Whole, Playback::Bytewise] {
-                    let mut s = Session::with_size(10, 5, 0, false, formats);
-                    input.play(&mut s, playback);
-                    s.check_stop_at("X", &cursor);
-                }
-            }
+            input.check_cursor_at_stop(10, &[0, ALL_FORMATS], "X", &cursor);
         }
     }
 }
@@ -945,7 +947,7 @@ fn check_resize_pairs(rows: i32, run: impl Fn(&mut Session, TextUnit, TextUnit, 
     for &save in SAVES {
         for &restore in RESTORES {
             for formats in RECORDING_MASKS {
-                for playback in [Playback::Whole, Playback::Bytewise] {
+                for playback in CURSOR_PLAYBACKS {
                     let mut s = Session::with_size(4, rows, 0, false, formats);
                     run(&mut s, save, restore, playback);
                     assert_eq!(s.part, 0);
@@ -1329,7 +1331,7 @@ fn erased_margin_inputs() -> [RecordingScript<'static>; 2] {
 #[test]
 fn saved_empty_continuation_restores_the_partially_erased_prefix() {
     for before in erased_margin_inputs() {
-        for playback in [Playback::Whole, Playback::Bytewise] {
+        for playback in CURSOR_PLAYBACKS {
             let mut session = Session::with_size(4, 3, 0, false, ALL_FORMATS);
             session.play_then_resize(&before, 8, playback);
             RestoreExpectation {
