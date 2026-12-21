@@ -415,6 +415,22 @@ fn break_waits_for_elapsed_time_and_closes_only_after_the_last_clear_result() {
 #[test]
 fn empty_com_reads_retry_and_only_faults_stop_transmission() {
     use simulated_driver::ReadCompletion;
+
+    // Check the managed ABI independently of TransferDisposition.
+    const RETRY: i32 = -2;
+    const DATA: i32 = -1;
+    const OVERRUN: i32 = 0;
+    const PARITY_OR_FRAMING: i32 = 1;
+    const STATUS_QUERY_FAILED: i32 = 2;
+    const OVERRUN_AND_PARITY_OR_FRAMING: i32 = 4;
+
+    const CE_RXOVER: u32 = 1;
+    const CE_OVERRUN: u32 = 2;
+    const CE_RXPARITY: u32 = 4;
+    const CE_FRAME: u32 = 8;
+    const CE_BREAK: u32 = 16;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
     let event = || unsafe {
         let handle = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
         assert!(!handle.is_null());
@@ -423,16 +439,17 @@ fn empty_com_reads_retry_and_only_faults_stop_transmission() {
     let cancel = event();
     let closed = event();
     for (completion, expected) in [
-        (ReadCompletion { count: 0, errors: 0, status: 0 }, -2),
-        (ReadCompletion { count: 3, errors: 16, status: 0 }, -1),
-        (ReadCompletion { count: 2, errors: 6, status: 0 }, 4),
-        (ReadCompletion { count: 2, errors: 0, status: 5 }, 2),
-        (ReadCompletion { count: 0, errors: 3, status: 0 }, 0),
-        (ReadCompletion { count: 1, errors: 12, status: 0 }, 1),
-        (ReadCompletion { count: 1, errors: 5, status: 0 }, 4),
-        (ReadCompletion { count: 1, errors: 9, status: 0 }, 4),
-        (ReadCompletion { count: 1, errors: 10, status: 0 }, 4),
-        (ReadCompletion { count: 1, errors: 15, status: 0 }, 4),
+        (ReadCompletion { count: 0, errors: 0, status: 0 }, RETRY),
+        (ReadCompletion { count: 3, errors: CE_BREAK, status: 0 }, DATA),
+        (ReadCompletion { count: 2, errors: CE_OVERRUN | CE_RXPARITY, status: 0 }, OVERRUN_AND_PARITY_OR_FRAMING),
+        (ReadCompletion { count: 2, errors: 0, status: ERROR_ACCESS_DENIED }, STATUS_QUERY_FAILED),
+        (ReadCompletion { count: 0, errors: CE_RXOVER | CE_OVERRUN, status: 0 }, OVERRUN),
+        (ReadCompletion { count: 1, errors: CE_RXPARITY | CE_FRAME, status: 0 }, PARITY_OR_FRAMING),
+        (ReadCompletion { count: 1, errors: CE_RXOVER | CE_RXPARITY, status: 0 }, OVERRUN_AND_PARITY_OR_FRAMING),
+        (ReadCompletion { count: 1, errors: CE_RXOVER | CE_FRAME, status: 0 }, OVERRUN_AND_PARITY_OR_FRAMING),
+        (ReadCompletion { count: 1, errors: CE_OVERRUN | CE_FRAME, status: 0 }, OVERRUN_AND_PARITY_OR_FRAMING),
+        (ReadCompletion { count: 1, errors: CE_RXOVER | CE_OVERRUN | CE_RXPARITY | CE_FRAME, status: 0 },
+            OVERRUN_AND_PARITY_OR_FRAMING),
     ] {
         let gate = WriteGate::default();
         simulated_driver::complete_read(completion);
@@ -446,7 +463,7 @@ fn empty_com_reads_retry_and_only_faults_stop_transmission() {
             )
         };
         assert_eq!((result, issued, done, disposition, error), (0, 1, completion.count, expected, completion.status));
-        assert_eq!(tc_serial_write_available(&gate), (expected < 0) as i32);
+        assert_eq!(tc_serial_write_available(&gate), i32::from(matches!(expected, RETRY | DATA)));
     }
 }
 

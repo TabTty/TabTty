@@ -616,12 +616,18 @@ mod send_tests {
         }
     }
 
+    const REMOTE_ECHO_ON: i32 = -1;
+    const REMOTE_ECHO_OFF: i32 = -2;
+
     fn collect_echo_decisions(session: &mut Session, events: &[i32], decisions: &mut Vec<i64>) {
+        const SET_REMOTE_ECHO: u32 = 8;
+        const QUERY_LOCAL_ECHO: u32 = 9;
+        const FOLLOW_REMOTE: i64 = 2;
         for &event in events {
             if event < 0 {
-                tc_session_event(session, 8, i64::from(event == -1));
+                tc_session_event(session, SET_REMOTE_ECHO, i64::from(event == REMOTE_ECHO_ON));
             } else {
-                decisions.push(tc_session_event(session, 9, 2));
+                decisions.push(tc_session_event(session, QUERY_LOCAL_ECHO, FOLLOW_REMOTE));
             }
         }
     }
@@ -646,7 +652,7 @@ mod send_tests {
             collect_echo_decisions(&mut session, &events, &mut decisions);
             ordered.extend(events);
         }
-        assert_eq!(ordered, [1, -1, 2, -2, 1]);
+        assert_eq!(ordered, [1, REMOTE_ECHO_ON, 2, REMOTE_ECHO_OFF, 1]);
         assert_eq!(decisions, [1, 0, 1]);
     }
 
@@ -660,7 +666,7 @@ mod send_tests {
             let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
             assert_eq!(tc_telnet_receive(&mut *p, bytes.as_ptr(), bytes.len() as i32,
                 body.as_mut_ptr(), events.as_mut_ptr(), &mut result), 0);
-            assert_eq!(&events[..result.event_count as usize], &[1, -1, 2, -2, 1]);
+            assert_eq!(&events[..result.event_count as usize], &[1, REMOTE_ECHO_ON, 2, REMOTE_ECHO_OFF, 1]);
             assert_eq!(&body[..result.body as usize], b"AB\xffC");
             // Negotiation has finished, but delivery reaches each run separately.
             assert_eq!(tc_telnet_remote_echo(&*p), 0);
@@ -688,7 +694,7 @@ mod send_tests {
                     let mut input = Vec::new();
                     let mut expected = Vec::new();
                     for _ in 0..128 {
-                        for (verb, event) in [(WILL, -1), (WONT, -2)] {
+                        for (verb, event) in [(WILL, REMOTE_ECHO_ON), (WONT, REMOTE_ECHO_OFF)] {
                             if interleaved {
                                 input.push(b'A');
                                 expected.push(1);
