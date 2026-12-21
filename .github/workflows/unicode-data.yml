@@ -8,7 +8,12 @@ on:
       - eng/TerminalBundle.ps1
       - eng/Generate-*Data.py
       - eng/unicode_data.py
+      - src/TabTty.Terminal/Cargo.toml
+      - src/TabTty.Terminal/Cargo.lock
       - src/TabTty.Terminal/src/*.bin
+      - src/TabTty.Terminal/src/lib.rs
+      - src/TabTty.Terminal/src/unicode.rs
+      - src/TabTty.Terminal/tests/grapheme_break.rs
   pull_request:
     paths: *unicode_paths
 
@@ -37,3 +42,14 @@ jobs:
         run: python3 eng/Generate-UnicodeData.py "$RUNNER_TEMP/unicode" --check
       - name: Verify Emoji sequences
         run: python3 eng/Generate-EmojiData.py "$RUNNER_TEMP/unicode" --check
+      - name: Check Unicode 17 grapheme boundaries through the terminal ABI
+        shell: pwsh
+        run: |
+          $url = 'https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakTest.txt'
+          $sha256 = 'e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec'
+          $env:GRAPHEME_BREAK_TEST = Join-Path $env:RUNNER_TEMP 'unicode/GraphemeBreakTest.txt'
+          Invoke-WebRequest -Uri $url -OutFile $env:GRAPHEME_BREAK_TEST -MaximumRedirection 0 -MaximumRetryCount 2
+          if ((Get-FileHash -LiteralPath $env:GRAPHEME_BREAK_TEST -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha256) {
+              throw 'Unicode 17.0.0 GraphemeBreakTest.txt checksum mismatch.'
+          }
+          cargo test --locked --manifest-path src/TabTty.Terminal/Cargo.toml --test grapheme_break -- --include-ignored
