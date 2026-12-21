@@ -262,13 +262,13 @@ impl Window {
 
     fn next_grant(&mut self) -> i32 {
         if self.pending != 0
+            || self.grant_issued != 0
             || self.consumed == 0
             || (self.consumed < self.capacity / 2 && self.peer_receive > self.maximum_packet)
         {
             return 0;
         }
-        self.pending = self.consumed;
-        self.consumed = 0;
+        self.pending = std::mem::take(&mut self.consumed);
         self.pending as i32
     }
 }
@@ -290,10 +290,7 @@ pub extern "C" fn tc_ssh_channel_window(
         4 if amount <= u32::MAX - s.remaining_send => s.remaining_send += amount,
         5 if amount <= s.maximum_packet && amount <= s.peer_receive => s.peer_receive -= amount,
         6 => {
-            // A queued grant still owns the consumed bytes. After its
-            // commitment those bytes are already included in peer_receive.
-            let queued = if s.grant_issued == 0 { s.pending } else { 0 };
-            let accounted = u64::from(s.peer_receive) + u64::from(s.consumed) + u64::from(queued);
+            let accounted = u64::from(s.peer_receive) + u64::from(s.consumed) + u64::from(s.pending);
             if accounted + u64::from(amount) > u64::from(s.capacity) {
                 return -1;
             }
@@ -302,12 +299,12 @@ pub extern "C" fn tc_ssh_channel_window(
         }
         7 if s.grant_issued == 0 && amount != 0 && amount == s.pending
             && amount <= s.capacity - s.peer_receive => {
+            // Issuance makes the credit spendable. Only the write completion is pending.
+            s.peer_receive += std::mem::take(&mut s.pending);
             s.grant_issued = 1;
-            s.peer_receive += amount;
         }
         8 if s.grant_issued != 0 => {
             s.grant_issued = 0;
-            s.pending = 0;
             return s.next_grant();
         }
         _ => return -1,
@@ -512,11 +509,18 @@ mod send_tests {
         assert_eq!(apply(5, 4), 0);
         assert_eq!(apply(5, 4), 0);
         assert_eq!(apply(6, 4), 4);
+        assert_eq!(apply(5, 1), -1); // Queued credit is still unavailable.
+        assert_eq!(apply(7, 3), -1);
         assert_eq!(apply(8, 0), -1);
         assert_eq!(apply(7, 4), 0);
         assert_eq!(apply(7, 4), -1);
+        assert_eq!(apply(6, 4), 0); // The other half consumed during issuance.
+        assert_eq!(apply(6, 1), -1);
         assert_eq!(apply(5, 4), 0);
         assert_eq!(apply(5, 1), -1);
+        assert_eq!(apply(8, 0), 4);
+        assert_eq!(apply(8, 0), -1);
+        assert_eq!(apply(7, 4), 0);
         assert_eq!(apply(8, 0), 0);
         assert_eq!(apply(8, 0), -1);
     }
