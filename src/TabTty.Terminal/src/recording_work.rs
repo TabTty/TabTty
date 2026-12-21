@@ -11,7 +11,7 @@ static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 // Signed because an operation can release buffers owned before it began.
 static LIVE_DELTA: AtomicIsize = AtomicIsize::new(0);
-static PEAK_DELTA: AtomicIsize = AtomicIsize::new(0);
+static PEAK_DELTA_UPPER_BOUND: AtomicIsize = AtomicIsize::new(0);
 pub(super) static ACCOUNTED: AtomicUsize = AtomicUsize::new(0);
 pub(super) static CAPTURE: AtomicUsize = AtomicUsize::new(0);
 pub(super) static REFLOW: AtomicUsize = AtomicUsize::new(0);
@@ -30,7 +30,7 @@ fn charge(bytes: usize) {
         ALLOCATIONS.fetch_add(1, Relaxed);
         BYTES.fetch_add(bytes, Relaxed);
         let before = LIVE_DELTA.fetch_add(bytes as isize, Relaxed);
-        PEAK_DELTA.fetch_max(before + bytes as isize, Relaxed);
+        PEAK_DELTA_UPPER_BOUND.fetch_max(before + bytes as isize, Relaxed);
     }
 }
 
@@ -51,7 +51,7 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn realloc(&self, ptr: *mut u8, old: Layout, size: usize) -> *mut u8 {
         let block = System.realloc(ptr, old, size);
         if !block.is_null() {
-            // A moving realloc can hold both blocks until the copy finishes.
+            // Budget for both blocks even when realloc succeeds in place.
             charge(size);
             release(old.size());
         }
@@ -62,7 +62,7 @@ unsafe impl GlobalAlloc for Allocator {
 pub(crate) fn measure(name: &str, operation: impl FnOnce()) -> usize {
     for counter in [&ALLOCATIONS, &BYTES, &ACCOUNTED, &CAPTURE, &REFLOW, &LAYOUT] { counter.store(0, Relaxed); }
     LIVE_DELTA.store(0, Relaxed);
-    PEAK_DELTA.store(0, Relaxed);
+    PEAK_DELTA_UPPER_BOUND.store(0, Relaxed);
     let start = Instant::now();
     MEASURING.store(true, Relaxed);
     operation();
@@ -93,13 +93,14 @@ fn export(model: &mut Model, label: &str) {
         model.admit(3, 0, &[], 0).unwrap();
         model.snapshot().unwrap();
     });
-    let peak = PEAK_DELTA.load(Relaxed);
+    let upper_bound = PEAK_DELTA_UPPER_BOUND.load(Relaxed);
     let retained = model.quota_bytes() as isize - before as isize;
-    println!("budget {}, live peak {peak}, retained delta {retained}", required - before);
+    let budget = required - before;
+    println!("budget {budget}, estimated peak upper bound {upper_bound}, retained delta {retained}");
     assert_eq!(retained, LIVE_DELTA.load(Relaxed));
     assert_eq!(model.owned_bytes(), model.owned());
-    assert!(retained <= peak);
-    assert!(peak as u64 <= required - before, "{label}: peak {peak} exceeds {}", required - before);
+    assert!(retained <= upper_bound);
+    assert!(upper_bound as u64 <= budget, "{label}: estimated peak upper bound {upper_bound} exceeds {budget}");
     model.set_limit(u64::MAX).unwrap();
 }
 
