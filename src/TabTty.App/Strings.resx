@@ -377,6 +377,9 @@
   <data name="SourceKeyPassphrase" xml:space="preserve"><value>Source key passphrase</value></data>
   <data name="MouseTrackingChanged" xml:space="preserve"><value>Mouse tracking changed before submission.</value></data>
   <data name="InputQueueFull" xml:space="preserve"><value>The terminal input queue reached its limit.</value></data>
+  <data name="TerminalInputControl" xml:space="preserve"><value>Terminal input contains a control character.</value></data>
+  <data name="TerminalInputSize" xml:space="preserve"><value>Terminal input exceeds the size limit.</value></data>
+  <data name="TerminalInputBudget" xml:space="preserve"><value>The terminal input memory limit was reached.</value></data>
   <data name="ClosingConnection" xml:space="preserve"><value>Closing connection</value></data>
   <data name="RecordingCleanupCapacity" xml:space="preserve"><value>The application is still releasing earlier recording files. Continue waiting for this recording.</value></data>
   <data name="CleanupPending" xml:space="preserve"><value>Cleanup pending</value></data>

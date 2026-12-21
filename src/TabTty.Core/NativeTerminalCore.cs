@@ -109,7 +109,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         {
             int result = Native.EncodeUtf8(input, checked((uint)text.Length), null, 0, out uint bytes);
             if (result == 1) throw new System.Text.EncoderFallbackException("The terminal input contains invalid Unicode.");
-            if (result == 2) throw new ArgumentException("Terminal text exceeds its size limit.", nameof(text));
+            if (result == 2) throw new TerminalInputSizeException(nameof(text));
             Check(result, "UTF-8 input preflight");
             return checked((int)bytes);
         }
@@ -135,7 +135,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             int result = Native.EncodeLegacy(page, input, checked((uint)text.Length), KanaFlags(shiftKana),
                 null, 0, out uint size);
             if (result == 1) throw new EncoderFallbackException("The selected encoding cannot represent this text exactly.");
-            if (result == 2) throw new ArgumentException("Encoded terminal input exceeds 1 MiB.", nameof(text));
+            if (result == 2) throw new TerminalInputSizeException(nameof(text));
             Check(result, "legacy input preflight");
             return checked((int)size);
         }

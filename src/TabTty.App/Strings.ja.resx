@@ -377,6 +377,9 @@
   <data name="SourceKeyPassphrase" xml:space="preserve"><value>取り込み元の鍵のパスフレーズ</value></data>
   <data name="MouseTrackingChanged" xml:space="preserve"><value>送信前にマウス追跡モードが変更されました。</value></data>
   <data name="InputQueueFull" xml:space="preserve"><value>端末入力の待ち行列が上限に達しました。</value></data>
+  <data name="TerminalInputControl" xml:space="preserve"><value>端末に送信する文字列に制御文字が含まれています。</value></data>
+  <data name="TerminalInputSize" xml:space="preserve"><value>端末に送信する文字列がサイズの上限を超えています。</value></data>
+  <data name="TerminalInputBudget" xml:space="preserve"><value>端末入力用のメモリが上限に達しました。</value></data>
   <data name="ClosingConnection" xml:space="preserve"><value>接続を終了しています</value></data>
   <data name="RecordingCleanupCapacity" xml:space="preserve"><value>以前の録画ファイルの解放が続いています。この録画の完了を引き続きお待ちください。</value></data>
   <data name="CleanupPending" xml:space="preserve"><value>終了処理を待機中</value></data>

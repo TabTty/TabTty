@@ -3,6 +3,15 @@ using System.Text;
 
 namespace TabTty.Core;
 
+internal sealed class TerminalInputControlException(string? parameter)
+    : ArgumentException("Terminal input contains a control character.", parameter);
+
+internal sealed class TerminalInputSizeException(string? parameter)
+    : ArgumentException("Terminal input exceeds the size limit.", parameter);
+
+internal sealed class TerminalInputBudgetException()
+    : ResourceLimitException("The terminal input budget reached its limit.");
+
 public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
@@ -33,7 +42,7 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     private Task? transportClose;
     private string? recordingStartFailure;
     private System.Runtime.ExceptionServices.ExceptionDispatchInfo? receiveFinalizationFailure;
-    private readonly ResourceQuota inputBytes = new(2 * 1024 * 1024, message: "The terminal input budget reached its limit.");
+    private readonly ResourceQuota inputBytes = new(2 * 1024 * 1024, failure: static () => new TerminalInputBudgetException());
     private readonly ResourceQuota inputUnits = new(256, failure: static () => new InputQueueFullException());
 
     internal TerminalSession(ISessionWire? wire, ConnectionProfile profile, SessionRecording? recording, int defaultRetainedRows,
@@ -693,8 +702,8 @@ public sealed partial class TerminalSession : IDisposable, IAsyncDisposable
     private static void ValidateTransmitText(string text, string? parameter)
     {
         const int maxSourceUnits = 1_048_576;
-        if (text.Length > maxSourceUnits || text.Any(char.IsControl))
-            throw new ArgumentException("Terminal text contains a control character or exceeds its size limit.", parameter);
+        if (text.Length > maxSourceUnits) throw new TerminalInputSizeException(parameter);
+        if (text.Any(char.IsControl)) throw new TerminalInputControlException(parameter);
     }
 
     private Task SendTextCoreAsync(string text, CancellationToken cancellationToken, bool altPrefix,

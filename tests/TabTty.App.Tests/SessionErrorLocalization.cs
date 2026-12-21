@@ -6,9 +6,12 @@ using TabTty.Core;
 
 internal static partial class Program
 {
+    private static bool ShowsSessionFailure(TerminalTab tab, string reason) =>
+        FindControls<TextBlock>(TerminalStatusBar(tab)).Any(text => text.Text.Contains(reason));
+
     private static void ExpectSessionFailure(TerminalTab tab, string language, string reason)
     {
-        if (!FindControls<TextBlock>(TerminalStatusBar(tab)).Any(text => text.Text.Contains(reason)))
+        if (!ShowsSessionFailure(tab, reason))
             throw new InvalidOperationException($"Missing {language} localized failure in the terminal status: {reason}");
     }
 
@@ -39,8 +42,53 @@ internal static partial class Program
         finally { await app.SaveSettingsAsync(app.SettingsRevision, new(Language: original)); }
     }
 
+    private static async Task CheckRejectedTerminalInputAsync(App app, string directory, string language)
+    {
+        const int limit = 1_048_576;
+        string control = language == "ja" ? "端末に送信する文字列に制御文字が含まれています。" :
+            "Terminal input contains a control character.";
+        string size = language == "ja" ? "端末に送信する文字列がサイズの上限を超えています。" :
+            "Terminal input exceeds the size limit.";
+        string budget = language == "ja" ? "端末入力用のメモリが上限に達しました。" :
+            "The terminal input memory limit was reached.";
+        foreach (var (encoding, text, expected) in new[]
+        {
+            ("utf-8", "x\u001b", control),
+            ("utf-8", new string('a', limit + 1), size),
+            ("utf-8", new string('あ', limit / 3 + 1), size),
+            ("cp932", new string('あ', limit / 2 + 1), size),
+            ("cp932", new string('あ', 2 * limit / 3 + 1), budget),
+        })
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await using var fixture = new BroadcastFixture(app, directory);
+            var wire = new HeldBroadcastWrite();
+            wire.Finish.SetResult();
+            var profile = ConnectionProfile.CreateSerial("Input", new("COM254"), transmitEncoding: encoding);
+            var (tab, _) = fixture.Add(wire, profile);
+            fixture.Show();
+            SendText(FindControls<TerminalSurface>(tab).Single(), text);
+            // Legacy input encoding runs off the UI thread.
+            while (!ShowsSessionFailure(tab, expected))
+            {
+                if (deadline.IsCancellationRequested || wire.Started.Task.IsCompleted)
+                    throw new IOException($"Missing {language} rejection for {encoding}, {text.Length} units: {expected}");
+                await Task.Delay(10);
+            }
+
+            // Broadcast reserves its pending UTF-16 text before preparing any target.
+            app.Broadcast.Start(fixture.Host);
+            var input = new TerminalInput(TerminalInputKind.Text, text);
+            string reason = text.Length > limit ? App.Text("InputQueueFull") : expected;
+            if (await app.Broadcast.Send(fixture.Host, input, deadline.Token)! || wire.Started.Task.IsCompleted ||
+                !app.StatusReports.Pending(fixture.Host).Single().Content.Fields.Contains(
+                    new(App.Text("OperationReportReason"), reason)))
+                throw new IOException($"Incorrect {language} broadcast rejection for {encoding}, {text.Length} units.");
+        }
+    }
+
     private static Task CheckSessionErrorLocalizationAsync(App app, string directory) =>
-        WithLocalizedTabAsync(app, Path.Combine(directory, "diagnostic.ttty"), (tab, language) =>
+        WithLocalizedTabAsync(app, Path.Combine(directory, "diagnostic.ttty"), async (tab, language) =>
         {
             string textLabel = language == "ja" ? "受信文字と制御記号（Text）" : "Received text and control markers (Text)";
             string terminalLabel = language == "ja" ? "端末の表示結果（Terminal）" : "Displayed output (Terminal)";
@@ -93,7 +141,7 @@ internal static partial class Program
             }
             tab.ShowConnectionCommandFailure(new TransportClosedException());
             Expect(language == "ja" ? "端末セッションは終了しました。" : "The terminal session has ended.");
-            return Task.CompletedTask;
+            await CheckRejectedTerminalInputAsync(app, directory, language);
 
             void Expect(string reason) => ExpectSessionFailure(tab, language, reason);
         });

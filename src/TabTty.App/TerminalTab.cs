@@ -1136,7 +1136,8 @@ internal sealed partial class TerminalTab : UserControl
         if (IsExternalMacro && receive is not null) exception = receive;
         bool typedFailure = IsExternalMacro
             ? IsReceiveLoss(exception)
-            : serialFailure || exception is TerminalEngineException || SessionProtocolErrors.Code(exception) is not null;
+            : serialFailure || exception is TerminalEngineException || InputFailureKey(exception) is not null ||
+                SessionProtocolErrors.Code(exception) is not null;
         if (session?.RecordingStartFailure is { } failure)
             ShowRecordingStartFailure(failure, exception);
         else SetStatus("Failed", exception switch
@@ -1274,10 +1275,20 @@ internal sealed partial class TerminalTab : UserControl
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 
+    private static string? InputFailureKey(Exception failure) => failure switch
+    {
+        TerminalInputControlException => "TerminalInputControl",
+        TerminalInputSizeException => "TerminalInputSize",
+        TerminalInputBudgetException => "TerminalInputBudget",
+        _ => null,
+    };
+
     internal static string FailureDetail(Exception failure)
     {
         if (SessionProtocolErrors.Code(failure) is { } code)
             return Text(code.ToString());
+        if (InputFailureKey(failure) is { } key)
+            return Text(key);
         return failure switch
         {
             TerminalSession.MouseTrackingChangedException => Text("MouseTrackingChanged"),
