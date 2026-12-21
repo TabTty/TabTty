@@ -310,25 +310,34 @@ impl Port {
 
     fn pulse_event(&mut self, event: i32, value: i32) -> i32 {
         use Break::*;
+        // NativeSerialSessionWire.PulseEvent
+        const START: i32 = 1;
+        const STARTED: i32 = 2;
+        const ELAPSED: i32 = 3;
+        const FINISH: i32 = 4;
+        const CLEARED: i32 = 5;
+        const CLOSE: i32 = 6;
+        const CLOSE_RESULT: i32 = 7;
+
         const SET_BREAK: i32 = 8;
         const CLEAR_BREAK: i32 = 9;
         const DURATION_MS: i32 = 1000;
         const CLOSE_ATTEMPTS: u8 = 2;
         match (event, self.pulse, value) {
-            (1, WaitingForWrites, _) if !self.stopped && self.issued == 0 => SET_BREAK,
-            (2, WaitingForWrites, 0) => {
+            (START, WaitingForWrites, _) if !self.stopped && self.issued == 0 => SET_BREAK,
+            (STARTED, WaitingForWrites, 0) => {
                 self.pulse = Asserted { close_attempts: 0 };
                 DURATION_MS
             }
-            (3, Asserted { .. }, elapsed) if elapsed >= 0 => (DURATION_MS - elapsed).max(0),
-            (4, Asserted { .. }, _) => CLEAR_BREAK,
-            (4, _, _) | (5, Asserted { .. }, 0) => {
+            (ELAPSED, Asserted { .. }, elapsed) if elapsed >= 0 => (DURATION_MS - elapsed).max(0),
+            (FINISH, Asserted { .. }, _) => CLEAR_BREAK,
+            (FINISH, _, _) | (CLEARED, Asserted { .. }, 0) => {
                 self.pulse = Idle;
                 0
             }
-            (6, Asserted { close_attempts }, _) if self.stopped && close_attempts < CLOSE_ATTEMPTS => CLEAR_BREAK,
-            (6, _, _) if self.stopped => 0,
-            (7, Asserted { close_attempts }, _) if self.stopped && close_attempts < CLOSE_ATTEMPTS => {
+            (CLOSE, Asserted { close_attempts }, _) if self.stopped && close_attempts < CLOSE_ATTEMPTS => CLEAR_BREAK,
+            (CLOSE, _, _) if self.stopped => 0,
+            (CLOSE_RESULT, Asserted { close_attempts }, _) if self.stopped && close_attempts < CLOSE_ATTEMPTS => {
                 if value == 0 {
                     self.pulse = Idle;
                     return 0;
@@ -351,11 +360,13 @@ impl Drop for Issued<'_> {
 
 #[no_mangle]
 pub extern "C" fn tc_serial_break_gate(gate: &WriteGate, event: u32) -> i32 {
+    const REQUEST: u32 = 1;
+    const CHECK_DRAINED: u32 = 2;
     let mut port = gate.0.lock().unwrap_or_else(|e| e.into_inner());
     match event {
-        1 if port.stopped => return -2,
-        1 if port.can_write() => port.pulse = Break::WaitingForWrites,
-        2 => (),
+        REQUEST if port.stopped => return -2,
+        REQUEST if port.can_write() => port.pulse = Break::WaitingForWrites,
+        CHECK_DRAINED => (),
         _ => return -1,
     }
     (port.issued == 0) as i32
