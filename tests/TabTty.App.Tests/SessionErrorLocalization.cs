@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using TabTty.App;
@@ -45,6 +46,7 @@ internal static partial class Program
     private static async Task CheckRejectedTerminalInputAsync(App app, string directory, string language)
     {
         const int limit = 1_048_576;
+        const int firstOverEchoBudget = 2 * limit / 3 + 1; // Each あ takes three UTF-8 echo bytes.
         string control = language == "ja" ? "端末に送信する文字列に制御文字が含まれています。" :
             "Terminal input contains a control character.";
         string size = language == "ja" ? "端末に送信する文字列がサイズの上限を超えています。" :
@@ -60,9 +62,9 @@ internal static partial class Program
             ("utf-8", "x\u001b", control, control),
             ("utf-8", new string('a', limit + 1), size, queue),
             ("utf-8", new string('あ', limit / 3 + 1), size, size),
-            ("utf-8", new string('あ', 699_051), size, budget),
+            ("utf-8", new string('あ', firstOverEchoBudget), size, budget),
             ("cp932", new string('あ', limit / 2 + 1), size, size),
-            ("cp932", new string('あ', 699_051), budget, budget),
+            ("cp932", new string('あ', firstOverEchoBudget), budget, budget),
             ("cp932", "😀", unencodable, unencodable),
             ("cp932", "\ud800", unencodable, unencodable),
             ("utf-8", "\ud800", unencodable, unencodable),
@@ -110,17 +112,26 @@ internal static partial class Program
         {
             foreach (var secret in await response ?? []) secret.Dispose();
         }
-        catch (Exception error) when (error is ArgumentException or IOException)
+        catch (EncoderFallbackException error)
         {
+            const string diagnostic = "The SSH authentication input contains invalid characters.";
+            if (error.Message != diagnostic || error.InnerException is not null || error.ParamName is not null ||
+                error.CharUnknown != '\0' || error.CharUnknownHigh != '\0' || error.CharUnknownLow != '\0' ||
+                error.Index != 0 || error.IsUnknownSurrogate() || error.Data.Count != 1 ||
+                SessionProtocolErrors.Code(error) != SessionProtocolError.SshAuthenticationInputEncoding)
+                throw new IOException("Unexpected SSH input encoding diagnostic or character details.");
+
             tab.ShowConnectionFailure(error, false);
-            string expected = language == "ja" ? "SSH 認証の入力に無効な文字が含まれています。" :
-                "The SSH authentication input contains invalid characters.";
+            string expected = language == "ja" ? "SSH 認証の入力に無効な文字が含まれています。" : diagnostic;
             ExpectSessionFailure(tab, language, expected);
             using var cleared = answer.SecurePassword;
-            if (cleared.Length != 0 || TerminalTab.FailureDetail(error) != expected ||
-                error.InnerException is not null || error.Message.Contains("fixture"))
+            if (cleared.Length != 0 || TerminalTab.FailureDetail(error) != expected)
                 throw new IOException("Invalid SSH input was retained or exposed.");
             return;
+        }
+        catch (Exception)
+        {
+            throw new IOException("Unexpected exception type for invalid SSH input.");
         }
         throw new IOException("The SSH prompt accepted invalid Unicode.");
     }
@@ -180,7 +191,7 @@ internal static partial class Program
             tab.ShowConnectionCommandFailure(new TransportClosedException());
             Expect(language == "ja" ? "端末セッションは終了しました。" : "The terminal session has ended.");
             await CheckSshAnswerEncodingAsync(app, tab, language);
-            var unrelated = new System.Text.EncoderFallbackException("Unrelated conversion failure.");
+            var unrelated = new EncoderFallbackException("Unrelated conversion failure.");
             if (TerminalTab.FailureDetail(unrelated) != unrelated.Message)
                 throw new IOException("An unrelated encoding failure was classified as terminal input.");
             await CheckRejectedTerminalInputAsync(app, directory, language);
