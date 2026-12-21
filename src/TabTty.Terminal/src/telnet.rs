@@ -551,8 +551,12 @@ mod send_tests {
         let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
         let mut reply = Vec::new();
         unsafe {
-            assert_eq!(tc_telnet_receive(p, input.as_ptr(), input.len() as i32,
+            let bytes = if input.is_empty() { std::ptr::null() } else { input.as_ptr() };
+            assert_eq!(tc_telnet_receive(p, bytes, input.len() as i32,
                 payload.as_mut_ptr(), events.as_mut_ptr(), &mut result), status);
+            assert!(result.body as usize <= payload.len());
+            assert!(result.event_count as usize <= events.len());
+            assert!(result.reply_len >= 0);
             if result.reply_len > 0 {
                 reply.extend_from_slice(slice::from_raw_parts(result.reply, result.reply_len as usize));
             }
@@ -669,68 +673,54 @@ mod send_tests {
 
     #[test]
     fn ordered_events_keep_echo_boundaries_and_flush_cr_even_on_truncated_iac() {
-        unsafe {
-            let p = tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0);
-            let bytes = b"A\xff\xfb\x01B\xff\xff\xff\xfc\x01C\r\xff";
-            let mut body = [0; 16];
-            let mut events = [0i32; MAX_EVENTS];
-            let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
-            assert_eq!(tc_telnet_receive(&mut *p, bytes.as_ptr(), bytes.len() as i32,
-                body.as_mut_ptr(), events.as_mut_ptr(), &mut result), 0);
-            assert_eq!(&events[..result.event_count as usize], &[1, REMOTE_ECHO_ON, 2, REMOTE_ECHO_OFF, 1]);
-            assert_eq!(&body[..result.body as usize], b"AB\xffC");
-            // Negotiation has finished, but delivery reaches each run separately.
-            assert_eq!(tc_telnet_remote_echo(&*p), 0);
-            let mut session = Session::default();
-            let mut local_echo = Vec::new();
-            collect_echo_decisions(&mut session, &events[..result.event_count as usize], &mut local_echo);
-            assert_eq!(local_echo, [1, 0, 1]);
-            assert_eq!(tc_telnet_receive(&mut *p, std::ptr::null(), 0,
-                body.as_mut_ptr(), events.as_mut_ptr(), &mut result), -6);
-            assert_eq!(&events[..result.event_count as usize], &[1]);
-            assert_eq!(&body[..result.body as usize], b"\r");
-            assert_eq!(tc_telnet_receive(&mut *p, std::ptr::null(), 0,
-                body.as_mut_ptr(), events.as_mut_ptr(), &mut result), -6);
-            assert_eq!(result.body, 0);
-            tc_negotiation_drop(p);
-        }
+        let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0)) };
+        let bytes = b"A\xff\xfb\x01B\xff\xff\xff\xfc\x01C\r\xff";
+        let data = receive(&mut p, bytes, 0);
+        assert_eq!(data.events, [1, REMOTE_ECHO_ON, 2, REMOTE_ECHO_OFF, 1]);
+        assert_eq!(data.payload, b"AB\xffC");
+        // Negotiation has finished, but delivery reaches each run separately.
+        assert_eq!(tc_telnet_remote_echo(&p), 0);
+        let mut session = Session::default();
+        let mut local_echo = Vec::new();
+        collect_echo_decisions(&mut session, &data.events, &mut local_echo);
+        assert_eq!(local_echo, [1, 0, 1]);
+        let eof = receive(&mut p, &[], -6);
+        assert_eq!(eof.events, [1]);
+        assert_eq!(eof.payload, b"\r");
+        assert!(receive(&mut p, &[], -6).payload.is_empty());
     }
 
     #[test]
     fn ordered_receive_counts_changes_independently_of_payload_runs() {
-        unsafe {
-            for interleaved in [false, true] {
-                for overflow in [false, true] {
-                    let p = tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0);
-                    let mut input = Vec::new();
-                    let mut expected = Vec::new();
-                    for _ in 0..128 {
-                        for (verb, event) in [(WILL, REMOTE_ECHO_ON), (WONT, REMOTE_ECHO_OFF)] {
-                            if interleaved {
-                                input.push(b'A');
-                                expected.push(1);
-                            }
-                            input.extend([IAC, verb, ECHO]);
-                            expected.push(event);
+        for interleaved in [false, true] {
+            for overflow in [false, true] {
+                let mut p = unsafe { Box::from_raw(tc_negotiation_new(b"x".as_ptr(), 1, 80, 24, 0)) };
+                let mut input = Vec::new();
+                let mut expected = Vec::new();
+                for _ in 0..128 {
+                    for (verb, event) in [(WILL, REMOTE_ECHO_ON), (WONT, REMOTE_ECHO_OFF)] {
+                        if interleaved {
+                            input.push(b'A');
+                            expected.push(1);
                         }
+                        input.extend([IAC, verb, ECHO]);
+                        expected.push(event);
                     }
-                    if overflow { input.extend([13, IAC, WILL, ECHO]); }
-                    expected.push(if overflow { 1 } else { 0 });
-                    let mut body = vec![0; input.len() + 1];
-                    let mut events = [0; MAX_EVENTS];
-                    let mut result = ResultInfo { body: 0, event_count: 0, reply_len: 0, reply: std::ptr::null() };
-                    let status = tc_telnet_receive(&mut *p, input.as_ptr(), input.len() as i32,
-                        body.as_mut_ptr(), events.as_mut_ptr(), &mut result);
-                    assert_eq!(status, if overflow { -2 } else { 0 });
-                    assert_eq!(&events[..result.event_count as usize], expected);
-                    assert_eq!(result.reply_len, if overflow { 0 } else { 768 });
-                    assert_eq!(result.body, 256 * interleaved as i32 + overflow as i32);
-                    if overflow { assert_eq!(body[result.body as usize - 1], 13); }
-                    assert_eq!(tc_telnet_receive(&mut *p, std::ptr::null(), 0,
-                        body.as_mut_ptr(), std::ptr::null_mut(), &mut result), 0);
-                    assert_eq!((result.body, result.event_count, result.reply_len), (0, 0, 0));
-                    tc_negotiation_drop(p);
                 }
+                if overflow { input.extend([13, IAC, WILL, ECHO]); }
+                expected.push(if overflow { 1 } else { 0 });
+                let data = receive(&mut p, &input, if overflow { -2 } else { 0 });
+                assert_eq!(data.events, expected);
+                assert_eq!(data.reply.len(), if overflow { 0 } else { 768 });
+                let mut payload = vec![b'A'; if interleaved { 256 } else { 0 }];
+                if overflow { payload.push(13); }
+                assert_eq!(data.payload, payload);
+
+                // An EOF without an event buffer must report no events, even an empty run.
+                let mut result = ResultInfo { body: -1, event_count: -1, reply_len: -1, reply: std::ptr::null() };
+                assert_eq!(unsafe { tc_telnet_receive(&mut p, std::ptr::null(), 0,
+                    &mut 0, std::ptr::null_mut(), &mut result) }, 0);
+                assert_eq!((result.body, result.event_count, result.reply_len), (0, 0, 0));
             }
         }
     }
