@@ -611,17 +611,13 @@ pub(super) fn normal(
             cursor.place(build.placed + cursor.source.row - materialized, cursor.source.column, false);
         }
     }
-    let retired = build.placed - build.result.rows.len();
+    let removed = RemovedRows(build.placed - build.result.rows.len());
     let [active, saved_cursor] = build.cursors.map(|cursor| cursor.and_then(|cursor| cursor.mapped));
     let active = active.ok_or(5)?;
-    build.result.cursor_retained = active.row >= retired;
-    build.result.cursor = CursorAnchor { row: active.row.saturating_sub(retired), ..active };
-    let map_retained = |saved: Option<CursorAnchor>| saved.filter(|saved| saved.row >= retired)
-        .map(|saved| CursorAnchor { row: saved.row - retired, ..saved });
-    build.result.saved_cursor = map_retained(saved_cursor);
-    build.result.cluster = build.result.cluster.and_then(|mut cluster| {
-        cluster.row = cluster.row.checked_sub(retired)?;
-        Some(cluster)
-    });
+    let retained = removed.cursor(active);
+    build.result.cursor_retained = retained.is_some();
+    build.result.cursor = retained.unwrap_or(CursorAnchor { row: 0, ..active });
+    build.result.saved_cursor = saved_cursor.and_then(|saved| removed.cursor(saved));
+    build.result.cluster = build.result.cluster.and_then(|cell| removed.cell(cell));
     Ok(build.result)
 }

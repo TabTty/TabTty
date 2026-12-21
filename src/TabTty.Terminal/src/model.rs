@@ -436,6 +436,11 @@ impl LogicalPosition {
     fn start(id: i64) -> Self { Self { id, utf16: 0, stored: 0 } }
 }
 
+struct StoredOffset {
+    index: usize,
+    boundary: bool,
+}
+
 struct Row {
     id: i64,
     logical: LogicalPosition,
@@ -852,34 +857,25 @@ impl Row {
             state: ROW_DIRTY,
         }
     }
-    fn recycle(&mut self, id: i64) {
-        self.id = id;
-        self.logical = LogicalPosition::start(id);
-        self.entry_revision = 0;
-        self.break_revision = 0;
-        self.revision = 1;
-        self.content_revision = 1;
-        self.tab_revision = 0;
+    fn into_spare(mut self) -> Self {
         self.cells.clear();
-        self.graphics = GraphicColumns::default();
-        self.positioned_wrap_anchors = PositionedWrapAnchors::default();
-        self.positioned_graphic_query.set(Default::default());
         self.arena.clear();
         self.plain.clear();
-        self.display_padding = 0;
-        self.positions = Vec::new();
         self.tabs.clear();
         if let Some(formats) = &mut self.formats {
             formats.views.clear();
             formats.flags.clear();
             formats.positioned = 0;
         }
-        self.wrapped_columns = 0;
-        self.display_wrap_columns = 0;
-        self.recorded_wrap_padding = 0..0;
-        self.promoted_padding = false;
-        self.soft = false;
-        self.state = ROW_DIRTY;
+        // Retain the reusable buffers, but release the position table.
+        Self {
+            cells: self.cells,
+            arena: self.arena,
+            plain: self.plain,
+            tabs: self.tabs,
+            formats: self.formats,
+            ..Self::new(0, 0)
+        }
     }
     fn dirty(&self) -> bool { self.state & ROW_DIRTY != 0 }
     fn bytes(&self) -> usize {
@@ -1919,17 +1915,37 @@ impl Row {
         &self.plain[..self.plain.len() - self.history_padding()]
     }
 
+    // An interior offset belongs to the character spanning it. Compact rows
+    // have one stored character and one display cell per UTF-16 unit.
+    fn stored_at(&self, offset: usize) -> StoredOffset {
+        if self.positions.is_empty() { return StoredOffset { index: offset, boundary: true }; }
+        let index = self.positions.partition_point(|pos| pos.end as usize <= offset);
+        let boundary = self.positions.get(index).map_or(true, |pos| pos.start as usize == offset);
+        StoredOffset { index, boundary }
+    }
+
     fn stored_before(&self, offset: usize) -> usize {
-        if self.positions.is_empty() { return offset; }
-        self.positions.partition_point(|pos| (pos.start as usize) < offset)
+        let at = self.stored_at(offset);
+        at.index + usize::from(!at.boundary)
+    }
+
+    fn column_and_format(&self, offset: usize) -> (u16, Option<u16>) {
+        let index = self.stored_at(offset).index;
+        let Some(pos) = self.positions.get(index) else {
+            let column = if self.positions.is_empty() { offset } else { self.history_columns() };
+            return (column as u16, None);
+        };
+        let format = (pos.width == 0).then(|| {
+            let first = self.positions[..index].partition_point(|item| item.column < pos.column);
+            (index - first) as u16
+        });
+        (pos.column, format)
     }
 
     fn spans(&self, from: usize, to: usize) -> impl DoubleEndedIterator<Item = Range<usize>> + '_ {
-        let first = if self.positions.is_empty() { from }
-            else { self.positions.partition_point(|pos| pos.end as usize <= from) };
+        let first = self.stored_at(from).index;
         (first..self.stored_before(to)).map(move |index| {
-            if self.positions.is_empty() { return index..index + 1; }
-            let pos = &self.positions[index];
+            let Some(pos) = self.positions.get(index) else { return index..index + 1; };
             from.max(pos.start as usize)..to.min(pos.end as usize)
         })
     }
@@ -2193,6 +2209,17 @@ impl PreviousGraphic {
     }
 
     fn spelling(&self) -> &[u32] { &self.prefix[..self.len] }
+
+    // Take a copy before the first write can change this source's graphic.
+    fn repeat(self, count: usize, mut write: impl FnMut(u32) -> Result<(), i32>) -> Result<(), i32> {
+        if self.len == 0 { return Ok(()); }
+        for _ in 0..count {
+            for &scalar in self.spelling() {
+                write(scalar)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -2382,16 +2409,20 @@ impl SavedPosition {
     fn screen_anchor(self, archived: usize) -> CursorAnchor {
         CursorAnchor { row: archived + self.screen.row, ..self.screen }
     }
+}
 
-    fn discard_archive(&mut self) {
-        self.archive_lost |= self.archived.take().is_some();
+#[derive(Clone, Copy)]
+struct RemovedRows(usize);
+
+impl RemovedRows {
+    fn row(self, row: usize) -> Option<usize> { row.checked_sub(self.0) }
+
+    fn cursor(self, cursor: CursorAnchor) -> Option<CursorAnchor> {
+        Some(CursorAnchor { row: self.row(cursor.row)?, ..cursor })
     }
 
-    fn retire_front(&mut self) {
-        if let Some(saved) = &mut self.archived {
-            if saved.anchor.row == 0 { self.discard_archive(); }
-            else { saved.anchor.row -= 1; }
-        }
+    fn cell(self, cell: CellAnchor) -> Option<CellAnchor> {
+        Some(CellAnchor { row: self.row(cell.row)?, ..cell })
     }
 }
 
@@ -2464,8 +2495,38 @@ pub struct PreparedResize {
 enum ResizePage {
     Unchanged,
     Alternate,
-    HeightOnly,
+    HeightOnly(HeightPlacement),
     Normal(reflow::Reflow),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NormalResize {
+    Unchanged,
+    HeightOnly(HeightPlacement),
+    Reflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeightPlacement {
+    visible: usize,
+    archived: usize,
+    into_history: usize,
+    returned: usize,
+}
+
+impl HeightPlacement {
+    fn new(history: usize, screen: usize, height: usize) -> Self {
+        let total = history + screen;
+        let visible = total.min(height);
+        Self {
+            visible,
+            archived: total - visible,
+            into_history: screen.saturating_sub(visible),
+            returned: visible.saturating_sub(screen),
+        }
+    }
+
+    fn moves_rows(self) -> bool { self.into_history != 0 || self.returned != 0 }
 }
 impl Default for PreparedOperation {
     fn default() -> Self {
@@ -2694,20 +2755,22 @@ impl Model {
         result.update_accounting();
         result
     }
-    fn owned(&self) -> u64 {
-        (size_of::<Self>()
+    #[cfg(test)]
+    fn owned(&self) -> u64 { self.storage().0 }
+
+    fn storage(&self) -> (u64, u64) {
+        let pages = [&self.parked, &self.alternate].into_iter().flatten();
+        let mut cells = self.history.cell_capacity();
+        let mut buffers = 0;
+        for row in self.screen.iter().chain(&self.spares).chain(pages.clone().flat_map(|page| &page.screen)) {
+            buffers += row.bytes();
+            cells += row.cells.capacity() as u64;
+        }
+        let owned = (size_of::<Self>()
             + row_ring_bytes(&self.screen)
             + self.spares.capacity() * size_of::<Row>()
-            + self.screen.iter().map(Row::bytes).sum::<usize>()
-            + self.spares.iter().map(Row::bytes).sum::<usize>()
-            + [&self.parked, &self.alternate]
-                .into_iter()
-                .flatten()
-                .map(|page| {
-                    row_ring_bytes(&page.screen)
-                        + page.screen.iter().map(Row::bytes).sum::<usize>()
-                })
-                .sum::<usize>()
+            + buffers
+            + pages.map(|page| row_ring_bytes(&page.screen)).sum::<usize>()
             + self.cluster.capacity() * 4
             + self
                 .sources
@@ -2720,7 +2783,8 @@ impl Model {
             + self.replies.capacity()
             + self.view_rows.capacity() * size_of::<RowView>()) as u64
             + self.decoder_workspace
-            + self.history.owned_bytes(self.retained)
+            + self.history.owned_bytes(self.retained);
+        (owned, cells)
     }
 
     #[cfg(windows)]
@@ -2734,15 +2798,8 @@ impl Model {
     }
     fn update_accounting(&mut self) {
         self.invalidate_prepared();
-        let cells = self.history.cell_capacity()
-            + self
-                .screen
-                .iter()
-                .chain(self.spares.iter())
-                .chain([&self.parked, &self.alternate].into_iter().flatten().flat_map(|page| &page.screen))
-                .map(|r| r.cells.capacity() as u64)
-                .sum::<u64>();
-        self.set_accounting(self.owned(), cells * (64 - size_of::<CellView>() as u64));
+        let (owned, cells) = self.storage();
+        self.set_accounting(owned, cells * (64 - size_of::<CellView>() as u64));
     }
     fn set_accounting(&mut self, owned: u64, cell_overhead: u64) {
         account(self.accounted, owned);
@@ -2960,7 +3017,7 @@ impl Model {
     }
 
     pub fn prepare_resize(&self, columns: usize, rows: usize) -> Result<PreparedResize, i32> {
-        let (rows, required) = self.resize_estimate(columns, rows);
+        let (rows, required, placement) = self.resize_estimate(columns, rows);
         if required > self.limit {
             return Err(5);
         }
@@ -2968,8 +3025,8 @@ impl Model {
             ResizePage::Unchanged
         } else if self.parked.is_some() {
             ResizePage::Alternate
-        } else if columns == self.columns {
-            ResizePage::HeightOnly
+        } else if let Some(placement) = placement {
+            ResizePage::HeightOnly(placement)
         } else {
             ResizePage::Normal(reflow::normal(
                 self,
@@ -2998,7 +3055,7 @@ impl Model {
         }
         self.clear_effects();
         let placement_changed = !self.terminal_threshold_deferred || match &plan.page {
-            ResizePage::HeightOnly => (self.history.len() + self.screen.len()).saturating_sub(plan.rows) != self.history.len(),
+            ResizePage::HeightOnly(placement) => placement.moves_rows(),
             ResizePage::Normal(reflow) => {
                 let current = self.history.iter().chain(&self.screen);
                 let placed = |(_, row): &(usize, &Row)| row.soft || row.has_text_content();
@@ -3013,7 +3070,7 @@ impl Model {
         match plan.page {
             ResizePage::Unchanged => return Ok(()),
             ResizePage::Alternate => { self.clip_alternate(self.columns, plan.columns, plan.rows); }
-            ResizePage::HeightOnly => self.resize_normal_height(plan.rows),
+            ResizePage::HeightOnly(placement) => self.resize_normal_height(plan.rows, placement),
             ResizePage::Normal(reflow) => { self.apply_reflow(reflow, plan.columns, plan.rows); }
         }
         // Only a terminal resize resets the scrolling region. An inactive
@@ -3037,29 +3094,27 @@ impl Model {
         self.resize_estimate(columns, rows).1
     }
 
-    fn resize_estimate(&self, columns: usize, rows: usize) -> (usize, u64) {
+    fn resize_estimate(&self, columns: usize, rows: usize) -> (usize, u64, Option<HeightPlacement>) {
         let rows = rows.min(self.retained);
-        (rows, self.resize_cost(columns, rows))
-    }
-
-    fn resize_cost(&self, columns: usize, rows: usize) -> u64 {
         let staged = self.quota + size_of::<crate::ResizePlan>() as u64;
         if columns == self.columns && rows == self.screen_rows || self.parked.is_some() {
-            return staged;
+            return (rows, staged, None);
         }
         if columns == self.columns {
-            let history_after = (self.history.len() + self.screen.len()).saturating_sub(rows);
+            let placement = HeightPlacement::new(self.history.len(), self.screen.len(), rows);
             let can_capture = self.recording_terminal() && self.terminal_threshold != 0
                 && self.terminal_pending_bound > self.terminal_threshold
-                && (!self.terminal_threshold_deferred || history_after != self.history.len());
+                && (!self.terminal_threshold_deferred || placement.moves_rows());
             let effect = if can_capture { self.height_resize_terminal_growth() } else { 0 };
-            return staged + self.normal_height_growth(&self.screen, rows) + effect;
+            let required = staged + self.normal_height_growth(&self.screen, placement) + effect;
+            return (rows, required, Some(placement));
         }
         let delivery = if self.recording_terminal() && (self.history.terminal_pending().1 != 0
             || self.screen.iter().any(|row| row.terminal_pending().1 != 0)) {
             self.terminal_log.peak_growth(RECORDING_EFFECT_LIMIT)
         } else { 0 };
-        self.reflow_required(&self.screen, columns) + size_of::<crate::ResizePlan>() as u64 + delivery
+        let required = self.reflow_required(&self.screen, columns) + size_of::<crate::ResizePlan>() as u64 + delivery;
+        (rows, required, None)
     }
 
     fn height_resize_terminal_growth(&self) -> u64 {
@@ -3072,10 +3127,7 @@ impl Model {
         self.terminal_log.peak_growth(bytes as usize)
     }
 
-    fn normal_height_growth(&self, screen: &VecDeque<Row>, rows: usize) -> u64 {
-        let total = self.history.len() + screen.len();
-        let visible = total.min(rows);
-        let archived = total - visible;
+    fn normal_height_growth(&self, screen: &VecDeque<Row>, placement: HeightPlacement) -> u64 {
         let growth = |needed: usize, capacity: usize| {
             if needed > capacity {
                 (needed + 1).next_power_of_two().max(capacity * 2) * size_of::<Row>()
@@ -3083,7 +3135,7 @@ impl Model {
                 0
             }
         };
-        let transferred = screen.iter().take(archived.saturating_sub(self.history.len()));
+        let transferred = screen.iter().take(placement.into_history);
         let index_growth = if self.history.index_is_current() {
             transferred
                 .filter(|row| row.dirty())
@@ -3092,30 +3144,29 @@ impl Model {
         } else {
             0
         };
-        growth(visible, screen.capacity()) as u64 + growth(archived, self.history.capacity()) as u64 + index_growth
+        growth(placement.visible, screen.capacity()) as u64
+            + growth(placement.archived, self.history.capacity()) as u64 + index_growth
     }
 
-    fn resize_normal_height(&mut self, rows: usize) {
+    fn resize_normal_height(&mut self, rows: usize, placement: HeightPlacement) {
         let cursor = self.reflow_cursor();
         let cluster = self.reflow_cluster();
         let saved_cursor = self.saved_resize_position();
-        let archived = (self.history.len() + self.screen.len()).saturating_sub(rows);
-        let moved_into_history = archived.saturating_sub(self.history.len());
-        let returned = self.history.len().saturating_sub(archived);
+        let HeightPlacement { into_history, returned, .. } = placement;
         let index_is_current = self.history.index_is_current();
         // Reserve the final destination while its old buffer is still
         // charged. Intermediate growth can exceed the resize reservation.
-        if moved_into_history != 0 { Row::mark_history_tails(&mut self.screen); }
+        if into_history != 0 { Row::mark_history_tails(&mut self.screen); }
         self.screen.reserve(returned);
-        self.history.reserve_rows(moved_into_history);
-        while self.history.len() < archived {
+        self.history.reserve_rows(into_history);
+        for _ in 0..into_history {
             self.history.push(self.screen.pop_front().unwrap());
         }
-        while self.history.len() > archived {
+        for _ in 0..returned {
             self.screen.push_front(self.history.pop_back().unwrap());
         }
         if index_is_current {
-            self.history.index_rows(moved_into_history);
+            self.history.index_rows(into_history);
         }
         self.screen_rows = rows;
         self.place_reflow_cursor(cursor, true);
@@ -3207,20 +3258,13 @@ impl Model {
     }
 
     fn reflow_required(&self, screen: &VecDeque<Row>, columns: usize) -> u64 {
-        let content = self
-            .history
-            .iter()
-            .chain(screen)
-            .map(|r| r.reflow_columns() + r.format_units())
-            .sum::<usize>();
+        let (mut content, mut copy) = (0, 0);
+        for row in self.history.iter().chain(screen) {
+            content += row.reflow_columns() + row.format_units();
+            copy += row.bytes();
+        }
         let fragments = (self.history.len() + screen.len() + 2 + content / (columns - 1))
             .min(self.retained + 1);
-        let copy = self
-            .history
-            .iter()
-            .chain(screen)
-            .map(Row::bytes)
-            .sum::<usize>();
         self.quota
             + (copy as u64 * 6)
             + (fragments as u64 * (columns as u64 * 96 + 512))
@@ -3901,18 +3945,11 @@ impl Model {
             Unit::Escape(command) => return self.escape(command),
             Unit::Modes(modes, set, _) => return self.apply_modes(modes, set),
             Unit::Csi(Csi::Repeat(count), _) => {
-                let mut spelling = [0; 256];
-                let spelling = copy_graphic(source.previous.spelling(), &mut spelling);
-                if spelling.is_empty() {
-                    return Ok(());
-                }
-                for _ in 0..count {
-                    for &scalar in spelling {
-                        self.print(source, scalar)?;
-                        self.clear_terminal_retirement_flags();
-                    }
-                }
-                return Ok(());
+                return source.previous.repeat(count, |scalar| {
+                    self.print(source, scalar)?;
+                    self.clear_terminal_retirement_flags();
+                    Ok(())
+                });
             }
             Unit::Csi(command, _) => {
                 return self.csi(command);
@@ -3920,36 +3957,22 @@ impl Model {
             Unit::Control => {}
             Unit::Graphic => return self.print(source, c),
         }
-        if control_clears_archived_cursor(c) {
+        if matches!(c, 8 | 9 | 13) {
             self.clear_archived_anchors();
+            self.cluster_row = 0;
+            self.wrap_pending = false;
         }
         match c {
-            13 => {
-                self.cluster_row = 0;
-                self.column = 0;
-                self.wrap_pending = false;
-                return Ok(());
-            }
-            8 => {
-                self.cluster_row = 0;
-                self.column = self.column.saturating_sub(1);
-                self.wrap_pending = false;
-                return Ok(());
-            }
+            13 => self.column = 0,
+            8 => self.column = self.column.saturating_sub(1),
             9 => {
-                self.cluster_row = 0;
-                let next = self.next_tab(self.column);
-                if next == self.column {
-                    self.wrap_pending = false;
-                    return Ok(());
-                }
+                let next = next_tab_stop(self.column, self.columns, &self.tab_stops);
+                if next == self.column { return Ok(()); }
                 self.ensure_cursor();
                 let recording = self.recording_terminal() && self.parked.is_none();
                 let wrote_tab = self.screen[self.cursor_row].add_tab(self.column, next, recording);
                 if recording && wrote_tab { self.check_terminal_threshold(next - self.column); }
                 self.column = next;
-                self.wrap_pending = false;
-                return Ok(());
             }
             10 | 11 | 12 => {
                 if c == 10 && self.recording_terminal() && self.parked.is_none() {
@@ -4216,7 +4239,8 @@ impl Model {
     fn new_row(&mut self) -> Row {
         let id = next_row_id();
         if let Some(mut row) = self.spares.pop() {
-            row.recycle(id);
+            row.id = id;
+            row.logical = LogicalPosition::start(id);
             row
         } else {
             Row::new(id, self.columns)
@@ -4231,14 +4255,15 @@ impl Model {
     }
     fn advance(&mut self, soft: bool) {
         self.ensure_cursor();
-        let motion = downward_motion(self.cursor_row, self.margin_bottom, self.screen_rows, 1);
-        if soft && motion.scrolls == 0 && motion.row == self.cursor_row {
+        let scroll = self.cursor_row == self.margin_bottom;
+        let at_edge = self.cursor_row + 1 == self.screen_rows;
+        if soft && !scroll && at_edge {
             // The write resumes at column zero of the same physical row.
             // Keep its recorded text and boundary attached to that row.
             return;
         }
         let shift = if soft { RowShift::Wrap } else { RowShift::Scroll };
-        if soft && motion.scrolls != 0 && self.parked.is_none() && self.recording_terminal()
+        if soft && scroll && self.parked.is_none() && self.recording_terminal()
             && !shift.archives(self.margin_top, self.margin_bottom, self.screen_rows, false)
         {
             // Freeze the suffix's line before the wrap redirects the bottom
@@ -4251,13 +4276,13 @@ impl Model {
             row.keep_interior_wrap_padding(self.column + usize::from(self.wrap_pending), 0, false);
         }
         let empty_fragment = !self.screen[self.cursor_row].has_history_content();
-        let joining = soft && !self.screen[self.cursor_row].soft && motion.scrolls == 0 && self.parked.is_none();
+        let joining = soft && !scroll && !self.screen[self.cursor_row].soft && self.parked.is_none();
         let cut = !soft && self.screen[self.cursor_row].soft;
         let row = &mut self.screen[self.cursor_row];
         let transition = if soft { row.wrap(self.column, self.content_stamp) }
             else { row.hard_break(self.content_stamp) };
         if joining {
-            if let Some(next) = self.screen.get(motion.row) { self.history.record_join(next.id); }
+            if let Some(next) = self.screen.get(self.cursor_row + 1) { self.history.record_join(next.id); }
         }
         if soft && empty_fragment { self.mark_preceding_gap_interior(); }
         else if cut {
@@ -4266,16 +4291,15 @@ impl Model {
             Row::stamp_following_item(&mut self.screen, self.cursor_row + 1, self.content_stamp);
             self.update_history_tails(self.cursor_row..self.cursor_row);
         }
-        if motion.scrolls != 0 {
+        if scroll {
             self.scroll_region(self.margin_top, self.margin_bottom, 1, false, shift);
-        } else if motion.row != self.cursor_row {
-            self.cursor_row = motion.row;
-            self.ensure_cursor();
-        }
-        if motion.scrolls == 0 {
-            self.apply_row_advance(self.history.len() + self.cursor_row, transition);
-        } else {
             transition.apply(&mut self.screen[self.cursor_row]);
+        } else {
+            if !at_edge {
+                self.cursor_row += 1;
+                self.ensure_cursor();
+            }
+            self.apply_row_advance(self.history.len() + self.cursor_row, transition);
         }
     }
 
@@ -4349,6 +4373,18 @@ impl Model {
         self.wrap_pending = false;
     }
 
+    fn adjust_retained_positions(&mut self, removed: RemovedRows) {
+        self.projected_cursor = self.projected_cursor.and_then(|cursor| removed.cursor(cursor));
+        self.archived_cluster = self.archived_cluster.and_then(|cell| removed.cell(cell));
+        if let Some(saved) = &mut self.saved.normal.position {
+            if let Some(archived) = saved.archived {
+                saved.archived = removed.cursor(archived.anchor)
+                    .map(|anchor| RetainedCursor { anchor, ..archived });
+                saved.archive_lost = saved.archived.is_none();
+            }
+        }
+    }
+
     fn retire(&mut self) {
         if self.parked.is_some() {
             return;
@@ -4357,19 +4393,10 @@ impl Model {
             if self.history.is_empty() {
                 break;
             }
-            let mut old = self.history.pop_front(self.screen.front_mut()).unwrap();
-            if let Some(saved) = &mut self.saved.normal.position { saved.retire_front(); }
-            self.projected_cursor = self.projected_cursor.and_then(|mut cursor| {
-                cursor.row = cursor.row.checked_sub(1)?;
-                Some(cursor)
-            });
-            self.archived_cluster = self.archived_cluster.and_then(|mut anchor| {
-                anchor.row = anchor.row.checked_sub(1)?;
-                Some(anchor)
-            });
+            let old = self.history.pop_front(self.screen.front_mut()).unwrap();
+            self.adjust_retained_positions(RemovedRows(1));
             if self.spares.len() < 2 {
-                old.recycle(0);
-                self.spares.push(old);
+                self.spares.push(old.into_spare());
             }
         }
     }
@@ -4380,10 +4407,6 @@ impl Model {
         } else {
             &self.screen[index - self.history.len()]
         }
-    }
-
-    fn next_tab(&self, column: usize) -> usize {
-        next_tab_stop(column, self.columns, &self.tab_stops)
     }
 
     fn capture_position(&self) -> SavedPosition {
@@ -4618,13 +4641,7 @@ impl Model {
             }
             Edit::ClearScrollback => {
                 if self.parked.is_none() {
-                    let removed = self.history.len();
-                    self.projected_cursor = self.projected_cursor.and_then(|mut cursor| {
-                        cursor.row = cursor.row.checked_sub(removed)?;
-                        Some(cursor)
-                    });
-                    if let Some(saved) = &mut self.saved.normal.position { saved.discard_archive(); }
-                    self.archived_cluster = None;
+                    self.adjust_retained_positions(RemovedRows(self.history.len()));
                     self.history.clear(self.screen.front_mut());
                 }
                 return;
@@ -5237,9 +5254,20 @@ impl Model {
         }
         Ok(required)
     }
+    fn parked_resize(&self, page: &Page) -> NormalResize {
+        if page.columns != self.columns {
+            NormalResize::Reflow
+        } else if page.rows != self.screen_rows {
+            NormalResize::HeightOnly(HeightPlacement::new(self.history.len(), page.screen.len(), self.screen_rows))
+        } else {
+            // An unfilled page does not pull in history without a resize.
+            NormalResize::Unchanged
+        }
+    }
+
     // Only the selected page can receive a mark. A parked normal page
     // catches up with a resize on its first return, before the next write.
-    fn format_capacity(&self, alternate: bool) -> usize {
+    fn format_capacity(&self, alternate: bool, parked_resize: NormalResize) -> usize {
         let count = |row: &Row| row.max_formats_per_column(self.columns);
         let maximum = if alternate == self.parked.is_some() {
             self.screen.iter().map(count).max()
@@ -5253,12 +5281,12 @@ impl Model {
             // Width changes are projected once in switch_screen, even
             // for a return with no subsequent marks.
             debug_assert_eq!(page.columns, self.columns);
-            let returned = if page.rows != self.screen_rows {
-                self.screen_rows.saturating_sub(page.screen.len())
-            } else {
-                0
+            let (skip, returned) = match parked_resize {
+                NormalResize::HeightOnly(placement) => (placement.into_history, placement.returned),
+                NormalResize::Unchanged => (0, 0),
+                NormalResize::Reflow => unreachable!(),
             };
-            page.screen.iter().rev().take(self.screen_rows)
+            page.screen.iter().skip(skip)
                 .chain(self.history.iter().rev().take(returned))
                 .map(count).max()
         };
@@ -5286,7 +5314,7 @@ impl Model {
         let mut row_moves = 0;
         let mut repeated_bytes = 0;
         let mut screen_changes = 0;
-        let mut restores_initial_parked_page = false;
+        let mut parked_resize = NormalResize::Unchanged;
         if operation == 0 {
             crate::check_receive_length(payload.len())?;
             if self.finished && source != 2 {
@@ -5300,18 +5328,16 @@ impl Model {
             row_moves = probe.row_moves.min(self.retained) as u64;
             repeated_bytes = probe.repeated_bytes as u64;
             screen_changes = probe.screen_changes as u64;
-            restores_initial_parked_page = probe.restores_initial_parked_page;
+            parked_resize = probe.parked_resize;
         } else if operation == 1 {
             let mut probe = Probe::new(self);
             for index in REMOTE_SOURCES {
                 probe.decode_source(index, &[], true)?;
             }
-            restores_initial_parked_page = probe.restores_initial_parked_page;
+            parked_resize = probe.parked_resize;
             screen_changes = probe.screen_changes as u64;
         }
         let owned = self.quota;
-        let parked_resize = self.parked.as_ref().filter(|_| restores_initial_parked_page);
-        let reflows_normal_text = parked_resize.map_or(false, |page| page.columns != self.columns);
         let required = if operation <= 1 {
             let bytes = if operation == 0 {
                 payload.len() as u64 + repeated_bytes
@@ -5341,14 +5367,10 @@ impl Model {
             let extra_rows = bytes + row_moves + screen_changes + 1;
             let row_growth = (self.screen_rows as u64 + extra_rows)
                 * (self.columns as u64 * 80 + size_of::<Row>() as u64 + 128) * 2;
-            let resize_growth = parked_resize.map_or(0, |page| {
-                if reflows_normal_text {
-                    self.reflow_required(&page.screen, self.columns) - owned
-                } else if page.rows != self.screen_rows {
-                    self.normal_height_growth(&page.screen, self.screen_rows)
-                } else {
-                    0
-                }
+            let resize_growth = self.parked.as_ref().map_or(0, |page| match parked_resize {
+                NormalResize::Reflow => self.reflow_required(&page.screen, self.columns) - owned,
+                NormalResize::HeightOnly(placement) => self.normal_height_growth(&page.screen, placement),
+                NormalResize::Unchanged => 0,
             });
             owned * 5
                 + row_growth
@@ -5683,7 +5705,7 @@ struct Probe<'a> {
     model: &'a Model,
     alternate_active: bool,
     screen_changes: usize,
-    restores_initial_parked_page: bool,
+    parked_resize: NormalResize,
     formats_remaining: PerScreen<Option<usize>>,
     previous: PreviousGraphic,
     charset: Charset,
@@ -5704,7 +5726,7 @@ impl<'a> Probe<'a> {
             model,
             alternate_active: model.parked.is_some(),
             screen_changes: 0,
-            restores_initial_parked_page: false,
+            parked_resize: NormalResize::Unchanged,
             formats_remaining: PerScreen::default(),
             previous: PreviousGraphic::default(),
             charset: Charset::default(),
@@ -5740,7 +5762,7 @@ impl<'a> Probe<'a> {
         if c == 0xfeff {
             // Charge each page's marks to its busiest starting cell.
             let remaining = self.formats_remaining.active(self.alternate_active)
-                .get_or_insert_with(|| self.model.format_capacity(self.alternate_active));
+                .get_or_insert_with(|| self.model.format_capacity(self.alternate_active, self.parked_resize));
             *remaining = remaining.checked_sub(1).ok_or(RESOURCE)?;
         }
         Ok(())
@@ -5840,13 +5862,7 @@ impl<'a> Probe<'a> {
                 self.row_moves = self.row_moves.saturating_add(count.min(self.model.screen_rows));
             }
             Unit::Csi(Csi::Repeat(count), _) => {
-                let mut spelling = [0; 256];
-                let spelling =
-                    copy_graphic(self.previous.spelling(), &mut spelling);
-                if spelling.is_empty() {
-                    return Ok(());
-                }
-                let bytes: usize = spelling
+                let bytes: usize = self.previous.spelling()
                     .iter()
                     .map(|&scalar| char::from_u32(scalar).unwrap().len_utf8())
                     .sum();
@@ -5854,11 +5870,7 @@ impl<'a> Probe<'a> {
                 if self.repeated_bytes > 1024 * 1024 {
                     return Err(RESOURCE);
                 }
-                for _ in 0..count {
-                    for &scalar in spelling {
-                        self.graphic(scalar)?;
-                    }
-                }
+                return self.previous.repeat(count, |scalar| self.graphic(scalar));
             }
             Unit::Graphic => return self.graphic(self.charset.graphic(c)),
             Unit::Control if c == 14 || c == 15 => self.charset.invoke(c == 14),
@@ -6008,8 +6020,8 @@ impl CursorCommands for Model {
             }
         } else {
             let parked = self.parked.as_ref().unwrap();
-            let height_changed = parked.rows != self.screen_rows;
-            let planned = if parked.columns != self.columns {
+            let resize = self.parked_resize(parked);
+            let planned = if resize == NormalResize::Reflow {
                 Some(reflow::normal(self, &parked.screen, None, self.columns)?)
             } else {
                 None
@@ -6023,8 +6035,8 @@ impl CursorCommands for Model {
             self.use_page(normal);
             if let Some(planned) = planned {
                 self.apply_reflow(planned, self.columns, self.screen_rows);
-            } else if height_changed {
-                self.resize_normal_height(self.screen_rows);
+            } else if let NormalResize::HeightOnly(placement) = resize {
+                self.resize_normal_height(self.screen_rows, placement);
             }
         }
         self.reconcile_cursor_modes();
@@ -6050,9 +6062,9 @@ impl CursorCommands for Probe<'_> {
                 self.formats_remaining.alternate = Some(MAX_FORMATS_PER_COLUMN);
             }
             if !enable && self.screen_changes == 0 {
-                self.restores_initial_parked_page = true;
                 if let Some(page) = &self.model.parked {
-                    if page.columns != self.model.columns {
+                    self.parked_resize = self.model.parked_resize(page);
+                    if self.parked_resize == NormalResize::Reflow {
                         self.formats_remaining.normal = Some(reflow::format_capacity(self.model, &page.screen)?);
                     }
                 }
@@ -6187,21 +6199,6 @@ fn displaced_rows(top: usize, bottom: usize, count: usize, down: bool) -> Range<
     if down { bottom + 1 - count..bottom + 1 } else { top..top + count }
 }
 
-struct ScreenMotion {
-    row: usize,
-    scrolls: usize,
-}
-
-fn downward_motion(row: usize, bottom_margin: usize, height: usize, count: usize) -> ScreenMotion {
-    let reaches_margin = row <= bottom_margin;
-    let limit = if reaches_margin { bottom_margin } else { height - 1 };
-    let space = limit - row;
-    ScreenMotion {
-        row: row + count.min(space),
-        scrolls: if reaches_margin { count.saturating_sub(space) } else { 0 },
-    }
-}
-
 fn reverse_index_row(row: usize, top_margin: usize) -> Option<usize> {
     (row != top_margin).then_some(row.saturating_sub(1))
 }
@@ -6216,8 +6213,6 @@ fn relative_cursor_coordinate(position: usize, offset: isize, (first, last): (us
     }
 }
 
-fn control_clears_archived_cursor(scalar: u32) -> bool { matches!(scalar, 8 | 9 | 13) }
-
 const MAX_REPLIES: usize = 128;
 
 enum Reply {
@@ -6226,11 +6221,6 @@ enum Reply {
     Attributes,
 }
 
-fn copy_graphic<'a>(source: &[u32], copy: &'a mut [u32; 256]) -> &'a [u32] {
-    let destination = &mut copy[..source.len()];
-    destination.copy_from_slice(source);
-    destination
-}
 #[inline]
 fn suppress_initial_bom(started: &mut bool, scalar: u32) -> bool {
     !std::mem::replace(started, true) && scalar == 0xfeff

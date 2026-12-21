@@ -198,7 +198,7 @@ fn assert_probe_equal(left: &Probe, right: &Probe) {
     assert_eq!(left.row_moves, right.row_moves);
     assert_eq!(left.screen_changes, right.screen_changes);
     assert_eq!(left.repeated_bytes, right.repeated_bytes);
-    assert_eq!(left.restores_initial_parked_page, right.restores_initial_parked_page);
+    assert_eq!(left.parked_resize, right.parked_resize);
 }
 
 fn check_preview(model: &Model, payload: &[u8]) {

@@ -4,6 +4,8 @@ mod display;
 pub mod effects;
 #[path = "support/feed.rs"]
 mod feed;
+#[path = "support/formats.rs"]
+pub mod formats;
 #[path = "support/handle.rs"]
 mod handle;
 #[path = "support/history.rs"]
@@ -163,6 +165,201 @@ impl Handle {
                 assert_ne!(page.next.position, page.start.position);
                 next = Some(page.next);
             }
+        }
+    }
+}
+
+#[test]
+fn recycled_row_starts_a_fresh_line_after_recording_a_wrapped_tab_and_format() {
+    use formats::TERMINAL;
+    let h = Handle::create(4, 2, 100, 0, false);
+    assert_eq!(unsafe { tc_part_begin(h.0, TERMINAL, 1) }, 0);
+    let write = |text: &str, expected| unsafe {
+        effects::assert_recording(&h.feed(0, text.as_bytes(), TERMINAL, b""), b"", expected);
+    };
+    let wrapped = "e\u{301}\t\u{feff}AB";
+    write(wrapped, "");
+    let old = unsafe { (*h.snapshot().rows).id };
+    let range = h.history().view.range;
+    write(&"\x1bE".repeat(99), wrapped);
+    let kept = &h.history().fragments[0];
+    assert_eq!(kept.text, "B");
+    assert_eq!(kept.at.line, range.start.line);
+    assert_eq!((kept.at.offset, kept.stored), (6, 5));
+    assert_eq!(h.page(Some(&range), None, 100, 4096).err(), Some(7));
+
+    write("\x1bEX", "");
+    let snapshot = h.snapshot();
+    let last = unsafe { &*snapshot.rows.add(snapshot.row_count as usize - 1) };
+    assert_ne!(last.id, old);
+    assert_eq!((last.logical_id, last.logical_offset), (last.id, 0));
+    assert_eq!((last.soft_wrap, last.position_count, last.cell_count), (0, 0, 1));
+    let fresh = Fragment {
+        text: "X".into(),
+        at: HistoryPoint { line: last.id, offset: 0 },
+        stored: 0,
+    };
+    assert_eq!(h.history().fragments.last(), Some(&fresh));
+    effects::assert_empty(&h.prepare_resize(6, 2).apply(0));
+    assert_eq!(h.history().fragments.last(), Some(&fresh));
+    assert_eq!(h.page(Some(&range), None, 100, 4096).err(), Some(7));
+    unsafe { effects::assert_recording(&effects::stop(h.0, TERMINAL, 1, 2), b"", "\r\nX"); }
+}
+
+#[test]
+fn restoring_a_taller_page_counts_format_marks_on_the_returning_row() {
+    for count in [255, 256] {
+        for combined in [false, true] {
+            let h = Handle::create(4, 2, 100, 0, false);
+            let marks = "\u{feff}".repeat(count);
+            h.receive(&format!("\r{marks}\x1bEB\x1bEC\x1b[?47hX"));
+            effects::assert_empty(&h.prepare_resize(4, 3).apply(0));
+            let restore = "\x1b[?47l\x1b[H";
+            let append = if combined {
+                format!("{restore}\u{feff}")
+            } else {
+                h.receive(restore);
+                "\u{feff}".to_owned()
+            };
+            if count == 256 {
+                effects::expect_empty(3, |out| unsafe {
+                    tc_feed(h.0, 0, append.as_ptr(), append.len() as u32, 0, out)
+                });
+                if combined {
+                    assert_eq!(h.rows()[0].text, "X");
+                    h.receive(restore);
+                }
+            } else {
+                h.receive(&append);
+            }
+            assert_eq!(h.rows()[0].text, "\u{feff}".repeat(256));
+        }
+    }
+}
+
+fn verify(h: &Handle, ranges: &[HistoryRange]) -> i32 {
+    let cancelled = std::sync::atomic::AtomicU32::new(0);
+    unsafe { tc_history_verify(h.0, ranges.as_ptr(), ranges.len() as u32, 100, &cancelled) }
+}
+
+#[test]
+fn a_saved_offset_inside_a_new_grapheme_is_no_longer_a_history_boundary() {
+    let h = Handle::create(4, 2, 100, 0, false);
+    h.receive("e");
+    let saved = h.history().view.range;
+    assert_eq!(saved.end.offset, 1);
+    h.receive("\u{301}ABCD");
+    let page = h.history();
+    assert_eq!(verify(&h, &[saved]), 8);
+    assert_eq!(h.page(Some(&page.view.range), Some(&saved.end), 100, 4096).err(), Some(8));
+    assert_eq!(verify(&h, &[page.view.range]), 0);
+    let last = &page.fragments[1];
+    assert_eq!((last.at.offset, last.stored), (5, 4));
+    assert_eq!(h.search("D"), [last.at]);
+    assert!(h.search("\u{301}").is_empty());
+}
+
+#[test]
+fn a_saved_cursor_tracks_its_character_through_scroll_and_reflow_retirement() {
+    for reflow in [false, true] {
+        let h = Handle::create(10, 2, 100, 0, false);
+        let last = if reflow { "12345" } else { "1" };
+        h.receive(&format!("{}ab\x1bE{last}\x1b[1;2H\x1b[s", "z\x1bE".repeat(98)));
+        let saved = h.history().fragments[98].at;
+        effects::assert_empty(&h.prepare_resize(10, 1).apply(0));
+        let width = if reflow {
+            effects::assert_empty(&h.prepare_resize(4, 1).apply(0));
+            4
+        } else {
+            h.receive("\x1bE");
+            10
+        };
+        h.receive("\x1b[u");
+        effects::assert_empty(&h.prepare_resize(width, 3).apply(0));
+        h.receive("X");
+        assert_eq!(h.rows()[97], SnapshotRow { text: "aX".into(), at: saved });
+    }
+}
+
+#[test]
+fn a_lost_grapheme_and_saved_cursor_do_not_follow_replacement_rows() {
+    for clear in [false, true] {
+        let h = Handle::create(10, 100, 100, 0, false);
+        h.receive(&format!("{}12345\x1b[H\x1b[se", "z\x1bE".repeat(99)));
+        let old = h.history().fragments[0].at.line;
+        if clear {
+            effects::assert_empty(&h.prepare_resize(10, 99).apply(0));
+            h.receive("\x1b[3J");
+        } else {
+            effects::assert_empty(&h.prepare_resize(4, 99).apply(0));
+        }
+        effects::assert_empty(&h.prepare_resize(10, 100).apply(0));
+        let row = h.snapshot().cursor_row as usize;
+        h.receive("\u{301}");
+        let rows = h.rows();
+        assert!(rows.iter().all(|row| row.at.line != old));
+        // The combining mark occupies a new cell. It must not join the z
+        // now at the discarded target's coordinates.
+        assert_eq!(rows[row].text, "z\u{301}");
+        assert_eq!(unsafe { (*h.snapshot().rows.add(row)).cell_count }, 2);
+        h.receive("\x1b[uX");
+        assert_eq!(h.rows()[0].text, if row == 0 { "X\u{301}" } else { "X" });
+    }
+}
+
+#[test]
+fn a_prepared_reflow_rechecks_allowance_before_changing_rows_or_charges() {
+    let h = Handle::create(8, 2, 100, 0, false);
+    let charges = || unsafe { (tc_owned_bytes(h.0), tc_quota_bytes(h.0)) };
+    let cell_overhead = 64 - size_of::<CellView>() as u64;
+    h.receive("ABCDEFGHijkl");
+    let original = h.rows();
+    let (owned, quota) = charges();
+    assert_eq!(quota - owned, 16 * cell_overhead);
+    h.receive("\x1b[?47hX");
+    let (alternate, alternate_quota) = charges();
+    assert_eq!(alternate_quota - alternate, 24 * cell_overhead);
+    assert_eq!(h.rows()[0].text, "X");
+    let (snapshot, snapshot_quota) = charges();
+    assert_eq!(snapshot_quota - alternate_quota, snapshot - alternate);
+    h.receive("\x1b[?47l");
+    assert_eq!(h.rows(), original);
+    let before = charges();
+    assert_eq!(before.1 - before.0, 24 * cell_overhead);
+
+    let mut required = 0;
+    assert_eq!(unsafe { tc_resize_required(h.0, 4, 2, &mut required) }, 0);
+    let plan = h.prepare_resize(4, 2);
+    assert_eq!(unsafe { tc_set_limit(h.0, required - 1) }, 0);
+    plan.apply(5);
+    assert_eq!(charges(), before);
+    assert_eq!(h.rows(), original);
+    assert_eq!(unsafe { tc_set_limit(h.0, required) }, 0);
+    effects::assert_empty(&h.prepare_resize(4, 2).apply(0));
+    let (after, after_quota) = charges();
+    assert!(after_quota <= required);
+    assert_eq!(after_quota - after, 20 * cell_overhead);
+    assert_eq!(h.rows().iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+        ["ABCD", "EFGH", "ijkl"]);
+}
+
+#[test]
+fn moving_a_row_across_the_history_boundary_preserves_its_identity_and_range() {
+    for parked in [false, true] {
+        let h = Handle::create(8, 40, 100, 0, false);
+        h.receive(&format!("needle{}", "\x1bEz".repeat(39)));
+        let id = unsafe { (*h.snapshot().rows).id };
+        let saved = h.history().view.range;
+        for height in [39, 40] {
+            if parked { h.receive("\x1b[?47h"); }
+            effects::assert_empty(&h.prepare_resize(8, height).apply(0));
+            if parked { h.receive("\x1b[?47l"); }
+            let view = h.snapshot();
+            assert_eq!(view.screen_start, 40 - height);
+            assert_eq!(unsafe { (*view.rows).id }, id);
+            assert_eq!(h.history().fragments[0].text, "needle");
+            assert_eq!(verify(&h, &[saved]), 0);
+            assert_eq!(h.search("needle"), [saved.start]);
         }
     }
 }
@@ -465,7 +662,9 @@ fn search_overlap_counts_utf16_units_across_the_1024_row_window() {
     let query = "界e\u{301}\"\\🍀";
     let offset = 4 * 1024 - 2;
     h.receive(&format!("{}{query}{query}", ".".repeat(offset)));
-    let line = h.history().view.range.start.line;
+    let page = h.history();
+    assert_eq!(verify(&h, &[page.view.range]), 0);
+    let line = page.view.range.start.line;
     assert_eq!(
         h.search(query),
         [

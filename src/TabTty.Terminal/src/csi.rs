@@ -8,14 +8,14 @@ pub(super) enum Marker {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Field<'a> {
-    spelling: &'a [u8],
-    // An omitted field has empty spelling. Overflow has no numeric value.
+struct Field {
+    // Omission defaults to zero. An overflowing number is present but has no value.
+    present: bool,
     value: Option<usize>,
 }
 
-impl<'a> Field<'a> {
-    fn parse(spelling: &'a [u8]) -> Option<Self> {
+impl Field {
+    fn parse(spelling: &[u8]) -> Option<Self> {
         let mut value = Some(0usize);
         for &byte in spelling {
             if !byte.is_ascii_digit() {
@@ -25,7 +25,7 @@ impl<'a> Field<'a> {
                 .and_then(|n| n.checked_mul(10)?.checked_add(usize::from(byte - b'0')))
                 .filter(|&n| n <= i32::MAX as usize);
         }
-        Some(Self { spelling, value })
+        Some(Self { present: !spelling.is_empty(), value })
     }
 
     fn movement(self) -> usize {
@@ -36,8 +36,8 @@ impl<'a> Field<'a> {
 // Colon subparameters belong only to their own group. Resolve the color
 // while those fields are available, without keeping 32 x 16 fields per CSI.
 #[derive(Clone, Copy, Default)]
-struct Group<'a> {
-    first: Field<'a>,
+struct Group {
+    first: Field,
     grouped: bool,
     color: Option<u32>,
 }
@@ -96,7 +96,7 @@ pub(super) fn parse(parameters: &[u8], final_byte: u8, mut style: Style) -> Resu
         }
         let field = groups[0].first;
         let action = match field.value {
-            Some(n @ 0..=6) if !field.spelling.is_empty() => Csi::CursorStyle(n),
+            Some(n @ 0..=6) if field.present => Csi::CursorStyle(n),
             _ => Csi::Ignored,
         };
         return Ok(Unit::Csi(action, Marker::Quoted));
@@ -259,7 +259,7 @@ pub(super) fn parse(parameters: &[u8], final_byte: u8, mut style: Style) -> Resu
     Ok(Unit::Csi(action, marker))
 }
 
-fn modes(groups: &[Group<'_>], private: bool) -> [Option<Mode>; 32] {
+fn modes(groups: &[Group], private: bool) -> [Option<Mode>; 32] {
     let display = |mode| Some(Mode::Display(mode));
     let mut modes = [None; 32];
     for (slot, group) in modes.iter_mut().zip(groups) {
@@ -290,8 +290,8 @@ const PALETTE: [u32; 16] = [
     0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5, 0x7f7f7f,
     0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
 ];
-fn color(fields: &[Field<'_>], colon: bool) -> Option<u32> {
-    if fields.len() == 2 && fields[0].value == Some(5) && !fields[1].spelling.is_empty() {
+fn color(fields: &[Field], colon: bool) -> Option<u32> {
+    if fields.len() == 2 && fields[0].value == Some(5) && fields[1].present {
         let index = fields[1].value?;
         if index > 255 {
             return None;
@@ -314,7 +314,7 @@ fn color(fields: &[Field<'_>], colon: bool) -> Option<u32> {
         } else {
             return None;
         };
-    if fields[1..].iter().any(|v| v.spelling.is_empty()) {
+    if fields[1..].iter().any(|field| !field.present) {
         return None;
     }
     let (r, g, b) = (fields[1].value?, fields[2].value?, fields[3].value?);
@@ -323,7 +323,7 @@ fn color(fields: &[Field<'_>], colon: bool) -> Option<u32> {
     }
     Some((r as u32) << 16 | (g as u32) << 8 | b as u32)
 }
-fn apply_sgr(parts: &[Group<'_>], style: &mut Style) {
+fn apply_sgr(parts: &[Group], style: &mut Style) {
     let mut index = 0;
     while index < parts.len() {
         let group = parts[index];

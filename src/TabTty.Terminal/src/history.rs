@@ -537,20 +537,9 @@ impl JoinAnchor {
     }
 
     fn at(row: &Row, offset: usize) -> Self {
-        let mut anchor = JoinAnchor { row: row.id, column: 0, item: AnchorItem::Cell, removed: false };
-        if row.positions.is_empty() {
-            anchor.column = offset as u16;
-        } else {
-            let index = row.positions.partition_point(|pos| pos.end as usize <= offset);
-            if let Some(pos) = row.positions.get(index) {
-                anchor.column = pos.column;
-                if pos.width == 0 {
-                    let first = row.positions[..index].partition_point(|item| item.column < pos.column);
-                    anchor.item = AnchorItem::Format((index - first) as u16);
-                }
-            } else { anchor.column = row.history_columns() as u16; }
-        }
-        anchor
+        let (column, format) = row.column_and_format(offset);
+        let item = format.map_or(AnchorItem::Cell, AnchorItem::Format);
+        JoinAnchor { row: row.id, column, item, removed: false }
     }
 }
 
@@ -1485,12 +1474,7 @@ impl Model {
         if !(0..=row.history_text().len() as i64).contains(&offset) { return Err(RANGE_CHANGED); }
         let offset = offset as usize;
         // A saved UTF-16 offset may now fall inside a replacement cluster.
-        // Rows without a position table store one UTF-16 unit per cell.
-        if offset != 0 && !row.positions.is_empty()
-            && row.positions.binary_search_by_key(&(offset as u32), |item| item.end).is_err()
-        {
-            return Err(RANGE_CHANGED);
-        }
+        if !row.stored_at(offset).boundary { return Err(RANGE_CHANGED); }
         // The end belongs to the preceding fragment, but zero-length
         // continuations can put its explicit break on the last fragment.
         let break_revision = if endpoint == Endpoint::End && line_last + 1 < self.history_len() && offset == row.history_text().len() {

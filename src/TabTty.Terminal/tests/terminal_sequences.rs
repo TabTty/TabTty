@@ -156,7 +156,20 @@ fn rep_over_budget_rejects_the_whole_edit_and_keeps_the_previous_graphic() {
     session.assert_feed_rejected(input.as_bytes(), TERMINAL, 3);
     assert_eq!(session.first_row(), "A");
     session.receive_text(b"\x1b[b", "!![[REP]]!!");
+    assert_eq!(session.first_row(), "AA");
     session.stop("AA");
+}
+
+#[test]
+fn rep_freezes_a_graphic_for_all_copies_and_ignores_an_empty_source() {
+    let session = Session::all(20, 4);
+    session.receive_text("a\u{301}".as_bytes(), "a\u{301}");
+    session.receive(1, b"\x1b[2b", "!![[REP:2]]!!");
+    session.receive_text(b"\x1b[2", "");
+    session.receive_text(b"b", "!![[REP:2]]!!");
+    let expected = "a\u{301}a\u{301}a\u{301}";
+    assert_eq!(session.first_row(), expected);
+    session.stop(expected);
 }
 
 #[test]
@@ -571,20 +584,42 @@ fn csi_limits_reject_before_editing_the_prefix() {
 
 #[test]
 fn sgr_distinguishes_empty_zero_padded_and_overflowing_fields() {
+    let script = RecordingScript::text(&[
+        (b"\x1b[31m", "!![[SGR:31]]!!"), (b"A", "A"),
+        (b"\x1b[38;5;m", "!![[SGR:38;5;]]!!"), (b"B", "B"),
+        (b"\x1b[38;5;00m", "!![[SGR:38;5;00]]!!"), (b"C", "C"),
+        (b"\x1b[0031m", "!![[SGR:0031]]!!"), (b"D", "D"),
+        (b"\x1b[4294967328m", "!![[SGR:4294967328]]!!"), (b"E", "E"),
+        (b"\x1b[38;05;196m", "!![[SGR:38;05;196]]!!"), (b"F", "F"),
+        (b"\x1b[3?m", "!![[UNK:hex=1B5B333F6D]]!!"), (b"G", "G"),
+        (b"\x1b[m", "!![[SGR]]!!"), (b"H", "H"),
+    ]);
+    for size in [script.input().len(), 1] {
+        let session = Session::all(20, 4);
+        for step in script.chunks(size) {
+            session.receive_step(0, 0, step);
+        }
+        let row = session.first_snapshot_row();
+        assert!(row.cell_count >= 8);
+        let cells = unsafe { slice::from_raw_parts(row.cells, 8) };
+        let red = 0x01cd0000;
+        assert_eq!(
+            cells.iter().map(|cell| cell.foreground).collect::<Vec<_>>(),
+            [red, red, 0x01000000, red, red, 0x01ff0000, 0x01ff0000, 0]
+        );
+        session.stop("ABCDEFGH");
+    }
+}
+
+#[test]
+fn cursor_style_requires_an_explicit_in_range_field() {
     let session = Session::all(20, 4);
-    let input =
-        b"\x1b[31mA\x1b[38;5;mB\x1b[38;5;00mC\x1b[0031mD\x1b[4294967328mE\x1b[38;05;196mF\x1b[mG";
-    session.receive_text(input, concat!("!![[SGR:31]]!!A!![[SGR:38;5;]]!!B!![[SGR:38;5;00]]!!C",
-        "!![[SGR:0031]]!!D!![[SGR:4294967328]]!!E!![[SGR:38;05;196]]!!F!![[SGR]]!!G"));
-    let row = session.first_snapshot_row();
-    assert!(row.cell_count >= 7);
-    let cells = unsafe { slice::from_raw_parts(row.cells, 7) };
-    let red = 0x01cd0000;
-    assert_eq!(
-        cells.iter().map(|cell| cell.foreground).collect::<Vec<_>>(),
-        [red, red, 0x01000000, red, red, 0x01ff0000, 0]
-    );
-    session.stop("ABCDEFG");
+    for (parameter, shape) in [("5", 2), ("", 2), ("4294967296", 2), ("00", 0)] {
+        session.receive_text(format!("\x1b[{parameter} q").as_bytes(),
+            &format!(r#"!![[CSI:"{parameter} q"]]!!"#));
+        assert_eq!(state(&session).cursor_shape, shape);
+    }
+    session.stop("");
 }
 
 fn check_retained(display: &Handle) {
@@ -621,6 +656,45 @@ fn check_history(display: &Handle, history: i32, expected: &[(&str, i64, u32)]) 
         assert_eq!(fragment.text, text);
         assert_eq!((fragment.at.offset, fragment.stored), (offset, offset));
     }
+}
+
+#[test]
+fn index_stops_at_the_screen_edge_below_a_partial_region_and_wrap_reuses_the_row() {
+    let session = Session::all(3, 5);
+    session.receive_text(b"\x1b[1;2r\x1b[4;1H", r#"!![[CSI:"1;2r"]]!!!![[CUP:4;1]]!!"#);
+    for _ in 0..2 {
+        session.receive_step(0, 0, ExpectedReceive::new(
+            b"\x1bD\x1b[6n", br#"!![[ESC:"D"]]!!!![[DSR:6]]!!"#, "", b"\x06\x1b[5;1R",
+        ));
+    }
+    session.receive_terminal(b"ABCX\r\n", "ABCX\r\n", "XBC\r\n");
+    session.stop("");
+}
+
+#[test]
+fn display_controls_cancel_wrap_and_break_the_grapheme_at_the_right_margin() {
+    for (control, text, replaced, combining) in [
+        (b'\t', "\t", "ABCX", "ABC\u{301}"),
+        (8, "!![[BS]]!!", "ABXD", "AB\u{301}D"),
+        (b'\r', "\r", "XBCD", "\u{301}BCD"),
+    ] {
+        for (next, expected) in [("X", replaced), ("\u{301}", combining)] {
+            let session = Session::all(4, 3);
+            session.receive_text(b"ABCD", "ABCD");
+            session.receive_text(&[control], text);
+            session.receive_text(next.as_bytes(), next);
+            assert_eq!(session.first_row(), expected);
+            session.stop(expected);
+        }
+    }
+}
+
+#[test]
+fn cursor_tab_commands_move_between_stops_without_recording_tabs() {
+    let session = Session::all(20, 3);
+    session.receive_text(b"A\x1b[2I\x1b[ZX", "A!![[CHT:2]]!!!![[CBT]]!!X");
+    assert_eq!(session.first_row(), "A       X");
+    session.stop("A       X");
 }
 
 #[test]
