@@ -1,6 +1,33 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut, NonNull};
 
+#[cfg(test)]
+thread_local! {
+    static ROUND_TRIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn legacy_writes_validate_each_scalar_and_measure_once_per_call() {
+    let source = [65u16, 66];
+    for page in [51932, 50220, 28600, 28601, 28604] {
+        for capacity in [0, 1, 2] {
+            let mut buffer = [0xcc; 2];
+            let mut required = 0;
+            let output = if capacity == 0 { null_mut() } else { buffer.as_mut_ptr() };
+            ROUND_TRIPS.set(0);
+            MEASUREMENTS.set(0);
+            let status = unsafe {
+                crate::tc_encode_legacy(page, source.as_ptr(), 2, 0, output, capacity, &mut required)
+            };
+            assert_eq!(status, if capacity == 1 { 2 } else { 0 });
+            assert_eq!(required, 2);
+            assert_eq!(buffer, if capacity == 2 { *b"AB" } else { [0xcc; 2] });
+            assert_eq!((ROUND_TRIPS.get(), MEASUREMENTS.get()), (2, 1), "page {page}");
+        }
+    }
+}
+
 pub(crate) struct Converter {
     handle: NonNull<c_void>,
 }
@@ -219,6 +246,8 @@ impl Converter {
     }
 
     pub(crate) fn decode(&mut self, input: &[u8], output: &mut [u16]) -> Result<usize, i32> {
+        #[cfg(test)]
+        ROUND_TRIPS.set(ROUND_TRIPS.get() + 1);
         let mut error = 0;
         let count = unsafe {
             ucnv_toUChars(
@@ -270,6 +299,8 @@ impl Converter {
     }
 
     pub(crate) fn encoded_length(&mut self, input: &[u16]) -> Result<usize, i32> {
+        #[cfg(test)]
+        MEASUREMENTS.set(MEASUREMENTS.get() + 1);
         self.encode_to(input, null_mut(), 0, true)
     }
 

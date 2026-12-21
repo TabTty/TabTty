@@ -27,6 +27,12 @@ pub(crate) fn encode(
     #[cfg(windows)]
     if let LegacyEncoding::Icu(codec) = encoding {
         return windows_icu::with_converter(codec.name(flags & SHIFT_KANA != 0), |converter| {
+            // encode_input only supplies a destination after strict measurement
+            // in this call. Start the bulk write with a fresh converter.
+            if let Some(bytes) = destination {
+                let written = converter.encode(input, bytes)?;
+                return if written == bytes.len() { Ok(written) } else { Err(3) };
+            }
             // ICU can ignore some Unicode format characters. Validate every
             // scalar exactly before accepting any byte from the full conversion.
             let mut source = [0; 2];
@@ -49,14 +55,6 @@ pub(crate) fn encode(
             let length = converter.encoded_length(input)?;
             if length > LIMIT {
                 return Err(2);
-            }
-            if let Some(bytes) = destination {
-                if bytes.len() < length {
-                    return Err(2);
-                }
-                if converter.encode(input, bytes)? != length {
-                    return Err(3);
-                }
             }
             Ok(length)
         });
@@ -83,15 +81,22 @@ pub(crate) fn encode(
     Ok(length)
 }
 
+pub(crate) struct TransmitBoundary {
+    pub source_units: usize,
+    pub payload_bytes: usize,
+    pub echo_bytes: u32,
+}
+
 pub(crate) fn visit_transmit_units(
     page: u32,
     input: &[u16],
     flags: u32,
     encoded: &[u8],
-    mut visit: impl FnMut(usize, usize),
+    mut visit: impl FnMut(TransmitBoundary),
 ) -> Result<(), i32> {
     let join_crlf = flags & JOIN_CRLF != 0;
     let mut source = 0;
+    let mut echo_bytes = 0;
     let mut position = 0;
     let mut unit = |scalar: char, bytes: &[u8], position: &mut usize| -> Result<(), i32> {
         if !encoded
@@ -102,16 +107,14 @@ pub(crate) fn visit_transmit_units(
         }
         *position += bytes.len();
         source += scalar.len_utf16();
+        echo_bytes += scalar.len_utf8() as u32;
         if !join_crlf || scalar != '\r' || input.get(source) != Some(&10) {
             // A bulk conversion's trailing reset belongs to the final source unit.
-            visit(
-                source,
-                if source == input.len() {
-                    encoded.len()
-                } else {
-                    *position
-                },
-            );
+            visit(TransmitBoundary {
+                source_units: source,
+                payload_bytes: if source == input.len() { encoded.len() } else { *position },
+                echo_bytes,
+            });
         }
         Ok(())
     };

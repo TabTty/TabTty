@@ -58,19 +58,17 @@ pub unsafe extern "C" fn tc_input_progress(
             let payload = std::slice::from_raw_parts(bytes, size as usize);
             let encoded = &payload[alt as usize..];
             let mut source = 0;
-            crate::legacy_encode::visit_transmit_units(page, input, flags, encoded, |n, count| {
-                let end = count as u32 + alt;
-                if end <= confirmed { source = n; }
+            crate::legacy_encode::visit_transmit_units(page, input, flags, encoded, |unit| {
+                let end = unit.payload_bytes as u32 + alt;
+                if end <= confirmed {
+                    source = unit.source_units;
+                    if echo_size != 0 { echo = unit.echo_bytes; }
+                }
                 if end == confirmed { boundary = true; }
                 if end >= confirmed { next = next.min(end); }
                 if end > confirmed && end <= confirmed + pending { possible += 1; }
             })?;
-            if echo_size != 0 {
-                for scalar in char::decode_utf16(input[..source].iter().copied()) {
-                    echo += scalar.map_err(|_| 1)?.len_utf8() as u32;
-                }
-                if echo > echo_size { return Err(1); }
-            }
+            if echo > echo_size { return Err(1); }
             if boundary && source > 0 {
                 suffix = crate::legacy_encode::closure(page, &input[..source], flags,
                     &payload[alt as usize..confirmed as usize], std::slice::from_raw_parts_mut(reset, 16))?;
@@ -97,15 +95,35 @@ pub unsafe extern "C" fn tc_input_progress(
 fn interrupted_jis_only_resets_a_known_unissued_suffix() {
     let text: Vec<_> = "日本".encode_utf16().collect();
     let wire = b"\x1b$BF|K\\\x1b(B";
-    let resolve = |failure| {
+    let resolve = |failure, pending| {
         let mut out = [0; 4];
         let mut reset = [0; 16];
         assert_eq!(unsafe { crate::tc_input_progress(50220, text.as_ptr(), 2, failure, wire.as_ptr(),
-            wire.len() as u32, 5, 0, 6, out.as_mut_ptr(), reset.as_mut_ptr()) }, 0);
+            wire.len() as u32, 5, pending, 6, out.as_mut_ptr(), reset.as_mut_ptr()) }, 0);
         (out, reset[..out[3] as usize].to_vec())
     };
-    assert_eq!(resolve(32), ([3, 5, 0, 0], vec![]));
-    assert_eq!(resolve(64), ([3, 5, 1, 3], b"\x1b(B".to_vec()));
+    assert_eq!(resolve(32, 0), ([3, 5, 0, 0], vec![]));
+    assert_eq!(resolve(0, 1), ([3, 5, 0, 0], vec![]));
+    assert_eq!(resolve(64, 0), ([3, 5, 1, 3], b"\x1b(B".to_vec()));
+}
+
+#[test]
+fn confirmed_echo_tracks_whole_crlf_and_checks_the_encoded_suffix() {
+    let input: Vec<_> = "é\r\nZ".encode_utf16().collect();
+    let progress = |wire: &[u8], confirmed, echo| {
+        let mut out = [0; 4];
+        let status = unsafe {
+            tc_input_progress(0, input.as_ptr(), 4, 16, wire.as_ptr(), wire.len() as u32,
+                confirmed, 0, echo, out.as_mut_ptr(), [0; 16].as_mut_ptr())
+        };
+        (status, out)
+    };
+    let bytes = "é\r\nZ".as_bytes();
+    assert_eq!(progress(bytes, 3, 5), (0, [2, 4, 0, 0]));
+    assert_eq!(progress(bytes, 4, 5), (0, [4, 4, 1, 0]));
+    assert_eq!(progress(bytes, 4, 0), (0, [0, 4, 1, 0]));
+    assert_eq!(progress(bytes, 4, 3).0, 1);
+    assert_eq!(progress("é\r\nX".as_bytes(), 3, 5).0, 3);
 }
 
 #[test]

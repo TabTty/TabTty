@@ -438,10 +438,10 @@ pub unsafe extern "C" fn tc_transmit_boundaries(
             slice::from_raw_parts(input, length as usize),
             flags,
             slice::from_raw_parts(encoded, encoded_length as usize),
-            |source, bytes| {
+            |unit| {
                 if capacity != 0 {
-                    byte_ends.add(count).write(bytes as u32);
-                    source_ends.add(count).write(source as u32);
+                    byte_ends.add(count).write(unit.payload_bytes as u32);
+                    source_ends.add(count).write(unit.source_units as u32);
                 }
                 count += 1;
             },

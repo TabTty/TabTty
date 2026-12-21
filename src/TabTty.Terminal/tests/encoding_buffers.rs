@@ -157,6 +157,19 @@ fn unsupported_pages_fail_admission_encoding_and_transmit_validation() {
 
 #[cfg(windows)]
 #[test]
+fn a_prior_measurement_never_admits_a_different_icu_input() {
+    for page in [51932, 50220, 28600, 28601, 28604] {
+        assert_eq!(encode(page, &[65, 66], None), (0, 2));
+        for invalid in [&[65, 0xd800][..], &[65, 0xd83d, 0xde00], &[65, 0xfeff]] {
+            let mut out = [0xcc; 16];
+            assert_eq!(encode(page, invalid, Some(&mut out)).0, 1, "page {page}");
+            assert_eq!(out, [0xcc; 16]);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn strict_legacy_measurement_includes_the_final_jis_shift() {
     let mut out = [0xcc; 8];
     assert_eq!(encode(50220, &[], Some(&mut out)), (0, 0));
@@ -165,4 +178,7 @@ fn strict_legacy_measurement_includes_the_final_jis_shift() {
     assert_eq!(out, [0xcc; 8]);
     assert_eq!(encode(50220, &[0x3042], Some(&mut out)), (0, 8));
     assert_eq!(&out, b"\x1b$B$\"\x1b(B");
+    out.fill(0xcc);
+    assert_eq!(encode(50220, &[0x3042, 0xd83d, 0xde00], Some(&mut out)).0, 1);
+    assert_eq!(out, [0xcc; 8]);
 }
