@@ -3,7 +3,7 @@ using TabTty.Core;
 
 internal static class TextRecordingAllocationContracts
 {
-    internal static async Task TextChargesAreIndependentOfRetentionAsync()
+    private static async Task TextChargesAreIndependentOfRetentionAsync()
     {
         var shortHistory = await Increment(100);
         var longHistory = await Increment(100_000);
@@ -52,11 +52,12 @@ internal static class TextRecordingAllocationContracts
         }
     }
 
-    internal static void Run()
+    internal static async Task RunAsync()
     {
         TextRecordingContinuesBeyondRetention();
         ReceivedEditsRetainEveryOperation();
         CutoffReservesTheCompleteFragmentBeforeDelivery();
+        await TextChargesAreIndependentOfRetentionAsync();
     }
 
     private sealed class TextPart : IDisposable

@@ -29,13 +29,11 @@ internal static partial class ArchitectureOwnershipContracts
         DisplayRetainsWidthAndAdvancesPastOmittedScalars();
         ExactEmojiWidthsSurviveEveryByteSplit();
         await OmittedGraphemeScalarsStayInEligibleLogsAsync();
-        await BroadcastPasteReservesEveryStartBeforeSubmissionAsync();
+        await RunTerminalInputAsync();
         await DisconnectBetweenPasteChunksAsync();
         await PasteAdmissionRejectsChangedTerminalModeAsync();
         await PreparedPasteRetainsSourceAndCapacityUntilSendReturnsAsync();
         await ReservedPasteEchoSurvivesPressureThenEnforcesLaterAdmissionAsync();
-        await FinalUnencodablePageRefusesEveryBroadcastTargetAsync();
-        await PasteDeliveryPreservesPreviewBoundariesAsync();
         await BoundedPasteAndReceiveHaveIndependentLifetimesAsync();
         await PartialPasteStopsAtACompleteUnitAsync("utf-8", "😀\r\nx", 2, "😀"u8.ToArray(), "😀");
         await PartialPasteStopsAtACompleteUnitAsync("utf-8", "\r\nx", 1, "\r\n"u8.ToArray(), "");
@@ -905,7 +903,15 @@ internal static partial class ArchitectureOwnershipContracts
         order.Release();
     }
 
-    internal static async Task LegacyInputChecksEchoBudgetBeforeEncodingAsync()
+    internal static async Task RunTerminalInputAsync()
+    {
+        await LegacyInputChecksEchoBudgetBeforeEncodingAsync();
+        await BroadcastPasteReservesEveryStartBeforeSubmissionAsync();
+        await PasteDeliveryPreservesPreviewBoundariesAsync();
+        await FinalUnencodablePageRefusesEveryBroadcastTargetAsync();
+    }
+
+    private static async Task LegacyInputChecksEchoBudgetBeforeEncodingAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var wire = new HeldWriteWire([]);
@@ -931,7 +937,7 @@ internal static partial class ArchitectureOwnershipContracts
             throw new InvalidOperationException("Rejected input reached the transport.");
     }
 
-    internal static async Task FinalUnencodablePageRefusesEveryBroadcastTargetAsync()
+    private static async Task FinalUnencodablePageRefusesEveryBroadcastTargetAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var token = deadline.Token;
@@ -2838,7 +2844,7 @@ internal static partial class ArchitectureOwnershipContracts
         }
     }
 
-    internal static async Task BroadcastPasteReservesEveryStartBeforeSubmissionAsync()
+    private static async Task BroadcastPasteReservesEveryStartBeforeSubmissionAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var firstWire = new HeldWriteWire("\u001b[?2004h"u8.ToArray());
@@ -2882,7 +2888,7 @@ internal static partial class ArchitectureOwnershipContracts
         }
     }
 
-    internal static async Task PasteDeliveryPreservesPreviewBoundariesAsync()
+    private static async Task PasteDeliveryPreservesPreviewBoundariesAsync()
     {
         string text = new string('x', 1023) + "\r\ne" + new string('\u0301', 3000) + "😀";
         using var paste = TerminalPaste.Create(text);

@@ -316,12 +316,8 @@ try
     if (args is ["--terminal-contracts"])
     {
         NativeTerminalContracts.Run();
-        await ArchitectureOwnershipContracts.LegacyInputChecksEchoBudgetBeforeEncodingAsync();
-        await ArchitectureOwnershipContracts.BroadcastPasteReservesEveryStartBeforeSubmissionAsync();
-        await ArchitectureOwnershipContracts.PasteDeliveryPreservesPreviewBoundariesAsync();
-        await ArchitectureOwnershipContracts.FinalUnencodablePageRefusesEveryBroadcastTargetAsync();
-        TextRecordingAllocationContracts.Run();
-        await TextRecordingAllocationContracts.TextChargesAreIndependentOfRetentionAsync();
+        await ArchitectureOwnershipContracts.RunTerminalInputAsync();
+        await TextRecordingAllocationContracts.RunAsync();
         Console.WriteLine("PASS native terminal and recording contracts");
         return 0;
     }
@@ -505,8 +501,7 @@ try
     await MacroContracts.SessionCharacterSetsAsync();
     await RecordingPreservesUnicodeAcrossLargeLogBuffers();
     Console.WriteLine("PASS RecordingPreservesUnicodeAcrossLargeLogBuffers");
-    TextRecordingAllocationContracts.Run();
-    await TextRecordingAllocationContracts.TextChargesAreIndependentOfRetentionAsync();
+    await TextRecordingAllocationContracts.RunAsync();
     Console.WriteLine("PASS TextRecordingAllocationContracts");
     await RecordingResumeDoesNotBackfillSplitUnits();
     Console.WriteLine("PASS RecordingResumeDoesNotBackfillSplitUnits");
