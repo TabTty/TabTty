@@ -1027,7 +1027,7 @@ mod tests {
     }
     use super::*;
     use std::mem::size_of;
-    use test_recording_script::RecordingScript;
+    use test_recording_script::{ExpectedReceive, RecordingScript};
     use test_resize::Resize;
     fn effects(t: &Model) -> (&[u8], &[u8]) {
         let e = t.effects();
@@ -1233,19 +1233,19 @@ mod tests {
 
         #[track_caller]
         fn check_recordings(&mut self, input: &[u8], text: &[u8], terminal: &str) {
-            self.check_outputs(0, input, text, terminal, b"");
+            self.check_outputs(0, ExpectedReceive::new(input, text, terminal, b""));
         }
 
         #[track_caller]
-        fn check_outputs(&mut self, source: u32, input: &[u8], text: &[u8], terminal: &str, replies: &[u8]) {
+        fn check_outputs(&mut self, source: u32, step: ExpectedReceive) {
             assert_eq!(self.formats, Model::RECORD_TERMINAL | Model::RECORD_TEXT);
-            let out = self.feed_effects(input, source, replies);
-            unsafe { test_effects::assert_recording(&out, text, terminal); }
+            let out = self.feed_effects(step.input, source, &step.replies);
+            unsafe { test_effects::assert_recording(&out, &step.text, &step.terminal); }
         }
 
         fn check_bytewise(&mut self, script: &RecordingScript) {
             for step in script.chunks(1) {
-                self.check_outputs(0, step.input, step.text.as_bytes(), &step.terminal, &step.replies);
+                self.check_outputs(0, step);
             }
         }
 
@@ -1805,7 +1805,7 @@ mod tests {
                     session.resize(8, "");
                     session.resize(10, "");
                 }
-                session.check_outputs(0, b"\x1b[6n", b"!![[DSR:6]]!!", "", b"\x06\x1b[3;2R");
+                session.check_outputs(0, ExpectedReceive::new(b"\x1b[6n", b"!![[DSR:6]]!!", "", b"\x06\x1b[3;2R"));
                 session.check_recordings(b"X", b"X", "");
                 assert_eq!(row_text(&mut session.display, 0), "head");
                 assert_eq!(row_text(&mut session.display, 2), " X");
@@ -1878,7 +1878,7 @@ mod tests {
                 session.check_recordings(between.as_bytes(), between_text.as_bytes(), "");
                 session.resize(10, "");
                 let expected_reply = format!("\x06\x1b[{};{}R", cursor.0, cursor.1);
-                session.check_outputs(0, b"\x1b[6n", b"!![[DSR:6]]!!", "", expected_reply.as_bytes());
+                session.check_outputs(0, ExpectedReceive::new(b"\x1b[6n", b"!![[DSR:6]]!!", "", expected_reply.as_bytes()));
                 session.check_recordings(edit.as_bytes(), edit.as_bytes(), "");
                 assert_eq!(row_text(&mut session.display, cursor.0 - 1), row);
                 path.check_cursor_capture(&mut session, pending);
@@ -2159,7 +2159,7 @@ mod tests {
                 session.resize(8, "");
                 let input = [margins, restore, b"\x1b[6n\x1b[?6nZ\r\n"].concat();
                 let text = [margins_text, restore_text, b"!![[DSR:6]]!!!![[DSR:?6]]!!Z\r\n"].concat();
-                session.check_outputs(0, &input, &text, "Z\r\nff\r\n", reply);
+                session.check_outputs(0, ExpectedReceive::new(&input, &text, "Z\r\nff\r\n", reply));
                 let previous = session.display.snapshot().unwrap().cursor_row - 1;
                 assert_eq!(row_text(&mut session.display, previous as usize), "Ze");
                 session.end_formats(2, b"", "");
@@ -2512,9 +2512,9 @@ mod tests {
         assert_eq!(row_text(&mut session.display, 0), "B");
         assert_eq!(first_body, utf16le("A\r\n"));
         session.check_recordings(&[0xe7], b"", "");
-        session.check_outputs(1, b"\x1b[3", b"!![[FRG:hex=E7]]!!", "", b"");
+        session.check_outputs(1, ExpectedReceive::new(b"\x1b[3", b"!![[FRG:hex=E7]]!!", "", b""));
         session.check_recordings(&[0x95, 0x8c], b"!![[FRG:hex=1B5B33]]!!!![[FRG:hex=958C]]!!", "");
-        session.check_outputs(1, b"1m", b"!![[FRG:hex=316D]]!!", "", b"");
+        session.check_outputs(1, ExpectedReceive::new(b"1m", b"!![[FRG:hex=316D]]!!", "", b""));
         session.check_recordings(b"\x1b[1b", b"!![[REP:1]]!!", "");
         assert_eq!(row_text(&mut session.display, 0), "B界界");
         session.end_formats(2, b"", "B界界");

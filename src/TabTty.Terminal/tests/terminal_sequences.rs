@@ -29,19 +29,12 @@ impl Session {
 
     #[track_caller]
     fn receive(&self, source: u32, input: &[u8], text: &str) -> u64 {
-        self.receive_with_replies(source, input, 0, text, "", b"")
+        self.receive_step(source, 0, ExpectedReceive::new(input, text.as_bytes(), "", b""))
     }
 
     #[track_caller]
-    fn receive_with_replies(
-        &self,
-        source: u32,
-        input: &[u8],
-        pending: u32,
-        text: &str,
-        terminal: &str,
-        replies: &[u8],
-    ) -> u64 {
+    fn receive_step(&self, source: u32, pending: u32, step: ExpectedReceive) -> u64 {
+        let input = step.input;
         unsafe {
             let flags = TERMINAL | pending << 8;
             let mut plan = ReceivePlan::default();
@@ -64,8 +57,8 @@ impl Session {
             assert_eq!(raw, input);
             assert!(plan.display_bytes > 0);
             assert_eq!(tc_set_limit(self.display.0, plan.display_bytes), 0);
-            let out = self.display.feed(source, input, flags, replies);
-            effects::assert_recording(&out, text.as_bytes(), terminal);
+            let out = self.display.feed(source, input, flags, &step.replies);
+            effects::assert_recording(&out, &step.text, &step.terminal);
             assert_eq!(tc_set_limit(self.display.0, u64::MAX), 0);
             plan.display_bytes
         }
@@ -80,17 +73,12 @@ impl Session {
     }
 
     #[track_caller]
-    fn receive_step(&self, step: ExpectedReceive) {
-        self.receive_with_replies(0, step.input, 0, &step.text, &step.terminal, &step.replies);
-    }
-
-    #[track_caller]
     fn receive_split(&self, script: &RecordingScript, split: usize) {
         let len = script.input().len();
         assert!((1..=len).contains(&split));
         for range in [0..split, split..len] {
             if range.is_empty() { continue; }
-            self.receive_step(script.expected(range));
+            self.receive_step(0, 0, script.expected(range));
         }
     }
 
@@ -115,7 +103,7 @@ impl Session {
 
     #[track_caller]
     fn receive_terminal(&self, input: &[u8], text: &str, terminal: &str) {
-        self.receive_with_replies(0, input, 0, text, terminal, b"");
+        self.receive_step(0, 0, ExpectedReceive::new(input, text.as_bytes(), terminal, b""));
     }
 }
 
@@ -132,7 +120,7 @@ fn rep_uses_the_bounded_prefix_and_tracks_the_next_boundary_per_source() {
         for chunk_size in [len, 17] {
             let session = Session::all(20, 4);
             for step in script.chunks(chunk_size) {
-                session.receive_step(step);
+                session.receive_step(0, 0, step);
             }
             session.receive(1, b"Q", "Q");
             let mut charge = 0;
@@ -223,7 +211,7 @@ fn queries_reserve_reply_slots_before_any_display_edit() {
         let view = session.display.snapshot();
         assert_eq!((view.row_count, view.cursor_column), (0, 0));
     }
-    session.receive_with_replies(0, input, 127, "X!![[DSR:005]]!!", "", b"\x04\x1b[0n");
+    session.receive_step(0, 127, ExpectedReceive::new(input, b"X!![[DSR:005]]!!", "", b"\x04\x1b[0n"));
     session.stop("X");
 }
 
@@ -498,7 +486,8 @@ fn all_csi_commands_reject_excess_groups_fields_and_leading_digits_atomically() 
     let session = Session::all(20, 4);
     let zeros = "0".repeat(4095);
     let query = format!("\x1b[{zeros}5n");
-    session.receive_with_replies(0, query.as_bytes(), 0, &format!("!![[DSR:{zeros}5]]!!"), "", b"\x04\x1b[0n");
+    session.receive_step(0, 0, ExpectedReceive::new(query.as_bytes(),
+        format!("!![[DSR:{zeros}5]]!!").as_bytes(), "", b"\x04\x1b[0n"));
     let mode = format!("?{}1", "0".repeat(4094));
     session.receive_text(format!("\x1b[{mode}h").as_bytes(), &format!("!![[SM:{mode}]]!!"));
     assert_eq!(up(&session), b"\x1bOA");
@@ -651,7 +640,7 @@ fn pending_wrap_after_erases_and_invalid_margins() {
         let session = Session::all(4, 3);
         session.receive_text(b"ABCD", "ABCD");
         session.receive_text(format!("\x1b[{edit}").as_bytes(), &format!("!![[{marker}]]!!"));
-        session.receive_with_replies(0, b"X\x1b[6n", 0, "X!![[DSR:6]]!!", "", cursor);
+        session.receive_step(0, 0, ExpectedReceive::new(b"X\x1b[6n", b"X!![[DSR:6]]!!", "", cursor));
         session.stop(body);
     }
 }

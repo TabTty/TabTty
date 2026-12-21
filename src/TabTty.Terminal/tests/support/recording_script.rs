@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 pub(super) struct RecordingScript<'a> {
     input: Vec<u8>,
     units: Vec<Unit<'a>>,
@@ -13,9 +15,16 @@ struct Unit<'a> {
 
 pub(super) struct ExpectedReceive<'a> {
     pub input: &'a [u8],
-    pub text: String,
-    pub terminal: String,
-    pub replies: Vec<u8>,
+    pub text: Cow<'a, [u8]>,
+    pub terminal: Cow<'a, str>,
+    pub replies: Cow<'a, [u8]>,
+}
+
+impl<'a> ExpectedReceive<'a> {
+    // Borrow single-step expectations. Only combined script output needs storage.
+    pub(super) fn new(input: &'a [u8], text: &'a [u8], terminal: &'a str, replies: &'a [u8]) -> Self {
+        Self { input, text: text.into(), terminal: terminal.into(), replies: replies.into() }
+    }
 }
 
 impl<'a> RecordingScript<'a> {
@@ -79,17 +88,12 @@ impl<'a> RecordingScript<'a> {
     }
 
     pub(super) fn expected(&self, range: std::ops::Range<usize>) -> ExpectedReceive<'_> {
-        let mut expected = ExpectedReceive {
-            input: &self.input[range.clone()],
-            text: String::new(),
-            terminal: String::new(),
-            replies: Vec::new(),
-        };
+        let mut expected = ExpectedReceive::new(&self.input[range.clone()], b"", "", b"");
         for unit in &self.units {
             if range.start < unit.end && unit.end <= range.end {
-                expected.text.push_str(unit.text);
-                expected.terminal.push_str(unit.terminal);
-                expected.replies.extend_from_slice(unit.reply);
+                expected.text.to_mut().extend_from_slice(unit.text.as_bytes());
+                expected.terminal.to_mut().push_str(unit.terminal);
+                expected.replies.to_mut().extend_from_slice(unit.reply);
             }
         }
         expected

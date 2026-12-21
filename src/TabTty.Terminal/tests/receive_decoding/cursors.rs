@@ -370,8 +370,8 @@ fn repeated_restore_recovers_origin_rendition_both_designations_and_active_selec
                 s.receive_checked(0, b"\x1b(0\x1b)B\x0f\x1b[?6l\x1b[H\x1b[0m",
                     r#"!![[ESC:"(0"]]!!!![[ESC:")B"]]!!!![[SI]]!!!![[RM:?6]]!!!![[CUP]]!!!![[SGR:0]]!!"#, "");
                 s.receive_checked(0, restore, restore_text, "");
-                s.receive_checked(0, b"\x1b[6nq\x0fq\x0eq", "!![[DSR:6]]!!─!![[SI]]!!q!![[SO]]!!─", "");
-                s.output.check_and_clear_replies(b"\x06\x1b[2;3R");
+                s.receive_step(0, ExpectedReceive::new(b"\x1b[6nq\x0fq\x0eq",
+                    "!![[DSR:6]]!!─!![[SI]]!!q!![[SO]]!!─".as_bytes(), "", b"\x06\x1b[2;3R"));
                 let (text, cells) = s.line(2);
                 assert_eq!(text, "  ─q─");
                 for cell in &cells[2..5] {
@@ -760,17 +760,15 @@ impl Session {
     #[track_caller]
     fn check_position_report(&mut self, expected: &[u8]) {
         let (query, marker) = REPORTS[0];
-        self.receive_checked(0, query, marker, "");
-        self.output.check_and_clear_replies(expected);
+        self.receive_step(0, ExpectedReceive::new(query, marker.as_bytes(), "", expected));
     }
 
     #[track_caller]
     fn check_position_before_and_after_restore(&mut self, restore: TextUnit, expected: &[u8]) {
         self.check_position_report(expected);
         let (query, marker) = REPORTS[0];
-        self.receive_checked(0, &[b"\x1b[H", restore.0, query].concat(),
-            &format!("!![[CUP]]!!{}{marker}", restore.1), "");
-        self.output.check_and_clear_replies(expected);
+        self.receive_step(0, ExpectedReceive::new(&[b"\x1b[H", restore.0, query].concat(),
+            format!("!![[CUP]]!!{}{marker}", restore.1).as_bytes(), "", expected));
     }
 }
 
@@ -850,8 +848,8 @@ fn a_resized_parked_page_uses_the_new_margins_when_selected() {
             } else {
                 s.receive_checked(0, b"\x1b[?47l", "!![[RM:?47]]!!", "");
             }
-            s.receive_checked(0, b"\x1b[6n\x1b[?6nX", "!![[DSR:6]]!!!![[DSR:?6]]!!X", "");
-            s.output.check_and_clear_replies(&FIRST_ROW.concat());
+            s.receive_step(0, ExpectedReceive::new(b"\x1b[6n\x1b[?6nX",
+                b"!![[DSR:6]]!!!![[DSR:?6]]!!X", "", &FIRST_ROW.concat()));
             assert_eq!(s.line(2).0, "X");
             s.check_stop("X");
         }

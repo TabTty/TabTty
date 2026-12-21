@@ -53,14 +53,14 @@ impl Output {
     }
 
     #[track_caller]
-    fn check_recording(&self, raw: &[u8], text: &str, terminal: &str) {
+    fn check_recording(&self, raw: &[u8], text: impl AsRef<[u8]>, terminal: &str) {
         assert_eq!(self.raw, raw);
-        assert_eq!(self.text, text.as_bytes());
+        assert_eq!(self.text, text.as_ref());
         assert_eq!(self.terminal, utf16le(terminal));
     }
 
     #[track_caller]
-    fn check_and_clear_recording(&mut self, raw: &[u8], text: &str, terminal: &str) {
+    fn check_and_clear_recording(&mut self, raw: &[u8], text: impl AsRef<[u8]>, terminal: &str) {
         self.check_recording(raw, text, terminal);
         self.raw.clear();
         self.text.clear();
@@ -120,20 +120,16 @@ impl RecordingScript<'_> {
 
     #[track_caller]
     fn play_with(&self, session: &mut Session, playback: Playback, between: impl FnOnce(&Session, usize)) {
-        let receive = |session: &mut Session, step: ExpectedReceive| {
-            session.receive_checked(0, step.input, &step.text, &step.terminal);
-            session.output.check_and_clear_replies(&step.replies);
-        };
         match playback {
-            Playback::Whole => receive(session, self.expected(0..self.input().len())),
+            Playback::Whole => session.receive_step(0, self.expected(0..self.input().len())),
             Playback::SplitAt(at) => {
-                receive(session, self.expected(0..at));
+                session.receive_step(0, self.expected(0..at));
                 between(session, at);
-                receive(session, self.expected(at..self.input().len()));
+                session.receive_step(0, self.expected(at..self.input().len()));
             }
             Playback::Bytewise => {
                 for chunk in self.chunks(1) {
-                    receive(session, chunk);
+                    session.receive_step(0, chunk);
                 }
             }
         }
@@ -171,8 +167,8 @@ impl Session {
         if self.formats & RAW != 0 { self.part } else { 0 }
     }
 
-    fn expected_text<'a>(&self, text: &'a str) -> &'a str {
-        if self.part != 0 && self.formats & TEXT != 0 { text } else { "" }
+    fn expected_text<'a>(&self, text: &'a [u8]) -> &'a [u8] {
+        if self.part != 0 && self.formats & TEXT != 0 { text } else { b"" }
     }
 
     fn receive_flags(&self) -> u32 {
@@ -186,12 +182,18 @@ impl Session {
 
     #[track_caller]
     fn receive_checked(&mut self, source: u32, bytes: &[u8], text: &str, terminal: &str) {
-        self.receive(source, bytes);
+        self.receive_step(source, ExpectedReceive::new(bytes, text.as_bytes(), terminal, b""));
+    }
+
+    #[track_caller]
+    fn receive_step(&mut self, source: u32, step: ExpectedReceive) {
+        self.receive(source, step.input);
         self.output.check_and_clear_recording(
-            if self.raw_interval() != 0 { bytes } else { b"" },
-            self.expected_text(text),
-            if self.terminal_flag() != 0 { terminal } else { "" },
+            if self.raw_interval() != 0 { step.input } else { b"" },
+            self.expected_text(&step.text),
+            if self.terminal_flag() != 0 { &step.terminal } else { "" },
         );
+        self.output.check_and_clear_replies(&step.replies);
     }
 
     #[track_caller]
@@ -292,7 +294,7 @@ impl Session {
             self.collect(display);
         }
         self.output.assert_no_pending_replies();
-        self.output.check_and_clear_recording(b"", self.expected_text(text), "");
+        self.output.check_and_clear_recording(b"", self.expected_text(text.as_bytes()), "");
     }
 }
 
@@ -356,8 +358,8 @@ fn text_selection_preserves_echo_resize_cursor_replies_and_the_retained_screen_a
         s.receive_checked(0, b"A", "A", "");
         s.echo(b"e");
         s.output.check_and_clear_recording(b"", "", "");
-        s.receive_checked(0, input, "!![[DSR:6]]!!!![[SM:?1049]]!!Z!![[RM:?1049]]!!B", "Ae\r\nZ");
-        s.output.check_and_clear_replies(b"\x06\x1b[1;3R");
+        s.receive_step(0, ExpectedReceive::new(input,
+            b"!![[DSR:6]]!!!![[SM:?1049]]!!Z!![[RM:?1049]]!!B", "Ae\r\nZ", b"\x06\x1b[1;3R"));
         s.resize(40, 5);
         s.output.check_and_clear_recording(b"", "", "");
         s.check_repeated_eof("!![[FRG:hex=1B5B33]]!!");
@@ -1242,12 +1244,11 @@ fn an_unexpected_graphic_at_an_escape_or_csi_is_logged_but_never_printed_or_repe
     ], "AA", "A");
 
     let mut s = Session::new(0, false);
-    s.receive_checked(0, "\x1b[31界mABC\x1b[6n".as_bytes(),
-        "!![[FRG:hex=1B5B3331]]!!界mABC!![[DSR:6]]!!", "");
+    s.receive_step(0, ExpectedReceive::new("\x1b[31界mABC\x1b[6n".as_bytes(),
+        "!![[FRG:hex=1B5B3331]]!!界mABC!![[DSR:6]]!!".as_bytes(), "", b"\x06\x1b[1;5R"));
     let (line, cells) = s.line(0);
     assert_eq!(line, "mABC");
     assert!(cells.iter().all(|cell| cell.foreground == 0));
-    s.output.check_and_clear_replies(b"\x06\x1b[1;5R");
     let out = s.cutoff();
     out.check_recording(b"", "", "mABC");
     assert_eq!(out.observed, "mABC");
