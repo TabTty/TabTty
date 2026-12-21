@@ -747,13 +747,13 @@ pub unsafe extern "C" fn tc_part_end_required(
 
 #[no_mangle]
 pub unsafe extern "C" fn tc_part_end(
-    handle: *mut c_void, formats: u32, owner: u32, cutoff: u32, abort: u32, out: *mut Effects,
+    handle: *mut c_void, formats: u32, owner: u32, _cutoff: u32, abort: u32, out: *mut Effects,
 ) -> i32 {
     if !valid(out) || abort > 1 { return 1; }
     ptr::write_bytes(out, 0, 1);
     part_end_status(|| {
         let display = model(handle)?;
-        let applied = display.end_part(formats, owner, cutoff, abort != 0)?;
+        let applied = display.end_part(formats, owner, abort != 0)?;
         if applied { out.write(display.effects()); }
         Ok(applied)
     })
@@ -2293,14 +2293,14 @@ mod tests {
         euc.begin_part(1, 7).unwrap();
         assert_eq!(receive_through_abi(&mut euc, 0, b"\xa4", 1).0, 0);
         assert!(effects(&euc).1.is_empty());
-        euc.end_part(1, 7, 8, true).unwrap();
+        euc.end_part(1, 7, true).unwrap();
         euc.begin_part(1, 9).unwrap();
         assert_eq!(receive_through_abi(&mut euc, 1, b"X", 1).0, 0);
         assert!(effects(&euc).1.is_empty());
         assert_eq!(receive_through_abi(&mut euc, 0, b"\xa2", 1).0, 0);
         assert_eq!(row_text(&mut euc, 0), "Xあ");
         assert!(effects(&euc).1.is_empty());
-        euc.end_part(1, 9, 10, false).unwrap();
+        euc.end_part(1, 9, false).unwrap();
         assert_eq!(effects(&euc).1, utf16le("Xあ"));
 
         let mut jis = Model::new(16, 4, 100, 1);
@@ -2436,7 +2436,7 @@ mod tests {
         t.feed(0, &[0xe2, 0x82], 1).unwrap();
         t.complete(1).unwrap();
         assert!(effects(&t).1.is_empty());
-        assert!(t.end_part(1, 1, 2, false).unwrap());
+        assert!(t.end_part(1, 1, false).unwrap());
         assert_eq!(effects(&t).1, utf16le("x界�"));
     }
     #[test]
@@ -2456,7 +2456,7 @@ mod tests {
         assert_eq!(row_text(&mut terminal, 0), "e\u{301}界e\u{301}e\u{301}");
         terminal.feed(1, b"\x1b[1b", 1).unwrap();
         assert_eq!(row_text(&mut terminal, 0), "e\u{301}界e\u{301}e\u{301}界");
-        assert!(terminal.end_part(1, 1, 2, false).unwrap());
+        assert!(terminal.end_part(1, 1, false).unwrap());
         assert_eq!(effects(&terminal).1, utf16le("e\u{301}界e\u{301}e\u{301}界"));
     }
 
@@ -2576,7 +2576,7 @@ mod tests {
         t.feed(0, b"\x18after", 1).unwrap();
         assert_eq!(row_text(&mut t, 0), "beforeafter");
         assert!(effects(&t).1.is_empty());
-        assert!(t.end_part(1, 1, 2, false).unwrap());
+        assert!(t.end_part(1, 1, false).unwrap());
         assert_eq!(effects(&t).1, utf16le("beforeafter"));
     }
     #[test]

@@ -3171,7 +3171,7 @@ mod tests {
             let archived = if pages == 0 { String::new() } else { "B\r\n".repeat(23) };
             let expected = format!("{archived}{line}{}", format!("A\r\n{line}").repeat(11));
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("A"));
             visits
         };
@@ -3312,7 +3312,7 @@ mod tests {
         fn finish(&mut self, model: &mut Model) {
             let expected = self.expected(model, 0..0, true);
             assert!(row_text(model, model.history.len()).starts_with('A'));
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, expected);
         }
     }
@@ -3393,7 +3393,7 @@ mod tests {
             if recording {
                 let expected = format!("X\r\n{}{}", "K".repeat(body.len()), "\r\nX".repeat(255));
                 assert_eq!(model.terminal_log.bytes, utf16le(&expected));
-                assert!(model.end_part(1, 1, 2, false).unwrap());
+                assert!(model.end_part(1, 1, false).unwrap());
                 assert!(model.terminal_log.bytes.is_empty());
             } else {
                 assert!(model.terminal_log.bytes.is_empty());
@@ -3419,7 +3419,7 @@ mod tests {
             let expected = format!("{first}{}", "\r\nX".repeat(511));
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
             assert_eq!(row_text(&mut model, 482), "K");
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
         }
     }
@@ -3442,7 +3442,7 @@ mod tests {
             model.feed(0, b"\x1b[T", 1).unwrap();
             let visits = model.history.row_visits.get();
             assert_eq!(model.terminal_log.bytes, utf16le("VVVV\r\n+"));
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             visits
         };
@@ -3471,7 +3471,7 @@ mod tests {
             assert_eq!(model.terminal_log.bytes, utf16le(&format!("{first}\r\nYYYY\r\nR")));
             assert_eq!(row_text(&mut model, 0), "AA!A");
             assert_eq!(row_text(&mut model, height - 1), "R");
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             count
         };
@@ -3516,7 +3516,7 @@ mod tests {
             model.feed(0, cycle.repeat(128).as_bytes(), 1).unwrap();
             let count = model.history.row_visits.get();
             assert!(model.terminal_log.bytes.is_empty());
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             let mut expected = "界".repeat(width / 2);
             let offset = (column(2) - 1) / 2 * "界".len();
             expected.replace_range(offset..offset + "界".len(), "語");
@@ -3567,7 +3567,7 @@ mod tests {
             model.feed(0, cycle.repeat(128).as_bytes(), 1).unwrap();
             let cost = model.history.row_visits.get();
             assert!(model.terminal_log.bytes.is_empty());
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             let mut expected = "ABC".repeat(groups);
             expected.replace_range(offset..offset + 3, replacement);
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
@@ -3599,7 +3599,7 @@ mod tests {
             model.feed(0, format!("{}X\x1b[2T", at(3, 1)).repeat(64).as_bytes(), 1).unwrap();
             let count = model.history.row_visits.get();
             assert_eq!(row_text(&mut model, gap), "A!AA");
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             count
         };
@@ -3625,7 +3625,7 @@ mod tests {
             model.feed(0, b"\x1b[S", 1).unwrap();
             let count = model.history.row_visits.get();
             assert!(model.terminal_log.bytes.is_empty());
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             assert_eq!(row_text(&mut model, 0), "PPPP");
             count
@@ -3669,7 +3669,7 @@ mod tests {
             let visits = model.history.row_visits.get();
             let expected = if extra_line { "" } else { "+\r\nZZZZ" };
             assert_eq!(model.terminal_log.bytes, utf16le(expected), "height {trip_height}, extra line {extra_line}, evict {evict}, retain {retain}");
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             assert_eq!(row_text(&mut model, 0).len(), 4);
             visits
@@ -3784,7 +3784,7 @@ mod tests {
         model.resize(80, 72).unwrap();
         assert!(model.quota_bytes() <= required);
         model.set_limit(u64::MAX).unwrap();
-        assert!(model.end_part(1, 1, 2, false).unwrap());
+        assert!(model.end_part(1, 1, false).unwrap());
         assert_eq!(model.terminal_log.bytes, utf16le(&"+".repeat(33)));
         assert_eq!(row_text(&mut model, 0), "+".repeat(33) + &"A".repeat(47));
     }
@@ -3809,7 +3809,7 @@ mod tests {
         assert_eq!(model.history.terminal_pending().0, (rows - 2) as u64);
         let cutoff = model.part_end_required(1, 1).unwrap().unwrap();
         model.set_limit(cutoff).unwrap();
-        assert!(model.end_part(1, 1, 2, false).unwrap());
+        assert!(model.end_part(1, 1, false).unwrap());
         assert_eq!(model.terminal_log.bytes, utf16le(&vec!["B"; rows].join("\r\n")));
     }
 
@@ -3842,7 +3842,7 @@ mod tests {
         model.set_limit(u64::MAX).unwrap();
         model.feed(0, edits.as_bytes(), 1).unwrap();
         assert!(model.terminal_log.bytes.is_empty());
-        assert!(model.end_part(1, 1, 2, false).unwrap());
+        assert!(model.end_part(1, 1, false).unwrap());
         let restored: String = runs[2..].iter().map(|run| char::from(run[0])).collect();
         assert_eq!(model.terminal_log.bytes, utf16le(&format!("\r\nA\r\n{restored}")));
     }
@@ -3866,7 +3866,7 @@ mod tests {
             let separator = if groups == 0 { "" } else { "\r\n" };
             let expected = format!("{separator}AAAABBBB\r\n{}", "A\r\nAAAABBBB\r\n".repeat(11));
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("A"));
             visits
         };
@@ -3898,7 +3898,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             model.feed(0, b"\x1b[H\r\n", 1).unwrap();
             assert_eq!(model.terminal_log.bytes, utf16le("D\r\n"));
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
             visits
         };
@@ -3927,7 +3927,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             let edited = model.history.len() + 16;
             assert_eq!(row_text(&mut model, edited), if tab_row == 17 { "Y  A" } else { "YAAA" }.to_string());
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("YAA"));
             visits
         };
@@ -3961,7 +3961,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             let edited = model.history.len() + 16;
             assert_eq!(row_text(&mut model, edited), format!("Y       {}", "A".repeat(width - 8)));
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("Y       AA"));
             visits
         };
@@ -3991,7 +3991,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             let edited = model.history.len() + 16;
             assert_eq!(row_text(&mut model, edited), "YAAA".to_string());
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("YAA"));
             visits
         };
@@ -4024,7 +4024,7 @@ mod tests {
             for (screen_row, expected) in [(16, "XAAA"), (17, "XAAA"), (21, "YAAA")] {
                 assert_eq!(row_text(&mut model, top + screen_row), expected);
             }
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("XX\r\nY"));
             visits
         };
@@ -4094,7 +4094,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             let screen_top = model.history.len();
             assert_eq!(row_text(&mut model, screen_top), lower);
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("X\r\nA"));
             visits
         };
@@ -4125,7 +4125,7 @@ mod tests {
                 model.feed(0, &batch, 1).unwrap();
                 let visits = model.history.row_visits.get();
                 assert!(model.terminal_log.bytes.is_empty());
-                assert!(model.end_part(1, 1, 2, false).unwrap());
+                assert!(model.end_part(1, 1, false).unwrap());
                 assert_eq!(model.terminal_log.bytes, utf16le("!"));
                 visits
             };
@@ -4504,7 +4504,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             let cutoff = model.part_end_required(1, 1).unwrap().unwrap();
             model.set_limit(cutoff).unwrap();
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le(&("X".repeat(256 - outside) + "\r\nABC")));
         }
     }
@@ -4529,7 +4529,7 @@ mod tests {
         assert!(model.terminal_log.bytes.is_empty());
         let cutoff = model.part_end_required(1, 1).unwrap().unwrap();
         model.set_limit(cutoff).unwrap();
-        assert!(model.end_part(1, 1, 2, false).unwrap());
+        assert!(model.end_part(1, 1, false).unwrap());
         assert_eq!(model.terminal_log.bytes, utf16le("Z\r\nABC"));
     }
 
@@ -4661,7 +4661,7 @@ mod tests {
         model.admit(0, 0, input, 1).unwrap();
         model.feed(0, input, 1).unwrap();
         assert_eq!(model.terminal_log.bytes, b"X\0X\0");
-        assert!(model.end_part(1, 1, 2, false).unwrap());
+        assert!(model.end_part(1, 1, false).unwrap());
         let remaining: Vec<_> = "\r\nZ\r\nABCDE".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(model.terminal_log.bytes, remaining);
     }
@@ -5018,7 +5018,7 @@ mod tests {
         model.admit(0, 0, input, 1).unwrap();
         model.feed(0, input, 1).unwrap();
         assert!(model.terminal_log.bytes.is_empty());
-        assert!(model.end_part(1, 1, 2, false).unwrap());
+        assert!(model.end_part(1, 1, false).unwrap());
         assert_eq!(model.terminal_log.bytes, b"Z\0");
     }
 
@@ -5076,7 +5076,7 @@ mod tests {
         assert!(model.history.row_visits.get() <= 48);
         let expected = format!("aa!\r\n{}", "a\r\n".repeat(13));
         assert_eq!(model.terminal_log.bytes, utf16le(&expected));
-        assert!(model.end_part(1, 1, 2, false).unwrap());
+        assert!(model.end_part(1, 1, false).unwrap());
         assert!(model.terminal_log.bytes.is_empty());
     }
 
@@ -5099,7 +5099,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             assert_eq!(model.history.terminal_pending().0, 1);
         }
-        assert!(model.end_part(1, 1, 2, false).unwrap());
+        assert!(model.end_part(1, 1, false).unwrap());
         assert_eq!(model.terminal_log.bytes, utf16le("Z"));
     }
 
@@ -5128,7 +5128,7 @@ mod tests {
                 }
                 assert!(model.history.row_visits.get() <= 256);
                 assert!(model.terminal_log.bytes.is_empty());
-                assert!(model.end_part(1, 1, 2, false).unwrap());
+                assert!(model.end_part(1, 1, false).unwrap());
                 let restored = if count == 199_998 { "X" } else { "" };
                 assert_eq!(model.terminal_log.bytes, utf16le(restored));
             }
@@ -5326,7 +5326,7 @@ mod tests {
                 assert!(model.terminal_log.bytes.is_empty());
             }
             assert!(model.history.row_visits.get() <= 256, "{prefix:?}, split {split}, control {control:?}");
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             let expected = format!("{}a!", std::str::from_utf8(prefix).unwrap().repeat(14));
             assert_eq!(model.terminal_log.bytes, utf16le(&expected));
         }
@@ -5389,7 +5389,7 @@ mod tests {
             assert!(model.terminal_log.bytes.is_empty());
             model.feed(0, b"\x1b[S", 1).unwrap();
             assert!(model.terminal_log.bytes.is_empty());
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
         }
     }
@@ -5437,7 +5437,7 @@ mod tests {
             feed_large_recording_setup(&mut model, &vec![b'P'; prefix]);
             model.feed(0, b"\r\n", 1).unwrap();
             if resumed {
-                assert!(model.end_part(1, 1, 2, false).unwrap());
+                assert!(model.end_part(1, 1, false).unwrap());
                 model.begin_part(1, 3).unwrap();
             }
             model.history.row_visits.set(0);
@@ -5491,7 +5491,7 @@ mod tests {
             let prefix = if submitted_prefix { "A" } else { "" };
             let expected = format!("{prefix}{}\r\nX\r\n{}", "P".repeat(pending.len()), "P\r\nX\r\n".repeat(97));
             assert_eq!(output, utf16le(&expected));
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("P"));
         }
     }
@@ -5503,7 +5503,7 @@ mod tests {
             model.terminal_threshold = 0;
             model.begin_part(1, 1).unwrap();
             let mut prefix = feed_large_recording_setup(&mut model, &vec![b'P'; 199_616]);
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             prefix.extend_from_slice(&model.terminal_log.bytes);
             assert_eq!(prefix, utf16le(&"P".repeat(199_616)));
             model.begin_part(1, 3).unwrap();
@@ -5521,7 +5521,7 @@ mod tests {
             };
             assert_eq!(model.terminal_log.bytes, utf16le(&retired));
             assert!(model.history.row_visits.get() <= 51_000, "read {} rows while scrolling", model.history.row_visits.get());
-            assert!(model.end_part(1, 3, 4, false).unwrap());
+            assert!(model.end_part(1, 3, false).unwrap());
             let remaining = if erase_screen { 4 } else { 0 };
             assert_eq!(model.terminal_log.bytes, utf16le(&"X".repeat(remaining)));
         }
@@ -5616,7 +5616,7 @@ mod tests {
         assert!(model.terminal_log.bytes.is_empty());
         let row = "A".repeat(width - 2);
         assert_eq!(row_text(&mut model, 0), format!("{row}  "));
-        assert!(model.end_part(1, 1, 2, false).unwrap());
+        assert!(model.end_part(1, 1, false).unwrap());
         assert_eq!(model.terminal_log.bytes, utf16le(&row));
     }
 
@@ -5644,7 +5644,7 @@ mod tests {
         }
         model.feed(0, b"\x1b[H\r\n", 1).unwrap();
         assert_eq!(model.terminal_log.bytes, utf16le(&format!("{}\r\n", "Y".repeat(512)).repeat(4)));
-        assert!(model.end_part(1, 1, 2, false).unwrap());
+        assert!(model.end_part(1, 1, false).unwrap());
         assert!(model.terminal_log.bytes.is_empty());
     }
 
@@ -5703,7 +5703,7 @@ mod tests {
             }
             let visits = model.history.row_visits.get();
             assert!(visits <= 128, "escape {prefix:?} {final_byte:02x} visited {visits} history rows");
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             // Both restores return to the default save at home. The mark
             // then replaces the kana instead of extending it in place.
             let restored_home = matches!(final_byte, b'u') || (prefix == b"\x1b[?1049" && final_byte == b'l');
@@ -5745,7 +5745,7 @@ mod tests {
             model.admit(0, 0, &input, 1).unwrap();
             model.feed(0, &input, 1).unwrap();
             assert!(model.terminal_log.bytes.is_empty());
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert_eq!(model.terminal_log.bytes, utf16le("Z"));
         }
     }
@@ -5766,7 +5766,7 @@ mod tests {
             }
             model.feed(0, b"\r\n", 1).unwrap();
             assert_eq!(model.terminal_log.bytes, utf16le("Z\r\n"));
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             assert!(model.terminal_log.bytes.is_empty());
         }
     }
@@ -5822,7 +5822,7 @@ mod tests {
             assert!(model.quota_bytes() <= required);
             let limit = model.part_end_required(1, 1).unwrap().unwrap();
             model.set_limit(limit).unwrap();
-            assert!(model.end_part(1, 1, 2, false).unwrap());
+            assert!(model.end_part(1, 1, false).unwrap());
             let tail = if written { 0 } else { 430 - 352 - 1 };
             assert_eq!(model.terminal_log.bytes, utf16le(&"X".repeat(tail)));
         }

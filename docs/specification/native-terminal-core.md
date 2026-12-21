@@ -492,10 +492,13 @@ bytes. An in-range payload accepted for Raw retains those bytes even if
 display admission subsequently fails.
 
 The active part owns the selection for all three formats. Raw alone is
-an active part with no pending cutoff output. Across pauses, a pending CSI
-retains the identifier of the interval in which it began. For an incomplete
-character, the decoder counts the leading bytes excluded from the next
-part. Only eligible bytes contribute to that part's Text fragments.
+an active part with no pending cutoff output. Each source tracks whether
+a pending control sequence was split and which bytes belong to the current
+part. A recording boundary, source switch or interruption can split a CSI.
+Only an intact sequence produces a complete Text marker. Emit `FRG` for
+eligible pieces of a split sequence, excluding bytes received during a
+pause. For an incomplete character, the decoder counts the leading bytes
+excluded from the next part. The cutoff argument remains part of the ABI.
 An ordinary file flush belongs to the C# writer. It writes already-produced
 bytes without calling the terminal, consuming a partial unit or capturing
 the display. Only a matching part can request a cutoff estimate.

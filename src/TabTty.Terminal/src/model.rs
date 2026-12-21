@@ -2231,7 +2231,6 @@ struct Source {
     parser: ControlParser,
     parameters: Vec<u8>,
     previous: PreviousGraphic,
-    escape_interval: u32,
     text_sequence: Vec<u8>,
     decoded_sequence: Vec<u8>,
     text_sequence_split: bool,
@@ -2604,8 +2603,7 @@ pub struct Model {
     cluster_style: Style,
     sources: [Source; 3],
     charsets: [Charset; 2],
-    // Input fragments keep their interval identity across pauses.
-    recording_interval: u32,
+    // The part owns the selected formats. Each source tracks split sequences and eligible bytes.
     part: Option<RecordingPart>,
     finished: bool,
     failed: bool,
@@ -2700,7 +2698,6 @@ impl Model {
                     ..Source::default()
                 },
             ],
-            recording_interval: 0,
             part: None,
             finished: false,
             failed: false,
@@ -2959,7 +2956,6 @@ impl Model {
         self.part = Some(RecordingPart::new(formats, owner)?);
         self.terminal_last_line = None;
         self.terminal_previous_cr = false;
-        self.recording_interval = owner;
         // Decoding and parsing continue between parts. Any open unit at
         // activation has a prefix outside this part.
         if self.recording_text() { self.interrupt_text_sequences(None, false); }
@@ -2996,7 +2992,7 @@ impl Model {
         Ok(self.quota + terminal + text)
     }
 
-    pub fn end_part(&mut self, formats: u32, owner: u32, cutoff: u32, abort: bool) -> Result<bool, i32> {
+    pub fn end_part(&mut self, formats: u32, owner: u32, abort: bool) -> Result<bool, i32> {
         let Some(part) = self.check_part_end(formats, owner)? else { return Ok(false) };
         if abort || part.formats == Self::RECORD_RAW {
             self.clear_effects();
@@ -3011,7 +3007,6 @@ impl Model {
             self.capture_terminal(!abort);
         }
         self.part = None;
-        self.recording_interval = cutoff;
         self.update_accounting();
         Ok(true)
     }
@@ -3844,7 +3839,7 @@ impl Model {
             _ if (!in_string || interrupted) && (c < 32 && c != 27 || c == 127) => {
                 self.text_log.single_control(c);
             }
-            Unit::Csi(_, marker) | Unit::Modes(_, _, Some(marker)) if source.escape_interval == self.recording_interval => {
+            Unit::Csi(_, marker) | Unit::Modes(_, _, Some(marker)) => {
                 self.text_log.csi_marker(marker, &source.parameters, c as u8);
             }
             _ => {}
@@ -3860,13 +3855,9 @@ impl Model {
     fn apply_scalar(&mut self, source: &mut Source, decoded: DecodedUnit, legacy: bool,
         preceding: &[u8]) -> Result<(), i32>
     {
-        let interval = self.recording_interval;
         let c = decoded.scalar();
         if is_control(c) {
             source.previous.interrupt();
-        }
-        if c == 27 {
-            source.escape_interval = interval;
         }
         let prior_escape = source.parser.escape;
         let unit = interpret_scalar(

@@ -198,7 +198,7 @@ fn empty_column_shifts_at_wrapped_tail() {
     assert_eq!(model.terminal_log.bytes, b"\xff\xfe");
     assert!(model.screen[510].soft);
     check_empty_column_shifts(&mut model);
-    assert!(model.end_part(1, 1, 2, false).unwrap());
+    assert!(model.end_part(1, 1, false).unwrap());
     assert_eq!(model.terminal_log.bytes, b"\r\0\n\0A\0B\0C\0D\0");
 }
 
@@ -216,6 +216,6 @@ fn large_retained_history() {
     assert_eq!(model.terminal_log.bytes, b"A\0");
     measure("reflow 80 to 40 columns", || model.resize(40, 24).unwrap());
     assert_eq!(model.terminal_log.bytes, b"");
-    assert!(model.end_part(1, 1, 2, false).unwrap());
+    assert!(model.end_part(1, 1, false).unwrap());
     assert_eq!(model.terminal_log.bytes, b"\r\0\n\0X\0");
 }

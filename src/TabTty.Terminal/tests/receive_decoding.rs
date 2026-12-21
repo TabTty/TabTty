@@ -321,6 +321,37 @@ fn pauses_inside_a_character_and_csi_keep_each_parts_eligible_bytes() {
 }
 
 #[test]
+fn csi_after_an_unterminated_osc_belongs_to_the_part_that_received_its_escape() {
+    for (prefix, fragment, rest, text) in [
+        (&b"\x1b]x\x1b"[..], "!![[FRG:hex=1B5D781B]]!!", &b"[31mB"[..], "!![[FRG:hex=5B33316D]]!!B"),
+        (b"\x1b]x", "!![[FRG:hex=1B5D78]]!!", b"\x1b[31mB", "!![[SGR:31]]!!B"),
+    ] {
+        let mut s = Session::new(0, false);
+        s.receive_checked(0, prefix, "", "");
+        s.cutoff().check_recording(b"", fragment, "");
+        s.begin(3);
+        s.receive_checked(0, rest, text, "");
+        let (line, cells) = s.line(0);
+        assert_eq!(line, "B");
+        assert_eq!(cells[0].foreground, 0x01cd0000);
+        s.cutoff().check_recording(b"", "", "B");
+    }
+}
+
+#[test]
+fn csi_split_by_another_source_or_a_control_logs_only_fragments_until_a_new_escape() {
+    for source in [0, 1] {
+        let mut s = Session::new(0, false);
+        s.receive_checked(source, b"\x1b[?", "", "");
+        s.receive_checked(1 - source, b"A", "!![[FRG:hex=1B5B3F]]!!A", "");
+        s.receive_checked(source, b"7h", "!![[FRG:hex=3768]]!!", "");
+        s.receive_checked(source, b"\x1b[3\x07", "!![[FRG:hex=1B5B33]]!!!![[BEL]]!!", "");
+        s.receive_checked(source, b"1mB\x1b[m", "!![[FRG:hex=316D]]!!B!![[SGR]]!!", "");
+        s.cutoff().check_recording(b"", "", "AB");
+    }
+}
+
+#[test]
 fn a_paused_recording_can_complete_unrecorded_input() {
     let mut s = Session::new(0, false);
     s.receive_checked(0, b"A", "A", "");
