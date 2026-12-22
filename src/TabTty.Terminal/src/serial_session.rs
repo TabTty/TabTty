@@ -448,7 +448,24 @@ fn transfer_event() -> File {
 }
 
 #[cfg(test)]
-fn write_byte(gate: &WriteGate) -> (u32, u32, u32, i32) {
+#[derive(Debug, PartialEq)]
+struct WriteResult {
+    status: u32,
+    issued: u32,
+    done: u32,
+    disposition: i32,
+}
+
+#[cfg(test)]
+impl WriteResult {
+    // Independent expectations for the one-byte transfer ABI.
+    const SENT: Self = Self { status: 0, issued: 1, done: 1, disposition: -1 };
+    const BREAK_BLOCKED: Self = Self { status: 995, issued: 0, done: 0, disposition: -3 };
+    const STOPPED: Self = Self { status: 995, issued: 0, done: 0, disposition: -1 };
+}
+
+#[cfg(test)]
+fn write_byte(gate: &WriteGate) -> WriteResult {
     let (cancel, closed) = (transfer_event(), transfer_event());
     let c = cancel.as_raw_handle();
     let (mut done, mut disposition, mut error, mut issued) = (0, 0, 0, 0);
@@ -459,7 +476,7 @@ fn write_byte(gate: &WriteGate) -> (u32, u32, u32, i32) {
         )
     };
     assert_eq!(error, 0);
-    (status, issued, done, disposition)
+    WriteResult { status, issued, done, disposition }
 }
 
 #[test]
@@ -488,14 +505,14 @@ fn break_blocks_new_driver_submissions_until_cancelled_or_released() {
         assert_eq!(tc_serial_break_gate(&gate, 1), 0);
         assert_eq!(tc_serial_break_gate(&gate, 1), -1);
         assert_eq!(tc_serial_write_available(&gate), 0);
-        assert_eq!(write(), (995, 0, 0, -3));
+        assert_eq!(write(), WriteResult::BREAK_BLOCKED);
         assert_eq!(tc_serial_pulse(&gate, 4, 0), 0); // Cancel without CLRBREAK.
         assert_eq!(tc_serial_write_available(&gate), 1);
         assert_eq!(tc_serial_break_gate(&gate, 1), 0);
         for (finish, task) in writes {
             assert_eq!(tc_serial_pulse(&gate, 1, 0), -1);
             finish.send(()).unwrap();
-            assert_eq!(task.join().unwrap(), (0, 1, 1, -1));
+            assert_eq!(task.join().unwrap(), WriteResult::SENT);
         }
     });
     assert_eq!(tc_serial_break_gate(&gate, 2), 1);
@@ -503,12 +520,12 @@ fn break_blocks_new_driver_submissions_until_cancelled_or_released() {
     assert_eq!(tc_serial_pulse(&gate, 2, 0), 1000);
     assert_eq!(tc_serial_pulse(&gate, 4, 0), 9);
     assert_eq!(tc_serial_pulse(&gate, 5, 31), -1);
-    assert_eq!(write(), (995, 0, 0, -3));
+    assert_eq!(write(), WriteResult::BREAK_BLOCKED);
     tc_serial_write_gate_stop(&gate);
     assert_eq!(tc_serial_pulse(&gate, 6, 0), 9);
     assert_eq!(tc_serial_pulse(&gate, 7, 0), 0);
     assert_eq!(tc_serial_pulse(&gate, 6, 0), 0);
-    assert_eq!(write(), (995, 0, 0, -1));
+    assert_eq!(write(), WriteResult::STOPPED);
 }
 
 #[test]
@@ -570,7 +587,7 @@ fn empty_com_reads_retry_and_only_faults_stop_transmission() {
             let gate = WriteGate::default();
             simulated_driver::complete_read(completion);
             if intervening_write {
-                assert_eq!(write_byte(&gate), (0, 1, 1, DATA));
+                assert_eq!(write_byte(&gate), WriteResult::SENT);
             }
             let mut data = [0; 3];
             let (mut done, mut disposition, mut error, mut issued) = (0, 0, 0, 0);
