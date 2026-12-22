@@ -11,8 +11,8 @@ invalid UTF-8, duplicate properties, duplicate IDs where uniqueness is required,
 comments, trailing non-whitespace, unsupported schema versions/required features,
 wrong types, missing required fields, and unknown enum values. No automatic
 load-time repair with new-profile defaults. The field tables distinguish
-explicit null from omission. Optional logging fields inherit defaults when
-blank or absent.
+explicit null from omission. A blank or omitted logging directory or filename
+template inherits its default.
 
 Each root has `requiredFeatures: []`. The reader accepts one format.
 Preserve unknown optional properties as bounded data, subject to the
@@ -52,6 +52,18 @@ otherwise. Defaults describe newly created profiles, not missing-field repair.
 | font | `mode`: `inherit` or `override`; `family`: null when inherited, otherwise requested installed-font name; `sizePoints`: null when inherited, otherwise 6-72 |
 | retainedRows | `mode`: `inherit` or `override`; `value`: null when inherited, otherwise integer 100-100000 |
 | logging | `raw`, `text` and `terminal` default to false. Optional strings `directory` and `filenameTemplate` inherit on omission or blank input. A new profile stores an empty `directory`. Optional `collision` accepts `error` (default), `overwrite` or `append`. |
+
+The optional `logging.encoding` accepts exactly `"utf-16le"` (default when
+omitted) or `"utf-8"`. Reject null, blank strings, other spellings and wrong
+types even when recording is off. An unrelated save preserves omission.
+For example, `"logging": {"raw": false, "text": true, "terminal": true, "encoding": "utf-8"}`
+selects UTF-8 for both files.
+
+The profile editor shows one **Log file encoding** selector below the format
+choices. It offers **UTF-16 LE (with BOM)** by default and **UTF-8 (without BOM)**.
+Disabling both Text and Terminal disables the selector and preserves its
+value. Raw has no effect on this choice. The [file and append rules](session-and-recording.md#log-file-encoding)
+apply to every part of the connection, including macro connections.
 
 The optional JSON integer `logging.terminalUnwrittenCellThreshold` defaults to
 10,240 when omitted. Zero disables this

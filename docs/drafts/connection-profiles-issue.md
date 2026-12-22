@@ -53,6 +53,8 @@ allowing conflicting writes.
 
 All formats default to off. The profile independently selects
 [Raw, Text and Terminal](../specification/session-and-recording.md#recording-formats).
+It selects one [log file encoding](../specification/session-and-recording.md#log-file-encoding)
+for Text and Terminal. Raw retains the original payload bytes.
 A connection with no selected format cannot start recording midway. A pause
 keeps reception and display active. Resume and retry start new parts. All
 selected files share the same interval. The formats share a

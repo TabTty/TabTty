@@ -10,7 +10,7 @@ to capture the displayed result.
 [Raw and Text](session-and-recording.md#receive-and-display-operations)
 share the same byte-level eligibility. Both exclude local echo,
 locally generated diagnostics, authentication/protocol exchanges and SFTP data.
-Remote echo is received data. Text is UTF-8 without a writer-added BOM.
+Remote echo is received data.
 The source decoder consumes an uninterrupted initial UTF-8 signature,
 including across reads and ordinary flushes. If Text already emitted part of
 that signature as FRG at an interval boundary or to preserve source order,
@@ -18,6 +18,12 @@ emit its remaining eligible bytes as FRG. The source decoder can still
 recognize the complete signature for that source. No received
 character is omitted because of a screen/grapheme storage limit. Text is not
 byte-for-byte Raw, a screen dump, or a replay guarantee.
+
+Rust emits the Text payload in UTF-16 LE without adding a BOM. The C# writer
+saves it using the profile's [log file encoding](session-and-recording.md#log-file-encoding),
+shared with Terminal. The default is UTF-16 LE with a BOM on an empty file.
+UTF-8 adds no BOM. These choices leave the receive decoder, the marker
+spellings and the original bytes represented by hex fields unchanged.
 
 ## Envelope and ordinary text
 
@@ -62,10 +68,9 @@ with a clipped cursor displacement or a parser's saturated integer value.
 Position parameters remain in received row/column order; do not resolve origin
 mode, margins or omitted/default coordinates into computed positions.
 
-Examples: `!![[CUF]]!!`, `!![[CUF:0]]!!`, `!![[CUF:003]]!!`,
+Examples include `!![[CUF]]!!`, `!![[CUF:0]]!!`, `!![[CUF:003]]!!`,
 `!![[CUP:;34]]!!`, `!![[CUP:0012;0034]]!!`, `!![[SM:?1049]]!!`,
-`!![[SGR:38:2::255:0:0]]!!`. The earlier comma-separated coordinate proposal
-is superseded. Numerals are received decimal spellings, not reformatted values.
+`!![[SGR:38:2::255:0:0]]!!`. Keep the received decimal spelling of each numeral.
 
 Quote arbitrary decoded string arguments with ASCII double quotes. Escape
 `"` as `\"`, backslash as `\\`, CR/LF/TAB as `\r`/`\n`/`\t`, and square
@@ -207,17 +212,21 @@ boundaries and flushes alone must not change fragmentation. Ordinary ready text
 from multiple sources is escaped as one ordered output stream; a source switch
 alone does not require fragmenting the short literal-prefix lookahead.
 
-Keep accepted parser/recording resource and I/O failure rules. No independent
-Text readability limit silently drops bytes. Resource admission must account
-for escaped/hex expansion and pending state; a real failure is reported as such,
-not as a successfully complete log. Repeated EOF/close must not repeat a tail.
-This specifies successful serialization, not immunity to file-write failure.
+Apply the parser and recording limits and the I/O failure rules. Do not
+truncate Text for readability. Resource admission accounts for
+pending state and the UTF-16 LE size of escaped text and hex fields.
+For example, `!![[BS]]!!` takes 20 payload bytes even when it occupies
+10 bytes in a UTF-8 file. Report failures and mark the log incomplete.
+Repeated EOF/close must not repeat a tail.
 
 ## Exact acceptance examples
 
 In input descriptions, `<ESC>`, `<BS>`, `<CR>`, `<LF>`, `<TAB>` and `<FF>`
-denote control bytes. Output `\r`, `\n`, `\t` outside quoted marker arguments denote actual
-characters. ASCII otherwise has its literal UTF-8 bytes. `0` means zero bytes.
+denote control bytes. The output column gives characters. Outside quoted
+marker arguments, `\r`, `\n` and `\t` stand for actual CR, LF and TAB.
+`0` means zero payload bytes. For each example, check the UTF-16 LE bytes
+from Rust and the saved bytes for each file encoding. Count any BOM added
+during file preparation separately.
 
 | Input or ordered operations | Exact Text result |
 | --- | --- |
@@ -232,7 +241,7 @@ characters. ASCII otherwise has its literal UTF-8 bytes. `0` means zero bytes.
 | `<ESC>[`, stop; resume, then `31m` | Old interval `!![[FRG:hex=1B5B]]!!`; new interval `!![[FRG:hex=33316D]]!!` |
 | Source A `<ESC>[`, source B `ERROR`, source A `31m` | `!![[FRG:hex=1B5B]]!!ERROR!![[FRG:hex=33316D]]!!` |
 | `<ESC>[31`, then CAN | `!![[FRG:hex=1B5B3331]]!!!![[CAN]]!!` |
-| Invalid UTF-8 byte FF, then valid UTF-8 U+FFFD | `!![[BAD:hex=FF]]!!` followed by bytes EF BF BD |
+| Invalid UTF-8 byte FF, then valid UTF-8 U+FFFD | `!![[BAD:hex=FF]]!!` followed by U+FFFD (`FD FF` in UTF-16 LE, `EF BF BD` in UTF-8) |
 | OSC 0;`a]]!!b` BEL | `!![[OSC:0,"a\u005D\u005D!!b",end=BEL]]!!` |
 | Received U+001F | `!![[US]]!!` |
 | Complete unknown `<ESC>[999z` | `!![[UNK:hex=1B5B3939397A]]!!` |
@@ -241,13 +250,18 @@ characters. ASCII otherwise has its literal UTF-8 bytes. `0` means zero bytes.
 | UTF-8 source A start `EF`, source B `X`, A `BB BF` | `0`, then `!![[FRG:hex=EF]]!!X`, then `!![[FRG:hex=BBBF]]!!` |
 | `<ESC>[3`, then UTF-8 `あmZ` | `0`, then `!![[FRG:hex=1B5B33]]!!あmZ` |
 | Paused UTF-8 byte `C3`, resume, receive `A9 0A` | `0` while paused and on resume, then `!![[FRG:hex=A9]]!!\n` |
-| Paused UTF-8 `は`, resume, receive combining U+3099 and LF | `0` while paused and on resume, then UTF-8 bytes `E3 82 99 0A` |
+| Paused UTF-8 `は`, resume, receive combining U+3099 and LF | `0` while paused and on resume, then U+3099 and LF (`99 30 0A 00` in UTF-16 LE, `E3 82 99 0A` in UTF-8) |
+
+If a UTF-8 source starts with `EF BB BF EF BB BF`, the decoder consumes
+the first signature. The second U+FEFF is content. Rust emits `FF FE`.
+An initially empty file contains `FF FE FF FE` in UTF-16 LE or `EF BB BF`
+in UTF-8. Preserve that content when appending another part.
 
 ### Character set and cursor acceptance cases
 
-Start each case in UTF-8 with the default character sets. Echo denotes a
+Start each case with UTF-8 reception and the default character sets. Echo denotes a
 local echo operation on Telnet or serial. All other input is received.
-The UTF-8 bytes for `─` are `E2 94 80`.
+The bytes for `─` are `00 25` in UTF-16 LE and `E2 94 80` in UTF-8.
 
 | Ordered input | Exact Text result |
 | --- | --- |

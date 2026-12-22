@@ -17,14 +17,71 @@ part covers the same interval for every selected file.
 | Format | Contents | Encoding and filename | Enabled local echo |
 | --- | --- | --- | --- |
 | [Raw](#receive-and-display-operations) | Original terminal payload in receive order | Unmodified bytes, `.raw.tttylog` | Excluded |
-| [Text](text-log-format.md) | Received characters, literal TAB/CR/LF and printable operation markers | UTF-8 without an added BOM, `.log` | Excluded |
-| [Terminal](terminal-log-format.md) | Surviving unwritten normal-screen content and whole alternate-screen snapshots | UTF-16 LE with a BOM on new or empty files, `.term.tttylog` | Included |
+| [Text](text-log-format.md) | Received characters, literal TAB/CR/LF and printable operation markers | [Log file encoding](#log-file-encoding), `.log` | Excluded |
+| [Terminal](terminal-log-format.md) | Surviving unwritten normal-screen content and whole alternate-screen snapshots | [Log file encoding](#log-file-encoding), `.term.tttylog` | Included |
 
 [ADR 0012](../adr/0012-record-payload-text-and-display-results.md) explains
 the three sources. Remote echo is received payload. Manual input displayed
 locally or echoed by the peer can expose secrets in the corresponding logs.
 Application diagnostics, authentication exchanges and SFTP data are outside
 the terminal payload.
+
+## Log file encoding
+
+Text and Terminal share the [profile's `logging.encoding`](persistence-and-windows.md#connection-profile-fields).
+Connect and reconnect capture it for the whole attempt. Resume and retry use
+that value even if the profile has since changed. Application settings and
+macro arguments cannot override it. Receive and transmit encodings are
+independent. Raw bypasses conversion, BOM handling and append inspection.
+
+| Setting | File body | New, empty or truncated file |
+| --- | --- | --- |
+| `utf-16le` (default) | UTF-16 little-endian | Write `FF FE` once, even if no body follows |
+| `utf-8` | UTF-8 | Add no BOM |
+
+Rust supplies both bodies in UTF-16 LE without a preamble. The C# adapter
+copies them into owned chunks on Unicode scalar boundaries. The asynchronous
+writer takes those chunks from the queue and either writes the original bytes
+or strictly encodes them as UTF-8. It preserves all content, including U+FEFF,
+combining sequences, TAB, CR and LF. It performs no normalization, newline
+conversion, replacement or omission. Malformed internal UTF-16 fails the
+recording group under the [writer rules](#writers-and-failures). Recovery of
+malformed *received* bytes belongs to the terminal and [Text](text-log-format.md).
+
+### Appending to an existing log
+
+On every `append`, preparation opens all selected files with other writers
+excluded. It checks each nonempty Text and Terminal file through the handle
+retained for writing, before any file receives a BOM or payload. This needs
+read access. These checks are mandatory. Inspect the length and at most
+the first four and last four bytes, recognizing the longest matching
+signature first.
+
+| Selected encoding | Required checks |
+| --- | --- |
+| UTF-16 LE | Require `FF FE` and an even byte length. A BOM alone is valid. Otherwise the last code unit must be a non-surrogate or a low surrogate immediately preceded by a high surrogate. |
+| UTF-8 | Require complete, strictly valid first and last scalars. Accept ASCII and preserve an existing `EF BB BF`. |
+
+Reject UTF-32 signatures (`FF FE 00 00` and `00 00 FE FF`), UTF-16 BE
+(`FE FF`) and signatures incompatible with the selected encoding. Check
+only the scalar at each required boundary. A four-byte sample may cut
+through a neighboring character. A leading `EF BB BF` can itself represent
+U+FEFF in the content. Append preserves all existing bytes and adds no BOM,
+separator or newline to a nonempty file.
+
+These checks detect a change between TabTty's encodings and an incomplete
+last character. They do not identify arbitrary external encodings, validate
+the entire file or check for a complete Text marker. There is no automatic
+repair, conversion of existing bytes, change of encoding or filename fallback.
+
+An incompatible signature, invalid boundary or read error fails
+preparation for the entire part. Close every file without changing existing
+contents. Newly created empty files may remain. Identify the file and
+selected encoding, distinguish a read error from a mismatch or incomplete
+character, and suggest checking access, choosing the matching encoding or
+using another filename. Initial connection and reconnect fail before
+transport startup. Failure on resume or retry disconnects the session,
+including when a previous partial write left a fixed filename unusable.
 
 ## Ownership and lifecycle
 
@@ -182,8 +239,9 @@ designations and selections. On Telnet and serial, reception and enabled
 local echo share those designations and the active selection.
 See [terminal character sets and saved cursors](terminal-and-encodings.md#terminal-character-sets-and-saved-cursors).
 
-Rust resolves each ordinary character once under the active character set.
-The screen and Text use the same result for an eligible received character.
+Rust resolves each ordinary received character under the active character set
+and converts it to UTF-16 once. Text and the display share the resulting
+units before display edits and storage limits. Terminal uses retained units.
 Local echo adds no bytes or markers to Raw or Text. A character set change
 from local echo can affect the next received character in both Text and the
 display. Interpretation continues while recording is paused.
@@ -217,14 +275,15 @@ zero disables that trigger. See [capture boundaries](terminal-log-format.md#norm
 
 If UTF-8 `C3` arrives while paused and `A9 0A` arrives after resume,
 Raw gets `A9 0A` and Text gets `!![[FRG:hex=A9]]!!` followed by LF. On an
-empty normal screen Terminal gets `é` and LF (`E9 00 0A 00` before accounting
-for the file BOM). The source decoder retains the leading byte across pause.
+empty normal screen Terminal gets `é` and LF (body `E9 00 0A 00` in UTF-16 LE
+or `C3 A9 0A` in UTF-8). The source decoder retains the leading byte across pause.
 
 ## Initial recording preparation
 
 On connect or reconnect with recording enabled, one preparation owns the
 30-second budget from the first lookup of the effective log destination
-through opening all selected files. Run the Windows lookups and file work
+through opening all selected files, checking append targets and writing
+required BOMs. Run the Windows lookups and file work
 off the UI thread. If a changed drive mapping needs approval, pause the clock
 while the user decides. Once issued OS work has finished, return the
 application-wide file preparation slot so another tab can use it.
@@ -250,11 +309,11 @@ Finalizing, and Closed. The connection snapshot fixes the selected formats and
 effective recording settings. Failure to open a part or make its first data
 write for any selected format fails the connection. A later write failure
 marks the whole group Failed and leaves transport available for explicit retry.
-The Terminal BOM for a new or empty file is part of preparation. Failure to
+Each required Text or Terminal BOM is part of preparation. Failure to
 write it fails the start. Writing the BOM alone does not complete the first
 payload write. Failure on that payload is a start failure even if the BOM
-succeeded, whether both are written together or separately. On append to a
-nonempty file the first payload of the new part follows the same rule.
+succeeded. The same rule applies to the first payload of a part appended
+to a nonempty file.
 See the [recording rules](../drafts/receive-logging-issue.md#log-filename-templates).
 
 The log collision policy applies each time a recording part opens. All three
@@ -350,7 +409,9 @@ an issued first write, let it return successfully after expiry and verify that
 the timeout still stands. For a subsequent write, verify that terminal input
 remains available. The explicit close waiting rules below still apply.
 
-One owner serializes each part in order. Buffers may be split into bounded I/O
+One owner serializes each part in order. The [recording buffer rules](resources-and-validation.md#recording-buffers)
+distinguish queued bytes from the number written to each file.
+Buffers may be split into bounded I/O
 chunks without becoming separate logical records. Account queued, staged,
 in-flight, and failed-but-owned buffers until ownership actually ends; admission
 is not a durability claim. Preserve the 8 MiB group cap, approximately one-second
@@ -632,18 +693,39 @@ waiting for a rendered frame. See [macro integration](../drafts/future-macro-des
 
 ## Verification
 
-For Raw alone and all three formats together, compare the bytes supplied by
-Rust at the adapter and the saved bytes of each part against the same independent
-expectations. With UTF-8 terminal payload `41 E3` before pause, `81` during
-pause and `82 FF` after resume, expect exactly `41 E3` and `82 FF` in the two
-parts. Race receive with cutoff, repeat EOF and close, and check that late
-results cannot enter a replacement part. With Raw disabled, expect no Raw
+Check the profile with `logging.encoding` omitted and with each allowed
+value. Reject `null`, `""`, `"UTF-8"`, `"shift_jis"` and a number even
+with all formats off. Disable Text and Terminal, save, then re-enable one
+and verify that the selection survives. Check both UI languages. Change
+the stored value while paused. Resume and retry keep the captured value.
+Reconnect reads the edited value, including for a fixed append target.
+
+Apply these [append checks](#appending-to-an-existing-log) independently
+to Text and Terminal. Include a valid sibling and a missing file. On
+rejection, check every existing byte and verify no BOM or payload is added.
+
+| File bytes before append | UTF-16 LE | UTF-8 |
+| --- | --- | --- |
+| Empty | Prepare `FF FE` | Leave empty until first payload |
+| `FF FE` or `FF FE 3D D8 00 DE` | Append | Reject |
+| `41`, `EF BB BF` or `F0 9F 98 80` | Reject | Append |
+| `FF FE 42`, `FF FE 3D D8` or `FF FE 00 DE` | Reject | Reject |
+| `41 E3 81`, `FE FF`, `FF FE 00 00` or `00 00 FE FF` | Reject | Reject |
+
+For each log file encoding, compare native bodies and file bytes separately
+against independent expectations. Raw must match at both boundaries with
+Raw alone and with all three formats. With UTF-8 terminal payload `41 E3`
+before pause, `81` during pause and `82 FF` after resume, expect exactly
+`41 E3` and `82 FF` in the two Raw parts. Race receive with cutoff,
+repeat EOF and close, and check that late results cannot enter a replacement
+part. With Raw disabled, expect no Raw
 output at the adapter and no Raw file.
 
 On a blank normal screen with local echo enabled on Telnet or serial,
 receive `ESC ( 0`, echo `q`, then receive `q`. Verify Raw `1B 28 30 71`,
 Text `!![[ESC:"(0"]]!!─` and display `──`. With no intervening capture,
-an orderly stop writes `──` to Terminal (`00 25 00 25` excluding the BOM).
+an orderly stop writes `──` to Terminal (body `00 25 00 25` in UTF-16 LE
+or `E2 94 80 E2 94 80` in UTF-8).
 
 Repeat from a fresh screen for each of these cases.
 

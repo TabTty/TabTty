@@ -8,7 +8,7 @@ four shared slots for file preparation.
 | Stage | Deadline | Completion condition |
 | --- | --- | --- |
 | Profile | 30 seconds | The requested profile has been read and validated. When the caller already reviewed a snapshot, use that snapshot. |
-| Initial recording, when enabled | 30 seconds in total | Resolve the destination, check approval, claim names and prepare every selected file, including any required header. |
+| Initial recording, when enabled | 30 seconds in total | Resolve the destination, check approval, claim names, open every selected file, complete the [append checks](session-and-recording.md#appending-to-an-existing-log) and write any required BOMs. |
 
 Charge slot waits and provider time to the corresponding stage. No selected
 format or filename retry starts a fresh clock. Time spent waiting for an

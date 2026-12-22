@@ -12,10 +12,11 @@ not intermediate updates. It is not a screen-replay format. Already-written
 bytes never change; later normal-screen fragments need not reproduce the
 current whole screen.
 
-Use UTF-16 LE with a BOM on a new or empty file. Only the displayed text
-is serialized. Colors and formatting affect presentation. The [session
-contract](session-and-recording.md) defines file ownership, resource bounds
-and failures.
+Rust emits the displayed text in UTF-16 LE without adding a BOM. Colors and
+formatting affect presentation only. The C# writer saves the payload using
+the profile's [log file encoding](session-and-recording.md#log-file-encoding),
+shared with Text. The default is UTF-16 LE with a BOM on an empty file.
+UTF-8 adds no BOM. Both choices use the same capture boundaries and cell counts.
 
 ## Written and unwritten normal-screen content
 
@@ -220,9 +221,9 @@ event; do not suppress it by comparing a previously recorded line ending.
 
 Join soft-wrap continuations without an added separator. Separate independent
 emitted rows with CRLF when their text would otherwise run together, including
-across capture calls in the same file. Consecutive nonempty bodies from distinct
-screens are independent: normal `A`, alternate `X`, then `B` on the restored
-normal row yields `A\r\nX\r\nB`. An empty switch adds no separator by itself.
+across capture calls in the same recording part. Consecutive nonempty bodies
+from distinct screens are independent. Normal `A`, alternate `X`, then `B` on
+the restored normal row yield `A\r\nX\r\nB`. An empty switch adds no separator by itself.
 An existing LF already separates the bodies. No separator is appended merely
 because capture ended. Independent pending `A` above `B`, with LF at `B`,
 yields `A\r\nB\n`.
@@ -265,30 +266,28 @@ A recording-time update makes the **entire updated grapheme as retained by the
 display** unwritten. Extending an already-written `e` with U+0301 therefore
 emits `e\u0301` at the next applicable capture. If `あは` was written while
 paused and only U+3099 is added to the final character after resume, LF emits
-`は\u3099\n` (UTF-16 LE payload `6F 30 99 30 0A 00`). Only the updated
-grapheme becomes eligible. Keep the retained scalars without normalization;
-a continuation omitted after the 256-scalar display limit does not by itself
-make an unchanged stored grapheme unwritten. On the alternate screen the
+`は\u3099\n` (`6F 30 99 30 0A 00` in UTF-16 LE or `E3 81 AF E3 82 99 0A`
+in UTF-8). Only the updated grapheme becomes eligible. Preserve the retained
+scalars without normalization. A continuation omitted after the 256-scalar
+display limit does not by itself make an unchanged stored grapheme unwritten.
+On the alternate screen the
 whole display remains eligible at the next recorded exit or stop after resume.
 
-Use UTF-16 LE. Write BOM `FF FE` once on a new/empty file; a nonempty append
-receives no additional BOM. The BOM is file preparation. A BOM failure
-follows recording-start failure handling. Successful BOM output does not
-complete the part's first payload write: failure of that first payload ends
-the connection under the start-failure rule. After the first successful payload,
-later writer failure stops the recording group and keeps the connection usable.
-Apply the same classification when BOM and payload share one I/O write. A new
-interval alone adds no separator. File naming, collisions, bounded writing and
-the existing append policy remain in force.
+Apply the [file preparation and append checks](session-and-recording.md#log-file-encoding)
+on each part. A new part adds no separator or BOM to a nonempty file.
+Preparing a BOM leaves the first payload write pending. A preparation or
+first payload failure fails the connection. Later write failures for that
+file stop the recording group and leave the connection usable.
 
 ## Exact-output acceptance examples
 
-The cells below show decoded character sequences; `\t`, `\r`, `\n` are
-literal TAB, CR and LF, `\uXXXX` denotes the indicated Unicode code point, and `0` means
-no payload bytes. Encode the sequences as UTF-16 LE and account for the
-one-time file BOM separately. Saved setup output is a prerequisite, not part
-of the listed next output. Each row is an independent case. Unless specified
-otherwise, use the normal grid with the threshold disabled. Non-LF retirement examples use displacement without a
+The tables give character sequences. `\t`, `\r` and `\n` stand for literal
+TAB, CR and LF. `\uXXXX` denotes the indicated Unicode code point. `0` means
+zero payload bytes. Check the UTF-16 LE bytes from Rust and the saved bytes
+for each file encoding. Count any BOM added during file preparation separately.
+Exclude saved setup output from the listed next output. Each row is an
+independent case. Unless specified otherwise, use the normal grid with the
+threshold disabled. Non-LF retirement examples use displacement without a
 received LF. All later ordinary reflushes without input add zero bytes.
 
 | ID | Setup and operation | Next output | Following ordinary flush |
@@ -351,6 +350,11 @@ received LF. All later ordinary reflushes without input add zero bytes.
 | T56 | Repeat T45 with one unwritten standalone U+FEFF (received after stream start) on an independent row above the window. Retire A, then stop | `\uFEFF\r\nA` → `\r\nB` | `0` |
 | T57 | 99-row window, 100 retained rows. A is in the oldest row, B is in row 2 of the latest-position window; the 97 rows below B are blank. Retire A by scrolling one blank top row out of the window. Repeat at latest, with a pane scrolled to A, and with the tab hidden. Stop in each run | `A` → `\r\nB` | `0` |
 
+In T56, start with an empty file. The first U+FEFF belongs to the display
+content. The UTF-16 LE file starts with `FF FE FF FE` and the UTF-8 file
+starts with `EF BB BF`. Only the first two bytes of the UTF-16 LE file
+come from file preparation.
+
 Check every operation's output, not only a final empty flush. Pair erased and
 retained edits, same-spelling writes and mere moves, whole and split erasures,
 and resize before/during/after edits. Capture midway in separate cases and
@@ -379,7 +383,7 @@ payload bytes.
 | S03 | Threshold 3; write ABC, then overwrite B with X repeatedly | `0`; count stays 3 |
 | S04 | Threshold 3; write ABC, erase C, then write D into the cleared cell | `0`; count changes 3 to 2 to 3 |
 | S05 | Threshold 3; write AB followed by a wide character | `AB界`; four occupied cells trigger one capture, no split character |
-| S06 | Threshold 3; write A, then a TAB spanning seven cells | `A\t`; eight occupied cells trigger one capture, not eight TAB bytes |
+| S06 | Threshold 3; write A, then a TAB spanning seven cells | `A\t`. Eight occupied cells trigger one capture containing one TAB character |
 | S07 | Threshold 3; write ABC and extend C with combining/zero-width content without increasing occupied width | `0`; count stays 3, added content is still eligible at the next capture |
 | S08 | Threshold 0; write 10,241 A characters without any other trigger | `0`; all remain unwritten until another capture boundary |
 | S09 | Threshold 3; alternate screen displays ABCDE and receives LF | `0`; exit while recording then snapshots `ABCDE` |
@@ -408,7 +412,7 @@ payload bytes.
 | S32 | At 4 columns by 5 rows, threshold 4 and scroll region 1–2, place A at row 1 column 1, H at row 2 column 1 and YZ at row 4 column 1. Write 界 at row 2 column 4 and stop | The write emits `A\r\nH  界\r\nYZ` with two spaces after H. Stop emits zero bytes. At widths 5 and 8, writing at the rightmost column preserves three and six spaces respectively |
 | S33 | In a 12-column alternate screen receive `A\tB`. Exit after each of four separate runs. (a) Shrink to 4 columns. (b) Shrink to 4, widen to 12, then write X at column 5. (c) Keep 12 columns and erase from column 5 through the end with EL. (d) Shrink to 4, write X at column 3, then widen to 12. | Resizes and edits emit zero bytes. Exit emits (a) `A\t`, (b) A, three spaces, X and three spaces, (c) A and three spaces, or (d) A, one space, X and one space. In (b) the TAB occupies columns 2–8 again before X is written. In (d) only columns 2 and 4 survive as spaces. B at column 9 is clipped on shrink. |
 | S34 | In a 2-column, 3-row alternate screen write ABCD with automatic wrapping. Change only the height to 4 or 2 rows and stop or exit. Repeat with AB and CD on independent rows | Resize emits zero bytes. Stop or exit emits `ABCD` for the wrapped rows and `AB\r\nCD` for the independent rows |
-| S35 | At 80 columns by 24 rows and threshold 511, submit the outside U+FEFF as in S17, leaving 511 As and one B pending inside. Grow to 25 rows | Reserve for both the display change and the Terminal output before applying. A rejected preparation keeps the body pending. Successful apply emits CRLF and the 512 letters (1,028 bytes), with charged memory at or below the reservation |
+| S35 | At 80 columns by 24 rows and threshold 511, submit the outside U+FEFF as in S17, leaving 511 As and one B pending inside. Grow to 25 rows | Reserve for both the display change and the Terminal output before applying. A rejected preparation keeps the body pending. Successful apply emits CRLF and the 512 letters (1,028 payload bytes in UTF-16 LE, 514 in a UTF-8 file), with charged memory at or below the reservation |
 | S36 | In the 12-column alternate screen of S33, shrink to 4, delete A at column 1 with DCH, and write X at column 4. Stay at 4 columns or widen to 12 | Editing and resizing emit zero bytes. At either width, exit or stop emits three spaces followed by X |
 | S37 | At width 2, height 3 and threshold 2, write qr starting in the last column of row 2. Move home and receive LF to submit `qr\n`. Set margins 1–2, write A in row 1, erase row 2, write H at its start, then write 界 at its right edge | The wide write emits `A\r\nH界`, and stop emits zero bytes. At widths 4, 5 and 8 the gap after H is two, three and six spaces, just as on a fresh row |
 | S38 | In a 2-column, 3-row alternate screen write AB, change only the height to 4 or 2 rows, then write CD and stop | The pending wrap after B carries C to the next row. Stop emits `ABCD` |

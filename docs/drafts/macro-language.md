@@ -576,7 +576,8 @@ After the required profile path, each option is optional, in any order and
 at most once. Values are evaluated once in written order. Omission or a blank
 directory/template (empty or whitespace-only) inherits that field under the recording contract. A
 nonblank value explicitly selects a field even if its text matches the
-profile. Profile choice of log formats still applies.
+profile. The profile selects the formats and shared [log file encoding](../specification/session-and-recording.md#log-file-encoding).
+`Connect` has no encoding override.
 
 | Effective naming choice | `logCollision` omitted | `logCollision` supplied |
 | --- | --- | --- |
@@ -585,7 +586,7 @@ profile. Profile choice of log formats still applies.
 
 An application naming default supplies only the directory or template. When a
 selected filename already exists, `"error"` fails recording startup,
-`"overwrite"` replaces the file's contents and `"append"` writes at its end.
+`"overwrite"` replaces the file's contents and `"append"` writes at its end after the applicable append checks.
 A missing file is created in all three modes. A template containing `<serial:start,width>`
 continues to allocate the next available serial under every policy.
 The [recording contract](receive-logging-issue.md#log-filename-templates)

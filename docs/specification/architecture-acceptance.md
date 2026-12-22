@@ -29,6 +29,9 @@ Use the [session checks](rust-session-validation.md), [recording test index](../
 [transfer closure](../../tests/TabTty.App.Tests/TransferWindowClose.cs).
 Compare output to the [Raw, Text and Terminal rules](session-and-recording.md#recording-formats)
 and the byte examples for [Text](text-log-format.md) and [Terminal](terminal-log-format.md).
+Verify [one UTF-16 conversion per ordinary scalar](native-terminal-core.md#verification)
+and check the [file encoding and append cases](session-and-recording.md#verification)
+independently of the native payloads.
 
 ## Persistence and vault
 

@@ -47,11 +47,11 @@ supported controls, encodings and observations.
 | VT parsing, charset/rendition/modes, normal/alternate screens, Unicode clusters/width, retained rows, reflow and anchor/revision metadata | Rust terminal module |
 | Terminal-dependent key/mouse encoding, replies, strict input preflight, codec closure and local-echo effects | Rust terminal module |
 | Raw byte selection and ordered delivery of the original terminal payload for each recording interval | Rust session |
-| Receive-only Text conversion, combined display and Terminal capture, bounded output bytes and interval/fragment state | Rust terminal module |
+| Receive-only Text markers and characters, Terminal capture of display results, bounded UTF-16 LE output for both formats and interval/fragment state | Rust terminal module |
 | Bounded screen/history capture, literal history search, checkpoints and content/retention validation | Rust terminal module |
 | Saved profile, input permissions, broadcast recipients and cross-tab coordination | C# application |
 | Per-attempt transport, generation isolation, ordered input and replies, receive, geometry, recording boundaries, EOF and disconnect | Rust session |
-| Selected formats, recording groups and parts, file preparation, bounded writer admission for all formats, disk writes, flush and actual file release | C# recording modules |
+| Selected formats, recording groups and parts, file preparation, bounded writer admission, log file encoding, disk writes, flush and actual file release | C# recording modules |
 | AI counterpart permissions, external handles/expiry, JSON/frame sizing, ordered publication | C# AI collaboration module |
 | WPF windows/panes, fonts/rendering, IME and native mouse capture, UIA presentation, visual highlighting and view navigation | C# presentation modules |
 
@@ -88,6 +88,34 @@ Text needs no resize operation.
 EOF finalizes reception, not retained display/history ownership. Disconnect
 and tab movement preserve the applicable Rust state until its actual owner
 releases it; reconnect creates a new session generation.
+
+### UTF-16 for Text and display
+
+During Execute, the interpreter applies the active terminal character set
+and encodes each resolved ordinary received scalar in UTF-16 once. The
+same one or two code units are available to Text and the display before
+edits or storage limits apply. Each stores its own eligible content.
+For example, DEC special graphics maps `q` to U+2500, so both use `2500`.
+A supplementary scalar produces one surrogate pair shared by both.
+
+This count starts at the resolved scalar in the live operation. It excludes
+source decoding, including any UTF-16 used by Win32 or ICU, and the isolated
+[Estimate walk](#shared-admission-and-execution-walks). Estimate publishes
+no text. Generating marker syntax and converting the file body are separate
+from encoding a received scalar. The file encoding has no effect on either walk.
+
+Each consumer applies its own eligibility rules. Enabled local echo goes to
+the display alone. An eligible continuation beyond the display's
+[stored prefix](terminal-and-encodings.md#bounded-stored-spelling-and-complete-stream-segmentation)
+still goes to Text. Controls, escaped literal prefixes and malformed or
+partial input follow the [Text rules](text-log-format.md). The hex in
+`BAD` and `FRG` describes the original eligible bytes. REP reuses the saved
+graphic for display and contributes one received operation to Text.
+
+Extending a grapheme reuses the stored UTF-16 prefix and adds the new
+units. Width and placement can change. Neither extension, reflow nor
+Terminal capture re-encodes the retained scalars. Copying existing units to
+new cells or an output buffer preserves their order without normalization.
 
 ### Moving rows into and out of scrollback
 
@@ -523,7 +551,7 @@ EOF and fatal abort retain their distinct outcomes.
 
 Recording admission or I/O failure stops the selected recording group and
 preserves valid display effects. Initial preparation must succeed before
-transport startup. Part preparation (including its Terminal BOM) or first
+transport startup. Part preparation (including any required file BOM) or first
 payload write failure fails the connection. Later write failures leave a
 healthy transport usable. See the [recording lifecycle](session-and-recording.md)
 and [terminal-state failure policy](resources-and-validation.md).
@@ -544,6 +572,27 @@ derives eligibility from that interval. `tc_receive_plan` delivers Raw bytes
 with their part number before display and Text admission. Local echo
 produces no Raw bytes or Text markers. Select Text at Begin. Setting the
 Text bit (value 2) on a direct display feed fails before mutation.
+
+Every operation that returns recording data, including resize, EOF and
+cutoff, uses the same native representation. `Effects.text` and
+`Effects.terminal` contain well-formed UTF-16 LE without an added BOM or
+terminator. A content U+FEFF remains data even in the first position.
+`Effects.text_length` and `Effects.terminal_length` count **bytes**.
+`RowView.text_length` counts UTF-16 code units.
+
+The [output limits](resources-and-validation.md) apply separately to each
+result, 512 KiB for Text and 256 KiB for Terminal. Admission and cutoff
+estimates cover UTF-16 bytes including marker expansion, pending fragments
+and the overlap between native buffers and managed copies. The adapter
+checks the lengths against these limits before reading the buffers.
+It copies each output into owned chunks of at most 4,096 bytes, each ending
+on a scalar boundary. An odd length or unpaired surrogate is a recording
+failure. No replacement character is substituted.
+
+The C# asynchronous writer writes these chunks directly for UTF-16 LE and
+converts them to UTF-8 only for that file setting. The
+[log file encoding](session-and-recording.md#log-file-encoding) governs
+file preparation and writing. Raw bypasses both encodings.
 
 For otherwise valid input above 1 MiB, `tc_receive_plan`, `tc_preflight`
 and `tc_feed` return resource limit (2). Oversize input produces no Raw
@@ -710,6 +759,28 @@ markers and Terminal display captures against their independent format examples,
 including fragmented UTF-8, interleaved SSH stderr and REP. Check parser recovery
 after CSI and OSC limit rejection and surviving grapheme and UTF-16 offsets
 after scrollback retirement. Preserve ABI and preparation-invalidation tests.
+
+For [shared UTF-16 production](#utf-16-for-text-and-display), count how many
+times Execute encodes each resolved ordinary scalar. Check both file
+encodings. All byte counts below refer to native output.
+
+- Receive `A界😀e` and then U+0301 on a blank row with Text and Terminal
+  enabled. Expect five scalar encodings and six UTF-16 code units. Text
+  produces 12 bytes in all. Reflow without retiring content and stop.
+  Terminal produces the same 12 bytes with no further scalar encodings.
+  Repeat with recording off and each other combination of formats. The
+  count stays at five and the display stays identical.
+- With Text and Terminal enabled, receive `e` followed by 256 combining
+  U+0301 marks and stop. Expect 257 scalar encodings, 514 Text bytes and
+  512 Terminal bytes. Check the last mark in Text even though the display
+  omits it.
+- End a part after `ESC ]` and 90,000 ASCII `a` characters without an OSC
+  terminator. The single `FRG` occupies 360,040 native Text bytes. A rejected
+  cutoff reservation delivers nothing. A successful retry delivers it once.
+- For both Text and Terminal, place a supplementary scalar after 2,047 ASCII
+  characters. Check that a 4,096-byte chunk boundary leaves the surrogate
+  pair intact. Reject odd byte counts, unpaired surrogates and lengths above
+  each buffer's limit. Verify that valid terminal updates and replies survive.
 
 | Verification group | Required observations |
 | --- | --- |

@@ -34,12 +34,16 @@ timestamps off. `U+0008` denotes an actual Backspace control character.
 ## Reading the example against TabTty's specification
 
 With logging active throughout and no earlier capture, the visible first row
-is **`ABZ`**. The three files have the following complete output for this input.
+is **`ABZ`**. The received Z replaces the locally echoed x before CRLF.
+The three files have the following bodies.
 
-| Mode | Expected file content |
+| Mode | Expected body |
 | --- | --- |
 | Raw | `41 42 08 5A 0D 0A` |
-| Text | UTF-8 `AB!![[BS]]!!Z\r\n` |
-| Terminal | A new file contains `FF FE 41 00 42 00 5A 00 0D 00 0A 00`. The received Z replaced the locally echoed x before the CRLF capture. |
+| Text | `AB!![[BS]]!!Z\r\n` |
+| Terminal | `ABZ\r\n` |
+
+Text and Terminal share the [log file encoding](../specification/session-and-recording.md#log-file-encoding).
+For new files, both start with `FF FE` in UTF-16 LE. Neither gets a BOM in UTF-8.
 
 See the [Text conversion table](../specification/text-log-format.md) and the [Terminal capture contract](../specification/terminal-log-format.md).

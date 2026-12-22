@@ -76,7 +76,32 @@ connection attempt, and the next attempt prompts for approval again.
 Run the Windows Release Core test executable and the App test executable with
 `--profile-trust` and `--broadcast-splits` to exercise these paths.
 
-## Byte-level checks
+## Byte-level acceptance checks
+
+Derive expectations at two boundaries. At the ABI, compare the Text and
+Terminal bodies as UTF-16 LE without an added BOM. Lengths count bytes.
+At the file, use the [profile's shared encoding](../specification/session-and-recording.md#log-file-encoding)
+and account for preparation bytes separately. In either configuration,
+compare Raw with the original eligible payload.
+
+- Count ordinary scalar conversions with recording disabled, Text only,
+  Terminal only and both. Each ordinary received scalar undergoes one
+  UTF-16 conversion after character set resolution. Include `q` mapped to `─`, an emoji and
+  U+3099 extending a retained base. The base keeps its existing units.
+- For the [cutoff reservation case](../../tests/TabTty.Core.Tests/TextRecordingAllocationContracts.cs),
+  stop after ESC, `]` and 90,000 ASCII `a` bytes. The FRG marker contains
+  180,020 ASCII characters. Its 360,040-byte native result fits the
+  512 KiB Text limit. Reserve the entire result before delivery and
+  verify zero output on reservation failure. A successful stop delivers
+  the fragment once. It adds 180,020 bytes to a UTF-8 file. Check
+  the independent 256 KiB Terminal limit.
+- At the writer, place a supplementary character after 2,047 ASCII
+  characters in one native result. Check that the 4 KiB split keeps
+  its two UTF-16 units together. Write `ABC` and `あいう` in consecutive
+  chunks. Each occupies six queued bytes. In UTF-8 the file advances
+  by three and nine bytes respectively. Check the queue charge through
+  I/O completion, including the conversion buffer. Reject invalid
+  internal UTF-16 without replacing or dropping characters.
 
 The [Text ABI tests](../../src/TabTty.Terminal/tests/received_text.rs) exercise the 21 base examples, including interleaved sources, interval changes and EOF. The [receive tests](../../src/TabTty.Terminal/tests/receive_decoding.rs) split a UTF-8 character and a CSI sequence across pauses for all seven format selections. Additional cases exercise every byte split of representative operations, Shift-JIS fragments, JIS designations and independently interrupted control strings.
 
@@ -86,20 +111,20 @@ display, replies and Terminal output must agree across both runs.
 
 The [Terminal ABI tests](../../src/TabTty.Terminal/tests/terminal_recording.rs) exercise UTF-16 LE output for display operations. Review them against T01–T57 and S01–S42 in the specification. They include reflow retirement, a TAB split by reflow and reads of different rows from the same shared grid. In S20 the write emits `A\r\nH\r\nB`, and stop emits `\r\nC界`. The view cases read native snapshots at the requested positions.
 
-The [Text writer tests](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.Text.cs)
-replay all 21 base examples and seven character set and cursor examples
-through real files. They split each input operation at every byte boundary,
-including empty fragments. Before sending the second fragment, they flush
-and compare the bytes due from the first. For example, splitting `KY` after
-`K` must put `4B` on disk before `Y` arrives. Incomplete UTF-8 characters,
-control sequences and delimiter prefixes stay pending as specified.
+Use the [Text writer cases](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.Text.cs)
+to replay all 21 base examples and seven character set and cursor examples
+through real files in each encoding. Split each input operation at every
+byte boundary, including empty fragments. Flush before sending the second
+fragment. Splitting `KY` after `K` puts `FF FE 4B 00` in a fresh UTF-16 LE
+file and `4B` in a fresh UTF-8 file before `Y` arrives. Incomplete received
+characters, control sequences and delimiter prefixes stay pending.
 
-The [Terminal writer tests](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.Terminal.cs)
-cover the file output of T01–T57 and S01–S42. In S17 the file contains the
-UTF-16 LE preamble and one U+FEFF from history (`FF FE FF FE`). S18 then
-overwrites B and checks that only `\r\nAXCD` is appended. View variants read
-the shared grid or skip the snapshot for a hidden tab. The ABI tests also
-check S35 rejection and memory accounting before a successful resize.
+Check the [Terminal writer cases](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.Terminal.cs)
+T01–T57 and S01–S42 in both encodings. S17 writes one U+FEFF from history.
+Expect `FF FE FF FE` with the UTF-16 LE file BOM or `EF BB BF` in UTF-8
+with no added BOM. S18 then overwrites B and appends only `\r\nAXCD`.
+View variants read the shared grid or skip the snapshot for a hidden tab.
+The ABI tests check S35 rejection and memory accounting before a successful resize.
 
 The [shared writer checks](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.Writer.cs)
 request two ordinary flushes without intervening input at every recorded
@@ -108,12 +133,21 @@ writer has successfully flushed, including the preamble. An earlier flush
 cannot satisfy a later write or a write to another file. After each request
 the tests check that the writer has no queued or in-flight payload before
 comparing the complete file. For T11, neither `ABC` nor the following CR may queue
-any bytes. Only stop submits the six UTF-16 LE bytes for `ABC`.
+any bytes. Only stop submits the six UTF-16 LE bytes for `ABC`. The file
+body grows by six bytes in UTF-16 LE or three bytes in UTF-8.
 A clean tail can coalesce the second request and
 must add zero bytes. The tests drain each part and compare it again after
 close to catch late writes.
 
 The [managed file tests](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.cs) exercise the disabled configuration and all seven nonempty selections, append and overwrite, local echo, profile changes across a reconnect, and first and subsequent payload failures. They check each file during a split SGR sequence, after the color change, after LF submits the Terminal line, and after pause submits the remaining character. Canceling Terminal preparation must release both the earlier Text file and the unfinished Terminal file for immediate exclusive access. Windows byte-range locks exercise both a failure writing the BOM to an empty file and payload failures after successful preparation. The [session ownership tests](../../tests/TabTty.Core.Tests/ArchitectureOwnershipContracts.cs) also exercise overlapping EOF, pause and close.
+
+Check creation, overwrite and append on both Text and Terminal. Before
+any write, reject a mismatch in either selected file, an unreadable
+nonempty target, an odd UTF-16 LE length or an incomplete final character.
+Allow a UTF-16 LE file containing just its BOM and preserve an existing
+UTF-8 signature on append. Verify that a failed append check leaves every
+existing file unchanged and prevents connection or ends the session on
+resume or retry. Raw requires no encoding check.
 
 Run the ABI tests with `cargo test --manifest-path src/TabTty.Terminal/Cargo.toml --test received_text --test terminal_recording` in the Windows build environment. Build the native bundle and run `TabTty.Core.Tests` with `--recording-formats` for the file group, or without arguments for the full managed suite.
 
@@ -122,7 +156,7 @@ Run the ABI tests with `cargo test --manifest-path src/TabTty.Terminal/Cargo.tom
 | What the test protects | How to verify it |
 | --- | --- |
 | Text bytes, source or interval boundaries | Derive expected bytes for each receive and cutoff from the Text specification. Match the case to an acceptance example or retain a focused test for the additional input or boundary. |
-| Display content, cursor position or reflow | Use a display snapshot after the operation. If the same input also exercises Text, check its UTF-8 effects independently. |
+| Display content, cursor position or reflow | Use a display snapshot after the operation. If the same input also exercises Text, check its UTF-16 LE ABI results independently. |
 | Terminal retirement, threshold or alternate screen | Check UTF-16 LE bytes at the operation that publishes them and at stop. Preserve cases with distinct combinations of operations, including S20. |
 | History limits, admission or bounded work | Construct the pending content in the model that owns it. Check the setup and retain the original admission or traversal bound. |
 

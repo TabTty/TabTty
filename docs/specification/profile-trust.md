@@ -93,7 +93,8 @@ at another location requires its own decision.
 
 Before asking, show the file location, protocol, destination and port or serial
 port, SSH account and authentication methods, any credential references, and
-enabled recording formats. Highlight changed settings when previous details are available. Escape
+enabled recording formats. For Text or Terminal include the shared log file
+encoding and BOM policy. Highlight changed settings when previous details are available. Escape
 display controls and keep secret values out of the review. For a macro request,
 also identify the macro. Reading an externally supplied network file can itself
 contact a share. Obtain permission to read that source before making such a

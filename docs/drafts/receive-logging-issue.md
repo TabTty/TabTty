@@ -8,8 +8,16 @@ contain secrets, including data returned by a remote peer.
 | Format | File contents | Selection boundary |
 | --- | --- | --- |
 | Raw | Terminal payload bytes after protocol processing, before decoding | Bytes received while recording |
-| [Text](../specification/text-log-format.md) | UTF-8 with printable control markers and literal TAB, CR and LF | The same received bytes as Raw, tracked through decoding and control parsing |
-| [Terminal](../specification/terminal-log-format.md) | UTF-16 LE display results, including enabled local echo | Surviving unwritten normal-screen content and whole alternate-screen captures |
+| [Text](../specification/text-log-format.md) | Received characters with printable control markers and literal TAB, CR and LF | The same received bytes as Raw, tracked through decoding and control parsing |
+| [Terminal](../specification/terminal-log-format.md) | Display results, including enabled local echo | Surviving unwritten normal-screen content and whole alternate-screen captures |
+
+The profile's optional `logging.encoding` selects one
+[log file encoding](../specification/session-and-recording.md#log-file-encoding)
+for Text and Terminal. The default is `utf-16le` with a BOM on an empty file.
+The other choice is `utf-8` without an added BOM. Rust supplies both payloads
+in UTF-16 LE without a preamble. The C# writer applies the selected encoding.
+Raw preserves the original bytes. Application settings and macros cannot
+override the encoding.
 
 The [session contract](../specification/session-and-recording.md) defines
 cutoffs, pause, orderly completion, retry and writer failures. See
@@ -41,8 +49,9 @@ reason these boundaries differ.
   macro `Connect`, resume, and recording retry. A failure to start any selected
   format fails the connection. This includes template expansion, invalid or
   unavailable paths, destination confirmation, name collisions, permissions,
-  timeouts, cancellation, and file opens. A full disk or another I/O error on
-  a format's first data write in the part also counts as a start failure.
+  timeouts, cancellation, file opens, append checks and BOM writes.
+  A full disk or another I/O error on a format's first data write in the
+  part also counts as a start failure.
 - Open every selected file before starting transport. If a start failure is
   detected after transport has started, close the session through the normal
   disconnect path and report the recording failure. An intentionally paused
@@ -82,9 +91,9 @@ reason these boundaries differ.
   directory scan.
 - A nonblank profile destination such as `Logs` is explicit. Clear it to
   inherit the application setting. See [stored fields](../specification/persistence-and-windows.md).
-- Freeze the effective logging settings, including the log collision policy, at
-  connection start. Resume and retry use that snapshot and expand placeholders
-  again when opening each new recording part.
+- Capture the effective logging settings, including the file encoding and
+  collision policy, on connect or reconnect. Resume and retry use that
+  snapshot and expand placeholders again when opening each new part.
 - Scope profile trust to the normalized profile file location and the SHA-256
   of its exact bytes. Logging fields saved in a profile are part of those bytes.
   Resolve and verify the effective log destination and drive mapping separately
@@ -119,7 +128,7 @@ expanding the part's filename template.
 | --- | --- | --- |
 | `error` | Create it. | Fail to start the whole part. |
 | `overwrite` | Create it. | Truncate it before recording the new part. |
-| `append` | Create it. | Preserve every existing byte and write new eligible bytes at the end. |
+| `append` | Create it. | After the required checks, preserve every existing byte and write new eligible bytes at the end. |
 
 An active writer or a failure to obtain a writable handle for any selected
 file fails the whole start under every policy. Open every selected file before
@@ -129,11 +138,19 @@ the opened handles and preserve existing contents. Newly created empty files
 can remain. A later I/O failure can leave different amounts of data in the
 selected files.
 
-Append preserves the existing contents without decoding or repairing them.
-Write the Terminal BOM (`FF FE`) only when the file is empty after preparation.
-Do not add a separator, newline, timestamp or reset between parts. A Text file
-ending in `abc` followed by `def` contains `abcdef`. Raw appends eligible bytes
-and Terminal appends the next eligible display results.
+On `append`, apply the [log file encoding rules](../specification/session-and-recording.md#log-file-encoding)
+to each nonempty Text and Terminal file. Check its length and read up to four
+bytes at each end through the open handle. Leave Raw uninspected. Complete
+all checks before writing to any selected file. A failed check or read fails
+the entire start and preserves existing contents. Never repair a file or
+switch encodings to match it.
+
+Prepare each empty Text and Terminal file according to the selected encoding,
+including after truncation. The BOM is separate from the first payload
+write. Add no BOM, separator, newline, timestamp or reset between parts in
+a nonempty file. A Text file ending in `abc` followed by `def` contains
+`abcdef`. Raw appends eligible bytes and Terminal appends the next eligible
+display results.
 
 On reconnect, resume, or retry, a fixed template such as `console` can resolve
 to the same closed files. The policy then determines whether the new part
@@ -158,11 +175,18 @@ eligible output. Never replay a failed batch or fill a recording gap.
   invariant .NET date formats, a format that yields an invalid Windows name,
   correct serial padding and rollover, a fresh UUID on reopening, and concurrent
   serial allocation.
-- Verify each policy with missing, closed existing, and mixed selected files.
-  With `append`, compare the complete result to the original bytes followed
-  by the new eligible bytes for each format. Cover a Text tail without LF, Raw
-  with arbitrary binary bytes, and Terminal with UTF-16 LE and a single BOM on an empty file. Resume a
-  fixed name and a serial template and verify the filenames and contents.
+- Verify each policy and both encodings with missing, closed existing and
+  mixed selected files. Check the BOM on each empty UTF-16 LE file even
+  when no payload follows. Check that UTF-8 adds no BOM. Append to a Text
+  tail without LF, a Terminal file ending in a supplementary character and
+  a Raw file with arbitrary bytes. Compare all original and appended bytes.
+  Resume a fixed name and a serial template and verify the names and contents.
+- Change the profile encoding while paused. Resume into the same files using
+  the captured setting. Reconnect with the changed setting and the same fixed
+  names. A nonempty file in the other encoding fails the whole append before
+  any write. Repeat with an unreadable file and an incomplete final character.
+  Check that another selected empty file remains empty and that a failed
+  inspection during resume or retry disconnects the session.
 - Exercise recording start failures on ordinary connect, reconnect, macro
   `Connect`, resume, and retry. Include a collision with `error`, an active
   writer under each policy, an invalid expansion, an unavailable folder, and a

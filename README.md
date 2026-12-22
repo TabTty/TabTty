@@ -363,8 +363,14 @@ profile directory for logs starts at the folder containing the opened profile.
 | Choose | File | What it saves |
 | --- | --- | --- |
 | [Raw](https://github.com/TabTty/TabTty/blob/main/docs/specification/session-and-recording.md#receive-and-display-operations) | `.raw.tttylog` | Received terminal bytes after protocol processing, including controls and malformed sequences. |
-| [Text](https://github.com/TabTty/TabTty/blob/main/docs/specification/text-log-format.md) | `.log` | Characters and controls in receive order, in UTF-8 without an added BOM. TAB, CR and LF pass through. Other controls use markers such as `!![[SGR:31]]!!` for red text. |
-| [Terminal](https://github.com/TabTty/TabTty/blob/main/docs/specification/terminal-log-format.md) | `.term.tttylog` | Display results in UTF-16 LE with a BOM. The normal screen contributes surviving unwritten content. The alternate screen contributes its full contents on exit or orderly recording stop. |
+| [Text](https://github.com/TabTty/TabTty/blob/main/docs/specification/text-log-format.md) | `.log` | Characters and controls in receive order. TAB, CR and LF pass through. Other controls use markers such as `!![[SGR:31]]!!` for red text. |
+| [Terminal](https://github.com/TabTty/TabTty/blob/main/docs/specification/terminal-log-format.md) | `.term.tttylog` | Display results. The normal screen contributes surviving unwritten content. The alternate screen contributes its full contents on exit or orderly recording stop. |
+
+**Log file encoding** applies to both Text and Terminal. Choose **UTF-16 LE
+(with BOM)** (default) or **UTF-8 (without BOM)**. Raw always preserves
+received bytes. When appending, TabTty reads the start and end of nonempty
+Text and Terminal files. If a file fails the [append checks](https://github.com/TabTty/TabTty/blob/main/docs/specification/session-and-recording.md#appending-to-an-existing-log),
+check read access and the selected encoding, or use a new filename.
 
 Raw and Text exclude local echo. Terminal includes it when enabled. Text
 returned by the peer can appear in every format, including echoed passwords.

@@ -108,7 +108,7 @@ Windows のファイル形式の登録・登録解除と ZIP の検証・復旧�
 | 対象 | 動作と関連する実装 |
 | --- | --- |
 | フローティングの配置 | マウスの案内と AI 操作を右上に並べ、検索欄を併用できるようにする。同時送信の状態はウィンドウのステータスバー右側に出す。[マウス](../../src/TabTty.App/TerminalTab.Mouse.cs)・[AI 操作](../../src/TabTty.App/TerminalTab.Ai.cs)・[ウィンドウの配置](../../src/TabTty.App/MainWindow.xaml) |
-| 端末バーと記録障害 | ログ記録の状態は端末入力後もバーに残る。パートの準備（Terminal の BOM を含む）または各形式の初回本文書き込みの失敗は接続失敗として扱う。それ以降の書き込み失敗では、端末入力を続けられ、記録停止の状態とパートごとの通知が残る。 [端末タブ](../../src/TabTty.App/TerminalTab.cs)・[記録仕様](session-and-recording-ja-jp.md) |
+| 端末バーと記録障害 | ログ記録の状態は端末入力後もバーに残る。パートの準備（[追記検査](session-and-recording-ja-jp.md#既存ログへの追記)と必要な BOM を含む）または各形式の初回本文書き込みの失敗は接続失敗として扱う。それ以降の書き込み失敗では、端末入力を続けられ、記録停止の状態とパートごとの通知が残る。 [端末タブ](../../src/TabTty.App/TerminalTab.cs)・[記録仕様](session-and-recording-ja-jp.md) |
 | 再接続・認証・入力障害 | 再接続先が変わると旧・新の宛先を1件の通知に表示し、非アクティブなタブでは通知ウィンドウにも出す。保存済みSSH資格情報が原因で接続できない場合は、失敗状態と理由1件を示す。AI入力・同時送信の報告には対象と分かっている到達範囲を示す。 [端末タブ](../../src/TabTty.App/TerminalTab.cs)・[同時送信](../../src/TabTty.App/BroadcastInput.cs) |
 | AIとマクロの操作 | AIの操作ボタンは同じ位置で更新する。マクロの介入ボタンは実行単位で表示し、終了後も理由とソース位置をバーで確認できる。マクロからの質問にはダイアログで回答する。 [AI協業仕様](ai-collaboration-ja-jp.md)・[マクロ操作](../../src/TabTty.App/TerminalTab.Macro.cs) |
 | 非アクティブタブの通知 | 未確認と回答待ちの印が対象タブを示す。通知と判断要求はタブのウィンドウ移動に追従し、既読状態や回答を共有する。背景で届いても入力先は変わらない。 [タブ見出し](../../src/TabTty.App/MainWindow.cs)・[再接続の既存テスト](../../tests/TabTty.App.Tests/BroadcastAndSplitViews.cs) |

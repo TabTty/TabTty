@@ -20,7 +20,7 @@ workloads, tested configurations and outstanding checks, see
 | Shared paste source | One immutable original and common analysis/preview ownership in the 4 GiB application envelope; physical sharing counts once, real copies and overlap count separately |
 | Clipboard paste admission | Configurable per-paste source maximum, default 512 MiB of actual UTF-16 text bytes before target encoding; exclude terminating NUL, allocation padding and other clipboard formats; no separate encoded-payload cap. Valid in-limit text confirms for CR/LF or source size >1,024 bytes |
 | Automatic replies | 64 KiB and 128 queued replies per session, charged to input budget; no insertion inside an active paste |
-| Log payload | A Rust recording buffer admits up to 256 KiB per effect. Writer queues share 8 MiB and 4,096 items per part across all formats and 256 MiB application-wide. Charge staged, in-flight and failed data while owned. |
+| Log payload | Per Rust effect, Text admits 512 KiB and Terminal 256 KiB of UTF-16 LE body bytes, independent of file encoding. Writers share 8 MiB and 4,096 queued items per part across all selected formats and 256 MiB application-wide. See [recording buffers](#recording-buffers). |
 | Log I/O | One outstanding write per file, at most 128 application-wide; at most one failed/cancelled prior part group per session, 32 application-wide; retry waits/fails visibly when unavailable |
 | File preparation | Four concurrent preparations application-wide; at most eight cancelled-but-incomplete preparations; no repeated new worker per cancellation |
 | Activation queue | 64 pending file opens; capacity error on new excess, no existing session closure |
@@ -55,6 +55,30 @@ authoritative stored spans rather than re-segmenting concatenated prefixes.
 The user can configure the per-paste source maximum. Treat the other
 engineering limits as internal policy. When tuning them, preserve the
 specified retention, feature coverage, failure behavior and acceptance targets.
+
+### Recording buffers
+
+Text reserves space for every eligible character and expanded operation
+marker, including pending fragments at cutoff. The 512 KiB limit accommodates
+262,144 ASCII characters such as hex digits, at two bytes each. Measure both
+native outputs before file encoding. Include buffer growth, overlapping copies
+and delivery in peak admission. A recording-only refusal stops the group
+without losing valid terminal effects.
+
+The writer charges Raw at its original size and Text and Terminal at the
+size of their owned UTF-16 chunks. Count queued, staged, in-flight and
+failed-but-owned buffers until release. For [UTF-8 output](session-and-recording.md#log-file-encoding),
+reserve a reusable 6 KiB conversion buffer within the part and application
+budgets before accepting data. Each serial writer converts at most 4,096
+bytes of complete UTF-16 scalars at a time. The 2,048 code units require
+at most 6,144 UTF-8 bytes. A full queue can still drain. Keep the buffer
+until the last I/O using it completes. Raw-only and UTF-16 LE writers
+need no conversion space.
+
+Advance each file position from its prepared end by the actual number of
+bytes written. Release the corresponding input charge using the queued size.
+For example, `ABC` and `あいう` each occupy six queued bytes. In a UTF-8
+file their writes advance by three and nine bytes respectively.
 
 ## Shared paste storage and existing input work
 
@@ -280,6 +304,21 @@ do not substitute terminal accounting charges or a headless core measurement.
 Treat 1 GB as a measurement target for this workload. The internal admission
 budgets and the 20-session acceptance workload apply independently. Keep
 retention and output intact. See [WPF measurements](wpf-rendering-validation.md).
+
+## Short recording comparisons
+
+For a fixed build, compare recording off, both textual logs in UTF-16 LE
+and both in UTF-8. Keep Raw selection fixed across the two recording runs.
+For the mixed reference (Text in UTF-8 and Terminal in UTF-16 LE), identify
+the separate build and workload in the evidence. The profile always selects
+one encoding for both files.
+
+Exercise ASCII, Japanese, supplementary and combining characters, frequent
+style and cursor changes, and the [4,096-line cycle](#deterministic-performance-workload).
+Report receive throughput, CPU, allocations, GC counts, peak queued bytes
+and items, bytes written and UI latency. Check for missing or duplicate
+output in every selected file. Report short comparisons separately from the
+formal 20-session measurements.
 
 ## Deterministic performance workload
 

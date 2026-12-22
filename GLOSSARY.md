@@ -191,6 +191,11 @@ controls. An echo sent back by the peer arrives separately as terminal payload.
 A record of a terminal session in one of three independently selectable
 formats. Each selected format has a separate file.
 
+**Log file encoding**:
+The connection profile's shared character encoding for Text and Terminal
+files. It is independent of receive and transmit encoding and leaves Raw
+bytes unchanged.
+
 **Terminal payload**:
 Data delivered to the terminal after the connection protocol has handled its
 own messages and framing. It includes remote echo and terminal controls.

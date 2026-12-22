@@ -10,8 +10,8 @@ Use the [Text operation table](../specification/text-log-format.md),
 | Mode | What it preserves | Local echo | Format |
 | --- | --- | --- | --- |
 | Raw | Original eligible received terminal-payload bytes, unchanged | Excluded | Original bytes |
-| Text | Decoded received text and readable representations of received controls, in receive order | Excluded | UTF-8 without a writer-added BOM |
-| Terminal, normal screen | Surviving unwritten content at each capture | Included when enabled | Append-only plain text, UTF-16 LE with BOM |
+| Text | Decoded received text and readable representations of received controls, in receive order | Excluded | Profile's log file encoding |
+| Terminal, normal screen | Surviving unwritten content at each capture | Included when enabled | Append-only plain text in the same encoding as Text |
 | Terminal, alternate screen | Whole final screen at exit or orderly stop | Included when enabled | Same Terminal file/encoding |
 
 Remote echo is received data. Raw starts at terminal payload delivery. Thus
@@ -21,13 +21,17 @@ not authorize executing their external effects.
 
 ## How to review
 
-1. **Compare all three formats on the same input.** Start on an empty normal screen with room to avoid wrapping and no intermediate capture. Receive `KY<BS>X<BS>Y<CR><LF>`. Raw contains `4B 59 08 58 08 59 0D 0A`, Text contains `KY!![[BS]]!!X!![[BS]]!!Y\r\n`, and the Terminal payload is `KY\r\n`. Here `\r\n` denotes the actual line ending. Check the Terminal file BOM separately.
+1. **Compare all three formats on the same input.** Start on an empty normal screen with room to avoid wrapping and no intermediate capture. Receive `KY<BS>X<BS>Y<CR><LF>`. Raw contains `4B 59 08 58 08 59 0D 0A`, Text contains `KY!![[BS]]!!X!![[BS]]!!Y\r\n`, and the Terminal payload is `KY\r\n`. Here `\r\n` denotes the actual line ending. Check each file's BOM separately under both [encoding settings](../specification/session-and-recording.md#log-file-encoding).
 2. **Hold the operation fixed and vary placement.** Compare T45/T46 for retirement and S10/S16 for threshold capture. Use the shared session grid at the latest position both for deciding when to emit everything and for identifying the inside content to defer. S20 checks that content selected both before retirement and after the threshold update appears once.
 3. **Check terminal output at the ABI and file flushes at the writer.** Cover all [Text examples](../specification/text-log-format.md#exact-acceptance-examples), including the character set and cursor cases, plus 57 basic and 42 additional Terminal examples. Derive expected bytes independently from the specification and compare every step from setup through cutoff. Check two ordinary flushes without new input, the BOM, failure on the first payload write and later write failures at the file boundary. [Desktop acceptance item 13](../specification/desktop-acceptance-inventory.md)
 4. **Report the first mismatch.** In the findings table, identify the specification case, initial state, operations, and expected and actual bytes at the first divergent step. In a separate matrix, vary the surrounding conditions and show where the same rule applies and where the expected output changes. Distinguish observed facts from hypotheses about recurring failures or ambiguities in the specification.
 
 ## Text in receive order
 
+- Compare conversion counts with recording off and with each combination
+  of Text and Terminal. Resolve each ordinary received character and
+  encode it in UTF-16 exactly once. Verify reuse for DEC line drawing,
+  a supplementary character and a combining mark added to a stored base.
 - Preserve ordinary TAB, CR and LF exactly on both screens; do not normalize
   standalone CR or wait for line completion. Color/style and cursor-appearance
   controls are included.
@@ -118,8 +122,8 @@ Colors and formatting are absent from Terminal.
 ### Decisive normal-screen examples
 
 The examples show additional payload after any saved setup. `\r`, `\n` and
-`\t` denote actual controls; `0` means no payload bytes. Account for a new
-Terminal file's BOM separately. An ordinary reflush after each case is `0`.
+`\t` denote actual controls. `0` means no payload bytes. Count any UTF-16 LE
+file BOM separately. An ordinary reflush after each case is `0`.
 
 | Setup and action | Expected additional output |
 | --- | --- |
@@ -174,21 +178,27 @@ paused base. Other paused content stays excluded. Use the retained spelling
 | Pause after A, append B while paused, append C and CRLF after resume | `A` at pause, `C\r\n` after resume |
 | Paused UTF-8 `C3`, eligible `A9 0A` after resume | `é\n` |
 | Saved base e, receive U+0301 while recording, then LF | `e\u0301\n` |
-| While paused display あは. Resume, receive U+3099 then LF. | `は\u3099\n` (UTF-16 LE payload `6F 30 99 30 0A 00`) |
+| While paused display あは. Resume, receive U+3099 then LF. | `は\u3099\n` (UTF-16 LE body `6F 30 99 30 0A 00`, UTF-8 body `E3 81 AF E3 82 99 0A`) |
 | Normal A, enter alternate, write X, exit, append B to restored normal row and stop, same file | Entry `A`, exit `\r\nX`, stop `\r\nB` |
 
 Separate nonempty output from different screens like independent rows in
 the same file. An empty capture adds no separator. An existing trailing LF
 already separates the next output.
 
-Use UTF-16 LE with BOM once at the start of a new/empty Terminal file; do not
-add another BOM to a nonempty appended file. The BOM is file preparation.
-A BOM-only write succeeds independently of the first payload write. Failure
-on that first payload still fails startup and disconnects; later write failure
-after a successful payload stops recording and leaves the connection active.
-Existing file naming, collisions,
-recording parts, source/session ownership and failure handling remain in force.
-When appending, preserve existing bytes exactly.
+## File preparation and failure checks
+
+Check both Text and Terminal with `logging.encoding` omitted, `utf-16le`
+and `utf-8`. A new, empty or overwritten UTF-16 LE file starts with one
+`FF FE`. The UTF-8 writer adds no BOM. Nonempty appends preserve every
+existing byte. Test a leading U+FEFF in the body separately from the BOM.
+
+Verify [append checks](../specification/session-and-recording.md#log-file-encoding)
+before writing any file. Include a mismatch in just one selected format,
+an unreadable target, odd UTF-16 LE length and a split final character.
+Preparation or first payload failure fails the connection, including on
+resume and retry. A successful BOM write counts only as preparation.
+Later write failures in a format with a successful payload stop recording
+and leave the connection active.
 
 ## Normal-screen unwritten-cell threshold
 
@@ -229,9 +239,9 @@ as minimum documented oracles, then cross surrounding conditions.
    retirement, screen switch, pause/resume and LF. Check two ordinary flushes
    through the C# writer before closing the part. Even when no output is
    due, check for pending payloads before comparing the file bytes.
-   A final zero can follow both lost content and an earlier duplicate; it is
-   insufficient on its own. Encode Terminal payloads as UTF-16 LE and check
-   BOM separately; Text uses UTF-8 without a writer-added BOM.
+   A final zero alone cannot expose lost or duplicated output. Check UTF-16 LE
+   payloads without an added BOM for both formats at the ABI. Check each
+   file in its selected encoding, including any BOM from preparation.
 2. For Text, split input at every byte boundary. Flush through the C# writer
    and check the file after the first fragment before sending the second.
    Test literal delimiters, quoted strings, color/style, exact parameters,

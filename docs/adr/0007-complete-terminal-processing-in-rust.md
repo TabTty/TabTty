@@ -10,8 +10,9 @@ recording and observation. A single authority for terminal semantics keeps
 replies, cell positions, input modes and retained history consistent through
 these operations and while a disconnected tab is still readable.
 
-One live terminal model per session resolves each character before display
-edits and Text recording. This keeps line drawing consistent through local
+One live terminal model per session resolves each ordinary received character
+and encodes it in UTF-16 once. Text and the display use the same units before
+screen edits or storage limits. This keeps line drawing consistent through local
 echo, screen changes and recording pauses. Each screen owns one saved cursor,
 including the character set, so a save on the alternate screen cannot
 overwrite the normal screen's save. The [character set rules](../specification/terminal-and-encodings.md#terminal-character-sets-and-saved-cursors)
@@ -23,7 +24,9 @@ Rust integrates strict Win32 and Windows ICU conversion, interprets VT
 sequences, applies display edits and produces bounded results. Admission
 and execution share interpretation rules. Reserve capacity before mutation.
 C# copies native views before releasing the operation and uses owned snapshots
-for asynchronous readers. Neither resource pressure nor a missing DLL selects
+for asynchronous readers. Its [recording writer](0012-record-payload-text-and-display-results.md)
+applies the file encoding after the terminal has determined the content.
+Neither resource pressure nor a missing DLL selects
 a managed terminal engine.
 
 The dependency exception covers Rust and its standard library. The terminal

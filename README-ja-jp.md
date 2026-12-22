@@ -182,8 +182,10 @@ SFTP でダウンロードしたファイルには、Windows のインターネ�
 | 形式 | ファイル | 記録内容 |
 | --- | --- | --- |
 | [Raw](https://github.com/TabTty/TabTty/blob/main/docs/specification/session-and-recording-ja-jp.md#受信と表示操作) | `.raw.tttylog` | 通信プロトコルの処理後、文字に変換する前の受信バイト列。制御バイトや不正なバイト列もそのまま残します。 |
-| [Text](https://github.com/TabTty/TabTty/blob/main/docs/specification/text-log-format-ja-jp.md) | `.log` | 受信した文字と制御操作を受信順に UTF-8 で保存します。BOM は付加しません。TAB、CR、LF はそのまま、その他の制御は赤字を指定する `!![[SGR:31]]!!` などの記号で表します。 |
-| [Terminal](https://github.com/TabTty/TabTty/blob/main/docs/specification/terminal-log-format-ja-jp.md) | `.term.tttylog` | 画面での編集結果を BOM 付き UTF-16 LE で保存します。通常画面では残っている未書き出し部分を、代替画面では退出時または正常な記録停止時の画面全体を記録します。 |
+| [Text](https://github.com/TabTty/TabTty/blob/main/docs/specification/text-log-format-ja-jp.md) | `.log` | 受信した文字と制御操作を受信順に保存します。TAB、CR、LF はそのまま、その他の制御は赤字を指定する `!![[SGR:31]]!!` などの記号で表します。 |
+| [Terminal](https://github.com/TabTty/TabTty/blob/main/docs/specification/terminal-log-format-ja-jp.md) | `.term.tttylog` | 画面での編集結果を保存します。通常画面では残っている未書き出し部分を、代替画面では退出時または正常な記録停止時の画面全体を記録します。 |
+
+［ログの文字コード］は Text と Terminal で共通です。［UTF-16 LE（BOM あり）］（既定）と［UTF-8（BOM なし）］から選べます。Raw は受信バイト列のままです。追記時には、空でない Text・Terminal ファイルの先頭と末尾を読み取ります。[追記検査](https://github.com/TabTty/TabTty/blob/main/docs/specification/session-and-recording-ja-jp.md#既存ログへの追記)に失敗した場合は、読み取り権限や文字コードの設定を確認するか、別のファイル名を指定してください。
 
 ローカルエコーを有効にすると、Terminal だけにその表示結果が残ります。接続先が送り返した文字は、パスワードを含めどの形式にも残ることがあります。
 

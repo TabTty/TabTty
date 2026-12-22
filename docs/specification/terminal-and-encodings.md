@@ -262,9 +262,10 @@ Initially both use normal characters and G0 is active.
 for G0. `ESC ) B` and `ESC ) 0` do the same for G1. SI selects G0 and SO selects
 G1. Designation leaves the active selection and profile encodings unchanged.
 
-Interpret each printable character once when it arrives. For example,
-`q` yields `─` (U+2500) under DEC special graphics. Display and Text use the
-same character. Terminal captures the surviving display content, including
+The terminal resolves each printable character once when it arrives. For
+example, `q` yields `─` (U+2500) under DEC special graphics. Display and Text
+[share the UTF-16 units](native-terminal-core.md#utf-16-for-text-and-display)
+of that character. Terminal captures the surviving display content, including
 enabled local echo. Later character set changes never reinterpret stored text
 or the character repeated by REP. [Text](text-log-format.md) retains the
 received control spellings and excludes local echo.
@@ -619,8 +620,13 @@ EUC 8F A1 A1 -> one replacement; 8F A1 0A -> replacement then LF. An unfinished
 charset/VT designation is an incomplete control, not a printable character.
 UTF-8 uses maximal-subpart replacement: E3 81 1B -> replacement then ESC;
 C0 AF -> two replacements. Single-byte undefined positions produce one
-replacement. All outgoing units use strict preflight; rejects cannot alter live
-encoder state. No automatic encoding detection or UTF-16 is introduced.
+replacement. Strict preflight checks all outgoing units. Rejected input
+leaves the live encoder state unchanged.
+
+The profile selects the receive and transmit encodings explicitly.
+Neither direction supports automatic detection or UTF-16. The
+[log file encoding](session-and-recording.md#log-file-encoding) is independent
+of both directions and leaves source decoding and VT interpretation unchanged.
 
 ## Verification and sources
 
