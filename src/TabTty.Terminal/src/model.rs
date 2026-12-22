@@ -250,6 +250,9 @@ struct Row {
 
 const ROW_DIRTY: u8 = 1;
 const ERASED_WRAP: u8 = 2;
+// A wide glyph can wrap over an already occupied margin. The displayed
+// width alone cannot distinguish this boundary after that cell is erased.
+const WIDE_WRAP: u8 = 4;
 const SHIFTED_CONTINUATION: u8 = 16;
 // ED can paint the unused suffix of a page. These rows have a display
 // identity, but no line to retain, reflow or scroll into history.
@@ -618,10 +621,11 @@ impl Row {
         // An early wrap before a wide glyph establishes a gap even on
         // an empty fragment, whether the mark was received or shifted.
         let end = self.recording_end(false);
-        let early_wrap = usize::from(self.display_wrap_columns) + 1 == columns;
-        self.has_recording_cells() && usize::from(self.display_wrap_columns) == end
+        let wide = self.state & WIDE_WRAP != 0 || usize::from(self.display_wrap_columns) + 1 == columns;
+        wide && self.wrapped_columns > 0
+            || self.has_recording_cells() && usize::from(self.display_wrap_columns) == end
             || usize::from(self.wrapped_columns) > end
-                && (self.has_recording_cells() || early_wrap || matches!(origin, FormatOrigin::Shifted))
+                && (self.has_recording_cells() || matches!(origin, FormatOrigin::Shifted))
     }
 
     fn format_units(&self) -> usize {
@@ -1963,13 +1967,14 @@ impl Row {
         }
     }
 
-    fn wrap(&mut self, column: usize, stamp: i64) -> RowAdvance {
+    fn wrap(&mut self, column: usize, stamp: i64, wide: bool) -> RowAdvance {
         // A wide glyph can wrap before a write reaches the addressed cell.
         // The intervening blanks then become visible on the outgoing row.
         self.anchor_display_gap(column);
         self.expose_tabs_at_wrap();
         let previous = self.history_gap_end();
         let transition = self.advance(true, column);
+        if wide { self.state |= WIDE_WRAP; }
         self.stamp_history_gap(previous, self.history_gap_end(), stamp);
         transition
     }
@@ -1985,7 +1990,7 @@ impl Row {
         let previous = self.wrap_display_extent();
         self.restored_wrap = false;
         self.tail = if soft { HistoryTail::Graphic } else { HistoryTail::End };
-        self.state &= !ERASED_WRAP;
+        self.state &= !(ERASED_WRAP | WIDE_WRAP);
         if self.soft && !soft { self.trim_recording_wrap(); }
         self.soft = soft;
         self.display_wrap_columns = if soft { column.max(self.recording_end(false)) as u16 } else { 0 };
@@ -4134,7 +4139,7 @@ impl Model {
         let transition = self.history.edit_content(anchor.row, |row| {
             row.invalidate();
             row.clear_cells(anchor.column, previous_end, stamp, Style::default());
-            wrap.then(|| row.wrap(anchor.column, stamp))
+            wrap.then(|| row.wrap(anchor.column, stamp, true))
         });
         if let Some(transition) = transition {
             anchor.row += 1;
@@ -4257,7 +4262,7 @@ impl Model {
         let joining = soft && !scroll && !self.screen[self.cursor_row].soft && self.parked.is_none();
         let cut = !soft && self.screen[self.cursor_row].soft;
         let row = &mut self.screen[self.cursor_row];
-        let transition = if soft { row.wrap(self.column, self.content_stamp) }
+        let transition = if soft { row.wrap(self.column, self.content_stamp, !self.wrap_pending) }
             else { row.hard_break(self.content_stamp) };
         if joining {
             if let Some(next) = self.screen.get(self.cursor_row + 1) { self.history.record_join(next.id); }
