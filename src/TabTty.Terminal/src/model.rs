@@ -55,8 +55,14 @@ mod admission_tests;
 mod csi;
 #[path = "history.rs"]
 mod history;
+#[path = "recording.rs"]
+mod recording;
 #[path = "reflow.rs"]
 mod reflow;
+#[path = "row_columns.rs"]
+mod row_columns;
+use recording::{CaptureAction, TerminalCapture, TerminalLog, TerminalSpacing, TextLog, TextMarker};
+use row_columns::{ColumnBits, PositionedGraphicQuery, PositionedWrapAnchors, RowColumns};
 pub(crate) use history::MAX_DEPENDENCIES;
 pub use history::{HistoryFragmentView, HistoryMatchView, HistoryPageView, HistoryPoint, HistoryRange,
     HistorySearchCheckpoint, HistorySearchPageView, HistorySearchWindow, OrdinalEquals};
@@ -85,46 +91,6 @@ struct Style {
     flags: u32,
 }
 
-#[derive(Clone, Copy)]
-struct PendingTerminalTab {
-    origin: u64,
-    columns: u16,
-    marks: usize,
-}
-
-#[derive(Clone, Copy)]
-enum CaptureAction { Discard, Submit, Retire }
-
-#[derive(Clone, Copy)]
-struct TerminalCapture {
-    alternate: bool,
-    action: CaptureAction,
-}
-
-impl TerminalCapture {
-    const SUBMIT: Self = Self { alternate: false, action: CaptureAction::Submit };
-    const RETIRE: Self = Self { alternate: false, action: CaptureAction::Retire };
-}
-
-#[derive(Default)]
-struct TerminalSpacing {
-    line: Option<i64>,
-    gap: usize,
-    // Erased wrap slots exposed by a later edit belong to the new item.
-    // If it disappears, an older format mark still owns only its original gap.
-    exposed: usize,
-}
-
-impl TerminalSpacing {
-    fn add_blank(&mut self, cell: Option<CellView>) {
-        if cell.is_some_and(|cell| cell.blank.exposed_padding()) {
-            self.exposed += 1;
-        } else {
-            self.gap += 1;
-        }
-    }
-}
-
 // Rows about to disappear are consumed before the scroll. Their surviving
 // suffix stays unwritten until the post-update threshold scope is known.
 enum RetirementRemainder {
@@ -132,355 +98,6 @@ enum RetirementRemainder {
     BelowMargin { bottom: usize, wrap_line: i64, wrap_spacing: TerminalSpacing, first_suffix_line: Option<i64> },
 }
 
-#[derive(Default)]
-struct TerminalOutput {
-    last_line: Option<i64>,
-    pending_tab: Option<PendingTerminalTab>,
-    spacing: TerminalSpacing,
-}
-
-#[derive(Default)]
-struct LiteralPrefix {
-    len: usize,
-}
-
-type TerminalLog = RecordingBuffer<TerminalOutput>;
-type TextLog = RecordingBuffer<LiteralPrefix>;
-
-struct RecordingBuffer<T> {
-    state: T,
-    bytes: Vec<u8>,
-    refused: bool,
-}
-
-impl<T: Default> RecordingBuffer<T> {
-    fn new() -> Self {
-        Self {
-            state: T::default(),
-            bytes: Vec::new(),
-            refused: false,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.bytes.clear();
-        self.refused = false;
-    }
-
-    // The last Vec growth can double any capacity below the output bound.
-    // The previous allocation overlaps a reallocation, and the final buffer
-    // stays live while the managed adapter copies chunks for the writer.
-    fn peak_growth(&self, bytes: usize) -> u64 {
-        if bytes == 0 { return 0; }
-        let growth = if self.bytes.capacity() < bytes { (bytes * 2).max(8) } else { 0 };
-        // At least 4093 payload bytes per non-final chunk. Include x64 array
-        // headers, alignment, list entries and the list's backing array.
-        let chunks = (bytes + 4092) / 4093;
-        (growth + bytes + chunks * 48 + 64) as u64
-    }
-
-    fn append(&mut self, bytes: &[u8]) {
-        if self.refused {
-            return;
-        }
-        if bytes.len() > RECORDING_EFFECT_LIMIT - self.bytes.len() {
-            self.refuse();
-        } else {
-            self.bytes.extend_from_slice(bytes);
-        }
-    }
-
-    fn refuse(&mut self) {
-        self.bytes.clear();
-        self.refused = true;
-    }
-}
-
-impl TerminalLog {
-    fn has_pending_spacing(&self) -> bool {
-        self.state.spacing.line.is_some()
-    }
-
-    fn for_reflow(&self) -> Self {
-        let mut plan = Self::new();
-        plan.state.last_line = self.state.last_line;
-        plan
-    }
-
-    fn has_capture(&self) -> bool {
-        !self.bytes.is_empty() || self.state.pending_tab.is_some()
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        self.finish_terminal_tab();
-        self.append(bytes);
-    }
-
-    fn start_body(&mut self, line: i64) {
-        if self.state.last_line.is_some_and(|prior| prior != line) { self.write(b"\r\0\n\0"); }
-        self.state.last_line = Some(line);
-        self.state.spacing.line = Some(line);
-        self.state.spacing.gap += std::mem::take(&mut self.state.spacing.exposed);
-        for _ in 0..std::mem::take(&mut self.state.spacing.gap) { self.write(b" \0"); }
-    }
-
-    fn finish_terminal_tab(&mut self) {
-        self.resolve_terminal_tab(false);
-    }
-
-    fn resolve_terminal_tab(&mut self, intact: bool) {
-        let tab = match self.state.pending_tab.take() { Some(tab) => tab, None => return };
-        let width = usize::from(tab.columns);
-        let units = if intact { 1 } else { width };
-        if units * 2 > RECORDING_EFFECT_LIMIT - self.bytes.len() {
-            self.refuse();
-            return;
-        }
-        // Interior marks temporarily occupy their eventual two output bytes as
-        // offsets. Resolve backwards so a clipped tab can place each mark among
-        // its spaces without another buffer or a speculative effect charge.
-        let start = self.bytes.len() - tab.marks * 2;
-        self.bytes.resize(self.bytes.len() + units * 2, 0);
-        let body = &mut self.bytes[start..];
-        let mut pos = body.len();
-        let mut columns = units;
-        for mark in (0..tab.marks).rev() {
-            let i = 2 * mark;
-            let offset = if intact { 1 } else { u16::from_le_bytes([body[i], body[i + 1]]) as usize };
-            for _ in offset..columns {
-                pos -= 2;
-                body[pos..pos + 2].copy_from_slice(b" \0");
-            }
-            pos -= 2;
-            body[pos..pos + 2].copy_from_slice(&0xfeffu16.to_le_bytes());
-            columns = offset;
-        }
-        for unit in body[..2 * columns].chunks_exact_mut(2) {
-            unit.copy_from_slice(if intact { b"\t\0" } else { b" \0" });
-        }
-    }
-
-    fn terminal_mark(&mut self, span: Option<TabSpan>, column: usize) {
-        if let Some(pending) = &mut self.state.pending_tab {
-            if span.map_or(false, |tab| tab.origin == pending.origin &&
-                usize::from(pending.columns) == usize::from(tab.offset) + column - usize::from(tab.start)) {
-                if self.bytes.len() + 2 > RECORDING_EFFECT_LIMIT {
-                    self.state.pending_tab = None;
-                    self.refuse();
-                } else {
-                    self.bytes.extend_from_slice(&pending.columns.to_le_bytes());
-                    pending.marks += 1;
-                }
-                return;
-            }
-        }
-        self.write(&0xfeffu16.to_le_bytes());
-    }
-
-    fn terminal_tab(&mut self, tab: TabSpan) {
-        let width = tab.end - tab.start;
-        let continues = self.state.pending_tab.map_or(false, |p| p.origin == tab.origin && p.columns == tab.offset);
-        if !continues { self.finish_terminal_tab(); }
-        if self.refused { return; }
-        if tab.offset == 0 || continues {
-            let pending = self.state.pending_tab.get_or_insert(PendingTerminalTab { origin: tab.origin, columns: 0, marks: 0 });
-            pending.columns += width;
-            if pending.columns == tab.width { self.resolve_terminal_tab(true); }
-        } else {
-            for _ in 0..width { self.write(b" \0"); }
-        }
-    }
-}
-
-const TEXT_OPEN: &[u8] = b"!![[";
-const TEXT_CLOSE: &[u8] = b"]]!!";
-
-fn hex_pair(byte: u8) -> [u8; 2] {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]
-}
-
-// Measurement follows the same marker structure without walking or copying payload bytes.
-trait TextMarker {
-    fn literal(&mut self, bytes: &[u8]);
-    fn hex(&mut self, bytes: &[u8]);
-
-    fn hex_marker(&mut self, name: &[u8], parts: &[&[u8]]) {
-        self.literal(TEXT_OPEN);
-        self.literal(name);
-        self.literal(b":hex=");
-        for part in parts { self.hex(part); }
-        self.literal(TEXT_CLOSE);
-    }
-
-    fn fragment(&mut self, first: &[u8], second: &[u8]) {
-        if !first.is_empty() || !second.is_empty() {
-            self.hex_marker(b"FRG", &[first, second]);
-        }
-    }
-}
-
-#[derive(Default)]
-struct MarkerSize(usize);
-
-impl TextMarker for MarkerSize {
-    fn literal(&mut self, bytes: &[u8]) { self.0 += bytes.len(); }
-    fn hex(&mut self, bytes: &[u8]) { self.0 += bytes.len() * hex_pair(0).len(); }
-}
-
-impl TextMarker for TextLog {
-    fn literal(&mut self, bytes: &[u8]) { self.append(bytes); }
-    fn hex(&mut self, bytes: &[u8]) {
-        for &byte in bytes { self.append(&hex_pair(byte)); }
-    }
-}
-
-impl TextLog {
-    fn ordinary_text(&mut self, c: u32) {
-        let mut pending = &TEXT_OPEN[..self.state.len];
-        while !pending.is_empty() && !(TEXT_OPEN.starts_with(pending) && c == u32::from(TEXT_OPEN[pending.len()])) {
-            self.append(&pending[..1]);
-            pending = &pending[1..];
-        }
-        if c == u32::from(TEXT_OPEN[pending.len()]) {
-            self.state.len = pending.len() + 1;
-            if self.state.len == TEXT_OPEN.len() {
-                self.marker(TEXT_OPEN, b"");
-                self.state.len = 0;
-            }
-        } else {
-            self.scalar(c);
-            self.state.len = 0;
-        }
-    }
-
-    fn release_text_prefix(&mut self) {
-        if self.state.len != 0 {
-            self.append(&TEXT_OPEN[..self.state.len]);
-            self.state.len = 0;
-        }
-    }
-
-    fn finish_text_prefix(&mut self) {
-        if self.state.len != 0 {
-            self.fragment(&TEXT_OPEN[..self.state.len], &[]);
-            self.state.len = 0;
-        }
-    }
-
-    fn cutoff_growth(&self, sources: &[Source]) -> u64 {
-        let mut size = MarkerSize::default();
-        size.fragment(&TEXT_OPEN[..self.state.len], &[]);
-        for source in sources {
-            source.visit_text_fragments(|first, second| size.fragment(first, second));
-        }
-        self.peak_growth(size.0.min(RECORDING_EFFECT_LIMIT))
-    }
-
-    fn marker(&mut self, name: &[u8], argument: &[u8]) {
-        self.append(TEXT_OPEN);
-        self.append(name);
-        if !argument.is_empty() {
-            self.append(b":");
-            self.append(argument);
-        }
-        self.append(TEXT_CLOSE);
-    }
-
-    fn single_control(&mut self, c: u32) {
-        const NAMES: [&[u8]; 32] = [
-            b"NUL", b"SOH", b"STX", b"ETX", b"EOT", b"ENQ", b"ACK", b"BEL",
-            b"BS", b"", b"", b"VT", b"FF", b"", b"SO", b"SI",
-            b"DLE", b"", b"", b"", b"", b"NAK", b"SYN", b"ETB",
-            b"CAN", b"EM", b"SUB", b"", b"FS", b"GS", b"RS", b"US",
-        ];
-        match c {
-            9 | 10 | 13 => self.scalar(c),
-            17..=20 => self.hex_marker(b"CTL", &[&[c as u8]]),
-            127 => self.marker(b"DEL", b""),
-            _ => self.marker(NAMES[c as usize], b""),
-        }
-    }
-
-    fn csi_marker(&mut self, marker: &csi::Marker, p: &[u8], f: u8) {
-        match marker {
-            csi::Marker::Named(name) => self.marker(name, p),
-            csi::Marker::Quoted => {
-                self.append(TEXT_OPEN);
-                self.append(b"CSI:\"");
-                self.append(p);
-                self.append(&[f]);
-                self.append(b"\"");
-                self.append(TEXT_CLOSE);
-            }
-            csi::Marker::Unknown => self.hex_marker(b"UNK", &[b"\x1b[", p, &[f]]),
-        }
-    }
-
-    fn quoted(&mut self, value: &str) {
-        self.append(b"\"");
-        for c in value.chars() {
-            match c {
-                '"' => self.append(br#"\""#),
-                '\\' => self.append(br"\\"),
-                '\r' => self.append(br"\r"),
-                '\n' => self.append(br"\n"),
-                '\t' => self.append(br"\t"),
-                '[' | ']' | '\0'..='\x1f' | '\x7f'..='\u{9f}' => {
-                    let [hi, lo] = hex_pair(c as u8);
-                    self.append(&[b'\\', b'u', b'0', b'0', hi, lo]);
-                }
-                _ => self.scalar(c as u32),
-            }
-        }
-        self.append(b"\"");
-    }
-
-    fn escape_marker(&mut self, sequence: &[u8]) -> Result<(), i32> {
-        let spelling = sequence.strip_prefix(&[27]).ok_or(RESOURCE)?;
-        self.append(TEXT_OPEN);
-        self.append(b"ESC:");
-        self.quoted(std::str::from_utf8(spelling).map_err(|_| RESOURCE)?);
-        self.append(TEXT_CLOSE);
-        Ok(())
-    }
-
-    fn string_marker(&mut self, sequence: &[u8], family: StringFamily, end: StringEnd) {
-        let bel = matches!(end, StringEnd::Bel);
-        let mut body = &sequence[2..sequence.len() - if bel { 1 } else { 2 }];
-        self.append(TEXT_OPEN);
-        self.append(match family {
-            StringFamily::Osc => b"OSC",
-            StringFamily::Dcs => b"DCS",
-            StringFamily::Sos => b"SOS",
-            StringFamily::Pm => b"PM",
-            StringFamily::Apc => b"APC",
-        });
-        self.append(b":");
-        if family == StringFamily::Osc {
-            if let Some(i) = body.iter().position(|b| *b == b';') {
-                if i != 0 && body[..i].iter().all(u8::is_ascii_digit) {
-                    self.append(&body[..i]);
-                    self.append(b",");
-                    body = &body[i + 1..];
-                }
-            }
-        }
-        self.quoted(std::str::from_utf8(body).expect("decoded string scalars"));
-        self.append(if bel { b",end=BEL" } else { b",end=ST" });
-        self.append(TEXT_CLOSE);
-    }
-
-    fn scalar(&mut self, scalar: u32) {
-        let mut bytes = [0; 4];
-        self.append(
-            char::from_u32(scalar)
-                .unwrap()
-                .encode_utf8(&mut bytes)
-                .as_bytes(),
-        );
-    }
-}
 impl Style {
     fn erase(self) -> Self {
         Self { bg: self.bg, ..Self::default() }
@@ -629,172 +246,6 @@ struct Row {
     soft: bool,
     tail: HistoryTail,
     state: u8,
-}
-
-// A dense run of graphics needs only graphic_end. For sparse rows, paint
-// and positions can keep storage alive without contributing any text.
-struct RowColumns {
-    occupied: ColumnBits,
-    retained_blanks: ColumnBits,
-    // Even when trimming drops a default-colored cell, its explicit
-    // erase still takes precedence over a moving row's background.
-    erased_background: ColumnBits,
-}
-
-// One bit per physical column up to the ABI width limit. An insert can
-// temporarily extend cells past the limit, but those cells are clipped.
-const COLUMN_WORDS: usize = MAX_COLUMNS.div_ceil(64);
-struct ColumnBits([u64; COLUMN_WORDS]);
-
-impl ColumnBits {
-    // Every graphic occupies one bit per display column, including the
-    // trailing half of a wide glyph. Contiguous rows need only graphic_end.
-    fn prefix(end: usize, word: usize) -> u64 {
-        let bits = end.saturating_sub(word * 64).min(64);
-        if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 }
-    }
-
-    fn dense(end: usize) -> Self {
-        Self(std::array::from_fn(|i| Self::prefix(end, i)))
-    }
-
-    fn contains(&self, column: usize) -> bool {
-        self.0[column / 64] & (1 << (column % 64)) != 0
-    }
-
-    fn is_empty_before(&self, column: usize) -> bool {
-        Self::masks(0..column).all(|(word, mask)| self.0[word] & mask == 0)
-    }
-
-    fn masks(range: Range<usize>) -> impl Iterator<Item = (usize, u64)> {
-        debug_assert!(range.end <= COLUMN_WORDS * 64);
-        (range.start / 64..range.end.div_ceil(64)).map(move |word| {
-            (word, Self::prefix(range.end, word) & !Self::prefix(range.start, word))
-        })
-    }
-
-    fn paint(&mut self, range: Range<usize>, occupied: bool) {
-        for (word, mask) in Self::masks(range) {
-            if occupied { self.0[word] |= mask; } else { self.0[word] &= !mask; }
-        }
-    }
-
-    fn overlay(&mut self, range: Range<usize>, source: &Self) {
-        for (word, mask) in Self::masks(range) {
-            self.0[word] |= source.0[word] & mask;
-        }
-    }
-
-    fn end(&self) -> u16 {
-        self.0.iter().enumerate().rev().find(|(_, word)| **word != 0)
-            .map_or(0, |(i, word)| ((i + 1) * 64 - word.leading_zeros() as usize) as u16)
-    }
-
-    fn shift(&mut self, removed: Range<usize>, inserted: usize) {
-        // Move only the suffix. Bits shifted past the maximum page width
-        // are discarded before the physical row is clipped.
-        let source = self.0;
-        let delta = removed.len() as isize - inserted as isize;
-        let word = |i: isize| source.get(i as usize).copied().unwrap_or(0);
-        for i in removed.start / 64..self.0.len() {
-            let at = i as isize + delta.div_euclid(64);
-            let shift = delta.rem_euclid(64);
-            let mut moved = word(at) >> shift;
-            if shift != 0 { moved |= word(at + 1) << (64 - shift); }
-            self.0[i] = (source[i] & Self::prefix(removed.start, i))
-                | (moved & !Self::prefix(removed.start + inserted, i));
-        }
-    }
-}
-
-// Complementary prefix and suffix queries share one empty interval and
-// one witness. A 1,024-column row needs 10 bits for the start, 11 for the
-// exclusive end and 11 for the one-based witness (zero means absent).
-#[derive(Clone, Copy, Default)]
-#[repr(transparent)]
-struct PositionedGraphicQuery(u32);
-
-impl PositionedGraphicQuery {
-    const END_SHIFT: u32 = 10;
-    const WITNESS_SHIFT: u32 = 21;
-    const RANGE_MASK: u32 = (1 << Self::WITNESS_SHIFT) - 1;
-
-    fn empty_columns(self) -> Range<usize> {
-        let start = self.0 & ((1 << Self::END_SHIFT) - 1);
-        let end = (self.0 & Self::RANGE_MASK) >> Self::END_SHIFT;
-        start as usize..end as usize
-    }
-
-    fn witness(self) -> Option<usize> {
-        ((self.0 >> Self::WITNESS_SHIFT) as usize).checked_sub(1)
-    }
-
-    fn with_witness(self, column: usize) -> Self {
-        Self((self.0 & Self::RANGE_MASK) | ((column as u32 + 1) << Self::WITNESS_SHIFT))
-    }
-
-    fn with_empty_columns(self, columns: Range<usize>) -> Self {
-        Self((self.0 & !Self::RANGE_MASK) | columns.start as u32 | ((columns.end as u32) << Self::END_SHIFT))
-    }
-
-    fn invalidate(&mut self, columns: Range<usize>) {
-        let empty = self.empty_columns();
-        if self.witness().map_or(false, |column| columns.contains(&column)) {
-            self.0 &= Self::RANGE_MASK;
-        }
-        if columns.start < empty.end && empty.start < columns.end {
-            self.0 &= !Self::RANGE_MASK;
-        }
-    }
-}
-
-#[derive(Default)]
-struct PositionedWrapAnchors(u16);
-
-impl PositionedWrapAnchors {
-    // A lone anchor keeps its column, including during insertion before
-    // the overflow cells are clipped. Larger values encode just a count.
-    const COUNT: u16 = 2048;
-    const RETAINS_FOLLOWING: u16 = 1 << 14;
-    const FLAGS: u16 = Self::RETAINS_FOLLOWING;
-
-    fn value(&self) -> u16 { self.0 & !Self::FLAGS }
-    fn retains_following(&self) -> bool { self.0 & Self::RETAINS_FOLLOWING != 0 }
-    fn set_retains_following(&mut self, value: bool) {
-        self.0 = (self.0 & !Self::RETAINS_FOLLOWING) | if value { Self::RETAINS_FOLLOWING } else { 0 };
-    }
-    fn set_value(&mut self, value: u16) { self.0 = value | (self.0 & Self::FLAGS); }
-
-    fn is_empty(&self) -> bool { self.value() == 0 }
-
-    fn count(&self) -> u16 {
-        if self.value() >= Self::COUNT { self.value() - Self::COUNT + 1 } else { u16::from(!self.is_empty()) }
-    }
-
-    fn add(&mut self, column: usize) {
-        self.set_value(if self.is_empty() { column as u16 } else { Self::COUNT + self.count() });
-    }
-
-    fn remove(&mut self, count: u16) {
-        if count != 0 {
-            let remaining = self.count() - count;
-            self.set_value(if remaining == 0 { 0 } else { Self::COUNT + remaining - 1 });
-        }
-    }
-
-    fn move_suffix(&mut self, start: usize, removed: usize, inserted: usize) {
-        if (1..Self::COUNT).contains(&self.value()) && usize::from(self.value()) >= start + removed {
-            self.set_value((usize::from(self.value()) - removed + inserted) as u16);
-        }
-    }
-
-    fn may_be_clipped(&self, columns: usize) -> bool {
-        self.value() >= Self::COUNT || !self.is_empty() && usize::from(self.value()) >= columns
-    }
-
-    fn single_column(&self) -> Option<usize> {
-        (1..Self::COUNT).contains(&self.value()).then_some(usize::from(self.value()))
-    }
 }
 
 const ROW_DIRTY: u8 = 1;
@@ -2242,64 +1693,6 @@ impl Row {
         Some(&self.cells[base])
     }
 
-    fn graphics_are_empty_before(&self, column: usize) -> bool {
-        column == 0 || self.graphic_end() == 0
-            || self.sparse.as_ref().is_some_and(|columns| columns.occupied.is_empty_before(column))
-    }
-
-    fn sparse_columns(&mut self) -> &mut RowColumns {
-        let end = self.graphic_end();
-        self.sparse.get_or_insert_with(|| Box::new(RowColumns {
-            occupied: ColumnBits::dense(end),
-            retained_blanks: ColumnBits::dense(0),
-            erased_background: ColumnBits::dense(0),
-        }))
-    }
-
-    // Refresh only the edited interval. Empty spans created by addressing a
-    // distant column never need to be inspected to trim a subsequent edit.
-    fn refresh_retained_blanks(&mut self, range: Range<usize>) {
-        if let Some(bits) = &mut self.sparse {
-            bits.retained_blanks.paint(range.clone(), false);
-        }
-        for column in range.start..range.end.min(self.cells.len()) {
-            #[cfg(test)]
-            TAIL_TRIM_STEPS.with(|n| n.set(n.get() + 1));
-            let cell = &self.cells[column];
-            if cell.width == 0 && (cell.anchors_reflow() || cell.style() != Style::default()) {
-                self.sparse_columns().retained_blanks.paint(column..column + 1, true);
-            }
-        }
-    }
-
-    fn replace_graphics(&mut self, removed: Range<usize>, written: Range<usize>) {
-        let end = self.graphic_end();
-        if self.sparse.is_none() {
-            if written.is_empty() && removed.start >= end { return; }
-            if written.start == removed.start && written.start <= end
-                && (removed.end <= written.end || removed.end >= end) {
-                if removed.end >= end { self.graphic_end = written.end as u16; }
-                return;
-            }
-        }
-        let columns = self.sparse_columns();
-        columns.occupied.paint(removed, false);
-        columns.occupied.paint(written.clone(), true);
-        columns.erased_background.paint(written.clone(), false);
-        columns.retained_blanks.paint(written, false);
-        self.graphic_end = columns.occupied.end();
-    }
-
-    fn shift_column_index(&mut self, removed: Range<usize>, inserted: usize) {
-        self.positioned_graphic_query.set(Default::default());
-        if self.sparse.is_some() || removed.start < self.graphic_end() {
-            let columns = self.sparse_columns();
-            columns.occupied.shift(removed.clone(), inserted);
-            columns.retained_blanks.shift(removed, inserted);
-            self.graphic_end = columns.occupied.end();
-        }
-    }
-
     fn set_wrap_anchor(&mut self, column: usize, anchored: bool) {
         if self.cells[column].anchors_wrap_padding != anchored { self.invalidate_positioned_graphics(column..column + 1); }
         let cell = &mut self.cells[column];
@@ -3077,6 +2470,7 @@ struct Page {
     projected_cursor: Option<CursorAnchor>,
 }
 
+const COLUMN_WORDS: usize = MAX_COLUMNS.div_ceil(64);
 type TabStops = [u64; COLUMN_WORDS];
 const DEFAULT_TABS: TabStops = {
     // Every eighth column after the first.
@@ -3604,7 +2998,7 @@ impl Model {
             return Err(1);
         }
         self.part = Some(RecordingPart::new(formats, owner)?);
-        self.terminal_log.state = TerminalOutput::default();
+        self.terminal_log.reset_state();
         self.terminal_previous_cr = false;
         // Decoding and parsing continue between parts. Any open unit at
         // activation has a prefix outside this part.
@@ -3641,7 +3035,7 @@ impl Model {
         let Some(part) = self.check_part_end(formats, owner)? else { return Ok(false) };
         if abort || part.formats == Self::RECORD_RAW {
             self.clear_effects();
-            self.text_log.state = LiteralPrefix::default();
+            self.text_log.reset_state();
         } else {
             if self.cutoff_required(part)? > self.limit { return Err(UNSUPPORTED); }
             self.start_call(part.formats & Self::RECORD_TERMINAL)?;
@@ -4066,7 +3460,7 @@ impl Model {
                 if threshold_end > archived {
                     // Insert the newly selected write in content order. The
                     // old suffix keeps its pre-retirement line and spacing.
-                    self.terminal_log.state.spacing = wrap_spacing;
+                    *self.terminal_log.spacing() = wrap_spacing;
                     self.terminal_log.collect_columns(&mut self.screen[bottom], wrap_line, TerminalCapture::SUBMIT, 0..usize::MAX);
                 }
                 first_line = first_suffix_line;
@@ -4120,7 +3514,7 @@ impl Model {
                 // still in history. Finish each selected interval in content order.
                 self.collect_intact_tab_suffix(history_rows, retiring);
                 self.terminal_log.finish_terminal_tab();
-                let spacing = &mut self.terminal_log.state.spacing;
+                let spacing = self.terminal_log.spacing();
                 if spacing.line == Some(first_line) && self.screen.range(..screen_rows.start).all(|row| row.soft) {
                     for row in self.screen.range(..screen_rows.start) {
                         row.add_recording_gaps(spacing);
@@ -4167,12 +3561,11 @@ impl Model {
     fn finish_capture(&mut self, next: usize, retiring: bool) {
         self.collect_intact_tab_suffix(next, retiring);
         self.terminal_log.finish_terminal_tab();
-        self.terminal_log.state.spacing = TerminalSpacing::default();
+        *self.terminal_log.spacing() = TerminalSpacing::default();
     }
 
     fn collect_intact_tab_suffix(&mut self, next: usize, retiring: bool) {
-        let state = &self.terminal_log.state;
-        if let (Some(tab), Some(line), 0) = (state.pending_tab, state.spacing.line, state.spacing.gap + state.spacing.exposed) {
+        if let Some((line, tab)) = self.terminal_log.pending_tab_suffix() {
             if let Some(end) = self.intact_tab_suffix_end(next, tab.origin, tab.columns) {
                 for index in next..end {
                     self.collect_tab_fragment(index, self.normal_row(index).tabs[0], line, retiring);
@@ -4210,75 +3603,6 @@ impl Model {
 
 }
 
-impl TerminalLog {
-    fn collect_row(&mut self, row: &mut Row, line: i64, capture: TerminalCapture) {
-        self.collect_columns(row, line, capture, 0..usize::MAX);
-        if !row.soft { self.state.spacing = TerminalSpacing::default(); }
-    }
-
-    fn collect_columns(&mut self, row: &mut Row, line: i64, capture: TerminalCapture, columns: Range<usize>) {
-        #[cfg(test)]
-        recording_work::visit(&recording_work::CAPTURE);
-        let TerminalCapture { alternate, action } = capture;
-        let submit = !matches!(action, CaptureAction::Discard);
-        let retiring = matches!(action, CaptureAction::Retire);
-        if self.state.spacing.line != Some(line) { self.state.spacing = TerminalSpacing::default(); }
-        let mut tab_index = row.tabs.partition_point(|tab| usize::from(tab.end) <= columns.start);
-        let mut mark_index = row.format_views().partition_point(|mark| (mark.column as usize) < columns.start);
-        let extent = row.recording_end(row.soft);
-        let end = extent.max(row.format_views().last().map_or(0, |mark| mark.column as usize + 1)).min(columns.end);
-        let mut column = columns.start;
-        while column < end {
-            let at = column;
-            column += 1;
-            let tab = row.tabs.get(tab_index).copied().filter(|tab| usize::from(tab.start) <= at);
-            while row.format_views().get(mark_index).map_or(false, |mark| mark.column as usize <= at) {
-                if alternate || row.format_flags(mark_index) & UNWRITTEN_FORMAT != 0 {
-                    if let Some(flags) = row.formats.as_mut().and_then(|marks| marks.flags.get_mut(mark_index)) {
-                        *flags &= !UNWRITTEN_FORMAT;
-                        if retiring { *flags |= RETIRING_FORMAT; }
-                    }
-                    if submit {
-                        if row.format_flags(mark_index) & ANCHORS_EXPOSED_PADDING == 0 {
-                            self.state.spacing.exposed = 0;
-                        }
-                        self.start_body(line);
-                        self.terminal_mark(tab, at);
-                    }
-                }
-                mark_index += 1;
-            }
-            let cell = row.cells.get(at).copied();
-            let disposition = if retiring { CellView::RETIREMENT_CAPTURE } else { 0 };
-            if let Some(tab) = tab {
-                column = usize::from(tab.end);
-                if let Some(mark) = row.format_views().get(mark_index) { column = column.min(mark.column as usize); }
-                if column == usize::from(tab.end) {
-                    if alternate || tab.terminal_flags & CellView::UNWRITTEN != 0 { row.tabs[tab_index].terminal_flags = disposition; }
-                    tab_index += 1;
-                }
-                if !alternate && tab.terminal_flags & CellView::UNWRITTEN == 0 { continue; }
-            } else if let Some(cell) = cell.filter(|c| c.width > 0) {
-                if !alternate && cell.glyph_flags & CellView::UNWRITTEN == 0 { continue; }
-                row.cells[at].glyph_flags = cell.glyph_flags & !CellView::UNWRITTEN | disposition;
-            } else {
-                if at < extent && self.has_pending_spacing() && cell.is_none_or(CellView::contributes_gap) {
-                    self.state.spacing.add_blank(cell);
-                }
-                continue;
-            }
-            if !submit { continue; }
-            self.start_body(line);
-            if let Some(tab) = tab {
-                let offset = tab.offset + (at as u16 - tab.start);
-                self.terminal_tab(TabSpan { start: at as u16, end: column as u16, offset, ..tab });
-            } else if let Some(cell) = cell {
-                for unit in row.text(cell) { self.write(&unit.to_le_bytes()); }
-            }
-        }
-    }
-}
-
 impl Model {
 
     fn before_terminal_displacement(&mut self, displaced: Range<usize>, archives_rows: bool, wrapping_margin: Option<usize>) {
@@ -4311,7 +3635,7 @@ impl Model {
             let RowEnds { with_tabs: content_end, with_wrap, .. } = row.ends();
             let old_end = if row.soft { with_wrap } else { content_end };
             let new_end = content_end.max(self.column);
-            let spacing = &mut self.terminal_log.state.spacing;
+            let spacing = self.terminal_log.spacing();
             let wrap_spacing = TerminalSpacing { line: spacing.line, exposed: spacing.exposed,
                 gap: spacing.gap.saturating_sub(old_end.saturating_sub(new_end)) + new_end.saturating_sub(old_end) };
             if !row.soft { *spacing = TerminalSpacing::default(); }
@@ -4568,9 +3892,7 @@ impl Model {
             10 | 11 | 12 => {
                 if c == 10 && self.recording_terminal() && self.parked.is_none() {
                     self.capture_terminal(true);
-                    if previous_cr { self.terminal_log.write(b"\r\0"); }
-                    self.terminal_log.write(b"\n\0");
-                    self.terminal_log.state.last_line = None;
+                    self.terminal_log.line_feed(previous_cr);
                 }
                 self.move_down(self.line_feed_returns);
                 return Ok(());
