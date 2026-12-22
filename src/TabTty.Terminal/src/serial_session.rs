@@ -69,7 +69,8 @@ mod simulated_driver {
         static SETTINGS: Cell<Dcb> = Cell::new(Dcb::default());
         static TIMEOUTS: Cell<[u32; 5]> = const { Cell::new([0; 5]) };
         static READ: Cell<ReadCompletion> = Cell::new(ReadCompletion::default());
-        static WRITE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        static WRITE_COUNT: Cell<Option<u32>> = const { Cell::new(None) };
+        static WRITE_WAIT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     }
 
     pub(super) fn settings() -> Dcb { SETTINGS.get() }
@@ -97,17 +98,20 @@ mod simulated_driver {
         1
     }
     pub(super) fn hold_write(until: impl FnOnce() + 'static) {
-        WRITE.set(Some(Box::new(until)));
+        WRITE_WAIT.set(Some(Box::new(until)));
     }
     pub(super) fn WriteFile(_: Handle, _: *const u8, len: u32, _: *mut u32, _: &mut Overlapped) -> i32 {
-        complete_read(ReadCompletion { count: len, ..ReadCompletion::default() });
+        WRITE_COUNT.set(Some(len));
         1
     }
     pub(super) fn GetOverlappedResult(_: Handle, _: &mut Overlapped, done: &mut u32, _: i32) -> i32 {
-        if let Some(wait) = WRITE.take() {
-            wait();
-        }
-        *done = READ.get().count;
+        *done = match WRITE_COUNT.take() {
+            Some(count) => {
+                if let Some(wait) = WRITE_WAIT.take() { wait(); }
+                count
+            }
+            None => READ.get().count,
+        };
         1
     }
     pub(super) unsafe fn ClearCommError(_: Handle, errors: &mut u32, _: Handle) -> i32 {
@@ -434,27 +438,37 @@ fn modem_lines_are_owned_by_the_selected_handshake() {
     }
 }
 
+#[cfg(test)]
+fn transfer_event() -> File {
+    unsafe {
+        let handle = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+        assert!(!handle.is_null());
+        File::from_raw_handle(handle)
+    }
+}
+
+#[cfg(test)]
+fn write_byte(gate: &WriteGate) -> (u32, u32, u32, i32) {
+    let (cancel, closed) = (transfer_event(), transfer_event());
+    let c = cancel.as_raw_handle();
+    let (mut done, mut disposition, mut error, mut issued) = (0, 0, 0, 0);
+    let status = unsafe {
+        tc_serial_transfer_checked(
+            gate, ptr::null_mut(), &mut 42u8, 1, 1, c, closed.as_raw_handle(),
+            c, c, c, &mut done, &mut disposition, &mut error, &mut issued,
+        )
+    };
+    assert_eq!(error, 0);
+    (status, issued, done, disposition)
+}
+
 #[test]
 fn break_blocks_new_driver_submissions_until_cancelled_or_released() {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
     let gate = WriteGate::default();
-    let write = || unsafe {
-        let event = || {
-            let handle = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
-            assert!(!handle.is_null());
-            File::from_raw_handle(handle)
-        };
-        let (cancel, closed) = (event(), event());
-        let c = cancel.as_raw_handle();
-        let (mut done, mut disposition, mut error, mut issued) = (0, 0, 0, 0);
-        let status = tc_serial_transfer_checked(
-            &gate, ptr::null_mut(), &mut 42u8, 1, 1, c, closed.as_raw_handle(),
-            c, c, c, &mut done, &mut disposition, &mut error, &mut issued,
-        );
-        (status, issued, done, disposition)
-    };
+    let write = || write_byte(&gate);
     std::thread::scope(|scope| {
         let mut writes = Vec::new();
         for _ in 0..2 {
@@ -537,13 +551,8 @@ fn empty_com_reads_retry_and_only_faults_stop_transmission() {
     const CE_BREAK: u32 = 16;
     const ERROR_ACCESS_DENIED: u32 = 5;
 
-    let event = || unsafe {
-        let handle = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
-        assert!(!handle.is_null());
-        File::from_raw_handle(handle)
-    };
-    let cancel = event();
-    let closed = event();
+    let cancel = transfer_event();
+    let closed = transfer_event();
     for (completion, expected) in [
         (ReadCompletion { count: 0, errors: 0, status: 0 }, RETRY),
         (ReadCompletion { count: 3, errors: CE_BREAK, status: 0 }, DATA),
@@ -557,19 +566,25 @@ fn empty_com_reads_retry_and_only_faults_stop_transmission() {
         (ReadCompletion { count: 1, errors: CE_RXOVER | CE_OVERRUN | CE_RXPARITY | CE_FRAME, status: 0 },
             OVERRUN_AND_PARITY_OR_FRAMING),
     ] {
-        let gate = WriteGate::default();
-        simulated_driver::complete_read(completion);
-        let mut data = [0; 3];
-        let (mut done, mut disposition, mut error, mut issued) = (0, 0, 0, 0);
-        let result = unsafe {
-            tc_serial_transfer_checked(
-                &gate, ptr::null_mut(), data.as_mut_ptr(), data.len() as u32, 0,
-                cancel.as_raw_handle(), closed.as_raw_handle(), ptr::null_mut(),
-                ptr::null_mut(), ptr::null_mut(), &mut done, &mut disposition, &mut error, &mut issued,
-            )
-        };
-        assert_eq!((result, issued, done, disposition, error), (0, 1, completion.count, expected, completion.status));
-        assert_eq!(tc_serial_write_available(&gate), i32::from(matches!(expected, RETRY | DATA)));
+        for intervening_write in [false, true] {
+            let gate = WriteGate::default();
+            simulated_driver::complete_read(completion);
+            if intervening_write {
+                assert_eq!(write_byte(&gate), (0, 1, 1, DATA));
+            }
+            let mut data = [0; 3];
+            let (mut done, mut disposition, mut error, mut issued) = (0, 0, 0, 0);
+            let result = unsafe {
+                tc_serial_transfer_checked(
+                    &gate, ptr::null_mut(), data.as_mut_ptr(), data.len() as u32, 0,
+                    cancel.as_raw_handle(), closed.as_raw_handle(), ptr::null_mut(),
+                    ptr::null_mut(), ptr::null_mut(), &mut done, &mut disposition, &mut error, &mut issued,
+                )
+            };
+            assert_eq!((result, issued, done, disposition, error), (0, 1, completion.count, expected, completion.status),
+                "COM errors {}, intervening write {intervening_write}", completion.errors);
+            assert_eq!(tc_serial_write_available(&gate), i32::from(matches!(expected, RETRY | DATA)));
+        }
     }
 }
 
