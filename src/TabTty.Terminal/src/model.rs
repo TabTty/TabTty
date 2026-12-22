@@ -2,7 +2,7 @@ use crate::unicode::{GraphemeState, Unicode};
 use crate::receive::{DecodedUnit, SourceBytes};
 use crate::{
     account, CellOrigin, CellView, Effects, FormatView, ReceiveObservation, RowView, ScreenRowView, TextPosition,
-    ScreenState, SnapshotView, Stats, LIVE_MODELS,
+    ScreenState, SnapshotView, Stats, LIVE_MODELS, MAX_COLUMNS,
 };
 #[cfg(windows)]
 use crate::legacy_receive::{in_receive_apartment, BatchConverter, Event, Receiver};
@@ -595,8 +595,8 @@ struct RowColumns {
 
 // One bit per physical column up to the ABI width limit. An insert can
 // temporarily extend cells past the limit, but those cells are clipped.
-const MAX_COLUMNS: usize = 1024;
-struct ColumnBits([u64; MAX_COLUMNS / 64]);
+const COLUMN_WORDS: usize = MAX_COLUMNS.div_ceil(64);
+struct ColumnBits([u64; COLUMN_WORDS]);
 
 impl ColumnBits {
     // Every graphic occupies one bit per display column, including the
@@ -2809,24 +2809,13 @@ struct Page {
     projected_cursor: Option<CursorAnchor>,
 }
 
-const DEFAULT_TABS: [u64; 16] = [
-    0x0101010101010100,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-    0x0101010101010101,
-];
+type TabStops = [u64; COLUMN_WORDS];
+const DEFAULT_TABS: TabStops = {
+    // Every eighth column after the first.
+    let mut stops = [0x0101010101010101; COLUMN_WORDS];
+    stops[0] &= !1;
+    stops
+};
 
 #[derive(Clone, Copy)]
 struct SavedCursor {
@@ -3012,7 +3001,7 @@ pub struct Model {
     mouse: MouseReporting,
     margin_top: usize,
     margin_bottom: usize,
-    tab_stops: [u64; 16],
+    tab_stops: TabStops,
     saved: PerScreen<SavedCursor>,
     parked: Option<Page>,
     alternate: Option<Page>,
@@ -4997,7 +4986,7 @@ impl Model {
                 return;
             }
             Edit::ClearTabs => {
-                self.tab_stops = [0; 16];
+                self.tab_stops = [0; COLUMN_WORDS];
                 return;
             }
         }
@@ -6298,13 +6287,13 @@ fn scroll_margin_bottom(top: usize, bottom: Option<usize>, rows: usize) -> Optio
     (top < bottom && bottom < rows).then_some(bottom)
 }
 
-fn next_tab_stop(column: usize, columns: usize, stops: &[u64; 16]) -> usize {
+fn next_tab_stop(column: usize, columns: usize, stops: &TabStops) -> usize {
     ((column + 1)..columns)
         .find(|&stop| stops[stop / 64] & (1 << (stop % 64)) != 0)
         .unwrap_or(columns - 1)
 }
 
-fn move_tab_stops(mut column: usize, count: usize, forward: bool, columns: usize, stops: &[u64; 16]) -> usize {
+fn move_tab_stops(mut column: usize, count: usize, forward: bool, columns: usize, stops: &TabStops) -> usize {
     for _ in 0..count.min(columns) {
         let next = if forward {
             next_tab_stop(column, columns, stops)

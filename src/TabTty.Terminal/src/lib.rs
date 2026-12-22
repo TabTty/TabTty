@@ -523,8 +523,10 @@ pub extern "C" fn tc_peak_bytes() -> u64 {
 pub extern "C" fn tc_live_models() -> u64 {
     LIVE_MODELS.load(Ordering::Relaxed)
 }
+const MAX_COLUMNS: usize = 1024;
+
 fn valid_dimensions(columns: i32, rows: i32) -> bool {
-    (2..=1024).contains(&columns) && (1..=512).contains(&rows)
+    (2..=MAX_COLUMNS as i32).contains(&columns) && (1..=512).contains(&rows)
 }
 
 fn creation_cost(columns: i32, rows: i32, retained: i32, ambiguous: i32, encoding: Option<LegacyEncoding>) -> Result<u64, i32> {
