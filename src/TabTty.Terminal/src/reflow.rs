@@ -271,7 +271,7 @@ impl<'a> Builder<'a> {
         // A later glyph can anchor an erased interval across several rows.
         // A trailing format alone still uses the recording projection.
         let history_end = if source_row < last_graphic { row.history_columns() }
-            else { row.graphics.extent() };
+            else { row.graphic_end() };
         let last_input_space = projects_promoted_suffix && live_end > 0 && row.cells.get(live_end - 1)
             .map_or(false, |cell| cell.width == 1 && row.text(*cell) == [32]);
         let mut marks = row.format_views().iter().enumerate().peekable();
@@ -465,6 +465,9 @@ impl<'a> Builder<'a> {
                 let moved_position = received_space_before && row.tabs.is_empty() && !unpositioned_mark
                     && cell.width > 0 && row.text(cell) != [32];
                 self.current.cells[self.next].glyph_flags = cell.glyph_flags;
+                if cell.width == 0 {
+                    self.current.refresh_retained_blanks(self.next..self.next + 1);
+                }
                 if leading_input_spaces && !cell.anchors_wrap_padding {
                     self.current.cells[self.next].remember_local_leading_space();
                 }

@@ -1,5 +1,9 @@
 use super::*;
 
+const EDIT_WIDTHS: [usize; 3] = [40, 240, 1024];
+const ECH: (&str, &str) = ("\x1b[X", "!![[ECH]]!!");
+const MARGIN_ERASES: [(&str, &str); 2] = [ECH, ("\x1b[K", "!![[EL]]!!")];
+
 fn work_grid(columns: usize, rows: usize, retained: usize) -> RecordingSession {
     let mut session = RecordingSession::with_retention(columns, rows, retained);
     session.begin_formats(1);
@@ -54,6 +58,198 @@ fn trimmed_grid(width: usize, retained: usize) -> RecordingSession {
     );
     session.rows = 28;
     session
+}
+
+#[track_caller]
+fn check_display_reads(column: usize, limit: usize, context: std::fmt::Arguments<'_>, edit: impl FnOnce()) {
+    model::DISPLAY_CELL_READS.set(Some(Vec::new()));
+    edit();
+    let reads = model::DISPLAY_CELL_READS.take().unwrap();
+    assert!(reads.len() <= limit && reads.iter().all(|&at| at + 1 == column),
+        "{context}, column {column}: {} reads, first {:?}", reads.len(), reads.first());
+}
+
+#[test]
+fn erasing_an_already_blank_margin_does_not_revisit_the_surviving_prefix() {
+    const REPEATS: usize = 8;
+    for width in EDIT_WIDTHS {
+        for (edit, marker) in MARGIN_ERASES {
+            let wide = width - 1;
+            for (setup, text, expected) in [
+                (format!("A\x1b[1;{width}HZ"), format!("A!![[CUP:1;{width}]]!!Z"), String::from("A")),
+                (format!("AB界\x1b[1;{width}HZ"), format!("AB界!![[CUP:1;{width}]]!!Z"), String::from("AB界")),
+                (format!("A\x1b[1;{wide}H界\x1b[1;{wide}HX"),
+                    format!("A!![[CUP:1;{wide}]]!!界!![[CUP:1;{wide}]]!!X"),
+                    format!("A{}X", " ".repeat(width - 3))),
+            ] {
+                let mut session = work_grid(width, 3, 100);
+                session.edit(&setup, &text);
+                session.edit(edit, marker);
+                check_display_reads(width, REPEATS, format_args!("{edit:?}, {setup:?}"), || {
+                    session.repeat_edit(REPEATS, edit, marker);
+                });
+                session.end_formats(2, b"", &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn erasing_each_new_margin_glyph_reuses_the_surviving_prefix() {
+    for width in EDIT_WIDTHS {
+        for (edit, marker) in MARGIN_ERASES {
+            for prefix in ["A", "AB", "AB界"] {
+                let mut session = work_grid(width, 3, 100);
+                session.edit(
+                    &format!("{prefix}\x1b[?7l\x1b[{width}G"),
+                    &format!("{prefix}!![[RM:?7]]!!!![[CHA:{width}]]!!"),
+                );
+                for tail in ["Z", "YZ"] {
+                    for _ in 0..4 {
+                        check_display_reads(width, 1, format_args!("{edit:?}, {prefix}, {tail}"), || {
+                            session.edit(tail, tail);
+                            session.edit(edit, marker);
+                        });
+                    }
+                }
+                session.end_formats(2, b"", prefix);
+            }
+        }
+    }
+}
+
+#[test]
+fn erasing_a_margin_run_one_glyph_at_a_time_keeps_the_sparse_prefix() {
+    for width in EDIT_WIDTHS {
+        for (edit, marker) in MARGIN_ERASES {
+            for prefix in ["AB", "AB界"] {
+                let mut session = work_grid(width, 3, 100);
+                session.edit(&format!("{prefix}\x1b[?7l"), &format!("{prefix}!![[RM:?7]]!!"));
+                for (tail, columns) in [("YZ", 2), ("VWXYZ", 5), ("Y界Z", 4)] {
+                    let first = width - columns + 1;
+                    for _ in 0..4 {
+                        session.edit(&format!("\x1b[{first}G{tail}"), &format!("!![[CHA:{first}]]!!{tail}"));
+                        for column in (first..=width).rev() {
+                            if column != width { session.edit("\x1b[D", "!![[CUB]]!!"); }
+                            check_display_reads(column, 1, format_args!("{width}, {edit:?}, {prefix}, {tail}"),
+                                || session.edit(edit, marker));
+                        }
+                    }
+                }
+                session.end_formats(2, b"", prefix);
+            }
+        }
+    }
+}
+
+#[test]
+fn erasing_separate_runs_at_the_margin_reuses_each_previous_end() {
+    for width in EDIT_WIDTHS {
+        for (edit, marker) in MARGIN_ERASES {
+            for prefix in ["AB", "AB界"] {
+                let mut session = work_grid(width, 3, 100);
+                session.edit(&format!("{prefix}\x1b[?7l"), &format!("{prefix}!![[RM:?7]]!!"));
+                for _ in 0..4 {
+                    let first = width - 2;
+                    session.edit(&format!("\x1b[{first}GY\x1b[{width}GZ"),
+                        &format!("!![[CHA:{first}]]!!Y!![[CHA:{width}]]!!Z"));
+                    check_display_reads(width, 1, format_args!("{edit:?}, {prefix}"), || session.edit(edit, marker));
+                    session.edit("\x1b[2D", "!![[CUB:2]]!!");
+                    check_display_reads(first, 1, format_args!("{edit:?}, {prefix}"), || session.edit(edit, marker));
+                }
+                session.end_formats(2, b"", prefix);
+            }
+        }
+    }
+}
+
+#[test]
+fn erasing_a_short_prefix_discards_a_distant_blank_tail_without_scanning_it() {
+    for width in EDIT_WIDTHS {
+        for prefix in ["AB", "界"] {
+            for ((edit, marker), survivors, cells) in [(ECH, prefix, 2), (("\x1b[1K", "!![[EL:1]]!!"), "", 0)] {
+                let mut session = work_grid(width, 3, 100);
+                session.edit(&format!("{prefix}\x1b[?7l"), &format!("{prefix}!![[RM:?7]]!!"));
+                for _ in 0..4 {
+                    session.edit(&format!("\x1b[3GY\x1b[{width}GZ\x1b[X\x1b[3G"),
+                        &format!("!![[CHA:3]]!!Y!![[CHA:{width}]]!!Z!![[ECH]]!!!![[CHA:3]]!!"));
+                    model::TAIL_TRIM_STEPS.set(0);
+                    check_display_reads(3, 1, format_args!("{width}, {prefix}, {marker}"), || session.edit(edit, marker));
+                    let steps = model::TAIL_TRIM_STEPS.get();
+                    assert!(steps <= 3, "{width}, {prefix}, {marker}: {steps} tail trim steps");
+                    let row = session.display.screen_row(0, 0, width as u32).unwrap().unwrap();
+                    assert_eq!(row.cell_count, cells);
+                }
+                session.end_formats(2, b"", survivors);
+            }
+        }
+    }
+}
+
+#[test]
+fn trimming_a_sparse_tail_keeps_painted_blanks_but_releases_reset_paint() {
+    let mut session = work_grid(1024, 3, 100);
+    session.edit("AB\x1b[65G\x1b[44m\x1b[X\x1b[m", "AB!![[CHA:65]]!!!![[SGR:44]]!!!![[ECH]]!!!![[SGR]]!!");
+    session.edit("\x1b[3GY\x1b[1024GZ", "!![[CHA:3]]!!Y!![[CHA:1024]]!!Z");
+    session.erase_column(1, 1024);
+    session.erase_column(1, 3);
+    assert_eq!(session.display.screen_row(0, 0, 1024).unwrap().unwrap().cell_count, 65);
+    session.erase_column(1, 65);
+    session.erase_column(1, 3);
+    assert_eq!(session.display.screen_row(0, 0, 1024).unwrap().unwrap().cell_count, 2);
+    session.end_formats(2, b"", "AB");
+}
+
+#[test]
+fn shifting_a_wide_glyph_across_column_64_and_clipping_at_the_margin() {
+    let mut session = work_grid(1024, 3, 100);
+    session.edit("A\x1b[64G界\x1b[1024GZ", "A!![[CHA:64]]!!界!![[CHA:1024]]!!Z");
+    session.edit("\x1b[2G\x1b[64@", "!![[CHA:2]]!!!![[ICH:64]]!!");
+    assert_eq!(row_text(&mut session.display, 0), format!("A{}界", " ".repeat(126)));
+    session.edit("\x1b[64P", "!![[DCH:64]]!!");
+    assert_eq!(row_text(&mut session.display, 0), format!("A{}界", " ".repeat(62)));
+    assert_eq!(session.display.screen_row(0, 0, 1024).unwrap().unwrap().cell_count, 65);
+    session.edit("\x1b[65G\x1b[X", "!![[CHA:65]]!!!![[ECH]]!!");
+    assert_eq!(row_text(&mut session.display, 0), "A");
+    session.edit("\x1b[1023G界\x1b[2G\x1b[@", "!![[CHA:1023]]!!界!![[CHA:2]]!!!![[ICH]]!!");
+    assert_eq!(row_text(&mut session.display, 0), "A");
+    session.end_formats(2, b"", "A");
+}
+
+#[test]
+fn a_new_addressed_gap_needs_no_second_pass_to_assign_history_revisions() {
+    for width in EDIT_WIDTHS {
+        let mut session = work_grid(width, 3, 100);
+        session.edit(&format!("AB\x1b[?7l\x1b[{width}G"), &format!("AB!![[RM:?7]]!!!![[CHA:{width}]]!!"));
+        for cycle in 0..4 {
+            model::HISTORY_CELL_REWRITES.set(0);
+            session.edit("Z", "Z");
+            let rewrites = model::HISTORY_CELL_REWRITES.get();
+            if cycle == 0 { assert_eq!(rewrites, 0); }
+            else { assert!(rewrites <= width - 3); }
+            model::HISTORY_CELL_REWRITES.set(0);
+            session.edit("\x1b[X", "!![[ECH]]!!");
+            assert_eq!(model::HISTORY_CELL_REWRITES.get(), 0);
+        }
+        session.end_formats(2, b"", "AB");
+    }
+}
+
+#[test]
+fn intervening_edits_change_the_prefix_exposed_by_erasing_the_last_glyph() {
+    for (edit, marker, last, expected) in [
+        ("\x1b[5GX", "!![[CHA:5]]!!X", 10, "AB  X"),
+        ("\x1b[2G\x1b[X", "!![[CHA:2]]!!!![[ECH]]!!", 10, "A"),
+        ("\x1b[2G\x1b[@", "!![[CHA:2]]!!!![[ICH]]!!", 11, "A B"),
+        ("\x1b[1G\x1b[P", "!![[CHA:1]]!!!![[DCH]]!!", 9, "B"),
+    ] {
+        let mut session = work_grid(12, 3, 100);
+        session.edit("AB\x1b[10GZ", "AB!![[CHA:10]]!!Z");
+        session.edit(edit, marker);
+        session.erase_column(1, last);
+        assert_eq!(row_text(&mut session.display, 0), expected, "{edit:?}");
+        session.end_formats(2, b"", expected);
+    }
 }
 
 #[test]

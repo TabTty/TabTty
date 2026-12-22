@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 std::thread_local! {
     pub(super) static TAB_TAIL_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
     pub(super) static TEXT_CONTENT_COLUMN_VISITS: std::cell::Cell<usize> = std::cell::Cell::new(0);
-    static DISPLAY_CELL_READS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static HISTORY_CELL_REWRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static TAIL_TRIM_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DISPLAY_CELL_READS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, windows))]
@@ -481,6 +483,10 @@ impl CellView {
     fn local_leading_space(&self) -> bool { self.glyph_flags & Self::LOCAL_LEADING_SPACE != 0 }
     fn remember_local_leading_space(&mut self) { self.glyph_flags |= Self::LOCAL_LEADING_SPACE; }
 
+    fn anchors_reflow(&self) -> bool {
+        self.width != 0 || self.blank != Default::default() || self.origin != CellOrigin::Ordinary
+    }
+
     fn blank(s: Style) -> Self {
         Self {
             revision: 0,
@@ -572,57 +578,65 @@ struct Row {
     recorded_wrap_padding: Range<u16>,
     promoted_padding: bool,
     archived_preceding_soft: u16,
-    graphics: GraphicColumns,
+    graphic_end: u16,
+    sparse: Option<Box<RowColumns>>,
     positioned_wrap_anchors: PositionedWrapAnchors,
     positioned_graphic_query: std::cell::Cell<PositionedGraphicQuery>,
     soft: bool,
     state: u8,
 }
 
-#[derive(Default)]
-struct GraphicColumns {
-    // Sparse rows store a live column alongside their count. Dense rows use
-    // the same word for the count alone, without increasing retained-row cost.
-    count_and_witness: u16,
-    // A shift temporarily addresses at most twice the maximum screen width.
-    extent: u16,
+// A dense run of graphics needs only graphic_end. For sparse rows, paint
+// and positions can keep storage alive without contributing any text.
+struct RowColumns {
+    occupied: ColumnBits,
+    retained_blanks: ColumnBits,
 }
 
-impl GraphicColumns {
-    const HAS_WITNESS: u16 = 1 << 15;
+// One bit per physical column up to the ABI width limit. An insert can
+// temporarily extend cells past the limit, but those cells are clipped.
+const MAX_COLUMNS: usize = 1024;
+struct ColumnBits([u64; MAX_COLUMNS / 64]);
 
-    fn count(&self) -> u16 {
-        if self.count_and_witness & Self::HAS_WITNESS != 0 { self.count_and_witness & 3 }
-        else { self.count_and_witness }
+impl ColumnBits {
+    // Every graphic occupies one bit per display column, including the
+    // trailing half of a wide glyph. Contiguous rows need only graphic_end.
+    fn prefix(end: usize, word: usize) -> u64 {
+        let bits = end.saturating_sub(word * 64).min(64);
+        if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 }
     }
 
-    fn set_count(&mut self, count: u16) {
-        if count != 0 && count <= 2 && self.witness().is_some() {
-            self.count_and_witness = (self.count_and_witness & !3) | count;
-        } else { self.count_and_witness = count; }
+    fn dense(end: usize) -> Self {
+        Self(std::array::from_fn(|i| Self::prefix(end, i)))
     }
 
-    fn witness(&self) -> Option<usize> {
-        (self.count_and_witness & Self::HAS_WITNESS != 0)
-            .then_some(usize::from((self.count_and_witness & !Self::HAS_WITNESS) >> 2))
+    fn paint(&mut self, range: Range<usize>, occupied: bool) {
+        debug_assert!(range.end <= self.0.len() * 64);
+        for word in range.start / 64..range.end.div_ceil(64) {
+            let mask = Self::prefix(range.end, word) & !Self::prefix(range.start, word);
+            if occupied { self.0[word] |= mask; } else { self.0[word] &= !mask; }
+        }
     }
 
-    fn set_witness(&mut self, column: Option<usize>) {
-        let count = self.count();
-        self.count_and_witness = match column.filter(|_| count != 0 && count <= 2) {
-            Some(column) => {
-                debug_assert!(column < usize::from(Self::HAS_WITNESS >> 2));
-                Self::HAS_WITNESS | ((column as u16) << 2) | count
-            }
-            None => count,
-        };
+    fn end(&self) -> u16 {
+        self.0.iter().enumerate().rev().find(|(_, word)| **word != 0)
+            .map_or(0, |(i, word)| ((i + 1) * 64 - word.leading_zeros() as usize) as u16)
     }
 
-    fn extent(&self) -> usize { usize::from(self.extent) }
-
-    fn set_extent(&mut self, extent: usize) {
-        debug_assert!(extent <= 2048);
-        self.extent = extent as u16;
+    fn shift(&mut self, removed: Range<usize>, inserted: usize) {
+        // Move only the suffix. Bits shifted past the maximum page width
+        // are discarded before the physical row is clipped.
+        let source = self.0;
+        let delta = removed.len() as isize - inserted as isize;
+        let word = |i: isize| source.get(i as usize).copied().unwrap_or(0);
+        for i in removed.start / 64..self.0.len() {
+            let at = i as isize + delta.div_euclid(64);
+            let shift = delta.rem_euclid(64);
+            let mut moved = word(at) >> shift;
+            if shift != 0 { moved |= word(at + 1) << (64 - shift); }
+            self.0[i] = (source[i] & Self::prefix(removed.start, i))
+                | (moved & !Self::prefix(removed.start + inserted, i));
+        }
     }
 }
 
@@ -882,7 +896,6 @@ struct RowItems<'a> {
     row: &'a Row,
     column: usize,
     end: usize,
-    last: Option<CellView>,
     formats: std::iter::Peekable<std::slice::Iter<'a, FormatView>>,
 }
 
@@ -903,11 +916,7 @@ impl<'a> Iterator for RowItems<'a> {
             }
             if column >= self.end { return None; }
             self.column += 1;
-            let cell = if self.column == self.end {
-                self.last.take().or_else(|| self.row.display_cell(column))
-            } else {
-                self.row.display_cell(column)
-            };
+            let cell = self.row.display_cell(column);
             if cell.map_or(false, |cell| cell.width < 0) { continue; }
             let graphic = cell.filter(|cell| cell.width > 0);
             return Some(RowItem {
@@ -958,7 +967,8 @@ impl Row {
             recorded_wrap_padding: 0..0,
             promoted_padding: false,
             archived_preceding_soft: 0,
-            graphics: GraphicColumns::default(),
+            graphic_end: 0,
+            sparse: None,
             positioned_wrap_anchors: PositionedWrapAnchors::default(),
             positioned_graphic_query: Default::default(),
             soft: false,
@@ -988,6 +998,7 @@ impl Row {
     fn dirty(&self) -> bool { self.state & ROW_DIRTY != 0 }
     fn bytes(&self) -> usize {
         self.cells.capacity() * size_of::<CellView>()
+            + self.sparse.as_ref().map_or(0, |_| size_of::<RowColumns>())
             + self.arena.capacity() * 2
             + self.plain.capacity() * 2
             + self.positions.capacity() * size_of::<TextPosition>()
@@ -1138,27 +1149,33 @@ impl Row {
         first..last
     }
 
-    fn clear_cells(&mut self, start: usize, end: usize, revision: i64) -> bool {
+    fn clear_cells(&mut self, start: usize, end: usize, revision: i64, erase: Style) -> bool {
         if start >= end { return false; }
-        self.clear_glyph_cells(self.glyph_columns(start, end), revision, None)
+        self.clear_glyph_cells(self.glyph_columns(start, end), revision, None, erase)
     }
 
-    fn clear_glyph_cells(&mut self, Range { start, end }: Range<usize>, revision: i64, tab_glyph: Option<usize>) -> bool {
+    fn clear_glyph_cells(&mut self, Range { start, end }: Range<usize>, revision: i64,
+        tab_glyph: Option<usize>, erase: Style) -> bool {
+        let changed = self.remove_glyphs(start..end, revision, tab_glyph, erase);
+        if changed { self.replace_graphics(start..end, start..start); }
+        changed
+    }
+
+    // The caller either installs a replacement or resolves the surviving
+    // prefix once, before any subsequent history or recording query.
+    fn remove_glyphs(&mut self, Range { start, end }: Range<usize>, revision: i64,
+        tab_glyph: Option<usize>, erase: Style) -> bool {
         self.invalidate_positioned_graphics(start..end);
         self.erase_tab_columns(start as u16, end as u16);
         if start >= self.cells.len() || end <= start {
             return false;
         }
         let end = end.min(self.cells.len());
-        if self.graphics.witness().map_or(false, |column| (start..end).contains(&column)) {
-            self.graphics.set_witness(None);
-        }
         let mut text_changed = false;
         let mut erased_tab_follower = false;
         for (column, cell) in (start..end).zip(&mut self.cells[start..end]) {
-            if cell.width != 0 {
+            let (revision, blank) = if cell.width != 0 {
                 text_changed = true;
-                self.graphics.set_count(self.graphics.count() - u16::from(cell.width > 0));
                 if column != 0 && cell.width > 0 && cell.anchors_wrap_padding {
                     self.positioned_wrap_anchors.remove(1);
                 }
@@ -1170,36 +1187,25 @@ impl Row {
                 if cell.blank.replaced_tab_slot() {
                     blank.remember_replaced_tab_slot();
                 }
-                *cell = CellView {
-                    revision, blank,
-                    ..CellView::blank(Style::default())
-                };
+                (revision, blank)
             } else {
-                let revision = cell.revision;
-                let blank = cell.blank;
-                *cell = CellView {
-                    revision, blank,
-                    ..CellView::blank(Style::default())
-                };
-            }
+                (cell.revision, cell.blank)
+            };
+            *cell = CellView { revision, blank, ..CellView::blank(erase) };
         }
         // Keep the relationship on the surviving glyph if its follower was
         // erased first. Later erases can use it without rescanning the tail.
         if let Some(column) = tab_glyph.filter(|_| erased_tab_follower) {
             self.cells[column].blank.remember_erased_tab_follower();
         }
-        // A later fragment or zero-width mark can keep erased cells in
-        // history as spaces. Retain their revisions and any earlier gap.
-        let retain = start.max(self.history_gap_end()).max(self.last_format_column());
-        while self.cells.len() > retain && self.cells.last()
-            .map_or(false, |c| c.width == 0 && c.blank == Default::default() && c.style() == Style::default())
-        {
-            self.cells.pop();
-        }
-        // Erasing default cells can shorten the backing row. A following
-        // insertion must shift the remaining bound, even when no clip runs.
-        let end = if self.graphics.count() == 0 { 0 } else { self.graphics.extent().min(self.cells.len()) };
-        self.graphics.set_extent(end);
+        self.refresh_retained_blanks(start..end);
+        // Graphics are replaced by the caller. Keep the known suffix if it
+        // survives this edit, otherwise keep everything before the edit.
+        // A later fragment or mark can still own erased history spaces.
+        let graphics = if self.graphic_end() > end { self.graphic_end() } else { start };
+        let blanks = self.sparse.as_ref().map_or(0, |bits| bits.retained_blanks.end());
+        let retain = graphics.max(usize::from(blanks)).max(self.history_gap_end()).max(self.last_format_column());
+        self.cells.truncate(retain);
         text_changed
     }
     fn erase_tab_columns(&mut self, start: u16, end: u16) -> bool {
@@ -1262,12 +1268,13 @@ impl Row {
             cell.origin == CellOrigin::CoveredSpace || cell.width == 1 && self.text(*cell) == [32]
         });
         let glyph = self.glyph_columns(column, column + width);
-        self.clear_glyph_cells(glyph, revision, None);
+        let changed = self.remove_glyphs(glyph.clone(), revision, None, Style::default());
         self.invalidate();
         if self.arena.len() > self.cells.len().max(128) * 8 {
             self.compact_arena();
         }
         if self.arena.len() + value.len() > 1024 * 1024 || value.len() > 512 {
+            if changed { self.replace_graphics(glyph.clone(), glyph.start..glyph.start); }
             return Err(RESOURCE);
         }
         if self.cells.len() < column + width {
@@ -1296,9 +1303,7 @@ impl Row {
                 ..CellView::blank(style)
             };
         }
-        self.graphics.set_count(self.graphics.count() + 1);
-        if self.graphics.witness().is_none() { self.graphics.set_witness(Some(column)); }
-        self.graphics.set_extent(self.graphics.extent().max(column + width));
+        self.replace_graphics(glyph, column..column + width);
         Ok(true)
     }
     fn anchor_tab_columns_before(&mut self, column: usize) {
@@ -1336,10 +1341,14 @@ impl Row {
             && column != 0 && self.tabs.is_empty() && self.wrapped_columns < self.display_wrap_columns && self.text_end() == 0 {
             // A new visible item needs the leading columns of its current
             // fragment, even if an intervening reflow saw only erased cells.
-            for cell in self.cells.iter_mut().take(column).rev()
+            let end = column.min(self.cells.len());
+            let mut first = end;
+            for cell in self.cells.iter_mut().take(end).rev()
                 .take_while(|cell| cell.width == 0 && cell.blank.display_only()) {
                 cell.blank.set_display_only(false);
+                first -= 1;
             }
+            if first < end { self.refresh_retained_blanks(first..end); }
         }
         self.stamp_addressed_gap(column, revision);
         if self.write(column, value, width, style, revision)? {
@@ -1419,7 +1428,14 @@ impl Row {
     fn erase_glyphs(&mut self, Range { start, end }: Range<usize>, style: Style, revision: i64, tab_glyph: Option<usize>) {
         let tab_extent = if self.tabs.is_empty() { None } else { Some(self.recording_end(true)) };
         let old_tail = self.history_suffix_length();
-        let text_changed = self.clear_glyph_cells(start..end, revision, tab_glyph);
+        let text_changed = self.clear_glyph_cells(start..end, revision, tab_glyph, style);
+        if style != Style::default() && self.cells.len() < end {
+            // The gap before an erase beyond the stored cells stays unpainted.
+            let from = self.cells.len().max(start);
+            self.cells.extend((self.cells.len()..end).map(|column|
+                CellView::blank(if column < start { Style::default() } else { style })));
+            self.sparse_columns().retained_blanks.paint(from..end, true);
+        }
         let formats = self.format_views();
         let first = formats.partition_point(|mark| (mark.column as usize) < start);
         let removes_format = formats.get(first).map_or(false, |mark| (mark.column as usize) < end);
@@ -1438,19 +1454,164 @@ impl Row {
         } else {
             self.revision += 1;
         }
-        if style != Style::default() {
-            if self.cells.len() < end {
-                self.cells.resize(end, CellView::blank(Style::default()));
+    }
+    fn erase_recording_range(&mut self, erase: &RowErase, columns: usize, style: Style, stamp: i64) -> WrapAfterErase {
+        let RowErase { requested: Range { start, end }, ref glyph, revision, extent, starts_line, next } = *erase;
+        let empty = !self.has_items_in(start..end);
+        let effective_end = glyph.end;
+        let mut wrap_extent = extent;
+        if self.cells.get(end - 1).map_or(false, |c| c.width > 0 && c.blank.after_tab()) {
+            wrap_extent = wrap_extent.max(self.display_wrap_columns);
+        }
+        let unused_before_wide_wrap = self.soft && start + 1 == columns
+            && self.cells.get(start).map_or(true, |cell| cell.width == 0)
+            && next.starts_wide;
+        let before_wide_wrap = self.soft && usize::from(self.display_wrap_columns) + 1 == columns
+            && next.starts_wide;
+        let continuation_at_margin = next.anchors_margin;
+        let edited_continuation = !unused_before_wide_wrap && self.promoted_wrap_padding() && self.soft && next.has_text;
+        let promoted = self.promoted_wrap_padding();
+        // Erasing a submitted explicit space can shorten the current body
+        // without extending the intrinsic wrap where that space was received.
+        let space_before_margin_glyph = self.soft && end <= columns.saturating_sub(2)
+            && self.cells.get(columns.saturating_sub(2)).map_or(false, |c| c.width == 2)
+            && self.cells.get(start).map_or(false, |c| c.width == 1 && self.text(*c) == [32]);
+        let wide_at_tab_end = self.cells.get(glyph.start).map_or(false, |c| c.width == 2)
+            && self.tabs.last().map_or(false, |tab| usize::from(tab.end) == glyph.start);
+        let short_recorded_wrap = space_before_margin_glyph || self.wrapped_columns < wrap_extent && wide_at_tab_end;
+        // The glyph which clipped the tab determines the newly exposed span.
+        // Empty cells included in the same ECH do not move its endpoint.
+        let clips_tab_slot = wide_at_tab_end && self.cells[glyph.start].blank.replaced_tab_slot();
+        let follower = glyph.start + 2;
+        let next_glyph = self.cells.get(follower).copied().filter(|_| follower < effective_end);
+        let clipped_wide = self.tabs.last().map(|tab| usize::from(tab.end)).filter(|&column| {
+            self.cells.get(column).map_or(false, |cell| cell.width == 2 && cell.blank.replaced_tab_slot())
+        });
+        let clipped_prefix = clipped_wide.filter(|&column| !empty && column + 2 <= glyph.start
+            && !self.cells[column].blank.erased_tab_follower());
+        let cleared_tab_suffix = clips_tab_slot && next_glyph.map_or(false, |cell| cell.width == 2);
+        let exposed_tail = (self.soft && self.display_wrap_columns > self.wrapped_columns && !next.has_mark).then(|| {
+            let i = (glyph.start..effective_end.min(self.cells.len())).rev().find(|&i| self.cells[i].width > 0)?;
+            let tail = i + self.cells[i].width as usize;
+            let clipped_tab = (self.cells[i].width == 2
+                || self.tabs.last().map_or(false, |tab| glyph.start >= usize::from(tab.end)
+                    && i + 1 == tab.original_columns().end))
+                && self.replaced_tab_cell_retains_projection(i)
+                && self.tabs.last().map_or(false, |tab| usize::from(tab.start) < start && usize::from(tab.end) <= i);
+            let outside_tab = self.cells[i].width == 2 && !self.cells[i].blank.replaced_tab_slot() && self.tabs.last().map_or(false, |tab|
+                usize::from(tab.end) <= i && self.wrapped_columns >= tab.end);
+            // A wide glyph beyond an untouched tab gap temporarily anchors
+            // the display tail. Its erasure exposes that tail across reflow.
+            let beyond_tab_gap = outside_tab && self.tabs.last().map_or(false, |tab|
+                tab.end == self.wrapped_columns && usize::from(tab.end) < i && start >= usize::from(tab.end)
+                && self.format_views().last().map_or(true, |mark| mark.column < u32::from(tab.end)));
+            let restores_display_tail = !self.cells[i].inherited_tab_slot() && (!outside_tab || beyond_tab_gap) && self.cells[i].blank.after_tab()
+                && self.cells.get(tail).map_or(false, |cell| cell.blank.after_tab() && cell.blank.display_only());
+            ((restores_display_tail || clipped_tab && self.cells.get(tail).map_or(false, |cell| cell.blank.display_only() || cell.blank.beyond_wrap()))
+                && !self.format_views().iter().any(|mark| mark.column as usize >= tail)).then_some((tail, beyond_tab_gap))
+        }).flatten();
+        let marks = self.format_views();
+        let mark_end = marks.partition_point(|mark| (mark.column as usize) < effective_end);
+        let erased_format = mark_end.checked_sub(1).map(|i| marks[i].column as usize)
+            .filter(|&column| column >= glyph.start);
+        let erased_mark = erased_format.is_some();
+        let promoted_suffix = promoted && start > usize::from(self.recorded_wrap_padding.start)
+            && (start < usize::from(self.recorded_wrap_padding.end)
+                || self.soft && end == columns && start == usize::from(self.recorded_wrap_padding.end) + 1)
+            && !edited_continuation
+            && !(self.format_views().iter().any(|mark| mark.column as usize == effective_end)
+                && self.cells.get(start - 1).map_or(false, |cell| self.text(*cell) != [32])
+                && self.cells.get(start..end).map_or(false, |cells| cells.iter().any(|cell| cell.width == 2)))
+            && self.cells.get(start - 1).map_or(false, |cell| cell.width > 0 && (self.text(*cell) == [32] || self.text_end() <= end))
+            && !self.cells.get(start).map_or(false, |cell| cell.width == -1)
+            && (end == columns || self.cells.get(start).map_or(true, |cell| cell.width == 0));
+        let projected_end = self.recorded_wrap_padding.end;
+        let erased_tab_tail = promoted && self.tabs.last().map_or(false, |tab|
+            start < usize::from(tab.end) && end >= usize::from(tab.end))
+            && effective_end >= self.recording_end(false) && effective_end < columns;
+        let tab_anchor_at_margin = continuation_at_margin && columns.checked_sub(2)
+            .and_then(|column| self.cells.get(column))
+            .map_or(false, |cell| cell.width == 2 && cell.blank.replaced_tab_slot());
+        let clipped_slot = self.cells.get(glyph.start).map_or(false, |c| c.width == 1 && c.blank.replaced_tab_slot())
+            && self.tabs.last().map_or(false, |tab| usize::from(tab.end) == glyph.start);
+        let row_glyph_erased = self.cells.get(glyph.start).map_or(false, |cell| cell.width > 0);
+        self.erase_glyphs(glyph.clone(), style, stamp, clipped_prefix);
+        let content_changed = revision != (self.content_revision, self.tab_revision);
+        let body_end = self.recording_end(false);
+        let tab_ends_body = self.soft && self.tabs.last().map_or(false, |tab| usize::from(tab.end) == body_end);
+        if let Some((tail, anchored_gap)) = exposed_tail {
+            // Removing a glyph that clipped a tab exposes the remainder of
+            // its display span up to the next received continuation.
+            for cell in self.cells.iter_mut().skip(tail).take_while(|c| c.width == 0 && c.blank.after_tab()) {
+                cell.blank.set_display_only(false);
             }
-            for cell in &mut self.cells[start..end] {
-                *cell = CellView {
-                    revision: cell.revision,
-                    blank: cell.blank,
-                    ..CellView::blank(style)
-                };
-            }
+            let intrinsic_end = self.wrapped_columns;
+            self.wrapped_columns = self.display_wrap_columns;
+            self.recorded_wrap_padding = if anchored_gap { intrinsic_end } else { self.wrapped_columns }..self.wrapped_columns;
+            self.set_promoted_wrap_padding(anchored_gap);
+            return WrapAfterErase::Complete;
+        }
+        let cleared_mark_endpoint = erased_mark && body_end <= glyph.start && glyph.start > 0
+            && self.cells.get(glyph.start - 1).map_or(false, |cell| {
+                body_end == glyph.start
+                    && (cell.width == -1 || cell.width > 0
+                        && (cell.blank.replaced_tab_slot() || row_glyph_erased))
+                    && self.tabs.last().map_or(false, |tab| usize::from(tab.end) < glyph.start)
+            });
+        let shortened_tab = tab_ends_body && (cleared_tab_suffix || erased_mark && body_end <= start && self.text_end() <= start)
+            || body_end == glyph.start && clipped_slot && self.text_end() <= glyph.start;
+        let removes_margin_anchor = tab_anchor_at_margin && effective_end == columns;
+        if continuation_at_margin && self.soft && (projected_end == self.display_wrap_columns || removes_margin_anchor)
+            && (erased_tab_tail || tab_ends_body || removes_margin_anchor
+                || revision.1 != self.tab_revision && (self.tabs.is_empty() || tab_anchor_at_margin))
+            && content_changed
+        {
+            let end = self.display_wrap_columns;
+            return self.finish_erased_wrap(end, end..end);
+        }
+        if shortened_tab || cleared_mark_endpoint || erased_tab_tail
+            && (self.tabs.is_empty() || !continuation_at_margin)
+            && !self.format_views().iter().any(|mark| mark.column as usize == effective_end) {
+            return self.finish_erased_wrap(wrap_extent, body_end as u16..wrap_extent);
+        }
+        if starts_line && (promoted || before_wide_wrap)
+            && self.soft && start == 0 && end >= usize::from(wrap_extent)
+            && (content_changed || start == 0 && end == columns) && !self.has_text_content() && self.tabs.is_empty()
+        {
+            return self.finish_erased_wrap(wrap_extent, 0..wrap_extent);
+        }
+        if promoted_suffix && content_changed {
+            return self.finish_erased_wrap(wrap_extent, start as u16..projected_end.max(wrap_extent));
+        }
+        if promoted && !short_recorded_wrap && content_changed {
+            WrapAfterErase::RestoreThenCheckMargin(wrap_extent)
+        } else {
+            WrapAfterErase::CheckMargin
         }
     }
+
+    fn finish_erased_wrap(&mut self, wrap_extent: u16, padding: Range<u16>) -> WrapAfterErase {
+        self.wrapped_columns = wrap_extent;
+        self.recorded_wrap_padding = padding;
+        self.set_promoted_wrap_padding(false);
+        WrapAfterErase::Complete
+    }
+
+    fn preserve_erased_wrap_gap(&mut self, start: usize, wrap_extent: u16) {
+        let body_end = self.recording_end(false);
+        if body_end <= start && body_end <= usize::from(wrap_extent) {
+            // Preserve the display slots at the wrap boundary. The gap
+            // stays interior while the following row still has an edit.
+            self.wrapped_columns = wrap_extent;
+            self.recorded_wrap_padding = body_end as u16..wrap_extent;
+        }
+    }
+
+    fn erase_allows_margin_restore(&self, end: usize, columns: usize) -> bool {
+        !self.cells.get(columns.saturating_sub(2)).is_some_and(|cell| cell.width == 2)
+            || end >= columns - 1
+    }
+
     fn shift_cells(
         &mut self,
         shift: CellShift,
@@ -1475,7 +1636,7 @@ impl Row {
         let mut clipped_wide = false;
         if insert {
             if self.cells.get(start).map_or(false, |cell| cell.width == -1) {
-                self.clear_cells(start, start + 1, revision);
+                self.clear_cells(start, start + 1, revision, Style::default());
             }
             self.cells.resize(
                 self.cells.len().max(start) + count,
@@ -1488,10 +1649,13 @@ impl Row {
             let old_end = self.cells.len() - count;
             self.cells.copy_within(start..old_end, start + count);
             self.cells[start..start + count].fill(CellView::blank(style));
-            self.shift_graphic_extent(start..start, count);
+            self.shift_column_index(start..start, count);
             clipped_wide = self.clip_cells(columns);
+            if style != Style::default() {
+                self.sparse_columns().retained_blanks.paint(start..start + count, true);
+            }
         } else {
-            self.clear_cells(start, start + count, revision);
+            self.clear_cells(start, start + count, revision, Style::default());
             if start < self.cells.len() {
                 let end = (start + count).min(self.cells.len());
                 if start == 0 && end != 0
@@ -1500,7 +1664,7 @@ impl Row {
                 }
                 self.positioned_wrap_anchors.move_suffix(start, end - start, 0);
                 self.cells.drain(start..end);
-                self.shift_graphic_extent(start..end, 0);
+                self.shift_column_index(start..end, 0);
             }
             if style != Style::default() {
                 self.cells.resize(
@@ -1508,6 +1672,7 @@ impl Row {
                     CellView::blank(Style::default()),
                 );
                 self.cells.resize(columns, CellView::blank(style));
+                self.sparse_columns().retained_blanks.paint(columns - count..columns, true);
             }
         }
         if !shifts_text {
@@ -1718,11 +1883,7 @@ impl Row {
     // A resize between erasure and a later write can put the entire
     // interval on one row. It then has no wrap transition to stamp.
     fn stamp_addressed_gap(&mut self, column: usize, stamp: i64) {
-        // The graphics extent is an upper bound after erasure. Only an
-        // adjacent glyph proves that there is no gap before this write.
-        if column == 0 || self.cells.get(column - 1).map_or(false, |cell| cell.width != 0) {
-            return;
-        }
+        if column <= self.graphic_end() { return; }
         self.stamp_history_gap(self.history_gap_end(), column, stamp);
     }
 
@@ -1735,10 +1896,21 @@ impl Row {
 
     fn stamp_history_cells(&mut self, start: usize, end: usize, stamp: i64) {
         if start >= end { return; }
-        if self.cells.len() < end {
-            self.cells.resize(end, CellView::blank(Style::default()));
+        // A previously exposed gap can have outstanding proofs for any
+        // subrange. Refresh each such revision, even for identical blanks.
+        let stored = self.cells.len();
+        if start < stored {
+            let existing = &mut self.cells[start..end.min(stored)];
+            #[cfg(test)]
+            HISTORY_CELL_REWRITES.with(|n| n.set(n.get() + existing.len()));
+            for cell in existing { cell.revision = stamp; }
         }
-        for cell in &mut self.cells[start..end] { cell.revision = stamp; }
+        if stored < end {
+            self.cells.extend((stored..end).map(|column| CellView {
+                revision: if column >= start { stamp } else { 0 },
+                ..CellView::blank(Style::default())
+            }));
+        }
     }
 
     fn has_interior_wrap(&self) -> bool {
@@ -1749,7 +1921,7 @@ impl Row {
     // removing a glyph or format shifts the next fragment or hard break.
     fn history_suffix_length(&self) -> usize {
         let end = self.history_gap_end();
-        if self.graphics.extent() <= end && self.format_views().is_empty() { return 0; }
+        if self.graphic_end() <= end && self.format_views().is_empty() { return 0; }
         self.text_end().saturating_sub(end) + self.format_views().len()
     }
 
@@ -1814,16 +1986,68 @@ impl Row {
             .max(usize::from(self.wrapped_columns))
     }
 
-    fn shift_graphic_extent(&mut self, removed: Range<usize>, inserted: usize) {
-        self.positioned_graphic_query.set(Default::default());
-        if let Some(column) = self.graphics.witness() {
-            self.graphics.set_witness(if removed.contains(&column) { None }
-                else if column >= removed.end { Some(column - removed.len() + inserted) }
-                else { Some(column) });
+    fn graphic_end(&self) -> usize { usize::from(self.graphic_end) }
+
+    fn last_graphic(&self) -> Option<&CellView> {
+        let last = self.graphic_end().checked_sub(1)?;
+        let base = last - usize::from(self.cells[last].width == -1);
+        Some(&self.cells[base])
+    }
+
+    fn graphics_are_empty_before(&self, column: usize) -> bool {
+        column == 0 || self.graphic_end() == 0 || self.sparse.as_ref().is_some_and(|columns| {
+            columns.occupied.0.iter().enumerate().all(|(i, word)| word & ColumnBits::prefix(column, i) == 0)
+        })
+    }
+
+    fn sparse_columns(&mut self) -> &mut RowColumns {
+        let end = self.graphic_end();
+        self.sparse.get_or_insert_with(|| Box::new(RowColumns {
+            occupied: ColumnBits::dense(end),
+            retained_blanks: ColumnBits::dense(0),
+        }))
+    }
+
+    // Refresh only the edited interval. Empty spans created by addressing a
+    // distant column never need to be inspected to trim a subsequent edit.
+    fn refresh_retained_blanks(&mut self, range: Range<usize>) {
+        if let Some(bits) = &mut self.sparse {
+            bits.retained_blanks.paint(range.clone(), false);
         }
-        let extent = self.graphics.extent();
-        if extent > removed.start {
-            self.graphics.set_extent(extent.saturating_sub(removed.len()).max(removed.start) + inserted);
+        for column in range.start..range.end.min(self.cells.len()) {
+            #[cfg(test)]
+            TAIL_TRIM_STEPS.with(|n| n.set(n.get() + 1));
+            let cell = &self.cells[column];
+            if cell.width == 0 && (cell.anchors_reflow() || cell.style() != Style::default()) {
+                self.sparse_columns().retained_blanks.paint(column..column + 1, true);
+            }
+        }
+    }
+
+    fn replace_graphics(&mut self, removed: Range<usize>, written: Range<usize>) {
+        let end = self.graphic_end();
+        if self.sparse.is_none() {
+            if written.is_empty() && removed.start >= end { return; }
+            if written.start == removed.start && written.start <= end
+                && (removed.end <= written.end || removed.end >= end) {
+                if removed.end >= end { self.graphic_end = written.end as u16; }
+                return;
+            }
+        }
+        let columns = self.sparse_columns();
+        columns.occupied.paint(removed, false);
+        columns.occupied.paint(written.clone(), true);
+        columns.retained_blanks.paint(written, false);
+        self.graphic_end = columns.occupied.end();
+    }
+
+    fn shift_column_index(&mut self, removed: Range<usize>, inserted: usize) {
+        self.positioned_graphic_query.set(Default::default());
+        if self.sparse.is_some() || removed.start < self.graphic_end() {
+            let columns = self.sparse_columns();
+            columns.occupied.shift(removed.clone(), inserted);
+            columns.retained_blanks.shift(removed, inserted);
+            self.graphic_end = columns.occupied.end();
         }
     }
 
@@ -1840,46 +2064,13 @@ impl Row {
     fn clip_cells(&mut self, columns: usize) -> bool {
         if self.cells.len() <= columns { return false; }
         let clips_wide = self.cells[columns].width == -1;
-        if self.graphics.witness().map_or(false, |column| column >= columns - usize::from(clips_wide)) {
-            self.graphics.set_witness(None);
-        }
         if clips_wide {
             self.set_wrap_anchor(columns - 1, false);
             self.cells[columns - 1] = CellView::blank(Style::default());
-            self.graphics.set_count(self.graphics.count() - 1);
         }
-        let graphic_end = self.graphics.extent().min(self.cells.len());
-        if graphic_end > columns {
-            let clipped = self.cells[columns..graphic_end].iter();
-            #[cfg(test)]
-            let clipped = clipped.inspect(|_| TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(n.get() + 1)));
-            self.graphics.set_count(self.graphics.count() - clipped.filter(|cell| cell.width > 0).count() as u16);
-            let retained_end = if self.graphics.count() == 0 { 0 }
-            else if let Some(column) = self.graphics.witness().filter(|_| self.graphics.count() == 1) {
-                column + self.cells[column].width as usize
-            } else {
-                let retained = self.cells[..columns].iter();
-                #[cfg(test)]
-                let retained = retained.inspect(|_| TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(n.get() + 1)));
-                let mut retained = retained;
-                // With one survivor the first and last glyph coincide. Search
-                // from both edges so either long blank prefix or tail is cheap.
-                let last = if self.graphics.count() == 1 {
-                    let mut edges = retained.enumerate();
-                    loop {
-                        let (column, cell) = match edges.next() { Some(item) => item, None => break None };
-                        if cell.width > 0 { break Some(column); }
-                        if let Some((column, cell)) = edges.next_back() {
-                            if cell.width > 0 { break Some(column); }
-                        }
-                    }
-                } else { retained.rposition(|cell| cell.width > 0) };
-                last.map_or(0, |column| {
-                    self.graphics.set_witness(Some(column));
-                    column + self.cells[column].width as usize
-                })
-            };
-            self.graphics.set_extent(retained_end);
+        let end = columns - usize::from(clips_wide);
+        if self.graphic_end() > end {
+            self.replace_graphics(end..self.graphic_end(), end..end);
         }
         if self.positioned_wrap_anchors.may_be_clipped(columns) {
             let clipped = self.cells[columns..].iter()
@@ -1887,10 +2078,14 @@ impl Row {
             self.positioned_wrap_anchors.remove(clipped);
         }
         self.cells.truncate(columns);
+        if let Some(bits) = &mut self.sparse {
+            bits.retained_blanks.paint(columns..MAX_COLUMNS, false);
+        }
+        if clips_wide { self.refresh_retained_blanks(end..columns); }
         clips_wide
     }
 
-    fn has_live_graphic(&self) -> bool { self.graphics.count() != 0 }
+    fn has_live_graphic(&self) -> bool { self.graphic_end != 0 }
 
     fn invalidate_positioned_graphics(&self, columns: Range<usize>) {
         let mut query = self.positioned_graphic_query.get();
@@ -1986,7 +2181,6 @@ impl Row {
             row: self,
             column: 0,
             end,
-            last: None,
             formats: self.format_views().iter().peekable(),
         }
     }
@@ -1996,19 +2190,7 @@ impl Row {
     }
 
     fn trimmed_items(&self, blank_end: usize) -> RowItems<'_> {
-        // Padding and format marks already require the prefix. Search only
-        // the remaining suffix and reuse the boundary cell on the way forward.
-        let required = blank_end.max(self.last_format_column());
-        let upper = self.graphics.extent().min(self.cells.len());
-        for column in (required..upper).rev() {
-            let cell = self.display_cell(column).unwrap();
-            if cell.width != 0 {
-                let mut items = self.row_items(column + 1);
-                items.last = Some(cell);
-                return items;
-            }
-        }
-        self.row_items(required)
+        self.row_items(blank_end.max(self.text_end()))
     }
 
     fn visit_history(&self, visit: impl FnMut(&[u16], usize, u16)) -> usize {
@@ -2130,7 +2312,7 @@ impl Row {
         }
         self.display_wrap_columns = if soft { column.max(self.recording_end(false)) as u16 } else { 0 };
         if soft {
-            let columns = self.recording_end(false).max(column) as u16;
+            let columns = self.display_wrap_columns;
             if self.wrapped_columns != columns {
                 self.wrapped_columns = columns;
                 self.state |= ROW_DIRTY;
@@ -2195,7 +2377,7 @@ impl Row {
     }
 
     fn text_end(&self) -> usize {
-        self.trimmed_items(0).end
+        self.graphic_end().max(self.last_format_column())
     }
 }
 
@@ -2481,6 +2663,12 @@ impl WrapContinuation {
             has_mark: !row.format_views().is_empty(),
         }
     }
+}
+
+enum WrapAfterErase {
+    Complete,
+    CheckMargin,
+    RestoreThenCheckMargin(u16),
 }
 
 struct RowErase {
@@ -3437,7 +3625,7 @@ impl Model {
             .min(self.retained + 1);
         self.quota
             + (copy as u64 * 6)
-            + (fragments as u64 * (columns as u64 * 96 + 512))
+            + (fragments as u64 * (columns as u64 * 96 + 512 + size_of::<RowColumns>() as u64))
             + 2 * 1024 * 1024
     }
 
@@ -4262,6 +4450,7 @@ impl Model {
             self.cluster_column,
             self.cluster_column + self.cluster_width,
             self.content_stamp,
+            Style::default(),
         );
         let crosses_margin = self.cluster_column + width > self.columns;
         if crosses_margin {
@@ -4292,7 +4481,7 @@ impl Model {
         let stamp = self.content_stamp;
         let transition = self.history.edit_content(anchor.row, |row| {
             row.invalidate();
-            row.clear_cells(anchor.column, previous_end, stamp);
+            row.clear_cells(anchor.column, previous_end, stamp, Style::default());
             wrap.then(|| row.wrap(anchor.column, stamp))
         });
         if let Some(transition) = transition {
@@ -4995,8 +5184,6 @@ impl Model {
         let preceding = index > 0 && (self.cursor_row > 0 || self.history.has_erased_wraps())
             && self.normal_row(index - 1).promoted_wrap_padding();
         let current = &self.screen[self.cursor_row];
-        let last = current.graphics.extent().saturating_sub(1);
-        let last = last.saturating_sub(usize::from(current.cells.get(last).map_or(false, |cell| cell.width == -1)));
         // A positioned prefix owns the columns before it, not the temporary
         // gap before an unpositioned suffix sharing its reflowed display row.
         // Release only that row's interval; retain the preceding projection.
@@ -5019,18 +5206,15 @@ impl Model {
         // A glyph replacing a tab slot retains that tab's projection instead;
         // erasing the final such anchor must still release the obsolete gap.
         if preceding && current.preserves_preceding_columns()
-            && current.cells.get(last).map_or(false, |cell| cell.width > 0
-                && !cell.blank.replaced_tab_slot()) {
+            && current.last_graphic().is_some_and(|cell| !cell.blank.replaced_tab_slot()) {
             return false;
         }
         if self.screen[self.cursor_row].promoted_wrap_padding() && self.screen[self.cursor_row].soft
             && next.has_text { return false; }
         let anchored_prefix = preceding && {
             let prior = self.normal_row(index - 1);
-            let last = prior.graphics.extent().saturating_sub(1);
-            let last = last.saturating_sub(usize::from(prior.cells.get(last).map_or(false, |cell| cell.width == -1)));
             prior.preserves_preceding_columns()
-                && prior.cells.get(last).map_or(false, |cell| cell.width > 0 && prior.text(*cell) != [32])
+                && prior.last_graphic().is_some_and(|cell| prior.text(*cell) != [32])
         };
         let interval_end = if preceding {
             let prior = self.normal_row(index - 1);
@@ -5042,7 +5226,7 @@ impl Model {
             // Only a positioned survivor beyond the interval owns its gap.
             // An unchanged continuation glyph can share the same display row
             // without acquiring the temporary input's logical columns.
-            let positioned = prior.cells.iter().take(prior.graphics.extent()).enumerate().skip(usize::from(padding.end)).rev()
+            let positioned = prior.cells.iter().take(prior.graphic_end()).enumerate().skip(usize::from(padding.end)).rev()
                 .find(|(_, cell)| cell.width > 0 && cell.anchors_wrap_padding)
                 .map(|(column, cell)| column + cell.width as usize);
             interior.max(positioned)
@@ -5058,8 +5242,8 @@ impl Model {
             usize::from(row.recorded_wrap_padding.end)
         } else { 0 };
         let unpositioned_head = (interval_end.is_some() || anchored_prefix) && !row.preserves_preceding_columns()
-            && (row.graphics.extent() == 0 || row.graphics.count() == 1
-                && row.graphics.extent() == head + 1 && row.cells[head].width == 1
+            && (row.graphic_end() == 0 || row.graphics_are_empty_before(head)
+                && row.graphic_end() == head + 1 && row.cells[head].width == 1
                 && !row.cells[head].blank.replaced_tab_slot());
         if !unpositioned_head && row.has_text_content() {
             row.set_promoted_wrap_padding(promoted);
@@ -5111,8 +5295,8 @@ impl Model {
             && row.text_end() < usize::from(extent) && !row.positioned_wrap_anchors.is_empty();
         let retained_space = retained_following_position && row.has_positioned_space_before(glyph.start, &mut self.positioned_space);
         let interior_graphic = !retained_space && retained_following_position && row.promoted_wrap_padding()
-            && row.graphics.extent() > usize::from(row.recorded_wrap_padding.start)
-            && row.cells.iter().take(glyph.start.min(row.graphics.extent()))
+            && row.graphic_end() > usize::from(row.recorded_wrap_padding.start)
+            && row.cells.iter().take(glyph.start.min(row.graphic_end()))
                 .skip(usize::from(row.recorded_wrap_padding.start)).rev().any(|cell| cell.width > 0);
         self.screen[self.cursor_row].positioned_wrap_anchors.set_retains_following(inherited_position);
         self.apply_recording_erase(&erase);
@@ -5170,162 +5354,20 @@ impl Model {
     }
 
     fn apply_recording_erase(&mut self, erase: &RowErase) {
-        let RowErase { requested: Range { start, end }, ref glyph, revision, extent, starts_line, next } = *erase;
-        let row = &self.screen[self.cursor_row];
-        let empty = !row.has_items_in(start..end);
-        let effective_end = glyph.end;
-        let mut wrap_extent = extent;
-        if row.cells.get(end - 1).map_or(false, |c| c.width > 0 && c.blank.after_tab()) {
-            wrap_extent = wrap_extent.max(row.display_wrap_columns);
-        }
-        let unused_before_wide_wrap = row.soft && start + 1 == self.columns
-            && row.cells.get(start).map_or(true, |cell| cell.width == 0)
-            && next.starts_wide;
-        let before_wide_wrap = row.soft && usize::from(row.display_wrap_columns) + 1 == self.columns
-            && next.starts_wide;
-        let continuation_at_margin = next.anchors_margin;
-        let edited_continuation = !unused_before_wide_wrap && row.promoted_wrap_padding() && row.soft && next.has_text;
-        let row = &mut self.screen[self.cursor_row];
-        let promoted = row.promoted_wrap_padding();
-        // Erasing a submitted explicit space can shorten the current body
-        // without extending the intrinsic wrap where that space was received.
-        let space_before_margin_glyph = row.soft && end <= self.columns.saturating_sub(2)
-            && row.cells.get(self.columns.saturating_sub(2)).map_or(false, |c| c.width == 2)
-            && row.cells.get(start).map_or(false, |c| c.width == 1 && row.text(*c) == [32]);
-        let wide_at_tab_end = row.cells.get(glyph.start).map_or(false, |c| c.width == 2)
-            && row.tabs.last().map_or(false, |tab| usize::from(tab.end) == glyph.start);
-        let short_recorded_wrap = space_before_margin_glyph || row.wrapped_columns < wrap_extent && wide_at_tab_end;
-        // The glyph which clipped the tab determines the newly exposed span.
-        // Empty cells included in the same ECH do not move its endpoint.
-        let clips_tab_slot = wide_at_tab_end && row.cells[glyph.start].blank.replaced_tab_slot();
-        let follower = glyph.start + 2;
-        let next_glyph = row.cells.get(follower).copied().filter(|_| follower < effective_end);
-        let clipped_wide = row.tabs.last().map(|tab| usize::from(tab.end)).filter(|&column| {
-            row.cells.get(column).map_or(false, |cell| cell.width == 2 && cell.blank.replaced_tab_slot())
-        });
-        let clipped_prefix = clipped_wide.filter(|&column| !empty && column + 2 <= glyph.start
-            && !row.cells[column].blank.erased_tab_follower());
-        let cleared_tab_suffix = clips_tab_slot && next_glyph.map_or(false, |cell| cell.width == 2);
-        let exposed_tail = (row.soft && row.display_wrap_columns > row.wrapped_columns && !next.has_mark).then(|| {
-            let i = (glyph.start..effective_end.min(row.cells.len())).rev().find(|&i| row.cells[i].width > 0)?;
-            let tail = i + row.cells[i].width as usize;
-            let clipped_tab = (row.cells[i].width == 2
-                || row.tabs.last().map_or(false, |tab| glyph.start >= usize::from(tab.end)
-                    && i + 1 == tab.original_columns().end))
-                && row.replaced_tab_cell_retains_projection(i)
-                && row.tabs.last().map_or(false, |tab| usize::from(tab.start) < start && usize::from(tab.end) <= i);
-            let outside_tab = row.cells[i].width == 2 && !row.cells[i].blank.replaced_tab_slot() && row.tabs.last().map_or(false, |tab|
-                usize::from(tab.end) <= i && row.wrapped_columns >= tab.end);
-            // A wide glyph beyond an untouched tab gap temporarily anchors
-            // the display tail. Its erasure exposes that tail across reflow.
-            let beyond_tab_gap = outside_tab && row.tabs.last().map_or(false, |tab|
-                tab.end == row.wrapped_columns && usize::from(tab.end) < i && start >= usize::from(tab.end)
-                && row.format_views().last().map_or(true, |mark| mark.column < u32::from(tab.end)));
-            let restores_display_tail = !row.cells[i].inherited_tab_slot() && (!outside_tab || beyond_tab_gap) && row.cells[i].blank.after_tab()
-                && row.cells.get(tail).map_or(false, |cell| cell.blank.after_tab() && cell.blank.display_only());
-            ((restores_display_tail || clipped_tab && row.cells.get(tail).map_or(false, |cell| cell.blank.display_only() || cell.blank.beyond_wrap()))
-                && !row.format_views().iter().any(|mark| mark.column as usize >= tail)).then_some((tail, beyond_tab_gap))
-        }).flatten();
-        let marks = row.format_views();
-        let mark_end = marks.partition_point(|mark| (mark.column as usize) < effective_end);
-        let erased_format = mark_end.checked_sub(1).map(|i| marks[i].column as usize)
-            .filter(|&column| column >= glyph.start);
-        let erased_mark = erased_format.is_some();
-        let promoted_suffix = promoted && start > usize::from(row.recorded_wrap_padding.start)
-            && (start < usize::from(row.recorded_wrap_padding.end)
-                || row.soft && end == self.columns && start == usize::from(row.recorded_wrap_padding.end) + 1)
-            && !edited_continuation
-            && !(row.format_views().iter().any(|mark| mark.column as usize == effective_end)
-                && row.cells.get(start - 1).map_or(false, |cell| row.text(*cell) != [32])
-                && row.cells.get(start..end).map_or(false, |cells| cells.iter().any(|cell| cell.width == 2)))
-            && row.cells.get(start - 1).map_or(false, |cell| cell.width > 0 && (row.text(*cell) == [32] || row.text_end() <= end))
-            && !row.cells.get(start).map_or(false, |cell| cell.width == -1)
-            && (end == self.columns || row.cells.get(start).map_or(true, |cell| cell.width == 0));
-        let projected_end = row.recorded_wrap_padding.end;
-        let erased_tab_tail = promoted && row.tabs.last().map_or(false, |tab|
-            start < usize::from(tab.end) && end >= usize::from(tab.end))
-            && effective_end >= row.recording_end(false) && effective_end < self.columns;
-        let tab_anchor_at_margin = continuation_at_margin && self.columns.checked_sub(2)
-            .and_then(|column| row.cells.get(column))
-            .map_or(false, |cell| cell.width == 2 && cell.blank.replaced_tab_slot());
-        let clipped_slot = row.cells.get(glyph.start).map_or(false, |c| c.width == 1 && c.blank.replaced_tab_slot())
-            && row.tabs.last().map_or(false, |tab| usize::from(tab.end) == glyph.start);
-        let row_glyph_erased = row.cells.get(glyph.start).map_or(false, |cell| cell.width > 0);
-        row.erase_glyphs(glyph.clone(), self.style.erase(), self.content_stamp, clipped_prefix);
-        let content_changed = revision != (row.content_revision, row.tab_revision);
-        let body_end = row.recording_end(false);
-        let tab_ends_body = row.soft && row.tabs.last().map_or(false, |tab| usize::from(tab.end) == body_end);
-        if let Some((tail, anchored_gap)) = exposed_tail {
-            // Removing a glyph that clipped a tab exposes the remainder of
-            // its display span up to the next received continuation.
-            for cell in row.cells.iter_mut().skip(tail).take_while(|c| c.width == 0 && c.blank.after_tab()) {
-                cell.blank.set_display_only(false);
+        let action = self.screen[self.cursor_row].erase_recording_range(
+            erase, self.columns, self.style.erase(), self.content_stamp,
+        );
+        match action {
+            WrapAfterErase::Complete => return,
+            WrapAfterErase::RestoreThenCheckMargin(extent) => {
+                let restored = self.restore_promoted_wrap_padding(erase.next);
+                self.screen[self.cursor_row].preserve_erased_wrap_gap(erase.requested.start, extent);
+                if restored { return; }
             }
-            let intrinsic_end = row.wrapped_columns;
-            row.wrapped_columns = row.display_wrap_columns;
-            row.recorded_wrap_padding = if anchored_gap { intrinsic_end } else { row.wrapped_columns }..row.wrapped_columns;
-            row.set_promoted_wrap_padding(anchored_gap);
-            return;
+            WrapAfterErase::CheckMargin => {}
         }
-        let cleared_mark_endpoint = erased_mark && body_end <= glyph.start && glyph.start > 0
-            && row.cells.get(glyph.start - 1).map_or(false, |cell| {
-                body_end == glyph.start
-                    && (cell.width == -1 || cell.width > 0
-                        && (cell.blank.replaced_tab_slot() || row_glyph_erased))
-                    && row.tabs.last().map_or(false, |tab| usize::from(tab.end) < glyph.start)
-            });
-        let shortened_tab = tab_ends_body && (cleared_tab_suffix || erased_mark && body_end <= start && row.text_end() <= start)
-            || body_end == glyph.start && clipped_slot && row.text_end() <= glyph.start;
-        let removes_margin_anchor = tab_anchor_at_margin && effective_end == self.columns;
-        if continuation_at_margin && row.soft && (projected_end == row.display_wrap_columns || removes_margin_anchor)
-            && (erased_tab_tail || tab_ends_body || removes_margin_anchor
-                || revision.1 != row.tab_revision && (row.tabs.is_empty() || tab_anchor_at_margin))
-            && content_changed
-        {
-            row.wrapped_columns = row.display_wrap_columns;
-            row.recorded_wrap_padding = row.wrapped_columns..row.wrapped_columns;
-            row.set_promoted_wrap_padding(false);
-            return;
-        }
-        if shortened_tab || cleared_mark_endpoint || erased_tab_tail
-            && (row.tabs.is_empty() || !continuation_at_margin)
-            && !row.format_views().iter().any(|mark| mark.column as usize == effective_end) {
-            row.wrapped_columns = wrap_extent;
-            row.recorded_wrap_padding = row.recording_end(false) as u16..wrap_extent;
-            row.set_promoted_wrap_padding(false);
-            return;
-        }
-        if starts_line && (promoted || before_wide_wrap)
-            && row.soft && start == 0 && end >= usize::from(wrap_extent)
-            && (content_changed || start == 0 && end == self.columns) && !row.has_text_content() && row.tabs.is_empty()
-        {
-            row.wrapped_columns = wrap_extent;
-            row.recorded_wrap_padding = 0..wrap_extent;
-            row.set_promoted_wrap_padding(false);
-            return;
-        }
-        if promoted_suffix && content_changed {
-            row.recorded_wrap_padding = start as u16..projected_end.max(wrap_extent);
-            row.wrapped_columns = wrap_extent;
-            row.set_promoted_wrap_padding(false);
-            return;
-        }
-        if promoted && !short_recorded_wrap && content_changed {
-            let restored = self.restore_promoted_wrap_padding(next);
-            let row = &mut self.screen[self.cursor_row];
-            if row.recording_end(false) <= start && row.recording_end(false) <= usize::from(wrap_extent) {
-                // Preserve the display slots at the wrap boundary. The gap
-                // stays interior while the following row still has an edit.
-                row.wrapped_columns = wrap_extent;
-                row.recorded_wrap_padding = row.recording_end(false) as u16..wrap_extent;
-            }
-            if restored { return; }
-        }
-        let row = &self.screen[self.cursor_row];
-        if !row.cells.get(self.columns.saturating_sub(2)).map_or(false, |cell| cell.width == 2)
-            || effective_end >= self.columns - 1
-        {
-            self.restore_promoted_wrap_padding(next);
+        if self.screen[self.cursor_row].erase_allows_margin_restore(erase.glyph.end, self.columns) {
+            self.restore_promoted_wrap_padding(erase.next);
         }
     }
     pub fn preflight(
@@ -5464,7 +5506,7 @@ impl Model {
             // each scroll that can add a row to retained history.
             let extra_rows = bytes + row_moves + screen_changes + 1;
             let row_growth = (self.screen_rows as u64 + extra_rows)
-                * (self.columns as u64 * 80 + size_of::<Row>() as u64 + 128) * 2;
+                * (self.columns as u64 * 80 + size_of::<Row>() as u64 + 128 + size_of::<RowColumns>() as u64) * 2;
             let resize_growth = self.parked.as_ref().map_or(0, |page| match parked_resize {
                 NormalResize::Reflow => self.reflow_required(&page.screen, self.columns) - owned,
                 NormalResize::HeightOnly(placement) => self.normal_height_growth(&page.screen, placement),
