@@ -1655,7 +1655,7 @@ impl Row {
             let cells = &self.cells[start.min(self.cells.len())..end.min(self.cells.len())];
             spacing.gap += end - start - cells.len();
             for &cell in cells {
-                if cell.contributes_gap() { spacing.add_blank(Some(cell)); }
+                if cell.contributes_gap() { spacing.add_blank(cell.blank.exposed_padding()); }
             }
         };
         let mut start = 0;

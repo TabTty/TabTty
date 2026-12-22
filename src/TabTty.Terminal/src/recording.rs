@@ -31,8 +31,8 @@ pub(super) struct TerminalSpacing {
 }
 
 impl TerminalSpacing {
-    pub(super) fn add_blank(&mut self, cell: Option<CellView>) {
-        if cell.is_some_and(|cell| cell.blank.exposed_padding()) {
+    pub(super) fn add_blank(&mut self, exposed: bool) {
+        if exposed {
             self.exposed += 1;
         } else {
             self.gap += 1;
@@ -419,61 +419,87 @@ impl TerminalLog {
     pub(super) fn collect_columns(&mut self, row: &mut Row, line: i64, capture: TerminalCapture, columns: Range<usize>) {
         #[cfg(test)]
         recording_work::visit(&recording_work::CAPTURE);
+        if self.state.spacing.line != Some(line) { self.state.spacing = TerminalSpacing::default(); }
+        row.capture_columns(capture, columns, |item| match item {
+            CaptureItem::Blank { exposed } => {
+                if self.has_pending_spacing() { self.state.spacing.add_blank(exposed); }
+            }
+            CaptureItem::Format { tab, column, anchors_exposed } => {
+                if !anchors_exposed { self.state.spacing.exposed = 0; }
+                self.start_body(line);
+                self.terminal_mark(tab, column);
+            }
+            CaptureItem::Tab(tab) => {
+                self.start_body(line);
+                self.terminal_tab(tab);
+            }
+            CaptureItem::Glyph(text) => {
+                self.start_body(line);
+                for unit in text { self.write(&unit.to_le_bytes()); }
+            }
+        });
+    }
+}
+
+enum CaptureItem<'a> {
+    Blank { exposed: bool },
+    Format { tab: Option<TabSpan>, column: usize, anchors_exposed: bool },
+    Tab(TabSpan),
+    Glyph(&'a [u16]),
+}
+
+impl Row {
+    fn capture_columns(&mut self, capture: TerminalCapture, columns: Range<usize>,
+        mut visit: impl FnMut(CaptureItem<'_>)) {
         let TerminalCapture { alternate, action } = capture;
         let submit = !matches!(action, CaptureAction::Discard);
         let retiring = matches!(action, CaptureAction::Retire);
-        if self.state.spacing.line != Some(line) { self.state.spacing = TerminalSpacing::default(); }
-        let mut tab_index = row.tabs.partition_point(|tab| usize::from(tab.end) <= columns.start);
-        let mut mark_index = row.format_views().partition_point(|mark| (mark.column as usize) < columns.start);
-        let extent = row.recording_end(row.soft);
-        let end = extent.max(row.format_views().last().map_or(0, |mark| mark.column as usize + 1)).min(columns.end);
+        let disposition = if retiring { CellView::RETIREMENT_CAPTURE } else { 0 };
+        let mut tab_index = self.tabs.partition_point(|tab| usize::from(tab.end) <= columns.start);
+        let mut mark_index = self.format_views().partition_point(|mark| (mark.column as usize) < columns.start);
+        let extent = self.recording_end(self.soft);
+        let end = extent.max(self.format_views().last().map_or(0, |mark| mark.column as usize + 1)).min(columns.end);
         let mut column = columns.start;
         while column < end {
             let at = column;
             column += 1;
-            let tab = row.tabs.get(tab_index).copied().filter(|tab| usize::from(tab.start) <= at);
-            while row.format_views().get(mark_index).map_or(false, |mark| mark.column as usize <= at) {
-                if alternate || row.format_flags(mark_index) & UNWRITTEN_FORMAT != 0 {
-                    if let Some(flags) = row.formats.as_mut().and_then(|marks| marks.flags.get_mut(mark_index)) {
+            let tab = self.tabs.get(tab_index).copied().filter(|tab| usize::from(tab.start) <= at);
+            while self.format_views().get(mark_index).is_some_and(|mark| mark.column as usize <= at) {
+                let flags = self.format_flags(mark_index);
+                if alternate || flags & UNWRITTEN_FORMAT != 0 {
+                    if let Some(flags) = self.formats.as_mut().and_then(|marks| marks.flags.get_mut(mark_index)) {
                         *flags &= !UNWRITTEN_FORMAT;
                         if retiring { *flags |= RETIRING_FORMAT; }
                     }
                     if submit {
-                        if row.format_flags(mark_index) & ANCHORS_EXPOSED_PADDING == 0 {
-                            self.state.spacing.exposed = 0;
-                        }
-                        self.start_body(line);
-                        self.terminal_mark(tab, at);
+                        visit(CaptureItem::Format { tab, column: at, anchors_exposed: flags & ANCHORS_EXPOSED_PADDING != 0 });
                     }
                 }
                 mark_index += 1;
             }
-            let cell = row.cells.get(at).copied();
-            let disposition = if retiring { CellView::RETIREMENT_CAPTURE } else { 0 };
             if let Some(tab) = tab {
+                // A format can split the emitted span. Consume the tab only
+                // when its last fragment has been visited.
                 column = usize::from(tab.end);
-                if let Some(mark) = row.format_views().get(mark_index) { column = column.min(mark.column as usize); }
+                if let Some(mark) = self.format_views().get(mark_index) { column = column.min(mark.column as usize); }
+                let eligible = alternate || tab.terminal_flags & CellView::UNWRITTEN != 0;
                 if column == usize::from(tab.end) {
-                    if alternate || tab.terminal_flags & CellView::UNWRITTEN != 0 { row.tabs[tab_index].terminal_flags = disposition; }
+                    if eligible { self.tabs[tab_index].terminal_flags = disposition; }
                     tab_index += 1;
                 }
-                if !alternate && tab.terminal_flags & CellView::UNWRITTEN == 0 { continue; }
-            } else if let Some(cell) = cell.filter(|c| c.width > 0) {
-                if !alternate && cell.glyph_flags & CellView::UNWRITTEN == 0 { continue; }
-                row.cells[at].glyph_flags = cell.glyph_flags & !CellView::UNWRITTEN | disposition;
-            } else {
-                if at < extent && self.has_pending_spacing() && cell.is_none_or(CellView::contributes_gap) {
-                    self.state.spacing.add_blank(cell);
+                if eligible && submit {
+                    let offset = tab.offset + (at as u16 - tab.start);
+                    visit(CaptureItem::Tab(TabSpan { start: at as u16, end: column as u16, offset, ..tab }));
                 }
                 continue;
             }
-            if !submit { continue; }
-            self.start_body(line);
-            if let Some(tab) = tab {
-                let offset = tab.offset + (at as u16 - tab.start);
-                self.terminal_tab(TabSpan { start: at as u16, end: column as u16, offset, ..tab });
-            } else if let Some(cell) = cell {
-                for unit in row.text(cell) { self.write(&unit.to_le_bytes()); }
+            let cell = self.cells.get(at).copied();
+            if let Some(glyph) = cell.filter(|c| c.width > 0) {
+                if !alternate && glyph.glyph_flags & CellView::UNWRITTEN == 0 { continue; }
+                self.cells[at].glyph_flags = glyph.glyph_flags & !CellView::UNWRITTEN | disposition;
+                if submit { visit(CaptureItem::Glyph(self.text(glyph))); }
+            } else if at < extent && cell.is_none_or(CellView::contributes_gap) {
+                visit(CaptureItem::Blank { exposed: cell.is_some_and(|c| c.blank.exposed_padding()) });
             }
         }
     }
