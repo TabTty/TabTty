@@ -1265,7 +1265,9 @@ impl Row {
         row_start: FormatPlacement,
     ) {
         let CellShift { start, count, columns, insert } = shift;
-        let moves_recording_extent = unpositioned_tail && self.soft
+        // Restoring an erased wrap establishes the physical distance to
+        // later input. A shift changes its cells but not that distance.
+        let moves_recording_extent = unpositioned_tail && self.soft && !self.restored_wrap
             && self.recorded_wrap_padding.is_empty() && usize::from(self.wrapped_columns) <= content_end;
         let shifts_text = self.shift_reaches_body(start, content_end);
         let old_tail = self.history_suffix_length();
@@ -4967,7 +4969,7 @@ impl Model {
                 |next| next.soft) {
                 mark |= !next.format_views().is_empty();
                 positioned |= next.has_recording_cells()
-                    || next.formats.as_ref().map_or(false, |formats| formats.positioned != 0);
+                    || next.formats.as_ref().is_some_and(|formats| formats.positioned != 0);
                 if positioned { break; }
             }
             mark && !positioned

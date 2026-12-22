@@ -1478,6 +1478,20 @@ fn a_mark_received_after_deleting_the_continuation_keeps_the_erased_gap() {
 }
 
 #[test]
+fn deleting_across_an_erased_wrap_preserves_the_gap_to_a_shifted_mark() {
+    for widths in [&[][..], &[4], &[2], &[4, 3]] {
+        let session = Session::all(3, 3);
+        session.receive_text("AAAA\x1b[2J\x1b[2;3HX\u{feff}\x1b[P\x1b[1;3HX\r\x1b[P".as_bytes(),
+            "AAAA!![[ED:2]]!!!![[CUP:2;3]]!!X\u{feff}!![[DCH]]!!!![[CUP:1;3]]!!X\r!![[DCH]]!!");
+        for &width in widths {
+            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        }
+        session.display.assert_history_lines(&[" X   \u{feff}"], format_args!("widths={widths:?}"));
+        session.stop("X   \u{feff}");
+    }
+}
+
+#[test]
 fn deleting_before_a_mark_written_after_reflow_keeps_its_history_and_recording_position() {
     let expected = "AAAA      \u{feff}";
     for (color, marker) in ERASE_BACKGROUNDS {
