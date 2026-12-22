@@ -386,20 +386,43 @@ pub extern "C" fn tc_ssh_channel_send(
 }
 
 #[cfg(test)]
+mod window_op {
+    // SshChannelWindow.Operation values expected at the ABI boundary.
+    pub const OPEN: u32 = 0;
+    pub const UNSUPPORTED_SETTLEMENTS: [u32; 2] = [2, 3];
+    pub const ADD_SEND: u32 = 4;
+    pub const RECEIVE: u32 = 5;
+    pub const CONSUME: u32 = 6;
+    pub const COMMIT_GRANT: u32 = 7;
+    pub const COMPLETE_GRANT: u32 = 8;
+}
+
+#[cfg(test)]
 mod send_tests {
     use super::*;
+
+    // Keep the managed packet events and send flags independent of the implementation.
+    mod packet {
+        pub const RESERVE: i32 = 0;
+        pub const COMMIT: i32 = 1;
+        pub const SUBMITTED: i32 = 2;
+        pub const FAILED: i32 = 3;
+        pub const SETTLE: i32 = 4;
+    }
+    const REKEY: u32 = 1;
+    const CLOSED: u32 = 2;
 
     #[test]
     fn only_the_last_sftp_fragment_can_arm_a_reply() {
         let mut window = open(5);
         let mut send = ChannelSend::default();
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, 0, 5, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, packet::RESERVE, 5, 0), 3);
         assert_eq!(send.final_packet, 0);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, 1, 3, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, 2, 0, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, 0, 5, 0), 2);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, packet::COMMIT, 3, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, packet::SUBMITTED, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, packet::RESERVE, 5, 0), 2);
         assert_eq!(send.final_packet, 1);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, 3, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 5, packet::FAILED, 0, 0), 0);
         assert_eq!(send.final_packet, 0);
     }
 
@@ -410,7 +433,7 @@ mod send_tests {
             peer_receive: 8,
             ..Window::default()
         };
-        assert_eq!(tc_ssh_channel_window(&mut window, 0, credit, 3), 0);
+        assert_eq!(tc_ssh_channel_window(&mut window, window_op::OPEN, credit, 3), 0);
         window
     }
 
@@ -419,14 +442,14 @@ mod send_tests {
         for (total, outcome) in [(3, 1), (5, 4)] {
             let mut window = open(5);
             let mut send = ChannelSend::default();
-            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 0, total, 0), 3);
-            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 1, 3, 0), 0);
-            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 2, 0, 0), 0);
+            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, packet::RESERVE, total, 0), 3);
+            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, packet::COMMIT, 3, 0), 0);
+            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, packet::SUBMITTED, 0, 0), 0);
             if total > 3 {
                 assert_eq!(send.progress.outcome, 0);
-                assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 0, total, 0), 2);
+                assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, packet::RESERVE, total, 0), 2);
             }
-            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, 4, 0, 0), 0);
+            assert_eq!(tc_ssh_channel_send(&mut window, &mut send, total, packet::SETTLE, 0, 0), 0);
             assert_eq!(send.progress.outcome, outcome);
             assert_eq!(window.reserved_send, 0);
             assert_eq!(window.remaining_send, 2);
@@ -439,18 +462,18 @@ mod send_tests {
             let mut window = open(5);
             let mut send = ChannelSend::default();
             let mut step = |event, value| tc_ssh_channel_send(&mut window, &mut send, total, event, value, 0);
-            assert_eq!(step(0, total), 3);
-            assert_eq!(step(1, 3), 0);
-            assert_eq!(step(2, 0), 0);
-            assert_eq!(step(0, total), 2);
-            assert_eq!(step(1, 2), 0);
-            assert_eq!(step(3, 0), 0);
-            assert_eq!(step(0, total), -1);
-            assert_eq!(step(4, 0), 0);
+            assert_eq!(step(packet::RESERVE, total), 3);
+            assert_eq!(step(packet::COMMIT, 3), 0);
+            assert_eq!(step(packet::SUBMITTED, 0), 0);
+            assert_eq!(step(packet::RESERVE, total), 2);
+            assert_eq!(step(packet::COMMIT, 2), 0);
+            assert_eq!(step(packet::FAILED, 0), 0);
+            assert_eq!(step(packet::RESERVE, total), -1);
+            assert_eq!(step(packet::SETTLE, 0), 0);
             assert_eq!(send.progress.confirmed, 3);
             assert_eq!(send.progress.outcome, outcome);
             let mut next = ChannelSend::default();
-            assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 1, 0, 1, 0), 0);
+            assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 1, packet::RESERVE, 1, 0), 0);
         }
     }
 
@@ -459,70 +482,70 @@ mod send_tests {
         let mut window = open(3);
         let mut first = ChannelSend::default();
         let mut next = ChannelSend::default();
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, 0, 3, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, packet::RESERVE, 3, 0), 3);
         // The window interface cannot settle a reservation without its owner.
-        for operation in [2, 3] {
+        for operation in window_op::UNSUPPORTED_SETTLEMENTS {
             assert_eq!(tc_ssh_channel_window(&mut window, operation, 3, 0), -1);
         }
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, 1, 3, SEND_CLOSED), -3);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, 0, 3, 0), 3);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, 3, 0, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, 4, 0, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, 1, 3, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, 3, 0, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, 4, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, packet::COMMIT, 3, CLOSED), -3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, packet::RESERVE, 3, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, packet::FAILED, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut first, 3, packet::SETTLE, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, packet::COMMIT, 3, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, packet::FAILED, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 3, packet::SETTLE, 0, 0), 0);
         let mut later = ChannelSend::default();
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut later, 3, 0, 3, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut later, 3, packet::RESERVE, 3, 0), 0);
     }
 
     #[test]
     fn rekey_waits_without_holding_credit_and_close_wins_before_commit() {
         let mut window = open(3);
         let mut send = ChannelSend::default();
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 0, 4, 1), -2);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 0, 4, 0), 3);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 1, 3, 2), -3);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 0, 4, 3), -3);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, 4, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, packet::RESERVE, 4, REKEY), -2);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, packet::RESERVE, 4, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, packet::COMMIT, 3, CLOSED), -3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, packet::RESERVE, 4, REKEY | CLOSED), -3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 4, packet::SETTLE, 0, 0), 0);
         let mut next = ChannelSend::default();
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 4, 0, 4, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut next, 4, packet::RESERVE, 4, 0), 3);
     }
 
     #[test]
     fn consumption_cannot_grant_the_same_received_bytes_twice() {
         let mut window = open(3);
         let mut apply = |event, bytes| tc_ssh_channel_window(&mut window, event, bytes, 0);
-        assert_eq!(apply(5, 4), 0);
-        assert_eq!(apply(6, 4), 4);
-        assert_eq!(apply(6, 1), -1);
-        assert_eq!(apply(7, 4), 0);
-        assert_eq!(apply(6, 1), -1);
-        assert_eq!(apply(5, 4), 0);
-        assert_eq!(apply(6, 4), 0);
-        assert_eq!(apply(8, 0), 4);
+        assert_eq!(apply(window_op::RECEIVE, 4), 0);
+        assert_eq!(apply(window_op::CONSUME, 4), 4);
+        assert_eq!(apply(window_op::CONSUME, 1), -1);
+        assert_eq!(apply(window_op::COMMIT_GRANT, 4), 0);
+        assert_eq!(apply(window_op::CONSUME, 1), -1);
+        assert_eq!(apply(window_op::RECEIVE, 4), 0);
+        assert_eq!(apply(window_op::CONSUME, 4), 0);
+        assert_eq!(apply(window_op::COMPLETE_GRANT, 0), 4);
     }
 
     #[test]
     fn window_adjust_is_committed_once_and_only_completed_after_issuance() {
         let mut window = open(3);
         let mut apply = |event, bytes| tc_ssh_channel_window(&mut window, event, bytes, 0);
-        assert_eq!(apply(5, 4), 0);
-        assert_eq!(apply(5, 4), 0);
-        assert_eq!(apply(6, 4), 4);
-        assert_eq!(apply(5, 1), -1); // Queued credit is still unavailable.
-        assert_eq!(apply(7, 3), -1);
-        assert_eq!(apply(8, 0), -1);
-        assert_eq!(apply(7, 4), 0);
-        assert_eq!(apply(7, 4), -1);
-        assert_eq!(apply(6, 4), 0); // The other half consumed during issuance.
-        assert_eq!(apply(6, 1), -1);
-        assert_eq!(apply(5, 4), 0);
-        assert_eq!(apply(5, 1), -1);
-        assert_eq!(apply(8, 0), 4);
-        assert_eq!(apply(8, 0), -1);
-        assert_eq!(apply(7, 4), 0);
-        assert_eq!(apply(8, 0), 0);
-        assert_eq!(apply(8, 0), -1);
+        assert_eq!(apply(window_op::RECEIVE, 4), 0);
+        assert_eq!(apply(window_op::RECEIVE, 4), 0);
+        assert_eq!(apply(window_op::CONSUME, 4), 4);
+        assert_eq!(apply(window_op::RECEIVE, 1), -1); // Queued credit is still unavailable.
+        assert_eq!(apply(window_op::COMMIT_GRANT, 3), -1);
+        assert_eq!(apply(window_op::COMPLETE_GRANT, 0), -1);
+        assert_eq!(apply(window_op::COMMIT_GRANT, 4), 0);
+        assert_eq!(apply(window_op::COMMIT_GRANT, 4), -1);
+        assert_eq!(apply(window_op::CONSUME, 4), 0); // The other half consumed during issuance.
+        assert_eq!(apply(window_op::CONSUME, 1), -1);
+        assert_eq!(apply(window_op::RECEIVE, 4), 0);
+        assert_eq!(apply(window_op::RECEIVE, 1), -1);
+        assert_eq!(apply(window_op::COMPLETE_GRANT, 0), 4);
+        assert_eq!(apply(window_op::COMPLETE_GRANT, 0), -1);
+        assert_eq!(apply(window_op::COMMIT_GRANT, 4), 0);
+        assert_eq!(apply(window_op::COMPLETE_GRANT, 0), 0);
+        assert_eq!(apply(window_op::COMPLETE_GRANT, 0), -1);
     }
 
     #[test]
@@ -531,17 +554,17 @@ mod send_tests {
         let mut current = open(3);
         let mut a = ChannelSend::default();
         let mut b = ChannelSend::default();
-        assert_eq!(tc_ssh_channel_send(&mut old, &mut a, 6, 0, 6, 0), 3);
-        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, 0, 6, 0), 3);
-        assert_eq!(tc_ssh_channel_send(&mut current, &mut a, 6, 3, 0, 0), -1);
-        assert_eq!(tc_ssh_channel_send(&mut current, &mut a, 6, 1, 3, 0), -1);
-        assert_eq!(tc_ssh_channel_send(&mut old, &mut a, 6, 3, 0, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut current, &mut a, 6, 0, 6, 0), -1);
-        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, 1, 3, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, 1, 3, 0), -1);
-        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, 2, 0, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, 0, 6, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut old, &mut a, 6, 0, 6, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut old, &mut a, 6, packet::RESERVE, 6, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, packet::RESERVE, 6, 0), 3);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut a, 6, packet::FAILED, 0, 0), -1);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut a, 6, packet::COMMIT, 3, 0), -1);
+        assert_eq!(tc_ssh_channel_send(&mut old, &mut a, 6, packet::FAILED, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut a, 6, packet::RESERVE, 6, 0), -1);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, packet::COMMIT, 3, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, packet::COMMIT, 3, 0), -1);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, packet::SUBMITTED, 0, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut current, &mut b, 6, packet::RESERVE, 6, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut old, &mut a, 6, packet::RESERVE, 6, 0), 3);
     }
 
     #[test]
@@ -549,18 +572,18 @@ mod send_tests {
         let mut window = open(4);
         let mut send = ChannelSend::default();
         let mut step = |event, value| tc_ssh_channel_send(&mut window, &mut send, 6, event, value, 0);
-        assert_eq!(step(0, 6), 3);
-        assert_eq!(step(3, 0), 0);
-        assert_eq!(step(0, 6), 3);
-        assert_eq!(step(1, 3), 0);
-        assert_eq!(step(2, 0), 0);
-        assert_eq!(step(0, 6), 1);
-        assert_eq!(step(1, 1), 0);
-        assert_eq!(step(2, 0), 0);
-        assert_eq!(step(0, 6), 0);
+        assert_eq!(step(packet::RESERVE, 6), 3);
+        assert_eq!(step(packet::FAILED, 0), 0);
+        assert_eq!(step(packet::RESERVE, 6), 3);
+        assert_eq!(step(packet::COMMIT, 3), 0);
+        assert_eq!(step(packet::SUBMITTED, 0), 0);
+        assert_eq!(step(packet::RESERVE, 6), 1);
+        assert_eq!(step(packet::COMMIT, 1), 0);
+        assert_eq!(step(packet::SUBMITTED, 0), 0);
+        assert_eq!(step(packet::RESERVE, 6), 0);
         assert_eq!(send.progress.confirmed, 4);
-        assert_eq!(tc_ssh_channel_window(&mut window, 4, 5, 0), 0);
-        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 6, 0, 6, 0), 2);
+        assert_eq!(tc_ssh_channel_window(&mut window, window_op::ADD_SEND, 5, 0), 0);
+        assert_eq!(tc_ssh_channel_send(&mut window, &mut send, 6, packet::RESERVE, 6, 0), 2);
     }
 }
 
@@ -848,9 +871,9 @@ mod lifecycle_tests {
             capacity: 65536, maximum_packet: 32768, peer_receive: 65536,
             ..Window::default()
         };
-        assert_eq!(tc_ssh_channel_window(&mut window, 5, 32769, 0), -1);
+        assert_eq!(tc_ssh_channel_window(&mut window, window_op::RECEIVE, 32769, 0), -1);
         assert_eq!(window.peer_receive, 65536);
-        assert_eq!(tc_ssh_channel_window(&mut window, 5, 32768, 0), 0);
+        assert_eq!(tc_ssh_channel_window(&mut window, window_op::RECEIVE, 32768, 0), 0);
         assert_eq!(window.peer_receive, 32768);
     }
 
