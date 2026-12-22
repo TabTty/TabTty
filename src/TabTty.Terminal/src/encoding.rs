@@ -46,6 +46,29 @@ impl LegacyEncoding {
             Self::Icu(_) => 16 * 1024,
         }
     }
+
+    #[cfg(windows)]
+    pub(crate) fn starts_unit(self, byte: u8) -> bool {
+        match self {
+            Self::Windows(932) => matches!(byte, 0x81..=0x9f | 0xe0..=0xfc),
+            Self::Windows(936 | 949 | 950) => (0x81..=0xfe).contains(&byte),
+            Self::Icu(IcuEncoding::EucJp) => matches!(byte, 0x8e | 0x8f | 0xa1..=0xfe),
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn accepts_continuation(self, lead: u8, byte: u8) -> bool {
+        match self {
+            Self::Windows(932) => matches!(byte, 0x40..=0x7e | 0x80..=0xfc),
+            Self::Windows(936) => matches!(byte, 0x40..=0x7e | 0x80..=0xfe),
+            Self::Windows(949) => matches!(byte, 0x41..=0x5a | 0x61..=0x7a | 0x81..=0xfe),
+            Self::Windows(950) => matches!(byte, 0x40..=0x7e | 0xa1..=0xfe),
+            Self::Icu(IcuEncoding::EucJp) if lead == 0x8e => (0xa1..=0xdf).contains(&byte),
+            Self::Icu(IcuEncoding::EucJp) => (0xa1..=0xfe).contains(&byte),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(windows)]

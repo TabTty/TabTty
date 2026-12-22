@@ -208,9 +208,10 @@ impl LegacyInput<'_> {
         }
         let DecodeInput { byte, in_vt, recording } = input;
         if self.pending.len != 0 {
-            if let Some(byte) = byte.filter(|&b| self.accepts_continuation(b)) {
+            let lead = self.pending.data[0];
+            if let Some(byte) = byte.filter(|&b| self.codec.encoding.accepts_continuation(lead, b)) {
                 self.pending.push(byte, recording);
-                if self.pending.data[0] == 0x8f && self.codec.encoding == EUC_JP && self.pending.len == 2 {
+                if lead == 0x8f && self.codec.encoding == EUC_JP && self.pending.len == 2 {
                     return Ok(());
                 }
                 let bytes = std::mem::take(self.pending);
@@ -228,7 +229,7 @@ impl LegacyInput<'_> {
         } else if self.codec.encoding == LegacyEncoding::Windows(932) && self.codec.shift_kana && matches!(byte, 0x0e | 0x0f) {
             self.codec.kana = byte == 0x0e;
             return emit(Event::Codec(bytes));
-        } else if self.starts_unit(byte) {
+        } else if self.codec.encoding.starts_unit(byte) {
             *self.pending = bytes;
             return Ok(());
         } else if byte < 0x20 || byte == 0x7f {
@@ -238,27 +239,6 @@ impl LegacyInput<'_> {
             batch.decode_unit(self.codec.encoding, &[mapped])?
         };
         emit(Event::Character(DecodedUnit { value, bytes }))
-    }
-
-    fn starts_unit(&self, byte: u8) -> bool {
-        match self.codec.encoding {
-            LegacyEncoding::Windows(932) => matches!(byte, 0x81..=0x9f | 0xe0..=0xfc),
-            LegacyEncoding::Windows(936 | 949 | 950) => (0x81..=0xfe).contains(&byte),
-            EUC_JP => matches!(byte, 0x8e | 0x8f | 0xa1..=0xfe),
-            _ => false,
-        }
-    }
-
-    fn accepts_continuation(&self, byte: u8) -> bool {
-        match self.codec.encoding {
-            LegacyEncoding::Windows(932) => matches!(byte, 0x40..=0x7e | 0x80..=0xfc),
-            LegacyEncoding::Windows(936) => matches!(byte, 0x40..=0x7e | 0x80..=0xfe),
-            LegacyEncoding::Windows(949) => matches!(byte, 0x41..=0x5a | 0x61..=0x7a | 0x81..=0xfe),
-            LegacyEncoding::Windows(950) => matches!(byte, 0x40..=0x7e | 0xa1..=0xfe),
-            EUC_JP if self.pending.data[0] == 0x8e => (0xa1..=0xdf).contains(&byte),
-            EUC_JP => (0xa1..=0xfe).contains(&byte),
-            _ => false,
-        }
     }
 
     fn emit_vt_bytes(
