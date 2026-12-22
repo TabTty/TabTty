@@ -3160,9 +3160,7 @@ internal static partial class Program
         {
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input + color + "\x1b[" + erase + "\x1b[m"));
             var surface = new TerminalSurface();
-            var initial = terminal.GetRows();
-            surface.SetSnapshot(initial);
-            surface.AutomationSelect(new TerminalMatch(0, 0, initial.Count - 1, initial[^1].Length));
+            SelectAllRows(surface, terminal.GetRows());
             var selected = new SelectionCheck(surface);
             Equal(selected.Document, expected);
             selected.Check(expected, expected);
@@ -3268,10 +3266,15 @@ internal static partial class Program
         }
     }
 
-    private static void CheckDocument(TerminalSurface surface, TerminalSnapshot view, string expectedText, string? expectedCopy)
+    private static void SelectAllRows(TerminalSurface surface, TerminalSnapshot view)
     {
         surface.SetSnapshot(view);
         surface.AutomationSelect(new TerminalMatch(0, 0, view.Count - 1, view[^1].Length));
+    }
+
+    private static void CheckDocument(TerminalSurface surface, TerminalSnapshot view, string expectedText, string? expectedCopy)
+    {
+        SelectAllRows(surface, view);
         CheckCopy(surface, expectedCopy);
         var provider = (ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface);
         Equal(provider.DocumentRange.GetText(-1), expectedText);
