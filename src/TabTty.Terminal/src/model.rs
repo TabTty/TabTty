@@ -613,11 +613,13 @@ impl Row {
     fn anchors_following_format(&self, origin: FormatOrigin) -> bool {
         if self.erased_wrap() || self.restored_wrap { return true; }
         if !self.soft { return false; }
-        // A mark after a filled wrap keeps its position even if DCH later
-        // removes a column here. A shifted mark also keeps an existing gap.
+        // A mark at the start of a continuation anchors the gap after
+        // surviving input, even when an erase shortened that input.
+        // A shifted mark also keeps a gap across an empty fragment.
         let end = self.recording_end(false);
         self.has_recording_cells() && usize::from(self.display_wrap_columns) == end
-            || matches!(origin, FormatOrigin::Shifted) && usize::from(self.wrapped_columns) > end
+            || usize::from(self.wrapped_columns) > end
+                && (self.has_recording_cells() || matches!(origin, FormatOrigin::Shifted))
     }
 
     fn format_units(&self) -> usize {

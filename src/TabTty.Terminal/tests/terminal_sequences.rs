@@ -1458,6 +1458,26 @@ fn a_positioned_mark_shifted_to_a_reflow_boundary_keeps_the_preceding_spaces() {
 }
 
 #[test]
+fn a_mark_received_after_deleting_the_continuation_keeps_the_erased_gap() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for (erase, text) in [("K", "EL"), ("3X", "ECH:3")] {
+            for widths in [&[][..], &[3], &[2], &[2, 4], &[3, 5, 2]] {
+                let session = Session::all(4, 3);
+                session.receive_text(
+                    format!("AAAAA\x1b[1;2H{color}\x1b[{erase}\x1b[2;1H\x1b[P\u{feff}").as_bytes(),
+                    &format!("AAAAA!![[CUP:1;2]]!!{marker}!![[{text}]]!!!![[CUP:2;1]]!!!![[DCH]]!!\u{feff}"));
+                for &width in widths {
+                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                }
+                session.display.assert_history_lines(&["A   \u{feff}"],
+                    format_args!("{color:?} {erase} widths={widths:?}"));
+                session.stop("A   \u{feff}");
+            }
+        }
+    }
+}
+
+#[test]
 fn deleting_before_a_mark_written_after_reflow_keeps_its_history_and_recording_position() {
     let expected = "AAAA      \u{feff}";
     for (color, marker) in ERASE_BACKGROUNDS {
