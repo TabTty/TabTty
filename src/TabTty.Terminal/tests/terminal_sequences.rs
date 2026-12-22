@@ -1478,6 +1478,69 @@ fn a_mark_received_after_deleting_the_continuation_keeps_the_erased_gap() {
 }
 
 #[test]
+fn deleting_a_blank_at_an_early_wrap_keeps_the_gap_through_reflow() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for item in ["\u{feff}", "\t"] {
+            for widths in [&[][..], &[4], &[4, 6], &[7], &[2, 4, 6]] {
+                let session = Session::all(3, 3);
+                session.receive_text(format!("AAAAAAA\x1b[1;2H{color}\x1b[J\x1b[m").as_bytes(),
+                    &format!("AAAAAAA!![[CUP:1;2]]!!{marker}!![[ED]]!!!![[SGR]]!!"));
+                effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+                session.receive_text(format!("\x1b[1;6H界\r\x1b[X\x1b[1;5H\x1b[P\x1b[2;5H{item}").as_bytes(),
+                    &format!("!![[CUP:1;6]]!!界\r!![[ECH]]!!!![[CUP:1;5]]!!!![[DCH]]!!!![[CUP:2;5]]!!{item}"));
+                for &width in widths {
+                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                }
+                if item == "\u{feff}" {
+                    session.display.assert_history_lines(&["A        \u{feff}"], format_args!("{color:?} {widths:?}"));
+                }
+                session.stop(&format!("A        {item}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pending_margin_mark_keeps_the_preceding_wrap_after_deletion() {
+    for (erase, text) in [("K", "EL"), ("X", "ECH")] {
+        for widths in [&[][..], &[5], &[5, 4], &[2, 4]] {
+            let session = Session::all(4, 3);
+            session.receive_text(format!("AAAAA\x1b[2;1H\x1b[J\x1b[2;4HX\u{feff}\x1b[{erase}\x1b[H\x1b[P").as_bytes(),
+                &format!("AAAAA!![[CUP:2;1]]!!!![[ED]]!!!![[CUP:2;4]]!!X\u{feff}!![[{text}]]!!!![[CUP]]!!!![[DCH]]!!"));
+            for &width in widths {
+                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+            }
+            session.display.assert_history_lines(&["AAA     \u{feff}"], format_args!("{erase} {widths:?}"));
+            session.stop("AAA     \u{feff}");
+        }
+    }
+}
+
+#[test]
+fn deleting_across_a_wide_wrap_preserves_the_gap_to_later_input() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for item in ["\u{feff}", "\t"] {
+            for widths in [&[][..], &[4], &[4, 9], &[2, 5, 9]] {
+                let session = Session::all(6, 3);
+                session.receive_text(format!("AAAAAAAAAAAAA\x1b[2;1H{color}\x1b[J\x1b[m").as_bytes(),
+                    &format!("AAAAAAAAAAAAA!![[CUP:2;1]]!!{marker}!![[ED]]!!!![[SGR]]!!"));
+                effects::assert_empty(&session.display.prepare_resize(9, 3).apply(0));
+                session.receive_text(format!("\x1b[1;9H界\r\x1b[X\x1b[H\x1b[P\x1b[2;3H{item}").as_bytes(),
+                    &format!("!![[CUP:1;9]]!!界\r!![[ECH]]!!!![[CUP]]!!!![[DCH]]!!!![[CUP:2;3]]!!{item}"));
+                for &width in widths {
+                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                }
+                if item == "\u{feff}" {
+                    session.display.assert_history_lines(&["AAAAA     \u{feff}"],
+                        format_args!("{color:?} widths={widths:?}"));
+                }
+                session.stop(&format!("AAAAA     {item}"));
+            }
+        }
+    }
+}
+
+#[test]
 fn deleting_across_an_erased_wrap_preserves_the_gap_to_a_shifted_mark() {
     for widths in [&[][..], &[4], &[2], &[4, 3]] {
         let session = Session::all(3, 3);
@@ -1488,6 +1551,48 @@ fn deleting_across_an_erased_wrap_preserves_the_gap_to_a_shifted_mark() {
         }
         session.display.assert_history_lines(&[" X   \u{feff}"], format_args!("widths={widths:?}"));
         session.stop("X   \u{feff}");
+    }
+}
+
+#[test]
+fn page_paint_in_a_wrapped_gap_does_not_shorten_the_recorded_distance_to_a_mark() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for (erase, text) in [("\r\x1b[2X", "\r!![[ECH:2]]!!"), ("\x1b[2G\x1b[1K", "!![[CHA:2]]!!!![[EL:1]]!!")] {
+            let session = Session::all(3, 3);
+            session.receive_text(format!("AAAAAAAAAA{color}\x1b[2J\x1b[m").as_bytes(),
+                &format!("AAAAAAAAAA{marker}!![[ED:2]]!!!![[SGR]]!!"));
+            effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+            session.receive_text(format!("\x1b[3;3H\u{feff}\x1b[2;6H界{erase}").as_bytes(),
+                &format!("!![[CUP:3;3]]!!\u{feff}!![[CUP:2;6]]!!界{text}"));
+            effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+            check_history(&session.display, 1, &[
+                ("AAA ", 0, 1), ("    ", 4, 1), ("   ", 8, 1), ("  \u{feff}", 11, 0),
+            ]);
+            session.stop("AAA          \u{feff}");
+        }
+    }
+}
+
+#[test]
+fn erasing_a_wrapped_wide_glyph_keeps_the_gap_to_a_positioned_mark() {
+    let expected = "AAA     \u{feff}";
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for (erase, text) in [("\x1b[1K", "!![[EL:1]]!!"), ("\r\x1b[2X", "\r!![[ECH:2]]!!")] {
+            for widths in [&[][..], &[3], &[4], &[3, 6]] {
+                let session = Session::all(3, 3);
+                session.receive_text(format!("AAAAAAAAAA{color}\x1b[2J").as_bytes(),
+                    &format!("AAAAAAAAAA{marker}!![[ED:2]]!!"));
+                effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+                session.receive_text(format!("\x1b[2;4H\u{feff}\x1b[1;6H界{erase}").as_bytes(),
+                    &format!("!![[CUP:2;4]]!!\u{feff}!![[CUP:1;6]]!!界{text}"));
+                for &width in widths {
+                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                }
+                session.display.assert_history_lines(&[expected],
+                    format_args!("{color:?} {erase:?} widths={widths:?}"));
+                session.stop(expected);
+            }
+        }
     }
 }
 

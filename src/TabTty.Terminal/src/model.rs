@@ -931,6 +931,22 @@ impl Row {
         self.refresh_retained_blanks(first..end);
     }
 
+    // A new glyph can anchor a gap on this row even when the glyph itself
+    // wraps to the next row. Only expose the padding up to that position.
+    fn anchor_display_gap(&mut self, column: usize) {
+        let end = column.min(self.cells.len());
+        // A painted blank occupies storage but does not delimit the gap.
+        // Stop at the preceding input, including tabs and format marks.
+        let first = self.recording_end(false);
+        if first >= end { return; }
+        for index in first..end {
+            if self.cells[index].blank.display_only() {
+                self.cells[index].blank.set_display_only(false);
+                self.refresh_retained_blanks(index..index + 1);
+            }
+        }
+    }
+
     fn write_received(
         &mut self,
         column: usize,
@@ -958,14 +974,7 @@ impl Row {
             && column != 0 && self.tabs.is_empty() && self.wrapped_columns < self.display_wrap_columns && self.text_end() == 0 {
             // A new visible item needs the leading columns of its current
             // fragment, even if an intervening reflow saw only erased cells.
-            let end = column.min(self.cells.len());
-            let mut first = end;
-            for cell in self.cells.iter_mut().take(end).rev()
-                .take_while(|cell| cell.width == 0 && cell.blank.display_only()) {
-                cell.blank.set_display_only(false);
-                first -= 1;
-            }
-            if first < end { self.refresh_retained_blanks(first..end); }
+            self.anchor_display_gap(column);
         }
         self.stamp_addressed_gap(column, revision);
         if self.write(column, value, width, style, revision)? {
@@ -1339,11 +1348,7 @@ impl Row {
                 self.sparse_columns().retained_blanks.paint(columns - count..columns, true);
             }
         }
-        if !shifts_text {
-            self.revision += 1;
-            return;
-        }
-        self.shift_tabs(shift);
+        if shifts_text { self.shift_tabs(shift); }
         if moves_recording_extent && (!insert || self.recording_end(false) > start && !clipped_wide) {
             // A reflowed extent is a column in the edited body, not a
             // permanent minimum width. Transport it with the surviving cells.
@@ -1353,7 +1358,7 @@ impl Row {
                     else { extent.saturating_sub(count).max(start) } as u16;
             }
         }
-        if let Some(formats) = &mut self.formats {
+        if let Some(formats) = self.formats.as_mut().filter(|_| shifts_text) {
             let first = formats.views.partition_point(|mark| (mark.column as usize) < start);
             let delete_end = formats.views.partition_point(|mark| (mark.column as usize) < start + count);
             let retain_end = if insert {
@@ -1361,6 +1366,15 @@ impl Row {
             } else { formats.views.len() };
             let removed = if insert { retain_end..formats.views.len() } else { first..delete_end };
             formats.remove_columns_and_shift(removed, first, shift, revision, row_start);
+        }
+        // A deletion can bring display padding from beyond an early wrap
+        // into the gap that positions the continuation, even if no text moved.
+        if !insert && self.soft && start < usize::from(self.wrapped_columns) {
+            self.anchor_display_gap(usize::from(self.wrapped_columns));
+        }
+        if !shifts_text {
+            self.revision += 1;
+            return;
         }
         // Deletion can expose implicit spaces through the end of the wrap.
         // Materialize those history positions before stamping the shifted suffix.
@@ -1950,6 +1964,7 @@ impl Row {
     fn wrap(&mut self, column: usize, stamp: i64) -> RowAdvance {
         // A wide glyph can wrap before a write reaches the addressed cell.
         // The intervening blanks then become visible on the outgoing row.
+        self.anchor_display_gap(column);
         self.expose_tabs_at_wrap();
         let previous = self.history_gap_end();
         let transition = self.advance(true, column);
@@ -4968,8 +4983,11 @@ impl Model {
             for next in through_end(self.screen.iter().skip(self.cursor_row + 1),
                 |next| next.soft) {
                 mark |= !next.format_views().is_empty();
+                // A pending-wrap mark belongs to the preceding cell even
+                // after that cell is erased or the mark shifts left.
                 positioned |= next.has_recording_cells()
-                    || next.formats.as_ref().is_some_and(|formats| formats.positioned != 0);
+                    || next.formats.as_ref().is_some_and(|formats| formats.positioned != 0
+                        || formats.flags.iter().any(|flags| flags & PRECEDING_FORMAT != 0));
                 if positioned { break; }
             }
             mark && !positioned
