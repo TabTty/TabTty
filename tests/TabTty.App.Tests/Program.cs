@@ -3002,8 +3002,7 @@ internal static partial class Program
                 if (showIntermediate) surface.SetSnapshot(terminal.GetRows());
                 terminal.Resize(4, 3);
                 surface.SetSnapshot(terminal.GetRows());
-                Equal(selected.Document, "ABCDE");
-                selected.Check("ABCDE", "ABCDE");
+                selected.CheckEntireDocument("ABCDE");
                 terminal.Resize(2, 3);
                 terminal.Receive(TerminalReceiveSource.Data, "\x1b[HX"u8);
                 terminal.Resize(4, 3);
@@ -3027,6 +3026,12 @@ internal static partial class Program
         }
 
         public string Document => provider.DocumentRange.GetText(-1);
+
+        public void CheckEntireDocument(string expected)
+        {
+            Equal(Document, expected);
+            Check(expected, expected);
+        }
 
         public void Check(string expectedText, string expectedCopy)
         {
@@ -3113,8 +3118,7 @@ internal static partial class Program
                 var selected = new SelectionCheck(surface);
                 terminal.Resize(width + 1, 3);
                 surface.SetSnapshot(terminal.GetRows());
-                Equal(selected.Document, expected);
-                selected.Check(expected, expected);
+                selected.CheckEntireDocument(expected);
             });
         }
     }
@@ -3162,15 +3166,13 @@ internal static partial class Program
             var surface = new TerminalSurface();
             SelectAllRows(surface, terminal.GetRows());
             var selected = new SelectionCheck(surface);
-            Equal(selected.Document, expected);
-            selected.Check(expected, expected);
+            selected.CheckEntireDocument(expected);
             for (int i = 0; i < widths.Length; i++)
             {
                 terminal.Resize(widths[i], 3);
                 if (!showIntermediate && i + 1 < widths.Length) continue;
                 surface.SetSnapshot(terminal.GetRows());
-                Equal(selected.Document, expected);
-                selected.Check(expected, expected);
+                selected.CheckEntireDocument(expected);
             }
         });
     }
@@ -3197,8 +3199,7 @@ internal static partial class Program
                 var selected = new SelectionCheck(surface);
                 terminal.Resize(width, 3);
                 surface.SetSnapshot(terminal.GetRows());
-                Equal(selected.Document, expected);
-                selected.Check(expected, expected);
+                selected.CheckEntireDocument(expected);
             });
         }
     }
