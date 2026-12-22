@@ -293,7 +293,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     internal static void VerifyLayout()
     {
         if (sizeof(EffectsView) != 72 || sizeof(ReceivePlan) != 16 || sizeof(CellView) != 32 || sizeof(RowView) != 88 ||
-            sizeof(SnapshotView) != 48 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
+            sizeof(SnapshotView) != 56 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
             sizeof(NativeSftp.Session) != 208 || sizeof(NativeSftp.Step) != 20 || sizeof(NativeSftpReply.View) != 40 ||
             sizeof(NativeSftpRequest.Parameters) != 40 || sizeof(NativeSftpRequest.Plan) != 12 ||
@@ -619,12 +619,15 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         try
         {
             int count = checked((int)snapshot.RowCount);
+            int textRows = 0;
             var result = new TerminalSnapshot.Row[count];
             // Let admission reclaim an unowned snapshot before borrowing its rows.
             cachedSnapshot.TryGetTarget(out var previousSnapshot);
             for (int index = 0; index < count; index++)
             {
                 RowView row = snapshot.Rows[index];
+                // A line break can make an unchanged painted row part of the document.
+                if (row.DisplayOnly == 0) textRows = index + 1;
                 if (previousSnapshot is null || !previousSnapshot.TryGetRow(row.Id, out var cached) ||
                     cached.DisplayRevision != row.DisplayRevision || cached.LogicalId != row.LogicalId ||
                     cached.LogicalOffset != row.LogicalOffset || cached.SoftWrapToNext != (row.SoftWrap != 0))
@@ -637,7 +640,9 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 (snapshot.Flags & 2) != 0, DecodeMouseMode(snapshot.MouseTracking, snapshot.MouseGeneration),
                 admittedCopies: copies, previous: previousSnapshot)
             {
-                LayoutEpoch = LayoutEpoch
+                LayoutEpoch = LayoutEpoch,
+                RetiredDisplayUnits = snapshot.RetiredDisplayUnits,
+                TextRowCount = textRows
             };
             GC.KeepAlive(handle);
             cachedSnapshot.SetTarget(rows);
@@ -882,7 +887,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         public char* Text;
         public char* CellText;
         public TerminalTextPosition* Positions;
-        public uint PositionCount, CellCount, TextLength, CellTextLength, SoftWrap;
+        public uint PositionCount, CellCount, TextLength, CellTextLength, SoftWrap, DisplayOnly;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct SnapshotView
@@ -893,6 +898,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         public uint Flags, CursorShape;
         public uint MouseTracking;
         public int MouseGeneration;
+        public long RetiredDisplayUnits;
     }
 
     [StructLayout(LayoutKind.Sequential)]

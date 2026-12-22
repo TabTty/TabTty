@@ -70,6 +70,8 @@ fn next_row_id() -> i64 {
 const NULL: u16 = u16::MAX;
 const MAX_FORMATS_PER_COLUMN: usize = 256;
 const RECORDING_EFFECT_LIMIT: usize = 256 * 1024;
+// Admission charges reserved cells at the same rate as retained cells.
+const CELL_QUOTA_BYTES: usize = 64;
 pub const UNSUPPORTED: i32 = 2;
 pub const RESOURCE: i32 = 3;
 
@@ -108,6 +110,19 @@ impl TerminalCapture {
 struct TerminalSpacing {
     line: Option<i64>,
     gap: usize,
+    // Erased wrap slots exposed by a later edit belong to the new item.
+    // If it disappears, an older format mark still owns only its original gap.
+    exposed: usize,
+}
+
+impl TerminalSpacing {
+    fn add_blank(&mut self, cell: Option<CellView>) {
+        if cell.is_some_and(|cell| cell.blank.exposed_padding()) {
+            self.exposed += 1;
+        } else {
+            self.gap += 1;
+        }
+    }
 }
 
 // Rows about to disappear are consumed before the scroll. Their surviving
@@ -182,6 +197,10 @@ impl<T: Default> RecordingBuffer<T> {
 }
 
 impl TerminalLog {
+    fn has_pending_spacing(&self) -> bool {
+        self.state.spacing.line.is_some()
+    }
+
     fn for_reflow(&self) -> Self {
         let mut plan = Self::new();
         plan.state.last_line = self.state.last_line;
@@ -201,6 +220,7 @@ impl TerminalLog {
         if self.state.last_line.is_some_and(|prior| prior != line) { self.write(b"\r\0\n\0"); }
         self.state.last_line = Some(line);
         self.state.spacing.line = Some(line);
+        self.state.spacing.gap += std::mem::take(&mut self.state.spacing.exposed);
         for _ in 0..std::mem::take(&mut self.state.spacing.gap) { self.write(b" \0"); }
     }
 
@@ -463,10 +483,7 @@ impl TextLog {
 }
 impl Style {
     fn erase(self) -> Self {
-        Self {
-            flags: self.flags & 16,
-            ..self
-        }
+        Self { bg: self.bg, ..Self::default() }
     }
 }
 impl CellView {
@@ -485,6 +502,10 @@ impl CellView {
 
     fn anchors_reflow(&self) -> bool {
         self.width != 0 || self.blank != Default::default() || self.origin != CellOrigin::Ordinary
+    }
+
+    fn contributes_gap(self) -> bool {
+        self.width == 0 && !self.blank.erased_wrap_padding()
     }
 
     fn blank(s: Style) -> Self {
@@ -519,6 +540,21 @@ struct CellShift {
 }
 
 impl CellShift {
+    fn shift_background(self, erased: &mut ColumnBits, cleared: Range<usize>) {
+        let Self { start, count, columns, insert } = self;
+        // The extra half of a split glyph survives the shift. Mark it in
+        // source coordinates so its erase moves with the blank cell.
+        erased.paint(cleared, true);
+        if insert {
+            erased.shift(start..start, count);
+            erased.paint(columns..MAX_COLUMNS, false);
+            erased.paint(start..start + count, true);
+        } else {
+            erased.shift(start..start + count, 0);
+            erased.paint(columns - count..columns, true);
+        }
+    }
+
     fn project(self, column: usize) -> usize {
         if column < self.start { column }
         else if self.insert { (column + self.count).min(self.columns - 1) }
@@ -527,7 +563,7 @@ impl CellShift {
 }
 
 #[derive(Clone, Copy)]
-struct LogicalPosition { id: i64, utf16: i64, stored: i64 }
+struct LogicalPosition { id: i64, utf16: i64, stored: i64, display_utf16: i64 }
 #[derive(Clone, Copy)]
 enum RowContinuation {
     HardBreak,
@@ -547,12 +583,18 @@ impl RowAdvance {
 }
 
 impl LogicalPosition {
-    fn start(id: i64) -> Self { Self { id, utf16: 0, stored: 0 } }
+    fn start(id: i64) -> Self { Self { id, utf16: 0, stored: 0, display_utf16: 0 } }
 }
 
 struct StoredOffset {
     index: usize,
     boundary: bool,
+}
+
+struct RowEnds {
+    text: usize,
+    with_tabs: usize,
+    with_wrap: usize,
 }
 
 struct Row {
@@ -575,6 +617,8 @@ struct Row {
     wrapped_columns: u16,
     // Physical extent of a reflowed fragment, including unrecorded margin cells.
     display_wrap_columns: u16,
+    // A later write made the full erased wrap part of the recorded gap.
+    restored_wrap: bool,
     recorded_wrap_padding: Range<u16>,
     promoted_padding: bool,
     archived_preceding_soft: u16,
@@ -583,6 +627,7 @@ struct Row {
     positioned_wrap_anchors: PositionedWrapAnchors,
     positioned_graphic_query: std::cell::Cell<PositionedGraphicQuery>,
     soft: bool,
+    tail: HistoryTail,
     state: u8,
 }
 
@@ -591,6 +636,9 @@ struct Row {
 struct RowColumns {
     occupied: ColumnBits,
     retained_blanks: ColumnBits,
+    // Even when trimming drops a default-colored cell, its explicit
+    // erase still takes precedence over a moving row's background.
+    erased_background: ColumnBits,
 }
 
 // One bit per physical column up to the ABI width limit. An insert can
@@ -610,11 +658,30 @@ impl ColumnBits {
         Self(std::array::from_fn(|i| Self::prefix(end, i)))
     }
 
+    fn contains(&self, column: usize) -> bool {
+        self.0[column / 64] & (1 << (column % 64)) != 0
+    }
+
+    fn is_empty_before(&self, column: usize) -> bool {
+        Self::masks(0..column).all(|(word, mask)| self.0[word] & mask == 0)
+    }
+
+    fn masks(range: Range<usize>) -> impl Iterator<Item = (usize, u64)> {
+        debug_assert!(range.end <= COLUMN_WORDS * 64);
+        (range.start / 64..range.end.div_ceil(64)).map(move |word| {
+            (word, Self::prefix(range.end, word) & !Self::prefix(range.start, word))
+        })
+    }
+
     fn paint(&mut self, range: Range<usize>, occupied: bool) {
-        debug_assert!(range.end <= self.0.len() * 64);
-        for word in range.start / 64..range.end.div_ceil(64) {
-            let mask = Self::prefix(range.end, word) & !Self::prefix(range.start, word);
+        for (word, mask) in Self::masks(range) {
             if occupied { self.0[word] |= mask; } else { self.0[word] &= !mask; }
+        }
+    }
+
+    fn overlay(&mut self, range: Range<usize>, source: &Self) {
+        for (word, mask) in Self::masks(range) {
+            self.0[word] |= source.0[word] & mask;
         }
     }
 
@@ -732,13 +799,20 @@ impl PositionedWrapAnchors {
 
 const ROW_DIRTY: u8 = 1;
 const ERASED_WRAP: u8 = 2;
-const TRAILING_WRAP: u8 = 4;
-const FORMAT_WRAP: u8 = 8;
 const SHIFTED_CONTINUATION: u8 = 16;
+// ED can paint the unused suffix of a page. These rows have a display
+// identity, but no line to retain, reflow or scroll into history.
+const UNUSED_PAGE_ROW: u8 = 32;
+const PROJECTED_ERASE: u8 = 64;
+// A reflow can leave only a default-background mask at this coordinate.
+// Keep it for subsequent resizes without extending the exported page.
+const PAGE_MASK_ONLY: u8 = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HistoryTail {
     End,
+    // The gap positions a displayed tab but adds no history text.
+    ExpandedTab,
     Graphic,
     Format,
 }
@@ -749,7 +823,21 @@ const POSITIONED_FORMAT: u8 = 16;
 const PROJECTED_FORMAT_ANCHOR: u8 = 8;
 const SHIFTED_FORMAT_ANCHOR: u8 = 4;
 const UNWRITTEN_FORMAT: u8 = 1;
+
+#[repr(u8)]
+enum FormatPlacement {
+    RowStart = 0,
+    Preceding = PRECEDING_FORMAT,
+    Positioned = POSITIONED_FORMAT,
+}
+
+enum FormatOrigin {
+    Received,
+    Shifted,
+}
+
 const RETIRING_FORMAT: u8 = 2;
+const ANCHORS_EXPOSED_PADDING: u8 = 64;
 
 #[derive(Default)]
 struct RowFormats {
@@ -768,7 +856,11 @@ impl RowFormats {
         self.views.insert(index, view);
     }
 
-    fn remove_columns_and_shift(&mut self, removed: Range<usize>, first: usize, count: usize, insert: bool, revision: i64) {
+    fn remove_columns_and_shift(
+        &mut self, removed: Range<usize>, first: usize, shift: CellShift, revision: i64,
+        row_start: FormatPlacement,
+    ) {
+        let CellShift { count, insert, .. } = shift;
         if removed.len() == self.views.len() {
             self.views.clear();
             self.flags.clear();
@@ -790,7 +882,8 @@ impl RowFormats {
             // this fragment's start. It must no longer follow the preceding
             // fragment when a subsequent resize restores the same boundary.
             if mark.column == 0 { *flags &= !PRECEDING_FORMAT; }
-            if mark.column == 0 && *flags & PROJECTED_FORMAT_ANCHOR == 0 {
+            if mark.column == 0 && *flags & PROJECTED_FORMAT_ANCHOR == 0
+                && matches!(row_start, FormatPlacement::RowStart) {
                 *flags &= !POSITIONED_FORMAT;
             } else if *flags & PRECEDING_FORMAT == 0 {
                 *flags |= POSITIONED_FORMAT;
@@ -825,6 +918,8 @@ fn through_end<T>(rows: impl Iterator<Item = T>, mut soft: impl FnMut(&T) -> boo
 struct TabSpan {
     origin: u64,
     terminal_flags: u8,
+    // A soft wrap exposed the tab's spaces as selectable text.
+    expanded_at_wrap: bool,
     start: u16,
     end: u16,
     offset: u16,
@@ -839,6 +934,7 @@ impl TabSpan {
         Self {
             origin: NEXT_TAB_ORIGIN.fetch_add(1, Ordering::Relaxed),
             terminal_flags: 0,
+            expanded_at_wrap: false,
             start: start as u16,
             end: end as u16,
             offset: 0,
@@ -931,6 +1027,34 @@ impl<'a> Iterator for RowItems<'a> {
 }
 
 impl Row {
+    fn used(&self) -> bool { self.state & UNUSED_PAGE_ROW == 0 }
+
+    fn into_display_only(mut self) -> Self {
+        self.state |= UNUSED_PAGE_ROW;
+        self
+    }
+
+    fn into_page_mask(mut self) -> Self {
+        self.state |= PAGE_MASK_ONLY;
+        self.into_display_only()
+    }
+
+    fn mark_displayed(&mut self) { self.state &= !PAGE_MASK_ONLY; }
+
+    fn mark_used(&mut self) { self.state &= !(UNUSED_PAGE_ROW | PAGE_MASK_ONLY); }
+
+    fn displayed_rows(screen: &VecDeque<Row>) -> usize {
+        screen.iter().rposition(|row| row.state & PAGE_MASK_ONLY == 0).map_or(0, |i| i + 1)
+    }
+
+    fn used_rows(screen: &VecDeque<Row>) -> usize {
+        if screen.back().is_some_and(|row| !row.used()) {
+            screen.partition_point(Row::used)
+        } else {
+            screen.len()
+        }
+    }
+
     // A reflow rebuilds row identities and caches even when every item stays
     // in the same place. Compare the placement that Terminal would capture.
     fn same_terminal_placement(&self, other: &Row) -> bool {
@@ -964,6 +1088,7 @@ impl Row {
             formats: None,
             wrapped_columns: 0,
             display_wrap_columns: 0,
+            restored_wrap: false,
             recorded_wrap_padding: 0..0,
             promoted_padding: false,
             archived_preceding_soft: 0,
@@ -972,6 +1097,7 @@ impl Row {
             positioned_wrap_anchors: PositionedWrapAnchors::default(),
             positioned_graphic_query: Default::default(),
             soft: false,
+            tail: HistoryTail::End,
             state: ROW_DIRTY,
         }
     }
@@ -1033,6 +1159,16 @@ impl Row {
             || self.has_recording_cells()
     }
 
+    fn anchors_following_format(&self, origin: FormatOrigin) -> bool {
+        if self.erased_wrap() || self.restored_wrap { return true; }
+        if !self.soft { return false; }
+        // A mark after a filled wrap keeps its position even if DCH later
+        // removes a column here. A shifted mark also keeps an existing gap.
+        let end = self.recording_end(false);
+        self.has_recording_cells() && usize::from(self.display_wrap_columns) == end
+            || matches!(origin, FormatOrigin::Shifted) && usize::from(self.wrapped_columns) > end
+    }
+
     fn format_units(&self) -> usize {
         self.format_views().len() + self.last_format_column()
     }
@@ -1077,12 +1213,20 @@ impl Row {
         Ok(index)
     }
 
-    fn receive_format(&mut self, column: usize, revision: i64, preceding_fragment: bool, recording: bool) -> Result<(), i32> {
+    fn receive_format(
+        &mut self, column: usize, revision: i64, placement: FormatPlacement, recording: bool,
+    ) -> Result<(), i32> {
         // A received mark anchors the gap from the last graphic up to its
         // display address, including slots retained across earlier reflows.
         let fills_exposed_tail = self.fills_exposed_tab_tail(column);
-        let flags = if preceding_fragment { PRECEDING_FORMAT } else if column != 0 { POSITIONED_FORMAT } else { 0 };
+        self.anchor_erased_gap(column);
         self.stamp_addressed_gap(column, revision);
+        // The address can span both erased wrap padding and ordinary spaces,
+        // or start at the margin just after a projected fragment.
+        let anchors_padding = self.state & PROJECTED_ERASE != 0
+            || self.cells[..column.min(self.cells.len())].last()
+                .is_some_and(|cell| cell.blank.exposed_padding());
+        let flags = placement as u8 | if anchors_padding { ANCHORS_EXPOSED_PADDING } else { 0 };
         let index = self.add_format(column, revision, flags)?;
         if recording {
             let formats = self.formats.as_mut().unwrap();
@@ -1113,10 +1257,13 @@ impl Row {
         });
         flags.truncate(retained);
     }
-    fn invalidate(&mut self) {
+    fn invalidate_display_text(&mut self) {
         self.revision += 1;
-        self.content_revision += 1;
         self.state |= ROW_DIRTY;
+    }
+    fn invalidate(&mut self) {
+        self.content_revision += 1;
+        self.invalidate_display_text();
     }
     fn text(&self, c: CellView) -> &[u16] {
         if c.length == NULL {
@@ -1179,7 +1326,7 @@ impl Row {
                 if column != 0 && cell.width > 0 && cell.anchors_wrap_padding {
                     self.positioned_wrap_anchors.remove(1);
                 }
-                let mut blank = crate::BlankProvenance::default();
+                let mut blank = cell.blank.under_glyph();
                 if cell.blank.after_tab() {
                     erased_tab_follower |= cell.width > 0;
                     blank.remember_tab_tail();
@@ -1294,11 +1441,12 @@ impl Row {
             origin: CellOrigin::Ordinary,
             glyph_flags: 0,
             anchors_wrap_padding: false,
-            blank: Default::default(),
+            blank: self.cells[column].blank.under_glyph(),
         };
         if width == 2 {
             self.cells[column + 1] = CellView {
                 width: -1,
+                blank: self.cells[column + 1].blank.under_glyph(),
                 origin: if covered_input_space { CellOrigin::CoveredSpace } else { CellOrigin::Ordinary },
                 ..CellView::blank(style)
             };
@@ -1315,6 +1463,21 @@ impl Row {
         }
     }
 
+    // A new item can occupy the physical interval omitted before a
+    // projected mark. Only the gap leading up to the item is now interior.
+    fn anchor_erased_gap(&mut self, end: usize) {
+        if self.state & PROJECTED_ERASE == 0 { return; }
+        let marks = self.format_views();
+        let before = marks.partition_point(|mark| mark.column as usize <= end);
+        let first = self.graphic_end().max(marks[..before].last().map_or(0, |mark| mark.column as usize));
+        let end = end.min(self.cells.len());
+        if first >= end { return; }
+        for cell in &mut self.cells[first..end] {
+            if cell.blank.erased_wrap_padding() { cell.blank.anchor_erased_wrap_padding(); }
+        }
+        self.refresh_retained_blanks(first..end);
+    }
+
     fn write_received(
         &mut self,
         column: usize,
@@ -1323,6 +1486,7 @@ impl Row {
         style: Style,
         revision: i64,
     ) -> Result<(), i32> {
+        self.anchor_erased_gap(column);
         let fills_tab_tail = self.cells.get(column).map_or(false, |cell| cell.blank.after_tab());
         let fills_exposed_tail = self.fills_exposed_tab_tail(column);
         let tab = self.tabs.partition_point(|tab| usize::from(tab.end) <= column);
@@ -1352,6 +1516,12 @@ impl Row {
         }
         self.stamp_addressed_gap(column, revision);
         if self.write(column, value, width, style, revision)? {
+            // Replacing the trailing cell leaves a position at the former
+            // base, even if the replacement itself is subsequently erased.
+            if base < column {
+                self.cells[base].origin = CellOrigin::EditedGap;
+                self.refresh_retained_blanks(base..column);
+            }
             if self.erased_wrap() {
                 // Keep the physical span. Its trailing blanks remain display
                 // padding until a later fragment has content.
@@ -1421,11 +1591,24 @@ impl Row {
             || self.format_views().get(first_mark).map_or(false, |mark| (mark.column as usize) < columns.end)
     }
 
-    fn erase(&mut self, start: usize, end: usize, style: Style, revision: i64) {
-        self.erase_glyphs(self.glyph_columns(start, end), style, revision, None);
+    fn erase_page_columns(&mut self, range: Range<usize>, columns: usize, style: Style, revision: i64,
+        erase_following: bool) {
+        let glyphs = self.glyph_columns(range.start, range.end);
+        let reaches_margin = glyphs.end == columns;
+        let whole_row = glyphs.start == 0 && reaches_margin;
+        self.explicit_erase(glyphs, style, revision, None, whole_row);
+        if reaches_margin { self.erase_wrap_suffix(erase_following); }
     }
 
-    fn erase_glyphs(&mut self, Range { start, end }: Range<usize>, style: Style, revision: i64, tab_glyph: Option<usize>) {
+    fn explicit_erase(&mut self, glyphs: Range<usize>, style: Style, revision: i64,
+        tab_glyph: Option<usize>, whole_row: bool) {
+        self.mark_displayed();
+        self.sparse_columns().erased_background.paint(glyphs.clone(), true);
+        self.erase_glyphs(glyphs, style, revision, tab_glyph, whole_row);
+    }
+
+    fn erase_glyphs(&mut self, Range { start, end }: Range<usize>, style: Style, revision: i64,
+        tab_glyph: Option<usize>, whole_row: bool) {
         let tab_extent = if self.tabs.is_empty() { None } else { Some(self.recording_end(true)) };
         let old_tail = self.history_suffix_length();
         let text_changed = self.clear_glyph_cells(start..end, revision, tab_glyph, style);
@@ -1438,12 +1621,15 @@ impl Row {
         }
         let formats = self.format_views();
         let first = formats.partition_point(|mark| (mark.column as usize) < start);
-        let removes_format = formats.get(first).map_or(false, |mark| (mark.column as usize) < end);
+        // A format received with wrap pending sits one past the last cell.
+        // Only a whole-row page erase also owns that boundary.
+        let format_end = end + usize::from(whole_row);
+        let removes_format = formats.get(first).is_some_and(|mark| (mark.column as usize) < format_end);
         if removes_format {
             // Removing a mark exposes the underlying history item even when
             // erasing the cell alone would have left a blank unchanged.
             let column = formats[first].column as usize;
-            self.retain_formats(|mark| !(start..end).contains(&(mark.column as usize)));
+            self.retain_formats(|mark| !(start..format_end).contains(&(mark.column as usize)));
             self.stamp_history_cells(column, end.min(self.history_columns()), revision);
         }
         let shortened_tab_tail = tab_extent.map_or(false, |end| end > self.recording_end(true));
@@ -1456,7 +1642,10 @@ impl Row {
         }
     }
     fn erase_recording_range(&mut self, erase: &RowErase, columns: usize, style: Style, stamp: i64) -> WrapAfterErase {
-        let RowErase { requested: Range { start, end }, ref glyph, revision, extent, starts_line, next } = *erase;
+        let RowErase {
+            requested: Range { start, end }, ref glyph, content_revision, tab_revision,
+            extent, starts_line, next,
+        } = *erase;
         let empty = !self.has_items_in(start..end);
         let effective_end = glyph.end;
         let mut wrap_extent = extent;
@@ -1535,8 +1724,9 @@ impl Row {
         let clipped_slot = self.cells.get(glyph.start).map_or(false, |c| c.width == 1 && c.blank.replaced_tab_slot())
             && self.tabs.last().map_or(false, |tab| usize::from(tab.end) == glyph.start);
         let row_glyph_erased = self.cells.get(glyph.start).map_or(false, |cell| cell.width > 0);
-        self.erase_glyphs(glyph.clone(), style, stamp, clipped_prefix);
-        let content_changed = revision != (self.content_revision, self.tab_revision);
+        self.explicit_erase(glyph.clone(), style, stamp, clipped_prefix, false);
+        let tab_changed = tab_revision != self.tab_revision;
+        let content_changed = content_revision != self.content_revision || tab_changed;
         let body_end = self.recording_end(false);
         let tab_ends_body = self.soft && self.tabs.last().map_or(false, |tab| usize::from(tab.end) == body_end);
         if let Some((tail, anchored_gap)) = exposed_tail {
@@ -1563,7 +1753,7 @@ impl Row {
         let removes_margin_anchor = tab_anchor_at_margin && effective_end == columns;
         if continuation_at_margin && self.soft && (projected_end == self.display_wrap_columns || removes_margin_anchor)
             && (erased_tab_tail || tab_ends_body || removes_margin_anchor
-                || revision.1 != self.tab_revision && (self.tabs.is_empty() || tab_anchor_at_margin))
+                || tab_changed && (self.tabs.is_empty() || tab_anchor_at_margin))
             && content_changed
         {
             let end = self.display_wrap_columns;
@@ -1619,25 +1809,41 @@ impl Row {
         style: Style,
         revision: i64,
         unpositioned_tail: bool,
+        row_start: FormatPlacement,
     ) {
         let CellShift { start, count, columns, insert } = shift;
         let moves_recording_extent = unpositioned_tail && self.soft
             && self.recorded_wrap_padding.is_empty() && usize::from(self.wrapped_columns) <= content_end;
         let shifts_text = self.shift_reaches_body(start, content_end);
         let old_tail = self.history_suffix_length();
-        if !shifts_text && (start >= self.cells.len() && style == Style::default()
-            || start + 1 == columns && self.cells.get(start).map_or(false, |cell| cell.width == 0 && cell.style() == style)
-        ) {
-            return;
+        // Default backgrounds can extend past the last stored cell.
+        self.mark_displayed();
+        // An insertion removes no columns, but its boundary can split a glyph.
+        let cleared = self.glyph_columns(start, if insert { start } else { start + count });
+        shift.shift_background(&mut self.sparse_columns().erased_background, cleared.clone());
+        if !shifts_text {
+            if start >= self.cells.len() && style == Style::default() { return; }
+            // At the right margin a lone blank cannot move. Repainting it
+            // must preserve any position established by an earlier edit.
+            if start + 1 == columns {
+                if let Some(cell) = self.cells.get_mut(start).filter(|cell| cell.width == 0) {
+                    if cell.style() != style {
+                        cell.foreground = style.fg;
+                        cell.background = style.bg;
+                        cell.flags = style.flags;
+                        self.refresh_retained_blanks(start..start + 1);
+                        self.revision += 1;
+                    }
+                    return;
+                }
+            }
         }
         if start < usize::from(self.recorded_wrap_padding.end) {
             self.recorded_wrap_padding.end = self.recorded_wrap_padding.end.min(start as u16);
         }
+        if !cleared.is_empty() { self.clear_glyph_cells(cleared, revision, None, style); }
         let mut clipped_wide = false;
         if insert {
-            if self.cells.get(start).map_or(false, |cell| cell.width == -1) {
-                self.clear_cells(start, start + 1, revision, Style::default());
-            }
             self.cells.resize(
                 self.cells.len().max(start) + count,
                 CellView::blank(Style::default()),
@@ -1648,14 +1854,17 @@ impl Row {
             }
             let old_end = self.cells.len() - count;
             self.cells.copy_within(start..old_end, start + count);
-            self.cells[start..start + count].fill(CellView::blank(style));
+            // An insertion in the body can displace the last glyph entirely.
+            // The inserted columns still position the fragment during reflow.
+            let mut inserted = CellView::blank(style);
+            if shifts_text { inserted.origin = CellOrigin::EditedGap; }
+            self.cells[start..start + count].fill(inserted);
             self.shift_column_index(start..start, count);
-            clipped_wide = self.clip_cells(columns);
-            if style != Style::default() {
+            clipped_wide = self.clip_cells(columns, style);
+            if shifts_text || style != Style::default() {
                 self.sparse_columns().retained_blanks.paint(start..start + count, true);
             }
         } else {
-            self.clear_cells(start, start + count, revision, Style::default());
             if start < self.cells.len() {
                 let end = (start + count).min(self.cells.len());
                 if start == 0 && end != 0
@@ -1696,7 +1905,7 @@ impl Row {
                 formats.views.partition_point(|mark| mark.column as usize <= columns - count)
             } else { formats.views.len() };
             let removed = if insert { retain_end..formats.views.len() } else { first..delete_end };
-            formats.remove_columns_and_shift(removed, first, count, insert, revision);
+            formats.remove_columns_and_shift(removed, first, shift, revision, row_start);
         }
         // Deletion can expose implicit spaces through the end of the wrap.
         // Materialize those history positions before stamping the shifted suffix.
@@ -1752,7 +1961,7 @@ impl Row {
             if terminal_recording { self.tabs[index].terminal_flags = CellView::UNWRITTEN; }
             return true;
         }
-        let old_extent = self.soft.then(|| self.display_blank_extent());
+        let old_extent = self.wrap_display_extent();
         let erased = self.erase_tab_columns(start as u16, end as u16);
         if erased {
             self.revision += 1;
@@ -1760,6 +1969,7 @@ impl Row {
         let index = self.tabs.partition_point(|tab| usize::from(tab.start) < start);
         let span_count = self.tabs.len();
         let mut tab = TabSpan::new(start, end);
+        tab.expanded_at_wrap = self.soft;
         if terminal_recording { tab.terminal_flags = CellView::UNWRITTEN; }
         let mut next_blank = start;
         let occupied = self.cells.iter().enumerate().take(end).skip(start)
@@ -1773,15 +1983,15 @@ impl Row {
         if self.tabs.len() == span_count {
             return erased;
         }
+        self.anchor_erased_gap(start);
         let added = self.tabs.len() - span_count;
         self.keep_interior_wrap_padding(usize::from(self.tabs[index].start), 0, false);
         self.keep_interior_wrap_padding(usize::from(self.tabs[index + added - 1].end) - 1, 1, false);
         // Even an intact tab can extend the gap before a continuation.
         // Refresh the cached text and its offsets together in that case.
-        if old_extent.map_or(false, |end| end != self.display_blank_extent())
+        if old_extent != self.wrap_display_extent()
             || self.tabs[index..].first().map_or(false, |span| span.origin == tab.origin && !span.intact()) {
-            self.state |= ROW_DIRTY;
-            self.revision += 1;
+            self.invalidate_display_text();
         }
         self.change_tab_revision();
         true
@@ -1790,7 +2000,13 @@ impl Row {
     fn append_tab_column(&mut self, source: TabSpan, column: usize, target: usize) {
         let offset = column as u16 - source.start + source.offset;
         let target = target as u16;
-        let next = TabSpan { start: target, end: target + 1, offset, ..source };
+        // A split tab has already exposed its spaces. Rejoining the fragments
+        // restores TAB for recording without shortening the displayed text.
+        let next = TabSpan {
+            start: target, end: target + 1, offset,
+            expanded_at_wrap: source.expanded_at_wrap || !source.intact(),
+            ..source
+        };
         if let Some(previous) = self.tabs.last_mut().filter(|tab| tab.joins(next)) {
             previous.end += 1;
         } else {
@@ -1802,21 +2018,35 @@ impl Row {
         self.tabs.last().map_or(0, |tab| usize::from(tab.end))
     }
 
-    fn display_blank_extent(&self) -> usize {
-        // Inserting cells can move an intact tab past the original wrap.
-        // Its full span separates this fragment from the next glyph.
-        // Even a zero-width format on a later row has a display address.
-        // Terminal recording can omit columns that precede that address.
-        if self.soft {
-            let extent = if self.state & FORMAT_WRAP != 0 {
-                self.wrapped_columns.max(self.display_wrap_columns)
-            } else { self.wrapped_columns };
-            return self.tab_extent().max(usize::from(extent));
-        }
-        self.tabs.iter().filter(|tab| !tab.intact())
+    fn displayed_tab_extent(&self) -> usize {
+        if self.soft { return self.tab_extent(); }
+        self.tabs.iter().filter(|tab| tab.expanded_at_wrap || !tab.intact())
             .map(|tab| usize::from(tab.end))
             .max().unwrap_or(0)
-            .max(usize::from(self.wrapped_columns))
+    }
+
+    fn display_blank_extent(&self) -> usize {
+        // A wrap still positions the cursor when only its continuation
+        // was erased. Select the gap only if it positions later input.
+        let extent = match self.history_tail() {
+            HistoryTail::End if self.soft => 0,
+            HistoryTail::Format | HistoryTail::ExpandedTab => self.wrapped_columns.max(self.display_wrap_columns),
+            _ => self.wrapped_columns,
+        };
+        self.displayed_tab_extent().max(usize::from(extent))
+    }
+
+    // A hard break and a soft wrap with zero padding are distinct.
+    fn wrap_display_extent(&self) -> Option<usize> {
+        self.soft.then(|| self.display_blank_extent())
+    }
+
+    fn update_wrap_display(&mut self, previous: Option<usize>) -> usize {
+        let current = self.wrap_display_extent();
+        // Both the cached plain text and the managed snapshot depend on
+        // this extent, even when a new glyph reuses the same soft wrap.
+        if current != previous { self.invalidate_display_text(); }
+        current.unwrap_or(0)
     }
 
     // A soft boundary is interior only when more text follows on the
@@ -1851,30 +2081,20 @@ impl Row {
     fn history_start(&self) -> HistoryTail {
         if self.has_live_graphic() { HistoryTail::Graphic }
         else if !self.format_views().is_empty() { HistoryTail::Format }
+        else if self.history_tail() == HistoryTail::End && self.displayed_tab_extent() != 0 { HistoryTail::ExpandedTab }
         else { self.history_tail() }
     }
 
     fn history_tail(&self) -> HistoryTail {
-        if !self.has_interior_wrap() { HistoryTail::End }
-        else if self.state & FORMAT_WRAP != 0 { HistoryTail::Format }
-        else { HistoryTail::Graphic }
+        if self.soft { self.tail } else { HistoryTail::End }
     }
 
     fn set_history_tail(&mut self, follows: HistoryTail, edit_stamp: Option<i64>) {
         if !self.soft || self.history_tail() == follows { return; }
         let old_extent = self.display_blank_extent();
         let was_interior = self.has_interior_wrap();
-        self.state &= !(TRAILING_WRAP | FORMAT_WRAP);
-        self.state |= match follows {
-            HistoryTail::End => TRAILING_WRAP,
-            HistoryTail::Format => FORMAT_WRAP,
-            HistoryTail::Graphic => 0,
-        };
-        let end = self.display_blank_extent();
-        if end != old_extent {
-            self.revision += 1;
-            self.state |= ROW_DIRTY;
-        }
+        self.tail = follows;
+        let end = self.update_wrap_display(Some(old_extent));
         if let Some(stamp) = edit_stamp.filter(|_| self.has_interior_wrap()) {
             self.stamp_history_gap(if was_interior { old_extent } else { 0 }, end, stamp);
         }
@@ -1914,7 +2134,7 @@ impl Row {
     }
 
     fn has_interior_wrap(&self) -> bool {
-        self.soft && self.state & TRAILING_WRAP == 0
+        matches!(self.history_tail(), HistoryTail::Graphic | HistoryTail::Format)
     }
 
     // Cells inside a wrap leave history spaces when erased. Beyond it,
@@ -1966,9 +2186,33 @@ impl Row {
         if self.has_interior_wrap() { 0 } else { self.display_padding as usize }
     }
 
+    fn ends(&self) -> RowEnds {
+        let text = self.text_end();
+        let with_tabs = text.max(self.tab_extent());
+        RowEnds { text, with_tabs, with_wrap: with_tabs.max(usize::from(self.wrapped_columns)) }
+    }
+
     fn recording_end(&self, continues: bool) -> usize {
-        let end = self.text_end().max(self.tab_extent());
-        if continues { end.max(usize::from(self.wrapped_columns)) } else { end }
+        let ends = self.ends();
+        if continues { ends.with_wrap } else { ends.with_tabs }
+    }
+
+    // When a margin retires only the suffix, count the intervening spaces
+    // with the same rules as capture, skipping every occupied tab span.
+    fn add_recording_gaps(&self, spacing: &mut TerminalSpacing) {
+        let mut count = |start: usize, end: usize| {
+            let cells = &self.cells[start.min(self.cells.len())..end.min(self.cells.len())];
+            spacing.gap += end - start - cells.len();
+            for &cell in cells {
+                if cell.contributes_gap() { spacing.add_blank(Some(cell)); }
+            }
+        };
+        let mut start = 0;
+        for tab in &self.tabs {
+            count(start, usize::from(tab.start));
+            start = usize::from(tab.end);
+        }
+        count(start, self.recording_end(true));
     }
 
     fn shift_reaches_body(&self, column: usize, content_end: usize) -> bool {
@@ -1980,10 +2224,14 @@ impl Row {
         self.cells.get(column + 1).map_or(false, |cell| cell.width == -1 && cell.origin == CellOrigin::CoveredSpace)
     }
 
+    fn reflow_cell_end(&self) -> usize {
+        // Repainting can leave allocated blanks even after a color reset.
+        // Keep received spaces and positions established by edits, tabs or wraps.
+        self.cells.iter().rposition(CellView::anchors_reflow).map_or(0, |index| index + 1)
+    }
+
     fn reflow_columns(&self) -> usize {
-        self.cells.len().max(self.tab_extent())
-            .max(self.last_format_column())
-            .max(usize::from(self.wrapped_columns))
+        self.reflow_cell_end().max(self.ends().with_wrap)
     }
 
     fn graphic_end(&self) -> usize { usize::from(self.graphic_end) }
@@ -1995,9 +2243,8 @@ impl Row {
     }
 
     fn graphics_are_empty_before(&self, column: usize) -> bool {
-        column == 0 || self.graphic_end() == 0 || self.sparse.as_ref().is_some_and(|columns| {
-            columns.occupied.0.iter().enumerate().all(|(i, word)| word & ColumnBits::prefix(column, i) == 0)
-        })
+        column == 0 || self.graphic_end() == 0
+            || self.sparse.as_ref().is_some_and(|columns| columns.occupied.is_empty_before(column))
     }
 
     fn sparse_columns(&mut self) -> &mut RowColumns {
@@ -2005,6 +2252,7 @@ impl Row {
         self.sparse.get_or_insert_with(|| Box::new(RowColumns {
             occupied: ColumnBits::dense(end),
             retained_blanks: ColumnBits::dense(0),
+            erased_background: ColumnBits::dense(0),
         }))
     }
 
@@ -2037,6 +2285,7 @@ impl Row {
         let columns = self.sparse_columns();
         columns.occupied.paint(removed, false);
         columns.occupied.paint(written.clone(), true);
+        columns.erased_background.paint(written.clone(), false);
         columns.retained_blanks.paint(written, false);
         self.graphic_end = columns.occupied.end();
     }
@@ -2061,12 +2310,12 @@ impl Row {
         cell.anchors_wrap_padding = anchored;
     }
 
-    fn clip_cells(&mut self, columns: usize) -> bool {
+    fn clip_cells(&mut self, columns: usize, erase: Style) -> bool {
         if self.cells.len() <= columns { return false; }
         let clips_wide = self.cells[columns].width == -1;
         if clips_wide {
             self.set_wrap_anchor(columns - 1, false);
-            self.cells[columns - 1] = CellView::blank(Style::default());
+            self.cells[columns - 1] = CellView::blank(erase);
         }
         let end = columns - usize::from(clips_wide);
         if self.graphic_end() > end {
@@ -2080,6 +2329,9 @@ impl Row {
         self.cells.truncate(columns);
         if let Some(bits) = &mut self.sparse {
             bits.retained_blanks.paint(columns..MAX_COLUMNS, false);
+            // Cell shifts always have a paint index. Clipping the alternate
+            // screen during resize must not allocate one.
+            if clips_wide { bits.erased_background.paint(end..columns, true); }
         }
         if clips_wide { self.refresh_retained_blanks(end..columns); }
         clips_wide
@@ -2244,15 +2496,16 @@ impl Row {
 
     fn continuation(&self) -> RowContinuation {
         let stored = if self.positions.is_empty() { self.plain.len() } else { self.positions.len() };
-        self.continuation_after(self.history_text().len(), stored - self.history_padding())
+        self.continuation_after(self.history_text().len(), stored - self.history_padding(), self.plain.len())
     }
 
-    fn continuation_after(&self, utf16: usize, stored: usize) -> RowContinuation {
+    fn continuation_after(&self, utf16: usize, stored: usize, display_utf16: usize) -> RowContinuation {
         if !self.soft { return RowContinuation::HardBreak; }
         RowContinuation::SoftWrap(LogicalPosition {
             id: self.logical.id,
             utf16: self.logical.utf16 + utf16 as i64,
             stored: self.logical.stored + stored as i64,
+            display_utf16: self.logical.display_utf16 + display_utf16 as i64,
         })
     }
 
@@ -2269,7 +2522,10 @@ impl Row {
             utf16 = utf16 - width + self.text(*cell).len();
             stored = stored - width + 1;
         }
-        self.continuation_after(utf16, stored)
+        // Retirement can precede materialization of the row's display text.
+        // Count the selectable spaces beyond its history text without a copy.
+        let padding = self.display_blank_extent().saturating_sub(blanks);
+        self.continuation_after(utf16, stored, utf16 + padding)
     }
 
     fn start_after(&mut self, prior: RowContinuation) {
@@ -2286,9 +2542,18 @@ impl Row {
         *previous = Some(self.continuation());
     }
 
+    fn expose_tabs_at_wrap(&mut self) {
+        // A soft row displays every tab span, including those before the
+        // margin. Erasing later input can leave any of them at the end.
+        for tab in &mut self.tabs {
+            tab.expanded_at_wrap = true;
+        }
+    }
+
     fn wrap(&mut self, column: usize, stamp: i64) -> RowAdvance {
         // A wide glyph can wrap before a write reaches the addressed cell.
         // The intervening blanks then become visible on the outgoing row.
+        self.expose_tabs_at_wrap();
         let previous = self.history_gap_end();
         let transition = self.advance(true, column);
         self.stamp_history_gap(previous, self.history_gap_end(), stamp);
@@ -2303,26 +2568,22 @@ impl Row {
     }
 
     fn advance(&mut self, soft: bool, column: usize) -> RowAdvance {
-        if self.state & FORMAT_WRAP != 0 { self.state |= ROW_DIRTY; }
-        self.state &= !(ERASED_WRAP | TRAILING_WRAP | FORMAT_WRAP);
-        if self.soft != soft {
-            self.soft = soft;
-            self.revision += 1;
-            if !soft { self.trim_recording_wrap(); }
-        }
+        let previous = self.wrap_display_extent();
+        self.restored_wrap = false;
+        self.tail = if soft { HistoryTail::Graphic } else { HistoryTail::End };
+        self.state &= !ERASED_WRAP;
+        if self.soft && !soft { self.trim_recording_wrap(); }
+        self.soft = soft;
         self.display_wrap_columns = if soft { column.max(self.recording_end(false)) as u16 } else { 0 };
         if soft {
-            let columns = self.display_wrap_columns;
-            if self.wrapped_columns != columns {
-                self.wrapped_columns = columns;
-                self.state |= ROW_DIRTY;
-            }
-            let column = usize::from(columns);
+            self.wrapped_columns = self.display_wrap_columns;
+            let column = usize::from(self.display_wrap_columns);
             let keep_formats = self.format_views().last().map_or(false, |mark| mark.column as usize == column);
             if keep_formats {
                 self.formats.as_mut().unwrap().attach_wrap_boundary(column);
             }
         }
+        self.update_wrap_display(previous);
         RowAdvance {
             row_id: self.id,
             continuation: self.retiring_continuation(),
@@ -2333,8 +2594,11 @@ impl Row {
         // Reflow can split an erased interval across several rows. Restoring
         // its physical width can expose more spaces than the tail change did.
         let previous = self.history_gap_end();
+        self.anchor_erased_gap(usize::from(self.display_wrap_columns));
+        self.restored_wrap = true;
         self.wrapped_columns = self.display_wrap_columns;
-        self.state &= !(ERASED_WRAP | TRAILING_WRAP);
+        self.state &= !ERASED_WRAP;
+        if !self.has_interior_wrap() { self.tail = HistoryTail::Graphic; }
         self.stamp_history_gap(previous, self.display_blank_extent(), stamp);
         self.invalidate();
     }
@@ -2343,9 +2607,12 @@ impl Row {
         self.soft && self.state & ERASED_WRAP != 0
     }
 
-    fn erase_wrap_suffix(&mut self) {
+    fn erase_wrap_suffix(&mut self, erase_following: bool) {
         if self.soft {
-            if !self.has_text_content() { self.trim_recording_wrap(); }
+            self.restored_wrap = false;
+            // ED 1 can erase the whole row but leave its continuation in
+            // place. Its recorded width still separates the surviving items.
+            if erase_following && !self.has_text_content() { self.trim_recording_wrap(); }
             self.state |= ERASED_WRAP | ROW_DIRTY;
         }
     }
@@ -2674,7 +2941,8 @@ enum WrapAfterErase {
 struct RowErase {
     requested: Range<usize>,
     glyph: Range<usize>,
-    revision: (i64, u64),
+    content_revision: i64,
+    tab_revision: u64,
     extent: u16,
     starts_line: bool,
     next: WrapContinuation,
@@ -3178,7 +3446,7 @@ impl Model {
     fn update_accounting(&mut self) {
         self.invalidate_prepared();
         let (owned, cells) = self.storage();
-        self.set_accounting(owned, cells * (64 - size_of::<CellView>() as u64));
+        self.set_accounting(owned, cells * (CELL_QUOTA_BYTES - size_of::<CellView>()) as u64);
     }
     fn set_accounting(&mut self, owned: u64, cell_overhead: u64) {
         account(self.accounted, owned);
@@ -3194,7 +3462,7 @@ impl Model {
             unsupported: self.unsupported,
             owned_bytes: self.accounted,
             peak_owned_bytes: self.peak_owned,
-            rows: (self.history.len() + self.screen.len()) as u64,
+            rows: (self.history.len() + Row::displayed_rows(&self.screen)) as u64,
         }
     }
     pub fn effects(&self) -> Effects {
@@ -3464,7 +3732,7 @@ impl Model {
         let rows = rows.min(self.retained);
         let staged = self.quota + size_of::<crate::ResizePlan>() as u64;
         let resize = NormalResize::between((self.columns, self.screen_rows), (columns, rows),
-            self.history.len(), self.screen.len());
+            self.history.len(), Row::used_rows(&self.screen));
         let (required, page) = match resize {
             NormalResize::Unchanged => (staged, ResizePage::Unchanged),
             _ if self.parked.is_some() => (staged, ResizePage::Alternate),
@@ -3515,7 +3783,8 @@ impl Model {
         } else {
             0
         };
-        growth(placement.visible, screen.capacity()) as u64
+        growth(screen.len() + placement.returned, screen.capacity()) as u64
+            + reflow::height_background_growth(screen, placement)
             + growth(placement.archived, self.history.capacity()) as u64 + index_growth
     }
 
@@ -3523,18 +3792,27 @@ impl Model {
         let cursor = self.reflow_cursor();
         let cluster = self.reflow_cluster();
         let saved_cursor = self.saved.normal.position.resolve(&self.history);
-        let HeightPlacement { into_history, returned, .. } = placement;
+        let HeightPlacement { into_history, returned, visible, .. } = placement;
+        // Keep the original page paint until the incoming rows are in place.
+        self.screen.truncate(rows.max(Row::used_rows(&self.screen)));
         let index_is_current = self.history.index_is_current();
         // Reserve the final destination while its old buffer is still
         // charged. Intermediate growth can exceed the resize reservation.
         if into_history != 0 { Row::mark_history_tails(&mut self.screen); }
         self.screen.reserve(returned);
         self.history.reserve_rows(into_history);
+        for _ in 0..returned {
+            self.screen.push_front(self.history.pop_back().unwrap());
+        }
+        if placement.moves_rows() {
+            reflow::retain_height_background(&mut self.screen, placement, self.columns);
+        }
         for _ in 0..into_history {
             self.history.push(self.screen.pop_front().unwrap());
         }
-        for _ in 0..returned {
-            self.screen.push_front(self.history.pop_back().unwrap());
+        // Display-only rows that still fit stay at their page coordinates.
+        if returned != 0 {
+            self.screen.drain(visible..(visible + returned).min(self.screen.len()));
         }
         if index_is_current {
             self.history.index_rows(into_history);
@@ -3629,7 +3907,9 @@ impl Model {
     fn apply_reflow(&mut self, mut planned: reflow::Reflow, columns: usize, rows: usize) {
         let first = planned.rows.len().saturating_sub(rows);
         self.history.reflow_joins(&self.screen, &planned.rows);
-        self.screen = planned.rows.split_off(first);
+        let mut screen = planned.rows.split_off(first);
+        reflow::retain_page_background(&self.screen, &mut screen, columns, rows);
+        self.screen = screen;
         self.history.replace(planned.rows);
         if planned.terminal.refused {
             self.terminal_log.refuse();
@@ -3649,7 +3929,7 @@ impl Model {
         self.screen.truncate(rows);
         for (index, row) in self.screen.iter_mut().enumerate() {
             if old_columns == columns && !(truncated && index + 1 == rows && row.soft) { continue; }
-            row.clip_cells(columns);
+            row.clip_cells(columns, Style::default());
             row.tabs.retain_mut(|tab| tab.resize_alternate(columns as u16));
             row.retain_formats(|mark| mark.column as usize <= columns);
             row.soft = false;
@@ -3824,7 +4104,7 @@ impl Model {
         let alternate = self.parked.is_some();
         let capture = TerminalCapture { alternate, action };
         let retiring = matches!(action, CaptureAction::Retire);
-        let spacing_continues = self.terminal_log.state.spacing.line.is_some();
+        let spacing_continues = self.terminal_log.has_pending_spacing();
         if !alternate {
             let buffer = &mut self.terminal_log;
             self.history.edit_terminal_pending(history_rows, spacing_continues, |row, line| {
@@ -3843,10 +4123,7 @@ impl Model {
                 let spacing = &mut self.terminal_log.state.spacing;
                 if spacing.line == Some(first_line) && self.screen.range(..screen_rows.start).all(|row| row.soft) {
                     for row in self.screen.range(..screen_rows.start) {
-                        let end = row.recording_end(true);
-                        let glyphs = row.cells.iter().take(end).filter(|cell| cell.width != 0).count();
-                        let tabs: usize = row.tabs.iter().map(|tab| usize::from(tab.end - tab.start)).sum();
-                        spacing.gap += end - glyphs - tabs;
+                        row.add_recording_gaps(spacing);
                     }
                 }
                 self.collect_tab_before_margin(self.history.len() + screen_rows.start, first_line);
@@ -3895,7 +4172,7 @@ impl Model {
 
     fn collect_intact_tab_suffix(&mut self, next: usize, retiring: bool) {
         let state = &self.terminal_log.state;
-        if let (Some(tab), Some(line), 0) = (state.pending_tab, state.spacing.line, state.spacing.gap) {
+        if let (Some(tab), Some(line), 0) = (state.pending_tab, state.spacing.line, state.spacing.gap + state.spacing.exposed) {
             if let Some(end) = self.intact_tab_suffix_end(next, tab.origin, tab.columns) {
                 for index in next..end {
                     self.collect_tab_fragment(index, self.normal_row(index).tabs[0], line, retiring);
@@ -3962,6 +4239,9 @@ impl TerminalLog {
                         if retiring { *flags |= RETIRING_FORMAT; }
                     }
                     if submit {
+                        if row.format_flags(mark_index) & ANCHORS_EXPOSED_PADDING == 0 {
+                            self.state.spacing.exposed = 0;
+                        }
                         self.start_body(line);
                         self.terminal_mark(tab, at);
                     }
@@ -3982,7 +4262,9 @@ impl TerminalLog {
                 if !alternate && cell.glyph_flags & CellView::UNWRITTEN == 0 { continue; }
                 row.cells[at].glyph_flags = cell.glyph_flags & !CellView::UNWRITTEN | disposition;
             } else {
-                if at < extent && self.state.spacing.line.is_some() && cell.map_or(true, |c| c.width == 0) { self.state.spacing.gap += 1; }
+                if at < extent && self.has_pending_spacing() && cell.is_none_or(CellView::contributes_gap) {
+                    self.state.spacing.add_blank(cell);
+                }
                 continue;
             }
             if !submit { continue; }
@@ -4026,11 +4308,11 @@ impl Model {
             self.terminal_log.collect_columns(row, wrap_line, TerminalCapture::RETIRE, 0..usize::MAX);
             // Only the post-update selection can join the new glyph at the
             // wrap position. Keep the pre-scroll suffix's original boundary.
-            let content_end = row.recording_end(false);
-            let old_end = if row.soft { content_end.max(usize::from(row.wrapped_columns)) } else { content_end };
+            let RowEnds { with_tabs: content_end, with_wrap, .. } = row.ends();
+            let old_end = if row.soft { with_wrap } else { content_end };
             let new_end = content_end.max(self.column);
             let spacing = &mut self.terminal_log.state.spacing;
-            let wrap_spacing = TerminalSpacing { line: spacing.line,
+            let wrap_spacing = TerminalSpacing { line: spacing.line, exposed: spacing.exposed,
                 gap: spacing.gap.saturating_sub(old_end.saturating_sub(new_end)) + new_end.saturating_sub(old_end) };
             if !row.soft { *spacing = TerminalSpacing::default(); }
             self.collect_intact_tab_suffix(archived + bottom + 1, true);
@@ -4276,6 +4558,10 @@ impl Model {
                 self.ensure_cursor();
                 let recording = self.recording_terminal() && self.parked.is_none();
                 let wrote_tab = self.screen[self.cursor_row].add_tab(self.column, next, recording);
+                if wrote_tab {
+                    self.restore_projected_prefix();
+                    self.mark_preceding_gap_interior();
+                }
                 if recording && wrote_tab { self.check_terminal_threshold(next - self.column); }
                 self.column = next;
             }
@@ -4297,18 +4583,42 @@ impl Model {
         }
         Ok(())
     }
+    fn format_placement(&self, column: usize) -> FormatPlacement {
+        let row = &self.screen[self.cursor_row];
+        if self.wrap_pending || column != 0 && row.soft && column == usize::from(row.wrapped_columns) {
+            return FormatPlacement::Preceding;
+        }
+        if column != 0 { return FormatPlacement::Positioned; }
+        self.format_at_row_start(FormatOrigin::Received)
+    }
+
+    fn format_at_row_start(&self, origin: FormatOrigin) -> FormatPlacement {
+        let previous = match self.cursor_row {
+            0 if self.parked.is_some() => None,
+            0 => self.history.back(),
+            index => self.screen.get(index - 1),
+        };
+        let preserves_gap = previous.is_some_and(|row| row.anchors_following_format(origin));
+        if self.screen[self.cursor_row].erased_wrap() || preserves_gap {
+            FormatPlacement::Positioned
+        } else {
+            FormatPlacement::RowStart
+        }
+    }
+
     fn print(&mut self, source: &mut Stream, c: u32) -> Result<(), i32> {
         source.previous.push(&self.unicode, c);
         if c == 0xfeff {
             self.clear_cluster_and_projected_cursor();
             self.ensure_cursor();
             let recording = self.recording_terminal() && self.parked.is_none();
-            let row = &mut self.screen[self.cursor_row];
             let column = self.column + self.wrap_pending as usize;
-            let preceding = self.wrap_pending || column != 0 && row.soft && column == usize::from(row.wrapped_columns);
+            let placement = self.format_placement(column);
+            let row = &mut self.screen[self.cursor_row];
             let first_item = !row.has_history_content();
-            row.receive_format(column, self.content_stamp, preceding, recording)?;
+            row.receive_format(column, self.content_stamp, placement, recording)?;
             if first_item { self.mark_preceding_gap_interior(); }
+            self.restore_projected_prefix();
             if recording { self.check_terminal_threshold(0); }
             return Ok(());
         }
@@ -4396,13 +4706,15 @@ impl Model {
         }
     }
 
-    fn restore_interior_wraps(&mut self, changed: bool) {
-        let current = self.history.len() + self.cursor_row;
-        if !changed || current == 0 || self.cursor_row == 0 && !self.history.has_erased_wraps() {
-            return;
+    fn restore_projected_prefix(&mut self) {
+        // A new tab or mark can occupy padding once reserved for a different
+        // mark. Its addressed gap can begin several fragments earlier.
+        if self.screen[self.cursor_row].state & PROJECTED_ERASE != 0 {
+            self.restore_preceding_wraps(self.history.len() + self.cursor_row);
         }
-        // A later glyph makes the whole preceding gap interior, including
-        // rows crossed by a tab or an early wrap before a wide glyph.
+    }
+
+    fn restore_preceding_wraps(&mut self, current: usize) {
         if self.parked.is_none() {
             let first = if self.history.has_erased_wraps() { 0 } else { self.history.len() };
             for index in (first..current).rev() {
@@ -4416,6 +4728,14 @@ impl Model {
                 if anchored { break; }
             }
         }
+    }
+
+    fn restore_interior_wraps(&mut self, changed: bool) {
+        let current = self.history.len() + self.cursor_row;
+        if !changed || current == 0 || self.cursor_row == 0 && !self.history.has_erased_wraps() {
+            return;
+        }
+        self.restore_preceding_wraps(current);
         // Every newly received continuation item owns the preceding projection,
         // even if another item already promoted it. Erasing that other item
         // must not release the columns still needed by this one.
@@ -4544,10 +4864,28 @@ impl Model {
         }
     }
     fn ensure_cursor(&mut self) {
-        while self.screen.len() <= self.cursor_row {
+        if self.screen.get(self.cursor_row).is_some_and(Row::used) { return; }
+        self.use_rows_through(self.cursor_row);
+        self.retire();
+    }
+
+    // Editing an unused part of the page can change its paint without
+    // producing a line of text or displacing a row of retained history.
+    fn ensure_page_rows(&mut self, count: usize) {
+        while self.screen.len() < count {
+            let row = self.new_row().into_display_only();
+            self.screen.push_back(row);
+        }
+    }
+
+    fn use_rows_through(&mut self, index: usize) {
+        for row in self.screen.iter_mut().take(index + 1).rev() {
+            if row.used() { break; }
+            row.mark_used();
+        }
+        while self.screen.len() <= index {
             let row = self.new_row();
             self.screen.push_back(row);
-            self.retire();
         }
     }
     fn advance(&mut self, soft: bool) {
@@ -4609,15 +4947,12 @@ impl Model {
         if matches!(self.cluster_location, ClusterLocation::Screen(_)) {
             self.cluster_location = ClusterLocation::None;
         }
-        while self.screen.len() <= bottom {
-            let row = self.new_row();
-            self.screen.push_back(row);
-        }
+        self.use_rows_through(bottom);
         let count = count.min(bottom - top + 1);
         if normal && (shift == RowShift::Scroll || archives_rows) && self.recording_terminal() {
             let archived = self.history.len();
             let displaced = if archives_rows {
-                0..(archived + self.screen.len() + count).saturating_sub(self.retained)
+                0..(archived + Row::used_rows(&self.screen) + count).saturating_sub(self.retained)
             } else {
                 let rows = displaced_rows(top, bottom, count, down);
                 archived + rows.start..archived + rows.end
@@ -4631,7 +4966,8 @@ impl Model {
                 let preceding = self.history.len() + top - 1;
                 self.edit_retained_row(preceding, |row| row.hard_break(stamp));
                 if top == 0 && !self.history[preceding].has_history_content() {
-                    self.history.update_tail(preceding, HistoryTail::End, self.content_stamp);
+                    let follows = self.history[preceding].history_start();
+                    self.history.update_tail(preceding, follows, self.content_stamp);
                 }
             }
             if let Some(row) = edges.cut_inside { self.screen[row].hard_break(stamp); }
@@ -4643,7 +4979,8 @@ impl Model {
                 self.archived_during_operation += 1;
             }
             let mut row = self.new_row();
-            row.erase(0, self.columns, self.style.erase(), self.content_stamp);
+            // A scroll exposes fresh space without an explicit page erase.
+            row.erase_glyphs(0..self.columns, self.style.erase(), self.content_stamp, None, true);
             self.screen.insert(if down { top } else { bottom }, row);
             self.retire();
         }
@@ -4683,7 +5020,7 @@ impl Model {
         if self.parked.is_some() {
             return;
         }
-        while self.history.len() + self.screen.len() > self.retained {
+        while self.history.len() + Row::used_rows(&self.screen) > self.retained {
             if self.history.is_empty() {
                 break;
             }
@@ -4892,36 +5229,24 @@ impl Model {
             }
             Edit::EraseRow(range) => {
                 self.clear_cluster_and_projected_cursor();
-                self.ensure_cursor();
-                let (start, end) = range.columns(self.column, self.columns);
+                self.ensure_page_rows(self.cursor_row + 1);
+                let (start, end) = range.bounds(self.column, self.columns);
                 self.erase_recording_cells(start, end);
                 return;
             }
-            Edit::EraseScreen(EraseRange::All) => {
-                self.clear_cluster_and_projected_cursor();
-                while self.screen.len() < self.screen_rows {
-                    let row = self.new_row();
-                    self.screen.push_back(row);
-                }
-                for row in &mut self.screen {
-                    row.erase(0, self.columns, self.style.erase(), self.content_stamp);
-                    row.erase_wrap_suffix();
-                }
-                self.update_history_tails(0..self.screen.len());
-                return;
-            }
             Edit::EraseScreen(range) => {
-                let first = if range == EraseRange::After { self.cursor_row } else { 0 };
-                self.ensure_cursor();
-                let last = if range == EraseRange::Before { self.cursor_row + 1 } else { self.screen.len() };
-                for (offset, row) in self.screen.range_mut(first..last).enumerate() {
-                    let (start, end) = if first + offset == self.cursor_row {
-                        range.columns(self.column, self.columns)
+                let (first, last) = range.bounds(self.cursor_row, self.screen_rows);
+                let style = self.style.erase();
+                self.ensure_page_rows(last);
+                for index in first..last {
+                    let (start, end) = if index == self.cursor_row {
+                        range.bounds(self.column, self.columns)
                     } else {
                         (0, self.columns)
                     };
-                    row.erase(start, end, self.style.erase(), self.content_stamp);
-                    if range == EraseRange::After { row.erase_wrap_suffix(); }
+                    let row = &mut self.screen[index];
+                    row.erase_page_columns(start..end, self.columns, style, self.content_stamp,
+                        range != EraseRange::Before);
                 }
                 self.update_history_tails(first..last);
             }
@@ -4933,12 +5258,12 @@ impl Model {
                 return;
             }
             Edit::EraseCells(count) => {
-                self.ensure_cursor();
+                self.ensure_page_rows(self.cursor_row + 1);
                 let end = self.column + count.min(self.columns - self.column);
                 self.erase_recording_cells(self.column, end);
             }
             Edit::ShiftCells { count, insert } => {
-                self.ensure_cursor();
+                self.ensure_page_rows(self.cursor_row + 1);
                 let row = &self.screen[self.cursor_row];
                 let wrap_extent = row.wrapped_columns.max(row.recorded_wrap_padding.end);
                 let shifts_promoted_gap = row.soft && row.promoted_wrap_padding() && self.column < row.text_end()
@@ -5068,11 +5393,12 @@ impl Model {
 
     fn snapshot_extent(&self) -> (usize, usize) {
         let history = if self.parked.is_none() { self.history.len() } else { 0 };
+        let displayed = Row::displayed_rows(&self.screen);
         let empty = history == 0
-            && self.screen.len() == 1
+            && displayed == 1
             && self.screen[0].cells.is_empty()
             && !self.screen[0].contains_recordable_text();
-        (history, if empty { 0 } else { self.screen.len() })
+        (history, if empty { 0 } else { displayed })
     }
 
     fn snapshot_rows(&self) -> impl Iterator<Item = &Row> {
@@ -5133,6 +5459,9 @@ impl Model {
         Ok(SnapshotView {
             rows: self.view_rows.as_ptr(),
             row_count: self.view_rows.len() as u32,
+            retired_display_units: if self.parked.is_none() && !self.view_rows.is_empty() {
+                self.normal_row(0).logical.display_utf16
+            } else { 0 },
             cursor_row: (history_size + self.cursor_row) as i32,
             cursor_column: self.column as i32,
             columns: self.columns as i32,
@@ -5271,7 +5600,8 @@ impl Model {
         let erase = RowErase {
             requested: requested_start..requested_end,
             glyph: row.glyph_columns(requested_start, requested_end),
-            revision: (row.content_revision, row.tab_revision),
+            content_revision: row.content_revision,
+            tab_revision: row.tab_revision,
             extent,
             starts_line,
             next: WrapContinuation::from_row(self.screen.get(self.cursor_row + 1)),
@@ -5289,7 +5619,7 @@ impl Model {
                 .skip(usize::from(row.recorded_wrap_padding.start)).rev().any(|cell| cell.width > 0);
         self.screen[self.cursor_row].positioned_wrap_anchors.set_retains_following(inherited_position);
         self.apply_recording_erase(&erase);
-        self.update_positioned_space_after_edit(erase.revision.0, erase.glyph);
+        self.update_positioned_space_after_edit(erase.content_revision, erase.glyph);
         if retained_following_position && self.screen[self.cursor_row].soft {
             let row = &mut self.screen[self.cursor_row];
             row.wrapped_columns = row.wrapped_columns.max(extent);
@@ -5320,12 +5650,14 @@ impl Model {
         } else { false };
         let shift = CellShift { start: self.column, count: width, columns: self.columns, insert };
         self.history.shift_joins(row, shift);
+        let row_start = self.format_at_row_start(FormatOrigin::Shifted);
         self.screen[self.cursor_row].shift_cells(
             shift,
             content_end,
             self.style.erase(),
             self.content_stamp,
             unpositioned_tail,
+            row_start,
         );
     }
 
@@ -5391,7 +5723,7 @@ impl Model {
     }
     fn parked_resize(&self, page: &Page) -> NormalResize {
         NormalResize::between((page.columns, page.rows), (self.columns, self.screen_rows),
-            self.history.len(), page.screen.len())
+            self.history.len(), Row::used_rows(&page.screen))
     }
 
     // Only the selected page can receive a mark. A parked normal page
@@ -5491,8 +5823,8 @@ impl Model {
             } else {
                 0
             };
-            // Include the viewport, replacements from partial scrolls and
-            // each scroll that can add a row to retained history.
+            // ED can paint the entire viewport, including unopened rows.
+            // Also cover partial scrolls and rows added to retained history.
             let extra_rows = bytes + row_moves + screen_changes + 1;
             let row_growth = (self.screen_rows as u64 + extra_rows)
                 * (self.columns as u64 * 80 + size_of::<Row>() as u64 + 128 + size_of::<RowColumns>() as u64) * 2;
@@ -5578,6 +5910,7 @@ fn view(r: &Row) -> RowView {
         text_length: r.plain.len() as u32,
         cell_text_length: r.arena.len() as u32,
         soft_wrap: r.soft as u32,
+        display_only: u32::from(!r.used()),
     }
 }
 
@@ -6258,11 +6591,11 @@ enum EraseRange {
 }
 
 impl EraseRange {
-    fn columns(self, cursor: usize, columns: usize) -> (usize, usize) {
+    fn bounds(self, cursor: usize, limit: usize) -> (usize, usize) {
         match self {
-            Self::After => (cursor, columns),
+            Self::After => (cursor, limit),
             Self::Before => (0, cursor + 1),
-            Self::All => (0, columns),
+            Self::All => (0, limit),
         }
     }
 }

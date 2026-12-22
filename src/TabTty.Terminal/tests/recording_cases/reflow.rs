@@ -1,4 +1,302 @@
 use super::*;
+use crate::formats::ERASE_BACKGROUNDS;
+
+struct ErasedPage {
+    input: String,
+    text: String,
+}
+
+impl ErasedPage {
+    fn backgrounds() -> impl Iterator<Item = Self> {
+        ERASE_BACKGROUNDS.into_iter().map(|(color, sgr)| Self {
+            input: format!("{color}\x1b[2J\x1b[m"),
+            text: format!("{sgr}!![[ED:2]]!!!![[SGR]]!!"),
+        })
+    }
+
+    fn with_mark(mut self) -> Self {
+        self.input.push_str("\x1b[8G\u{feff}");
+        self.text.push_str("!![[CHA:8]]!!\u{feff}");
+        self
+    }
+
+    fn steps(&self) -> [Step<'_>; 2] {
+        [verbatim("AAAAAAAAAAAAAAAAAAAAAAAAA", ""), receive(self.input.as_bytes(), &self.text, "")]
+    }
+}
+
+#[test]
+fn replacing_a_mark_after_reflow_preserves_its_gap_when_the_prefix_is_deleted() {
+    run(&[
+        verbatim("AAAAAAAAAAAAA", ""),
+        receive("\x1b[1;2H\x1b[J\x1b[2;3H\u{feff}".as_bytes(),
+            "!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:2;3]]!!\u{feff}", ""),
+        Resize(5, 3, ""),
+        receive("\x1b[3;1HX\u{feff}\r\x1b[P".as_bytes(), "!![[CUP:3;1]]!!X\u{feff}\r!![[DCH]]!!", ""),
+        Resize(4, 3, ""),
+        Resize(2, 3, ""),
+        Stop("", "AAAAA     \u{feff}"),
+    ], &[
+        (4, 3, 100, &[0, 1, 2, 3, 6]),
+        (4, 3, 100, &[0, 1, 2, 3, 4, 5, 2, 6]),
+    ]);
+}
+
+#[test]
+fn deleting_the_glyph_before_a_mark_keeps_the_restored_wraps() {
+    for (color, sgr) in ERASE_BACKGROUNDS {
+        let input = format!("{color}\x1b[2J\x1b[2G\u{feff}\x1b[3;1HX\r\x1b[P");
+        let text = format!("{sgr}!![[ED:2]]!!!![[CHA:2]]!!\u{feff}!![[CUP:3;1]]!!X\r!![[DCH]]!!");
+        run(&[
+            verbatim("AAAAAAAAAAAAA", ""),
+            receive(input.as_bytes(), &text, ""),
+            Resize(2, 3, ""),
+            Resize(3, 3, ""),
+            Resize(4, 3, ""),
+            Stop("", "AAAA        \u{feff}"),
+        ], &[
+            (4, 3, 100, &[0, 1, 5]),
+            (4, 3, 100, &[0, 1, 2, 5]),
+            (4, 3, 100, &[0, 1, 3, 5]),
+            (4, 3, 100, &[0, 1, 2, 4, 5]),
+        ]);
+    }
+}
+
+#[test]
+fn deleting_a_glyph_after_reflow_keeps_the_shifted_marks_original_gap() {
+    for page in ErasedPage::backgrounds().map(ErasedPage::with_mark) {
+        let [fill, erase] = page.steps();
+        run(&[
+            fill, erase,
+            Resize(10, 3, ""),
+            receive(b"\x1b[3;1HX\r\x1b[P", "!![[CUP:3;1]]!!X\r!![[DCH]]!!", ""),
+            Resize(4, 3, ""),
+            Resize(9, 3, ""),
+            Stop("", "AAAAAAAA      \u{feff}"),
+        ], &[
+            (8, 3, 100, &[0, 1, 2, 3, 6]),
+            (8, 3, 100, &[0, 1, 2, 3, 4, 6]),
+            (8, 3, 100, &[0, 1, 2, 3, 5, 6]),
+            (8, 3, 100, &[0, 1, 2, 3, 4, 5, 6]),
+        ]);
+    }
+}
+
+#[test]
+fn erasing_the_glyph_after_a_tab_keeps_the_tabs_leading_gap() {
+    for page in ErasedPage::backgrounds() {
+        let [fill, erase] = page.steps();
+        run(&[
+            fill, erase,
+            Resize(16, 3, ""),
+            receive(b"\x1b[2;4H\tX\x1b[2;9H\x1b[J", "!![[CUP:2;4]]!!\tX!![[CUP:2;9]]!!!![[ED]]!!", ""),
+            Resize(8, 3, ""),
+            Resize(9, 3, ""),
+            Resize(4, 3, ""),
+            Stop("", "AAAAAAAA           \t"),
+        ], &[
+            (8, 3, 100, &[0, 1, 2, 3, 7]),
+            (8, 3, 100, &[0, 1, 2, 3, 4, 7]),
+            (8, 3, 100, &[0, 1, 2, 3, 5, 7]),
+            (8, 3, 100, &[0, 1, 2, 3, 6, 5, 7]),
+            (8, 3, 100, &[0, 1, 2, 3, 4, 2, 7]),
+        ]);
+    }
+}
+
+#[test]
+fn shifting_a_mark_to_column_zero_after_ed_keeps_the_same_gap_as_direct_placement() {
+    for (color, sgr) in ERASE_BACKGROUNDS {
+        let input = format!("AAAAA\x1b[1;2H{color}\x1b[J\x1b[m\x1b[2;2H");
+        let text = format!("AAAAA!![[CUP:1;2]]!!{sgr}!![[ED]]!!!![[SGR]]!!!![[CUP:2;2]]!!");
+        for (edit, marker) in [
+            ("\u{feff}\x1b[D\x1b[P", "\u{feff}!![[CUB]]!!!![[DCH]]!!"),
+            ("\x1b[D\u{feff}", "!![[CUB]]!!\u{feff}"),
+        ] {
+            run(&[
+                receive(input.as_bytes(), &text, ""),
+                receive(edit.as_bytes(), marker, ""),
+                Resize(3, 3, ""),
+                Resize(2, 3, ""),
+                Resize(4, 3, ""),
+                Stop("", "A   \u{feff}"),
+            ], &[
+                (4, 3, 100, &[0, 1, 5]),
+                (4, 3, 100, &[0, 1, 2, 5]),
+                (4, 3, 100, &[0, 1, 3, 4, 5]),
+            ]);
+        }
+    }
+}
+
+#[test]
+fn a_new_item_in_an_erased_wrap_keeps_its_gap_after_the_old_mark_is_removed() {
+    for page in ErasedPage::backgrounds() {
+        let [fill, erase] = page.steps();
+        for (width, column, gap, old_mark) in [
+            (16, 4, 11, false), (16, 4, 11, true),
+            (16, 1, 8, false), (16, 1, 8, true), (22, 4, 17, true),
+        ] {
+            for item in ["X", "\t", "\u{feff}"] {
+                let input = format!("\x1b[2;{column}H{item}\x1b[2;9H\x1b[J");
+                let markers = format!("!![[CUP:2;{column}]]!!{item}!![[CUP:2;9]]!!!![[ED]]!!");
+                let (direct, resized): (&[usize], &[usize]) = if old_mark {
+                    (&[0, 1, 2, 3, 4, 7], &[0, 1, 2, 3, 4, 5, 6, 7])
+                } else {
+                    (&[0, 1, 3, 4, 7], &[0, 1, 3, 4, 5, 6, 7])
+                };
+                run(&[
+                    fill, erase,
+                    receive("\x1b[8G\u{feff}".as_bytes(), "!![[CHA:8]]!!\u{feff}", ""),
+                    Resize(width, 3, ""),
+                    receive(input.as_bytes(), &markers, ""),
+                    Resize(4, 3, ""),
+                    Resize(9, 3, ""),
+                    Stop("", &format!("AAAAAAAA{}{item}", " ".repeat(gap))),
+                ], &[
+                    (8, 3, 100, direct),
+                    (8, 3, 100, resized),
+                ]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tab_addressed_after_reflow_keeps_the_gap_through_narrow_fragments() {
+    for page in ErasedPage::backgrounds() {
+        let [fill, erase] = page.steps();
+        run(&[
+            fill, erase,
+            Resize(9, 3, ""),
+            receive(b"\x1b[2;5H\t", "!![[CUP:2;5]]!!\t", ""),
+            Resize(4, 3, ""),
+            Resize(8, 3, ""),
+            Stop("", "AAAAAAAA    \t"),
+            Resize(16, 3, ""),
+            receive(b"\x1b[1;11H\t\x1b[J", "!![[CUP:1;11]]!!\t!![[ED]]!!", ""),
+            Stop("", "AAAAAAAA  \t"),
+            receive("\x1b[2;4H\u{feff}".as_bytes(), "!![[CUP:2;4]]!!\u{feff}", ""),
+            Stop("", "AAAAAAAA           \u{feff}"),
+            Resize(2, 3, ""),
+        ], &[
+            (8, 3, 100, &[0, 1, 2, 3, 6]),
+            (8, 3, 100, &[0, 1, 2, 3, 4, 6]),
+            (8, 3, 100, &[0, 1, 2, 3, 4, 2, 6]),
+            (8, 3, 100, &[0, 1, 2, 3, 4, 5, 6]),
+            (8, 3, 100, &[0, 1, 7, 8, 9]),
+            (8, 3, 100, &[0, 1, 7, 8, 2, 9]),
+            (8, 3, 100, &[0, 1, 7, 10, 11]),
+            (8, 3, 100, &[0, 1, 7, 10, 5, 11]),
+            (8, 3, 100, &[0, 1, 2, 3, 12, 4, 6]),
+            (8, 3, 100, &[0, 1, 7, 8, 12, 2, 9]),
+            (8, 3, 100, &[0, 1, 7, 10, 12, 4, 11]),
+        ]);
+    }
+}
+
+#[test]
+fn erasing_the_last_column_before_a_mark_on_an_ed_row_keeps_its_gap() {
+    run(&[
+        verbatim("AAAAAAAAAAAAAAAAAAAAAAAAA", ""),
+        receive("\x1b[2;1H\x1b[J\u{feff}\x1b[1;8H\x1b[K".as_bytes(),
+            "!![[CUP:2;1]]!!!![[ED]]!!\u{feff}!![[CUP:1;8]]!!!![[EL]]!!", ""),
+        Resize(16, 3, ""),
+        Stop("", "AAAAAAAAAAAAAAA \u{feff}"),
+    ], &[
+        (8, 3, 100, &[0, 1, 3]),
+        (8, 3, 100, &[0, 1, 2, 3]),
+    ]);
+}
+
+#[test]
+fn a_positioned_mark_after_ed_keeps_only_its_own_gap_across_reflow() {
+    for page in ErasedPage::backgrounds().map(ErasedPage::with_mark) {
+        let [fill, erase] = page.steps();
+        run(&[
+            fill, erase,
+            Resize(7, 3, ""),
+            Resize(9, 3, ""),
+            Resize(16, 3, ""),
+            Stop("", "AAAAAAAA       \u{feff}"),
+            receive(b"\x1b[T", "!![[SD]]!!", "AAAAAAAA       \u{feff}"),
+            Stop("", ""),
+            receive(b"\x1b[1;11HX\x1b[J", "!![[CUP:1;11]]!!X!![[ED]]!!", ""),
+            Stop("", "AAAAAAAA  X"),
+            receive(b"\x1b[1;11H\t\x1b[J", "!![[CUP:1;11]]!!\t!![[ED]]!!", ""),
+            Stop("", "AAAAAAAA  \t"),
+            receive("\x1b[1;11H\u{feff}".as_bytes(), "!![[CUP:1;11]]!!\u{feff}", ""),
+            Stop("", "AAAAAAAA  \u{feff}       \u{feff}"),
+            receive(b"\x1b[1;11HX\x1b[D\x1b[X", "!![[CUP:1;11]]!!X!![[CUB]]!!!![[ECH]]!!", ""),
+        ], &[
+            (8, 3, 100, &[0, 1, 5]),
+            (8, 3, 100, &[0, 1, 2, 5]),
+            (8, 3, 100, &[0, 1, 3, 5]),
+            (8, 3, 100, &[0, 1, 4, 5]),
+            (8, 3, 100, &[0, 1, 2, 3, 4, 5]),
+            (8, 3, 100, &[0, 1, 2, 6, 7]),
+            (8, 3, 100, &[0, 1, 4, 8, 9]),
+            (8, 3, 100, &[0, 1, 4, 8, 2, 9]),
+            (8, 3, 100, &[0, 1, 4, 10, 11]),
+            (8, 3, 100, &[0, 1, 4, 12, 13]),
+            (8, 3, 100, &[0, 1, 4, 14, 5]),
+            (8, 3, 100, &[0, 1, 4, 14, 2, 5]),
+        ]);
+    }
+}
+
+#[test]
+fn an_intact_tab_after_ed_keeps_its_leading_gap_across_reflow() {
+    run(&[
+        verbatim("AAAAAAAAAAAAAAAAAAAAAAAAA", ""),
+        receive(b"\x1b[2J\x1b[1;2H\t\x1b[3;4H", "!![[ED:2]]!!!![[CUP:1;2]]!!\t!![[CUP:3;4]]!!", ""),
+        Resize(9, 3, ""),
+        Resize(8, 3, ""),
+        Stop("", "AAAAAAAA \t"),
+    ], &[
+        (8, 3, 100, &[0, 1, 4]),
+        (8, 3, 100, &[0, 1, 2, 4]),
+        (8, 3, 100, &[0, 1, 2, 3, 4]),
+    ]);
+}
+
+#[test]
+fn a_leading_mark_preserves_the_wrap_after_erasing_to_the_cursor() {
+    run(&[
+        receive("AAAAA\x1b[3;1H\x1b[1J\x1b[HX\x1b[2;1H\u{feff}".as_bytes(),
+            "AAAAA!![[CUP:3;1]]!!!![[ED:1]]!!!![[CUP]]!!X!![[CUP:2;1]]!!\u{feff}", ""),
+        Resize(3, 3, ""),
+        Resize(4, 3, ""),
+        Stop("", "X   \u{feff}"),
+    ], &[
+        (4, 3, 100, &[0, 3]),
+        (4, 3, 100, &[0, 1, 3]),
+        (4, 3, 100, &[0, 1, 2, 3]),
+    ]);
+}
+
+#[test]
+fn a_mark_at_the_next_row_keeps_the_gap_in_a_partly_erased_wrap() {
+    run(&[
+        verbatim("AAAAAAAAAAAAAAAAAAAAAAAAA", ""),
+        receive("\x1b[1;2H\x1b[J\x1b[3;1H\u{feff}".as_bytes(),
+            "!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:3;1]]!!\u{feff}", ""),
+        Resize(3, 3, ""),
+        Resize(16, 3, ""),
+        Stop("", "AAAAAAAAA       \u{feff}"),
+        receive("\x1b[1;2H\x1b[J\x1b[2;1H\u{feff}".as_bytes(),
+            "!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:2;1]]!!\u{feff}", ""),
+        Resize(8, 3, ""),
+        Resize(4, 3, ""),
+    ], &[
+        (8, 3, 100, &[0, 1, 4]),
+        (8, 3, 100, &[0, 1, 2, 4]),
+        (8, 3, 100, &[0, 1, 3, 4]),
+        (8, 3, 100, &[0, 1, 2, 3, 4]),
+        (8, 3, 100, &[0, 5, 2, 6, 7, 3, 4]),
+    ]);
+}
 
 #[test]
 fn a_finalized_gap_does_not_emit_another_lf_after_reflow() {

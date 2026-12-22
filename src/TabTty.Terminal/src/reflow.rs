@@ -58,11 +58,12 @@ struct FormatPreview {
 }
 
 // The first surviving row may follow more empty fragments than fit in
-// scrollback. Keep only the three possible continuations until we know
-// whether that gap ends in a glyph, a format mark, or a hard break.
+// scrollback. Keep the possible continuations until the first surviving
+// row determines the display and history offsets of the retired gap.
 #[derive(Default)]
 struct RetiredPrefix {
     end: Option<RowContinuation>,
+    expanded_tab: Option<RowContinuation>,
     graphic: Option<RowContinuation>,
     format: Option<RowContinuation>,
 }
@@ -71,6 +72,7 @@ impl RetiredPrefix {
     fn before(&self, row: &Row) -> Option<RowContinuation> {
         match row.history_start() {
             HistoryTail::End => self.end,
+            HistoryTail::ExpandedTab => self.expanded_tab,
             HistoryTail::Graphic => self.graphic,
             HistoryTail::Format => self.format,
         }
@@ -88,6 +90,7 @@ impl RetiredPrefix {
         };
         *self = Self {
             end: continuation(HistoryTail::End),
+            expanded_tab: continuation(HistoryTail::ExpandedTab),
             format: continuation(HistoryTail::Format),
             graphic: continuation(HistoryTail::Graphic),
         };
@@ -172,6 +175,7 @@ impl<'a> Builder<'a> {
 
     fn commit_row(&mut self, soft: bool) {
         if soft {
+            self.current.expose_tabs_at_wrap();
             // Keep the gap before later content for as long as this row wraps.
             self.current.display_wrap_columns = self.next as u16;
             // Preserve the display extent of a partially erased wrap.
@@ -183,6 +187,7 @@ impl<'a> Builder<'a> {
             };
         }
         self.current.soft = soft;
+        if soft { self.current.tail = HistoryTail::Graphic; }
         // Only the line identity is known until wrap padding is classified.
         let mut next = if soft { Row::new(next_row_id(), self.columns) } else { Row::new(0, 0) };
         if soft { next.logical = self.current.logical; }
@@ -192,7 +197,7 @@ impl<'a> Builder<'a> {
         if self.result.rows.len() > self.model.retained {
             let mut expired = self.result.rows.pop_front().unwrap();
             self.retired_prefix.retire(&mut expired);
-            if self.model.recording_terminal() && (self.result.terminal.state.spacing.line.is_some() || expired.terminal_pending().1 != 0) {
+            if self.model.recording_terminal() && (self.result.terminal.has_pending_spacing() || expired.terminal_pending().1 != 0) {
                 let line = expired.logical.id;
                 self.result.terminal.collect_row(&mut expired, line, TerminalCapture::SUBMIT);
             }
@@ -264,14 +269,17 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        let live_end = row.recording_end(false);
-        let content_end = if row.soft && !display_before_format {
-            live_end.max(usize::from(row.wrapped_columns))
-        } else { live_end };
+        let RowEnds { text: text_end, with_tabs: live_end, with_wrap } = row.ends();
+        // A surviving tab or format still consumes the restored gap if the
+        // glyph which exposed it was subsequently deleted.
+        let restored = row.restored_wrap && (continues || display_before_format);
+        let content_end = if row.soft && (!display_before_format || restored) { with_wrap } else { live_end };
         // A later glyph can anchor an erased interval across several rows.
         // A trailing format alone still uses the recording projection.
+        // A format on this row owns the columns before it even if an edit
+        // removed the last glyph and a cursor keeps the erased suffix visible.
         let history_end = if source_row < last_graphic { row.history_columns() }
-            else { row.graphic_end() };
+            else { text_end };
         let last_input_space = projects_promoted_suffix && live_end > 0 && row.cells.get(live_end - 1)
             .map_or(false, |cell| cell.width == 1 && row.text(*cell) == [32]);
         let mut marks = row.format_views().iter().enumerate().peekable();
@@ -294,7 +302,7 @@ impl<'a> Builder<'a> {
             content_end.max(if row.promoted_wrap_padding() {
                 usize::from(row.recorded_wrap_padding.end.max(recorded_wrap_padding.end))
             } else { 0 })
-        } else { row.cells.len().max(content_end) };
+        } else { row.reflow_cell_end().max(content_end) };
         // The margin belongs to the outgoing row even if the glyph that
         // caused the early wrap has since been erased.
         let wide_margin = usize::from(row.display_wrap_columns) + 1 == self.source_columns
@@ -375,6 +383,9 @@ impl<'a> Builder<'a> {
                 || display_before_format && column >= content_end
                 || projects_promoted_suffix && row.soft && column >= content_end && column >= live_end
                     && last_input_space && row.recorded_wrap_padding.contains(&(column as u16));
+            // A tab or an addressed mark can expose columns previously kept
+            // only for display. Keep their recorded width across later wraps.
+            let interior = column < live_end || (row.erased_wrap() || restored) && column < content_end;
             if cell.width == 0 {
                 // Promoted columns take part in the current spelling but
                 // can become padding again if the continuation is restored.
@@ -423,6 +434,9 @@ impl<'a> Builder<'a> {
                 self.result.cluster = Some(CellAnchor { row: self.placed, column: self.next });
             }
             let past_wrap = cell.blank.beyond_wrap();
+            // Paint may require a display cell even when no position would
+            // otherwise survive. It cannot create a follower of a tab.
+            let keeps_position = origin != CellOrigin::Ordinary || display_only || cell.anchors_reflow();
             if cell.width > 0 {
                 self.current.write(
                     self.next,
@@ -438,7 +452,7 @@ impl<'a> Builder<'a> {
                     target.blank = source.blank;
                     target.glyph_flags = source.glyph_flags;
                 }
-            } else if origin != CellOrigin::Ordinary || display_only || past_wrap || cell.style() != Style::default() || cell.revision != 0 {
+            } else if keeps_position || cell.revision != 0 || cell.style() != Style::default() {
                 if self.current.cells.len() <= self.next {
                     self.current
                         .cells
@@ -450,11 +464,20 @@ impl<'a> Builder<'a> {
                 target.origin = origin;
                 target.revision = cell.revision;
                 target.blank = cell.blank;
-                if open_tab_tail && row.soft && column >= live_end && cell.width == 0 {
+                if keeps_position && open_tab_tail && row.soft && column >= live_end && cell.width == 0 {
                     target.blank.remember_tab_tail();
                 }
                 if past_wrap { target.blank.remember_wrap(); }
-                target.blank.set_display_only(display_only);
+                target.blank.set_display_only(display_only && !interior);
+                // ED can leave a whole soft wrap solely for cursor placement.
+                // Keep those columns distinct from the gap before a later mark
+                // even if both intervals now share a physical row.
+                if row.erased_wrap() && (continues || display_before_format) && column >= with_wrap {
+                    target.blank.remember_erased_wrap_padding();
+                }
+                if target.blank.erased_wrap_padding() {
+                    self.current.state |= PROJECTED_ERASE | ERASED_WRAP;
+                }
                 if cell.width == 0 && !row.promoted_wrap_padding()
                     && recorded_wrap_padding.contains(&(column as u16)) {
                     received_space_before = false;
@@ -490,14 +513,30 @@ impl<'a> Builder<'a> {
             self.next = next_column;
             // Erased wrap boundaries preserve cursor geometry only.
             // They must not extend the logical line with synthetic spaces.
-            if !continues && column >= history_end && (keep_end || row.erased_wrap() && column >= live_end || self.erased_wrap_end) {
+            if !continues && column >= history_end && column >= live_end
+                && (keep_end || row.erased_wrap() || self.erased_wrap_end) {
                 self.current.state |= ERASED_WRAP;
-            } else if column < history_end || !display_only && column < content_end {
+            } else if column < history_end || interior || !display_only && column < content_end {
                 self.content_columns = self.next;
             }
         }
         for (index, mark) in marks {
             self.copy_format(self.next, mark, row.format_flags(index))?;
+        }
+        // An empty continuation does not displace the paint at the end of
+        // this fragment. A later glyph or format still owns its position.
+        if self.preview.is_none() && !continues && !display_before_format && columns < row.cells.len() {
+            let tail = &row.cells[columns..];
+            let visible = &tail[..tail.len().min(self.columns - self.next)];
+            if let Some(last) = visible.iter().rposition(|cell| cell.background != 0) {
+                let old_end = self.current.cells.len();
+                self.current.cells.resize(self.next, CellView::blank(Style::default()));
+                // Project only the background. A clipped edit or tab slot
+                // cannot gain a logical position from its remaining color.
+                self.current.cells.extend(visible[..=last].iter().map(|cell|
+                    CellView::blank(Style { bg: cell.background, ..Style::default() })));
+                self.current.refresh_retained_blanks(self.next..old_end.max(self.current.cells.len()));
+            }
         }
         let empty_continuation = previous_wrap.filter(|_| position == 0)
             .map(|end| end + 1 == self.source_columns);
@@ -531,7 +570,7 @@ impl<'a> Builder<'a> {
 
 fn project(build: &mut Builder<'_>, screen: &VecDeque<Row>) -> Result<(), i32> {
     let model = build.model;
-    let mut rows = model.history.iter().chain(screen).enumerate().peekable();
+    let mut rows = model.history.iter().chain(screen.iter().take(Row::used_rows(screen))).enumerate().peekable();
     while let Some(&(first_index, first)) = rows.peek() {
         build.start_line(first, first_index);
         // Only later cells and positioned marks anchor a gap. An unpositioned
@@ -587,6 +626,106 @@ pub(super) fn format_capacity(model: &Model, screen: &VecDeque<Row>) -> Result<u
     Ok(MAX_FORMATS_PER_COLUMN - maximum)
 }
 
+// An empty continuation reserves a row for the wrap and saved positions.
+// On a row with content the columns beyond its extent can retain page paint.
+fn unused_start(row: &Row, continuation: bool, columns: usize) -> usize {
+    if !row.used() { return 0; }
+    // An inserted blank can anchor reflow without occupying a text
+    // column. It and any split glyph beside it still carry page paint.
+    let end = row.ends().with_wrap.max(usize::from(row.display_wrap_columns));
+    if end == 0 && continuation { columns } else { end }
+}
+
+struct PagePaint {
+    start: usize,
+    // Only the colored part needs cell storage. Default erases beyond
+    // that boundary are tracked by the row's column index alone.
+    colored_end: usize,
+    end: usize,
+}
+
+fn painted_tail(row: &Row, continuation: bool, columns: usize) -> Option<PagePaint> {
+    let erased = row.sparse.as_ref().map_or(0, |bits| usize::from(bits.erased_background.end()));
+    let stored = columns.min(row.cells.len());
+    if erased == 0 && (stored == 0 || row.cells[stored - 1].width != 0) { return None; }
+    let start = unused_start(row, continuation, columns);
+    let colored_end = (start..stored).rfind(|&column| row.cells[column].background != 0)
+        .map_or(0, |column| column + 1);
+    let end = colored_end.max(erased.min(columns));
+    (start < end).then_some(PagePaint { start, colored_end, end })
+}
+
+impl Row {
+    fn retain_background(&mut self, source: &Row, continuation: bool, columns: usize, paint: PagePaint) {
+        let start = paint.start.max(unused_start(self, continuation, columns));
+        if start >= paint.end { return; }
+        if self.cells.len() < paint.colored_end {
+            self.cells.reserve_exact(paint.colored_end - self.cells.len());
+            self.cells.resize(paint.colored_end, CellView::blank(Style::default()));
+        }
+        let erased = source.sparse.as_ref().map(|bits| &bits.erased_background);
+        for column in start..paint.end.min(self.cells.len()) {
+            // Moved text owns the prefix. The original page paint wins over
+            // the projected tail of a row that moved to this coordinate.
+            let background = source.cells.get(column).map_or(0, |cell| cell.background);
+            if background != 0 || erased.is_some_and(|bits| bits.contains(column)) {
+                self.cells[column].background = background;
+            }
+        }
+        if let Some(erased) = erased {
+            self.sparse_columns().erased_background.overlay(start..paint.end, erased);
+        }
+        self.refresh_retained_blanks(start..paint.end);
+        self.revision += 1;
+    }
+}
+
+pub(super) fn retain_page_background(
+    old: &VecDeque<Row>, screen: &mut VecDeque<Row>, columns: usize, rows: usize,
+) {
+    for (index, row) in old.iter().take(rows).enumerate() {
+        let Some(paint) = painted_tail(row, index > 0 && old[index - 1].soft, columns) else { continue };
+        while screen.len() <= index {
+            screen.push_back(Row::new(next_row_id(), 0).into_page_mask());
+        }
+        if paint.colored_end != 0 { screen[index].mark_displayed(); }
+        let continuation = index > 0 && screen[index - 1].soft;
+        screen[index].retain_background(row, continuation, columns, paint);
+    }
+}
+
+pub(super) fn height_background_growth(screen: &VecDeque<Row>, placement: HeightPlacement) -> u64 {
+    if !placement.moves_rows() { return 0; }
+    screen.iter().take(placement.visible).enumerate().map(|(index, row)| {
+        let Some(paint) = painted_tail(row, index > 0 && screen[index - 1].soft, MAX_COLUMNS)
+            else { return 0 };
+        // Avoid traversing history to predict the capacity of returning rows.
+        let target = (index + placement.into_history).checked_sub(placement.returned)
+            .and_then(|i| screen.get(i));
+        let cells = if target.is_some_and(|row| row.cells.capacity() >= paint.colored_end) { 0 }
+            else { paint.colored_end * CELL_QUOTA_BYTES };
+        let sparse = if target.is_some_and(|row| row.sparse.is_some()) { 0 }
+            else { size_of::<RowColumns>() };
+        (cells + sparse) as u64
+    }).sum()
+}
+
+pub(super) fn retain_height_background(screen: &mut VecDeque<Row>, placement: HeightPlacement, columns: usize) {
+    // Both pages share the deque between returning rows and archiving rows.
+    // Process overlapping coordinates in the direction that keeps sources intact.
+    let count = placement.visible.min(screen.len() - placement.returned);
+    for step in 0..count {
+        let index = if placement.returned == 0 { count - 1 - step } else { step };
+        let from = index + placement.returned;
+        let to = index + placement.into_history;
+        let Some(paint) = painted_tail(&screen[from], index > 0 && screen[from - 1].soft, columns)
+            else { continue };
+        let continuation = index > 0 && screen[to - 1].soft;
+        let [source, target] = screen.make_contiguous().get_disjoint_mut([from, to]).unwrap();
+        target.retain_background(source, continuation, columns, paint);
+    }
+}
+
 pub(super) fn normal(
     model: &Model,
     screen: &VecDeque<Row>,
@@ -604,7 +743,7 @@ pub(super) fn normal(
         row.prepare_position(&mut prior);
     }
     // Cursor operations can address a row that has yet to be materialized.
-    let materialized = model.history.len() + screen.len();
+    let materialized = model.history.len() + Row::used_rows(screen);
     for cursor in build.cursors.iter_mut().flatten() {
         if cursor.source.row >= materialized {
             cursor.place(build.placed + cursor.source.row - materialized, cursor.source.column, false);

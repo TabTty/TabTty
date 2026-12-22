@@ -212,6 +212,7 @@ internal static partial class Program
                 switch (check)
                 {
                     case "terminal": TerminalSurfaceRendersItsCellSnapshot(); break;
+                    case "terminal-text": CheckTerminalText(); break;
                     case "terminal-focus": SwitchingTerminalTabsRestoresInputFocus(); break;
                     case "terminal-ime": TerminalCompositionIgnoresRemoteCursorVisibility(); break;
                     case "menu": MainMenuOpensAndReusesManagementTabs(application); break;
@@ -311,12 +312,9 @@ internal static partial class Program
             CheckFileOperations(settingsDirectory).GetAwaiter().GetResult();
             CheckTransferNamePatterns();
             Console.WriteLine("PASS TransferNamePatterns");
-            TextProviderKeepsLogicalTextAndSurvivingRanges();
-            Console.WriteLine("PASS TextProviderKeepsLogicalTextAndSurvivingRanges");
+            CheckTerminalText();
             SplitReservationsFollowLiveBranches();
             Console.WriteLine("PASS SplitReservationsFollowLiveBranches");
-            TextProviderMovesByPinnedUnicodeCharacters();
-            Console.WriteLine("PASS TextProviderMovesByPinnedUnicodeCharacters");
             bool visualChecksPassed = true;
             RunVisualCheck(nameof(TerminalSurfaceRendersItsCellSnapshot), TerminalSurfaceRendersItsCellSnapshot);
             RunScenario(application.Dispatcher, async () =>
@@ -2813,6 +2811,474 @@ internal static partial class Program
         nested.ReleaseReservations();
         if (ApplicationResources.LayoutCache.Used != before)
             throw new InvalidOperationException("Closing the layout retained a split reservation.");
+    }
+
+    private static void CheckTerminalText()
+    {
+        CopyAndAutomationExcludePaintOnlyRows();
+        Console.WriteLine("PASS CopyAndAutomationExcludePaintOnlyRows");
+        ReceivedBlankLinesReplaceDisplayOnlyRows();
+        Console.WriteLine("PASS ReceivedBlankLinesReplaceDisplayOnlyRows");
+        SelectionEndsAtTheOriginalTextBoundary();
+        Console.WriteLine("PASS SelectionEndsAtTheOriginalTextBoundary");
+        SelectionEndsBeforeEmptyWrapContinuations();
+        Console.WriteLine("PASS SelectionEndsBeforeEmptyWrapContinuations");
+        SelectionSurvivesSkippedReflowSnapshots();
+        Console.WriteLine("PASS SelectionSurvivesSkippedReflowSnapshots");
+        SelectionOmitsErasedWrapPadding();
+        Console.WriteLine("PASS SelectionOmitsErasedWrapPadding");
+        SelectionOmitsGapsBeforeErasedContinuations();
+        Console.WriteLine("PASS SelectionOmitsGapsBeforeErasedContinuations");
+        ReusingAnErasedWrapRestoresTheCopiedGap();
+        Console.WriteLine("PASS ReusingAnErasedWrapRestoresTheCopiedGap");
+        WideMarginEraseLeavesNoCopyText();
+        Console.WriteLine("PASS WideMarginEraseLeavesNoCopyText");
+        SelectionKeepsExpandedTabAcrossReflow();
+        Console.WriteLine("PASS SelectionKeepsExpandedTabAcrossReflow");
+        SelectionKeepsSplitTabWhenItRejoins();
+        Console.WriteLine("PASS SelectionKeepsSplitTabWhenItRejoins");
+        SelectionKeepsTabSuffixAfterPrefixRetires();
+        Console.WriteLine("PASS SelectionKeepsTabSuffixAfterPrefixRetires");
+        ReflowPaintDoesNotChangeCopiedInput();
+        Console.WriteLine("PASS ReflowPaintDoesNotChangeCopiedInput");
+        TextProviderKeepsLogicalTextAndSurvivingRanges();
+        Console.WriteLine("PASS TextProviderKeepsLogicalTextAndSurvivingRanges");
+        TextProviderMovesByPinnedUnicodeCharacters();
+        Console.WriteLine("PASS TextProviderMovesByPinnedUnicodeCharacters");
+    }
+
+    private static void CopyAndAutomationExcludePaintOnlyRows()
+    {
+        foreach (string color in EraseBackgrounds)
+        {
+            var terminal = new TerminalOutput(columns: 3, retainedRowLimit: 100, screenRows: 6);
+            try
+            {
+                terminal.Receive(TerminalReceiveSource.Data,
+                    Encoding.UTF8.GetBytes($"AAAAAAA\x1b[2;1H{color}\x1b[J\x1b[3;2H\x1b[s\x1b[H"));
+                foreach (int width in new[] { 8, 2, 7, 3 }) terminal.Resize(width, 6);
+                terminal.Receive(TerminalReceiveSource.Data, "\x1b[u"u8);
+                TerminalSnapshot view = terminal.GetRows();
+                if (view.Count != (color.Length == 0 ? 3 : 6) || view.ScreenStartRow != 0 ||
+                    view.CursorRow != 2 || view.CursorColumn != 1)
+                    throw new InvalidOperationException("Page paint changed the restored cursor or snapshot extent.");
+                var surface = new TerminalSurface();
+                CheckDocument(surface, view, "AAA", "AAA");
+                surface.AutomationSelect(new TerminalMatch(0, 0, view.Count - 1, 0));
+                var selected = new SelectionCheck(surface);
+                terminal.Receive(TerminalReceiveSource.Data, "Z"u8);
+                surface.SetSnapshot(terminal.GetRows());
+                selected.Check("AAA", "AAA");
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
+
+        foreach (string edit in new[] { "J", "K", "X", "@", "P" })
+        {
+            var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 3);
+            try
+            {
+                var surface = new TerminalSurface();
+                terminal.Receive(TerminalReceiveSource.Data,
+                    Encoding.UTF8.GetBytes($"A\x1b[44m\x1b[J\x1b[3;1H\x1b[{edit}"));
+                CheckDocument(surface, terminal.GetRows(), "A", "A");
+                terminal.Resize(8, 2);
+                var resized = terminal.GetRows();
+                if (resized.ScreenStartRow != 0)
+                    throw new InvalidOperationException($"Editing an unused row with CSI {edit} added scrollback.");
+                CheckDocument(surface, resized, "A", "A");
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
+    }
+
+    private static void ReceivedBlankLinesReplaceDisplayOnlyRows()
+    {
+        var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 3);
+        try
+        {
+            var surface = new TerminalSurface();
+            terminal.Receive(TerminalReceiveSource.Data, "A\x1b[44m\x1b[J\x1b[m"u8);
+            terminal.Resize(9, 3);
+            TerminalSnapshot painted = terminal.GetRows();
+            int blue = 0;
+            for (int row = 0; row < painted.Count; row++)
+                foreach (TerminalCell cell in painted.GetCells(row).Span)
+                    if (cell.IsErased && cell.Style.Background == 0x0000ee) blue++;
+            if (blue != 23) throw new InvalidOperationException($"Expected 23 blue cells, got {blue}.");
+            CheckDocument(surface, painted, "A", "A");
+            surface.AutomationSelect(new TerminalMatch(1, 0, 2, 0));
+            CheckCopy(surface, null);
+            var provider = (ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface);
+            Equal(provider.GetSelection().Single().GetText(-1), "");
+
+            terminal.Receive(TerminalReceiveSource.Data, "\r\n"u8);
+            CheckDocument(surface, terminal.GetRows(), "A\n", "A\r\n");
+            terminal.Receive(TerminalReceiveSource.Data, "\r\n  "u8);
+            CheckDocument(surface, terminal.GetRows(), "A\n\n  ", "A\r\n\r\n  ");
+            CheckDocument(surface, painted, "A", "A");
+        }
+        finally { terminal.ReleaseNativeState(); }
+    }
+
+    private static void SelectionEndsAtTheOriginalTextBoundary()
+    {
+        foreach (bool blankLine in new[] { false, true })
+        foreach (string update in new[] { "", "\r\n", "\r\nTEST" })
+        {
+            var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 3);
+            try
+            {
+                terminal.Receive(TerminalReceiveSource.Data, "A\x1b[44m\x1b[J\x1b[m"u8);
+                if (blankLine) terminal.Receive(TerminalReceiveSource.Data, "\r\n"u8);
+                var surface = new TerminalSurface();
+                var before = terminal.GetRows();
+                surface.SetSnapshot(before);
+                var selection = new TerminalMatch(0, 0, 2, 0);
+                surface.AutomationSelect(selection);
+                var selected = new SelectionCheck(surface);
+                string expected = blankLine ? "A\n" : "A";
+                string copied = blankLine ? "A\r\n" : "A";
+                selected.Check(expected, copied);
+                if (update.Length == 0) terminal.Resize(9, 3);
+                else terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(update));
+                var after = terminal.GetRows();
+                surface.SetSnapshot(after);
+                selected.Check(expected, copied);
+                var expectedRange = blankLine ? new TerminalMatch(0, 0, 1, 0) : new TerminalMatch(0, 0, 0, 1);
+                if (after.MapMatchFrom(before, selection) != expectedRange)
+                    throw new InvalidOperationException("Remapped the selection past its original text boundary.");
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
+    }
+
+    private static void SelectionEndsBeforeEmptyWrapContinuations()
+    {
+        foreach (string color in EraseBackgrounds)
+        foreach (string update in new[] { "Z", "\r\nZ" })
+        foreach (bool selectDocument in new[] { false, true })
+        {
+            var terminal = new TerminalOutput(4, 100, 3);
+            try
+            {
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes($"ABCDE\x1b[1;2H{color}\x1b[J\x1b[m"));
+                var surface = new TerminalSurface();
+                var before = terminal.GetRows();
+                surface.SetSnapshot(before);
+                if (selectDocument)
+                    ((ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface)).DocumentRange.Select();
+                else
+                    surface.AutomationSelect(new TerminalMatch(0, 0, before.Count - 1, 0));
+                var selected = new SelectionCheck(surface);
+                selected.Check("A", "A");
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(update));
+                surface.SetSnapshot(terminal.GetRows());
+                Equal(selected.Document, update == "Z" ? "AZ" : "A\nZ");
+                selected.Check("A", "A");
+                terminal.Receive(TerminalReceiveSource.Data, "\x1b[HX"u8);
+                surface.SetSnapshot(terminal.GetRows());
+                CheckCopy(surface, null);
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
+    }
+
+    private static void SelectionSurvivesSkippedReflowSnapshots()
+    {
+        foreach (bool showIntermediate in new[] { false, true })
+        {
+            var terminal = new TerminalOutput(4, 100, 3);
+            try
+            {
+                terminal.Receive(TerminalReceiveSource.Data, "ABCDE\x1b[44m\x1b[J\x1b[m"u8);
+                var surface = new TerminalSurface();
+                surface.SetSnapshot(terminal.GetRows());
+                surface.AutomationSelect(new TerminalMatch(0, 0, 2, 0));
+                var selected = new SelectionCheck(surface);
+                selected.Check("ABCDE", "ABCDE");
+                terminal.Resize(2, 3);
+                if (showIntermediate) surface.SetSnapshot(terminal.GetRows());
+                terminal.Resize(4, 3);
+                surface.SetSnapshot(terminal.GetRows());
+                Equal(selected.Document, "ABCDE");
+                selected.Check("ABCDE", "ABCDE");
+                terminal.Resize(2, 3);
+                terminal.Receive(TerminalReceiveSource.Data, "\x1b[HX"u8);
+                terminal.Resize(4, 3);
+                surface.SetSnapshot(terminal.GetRows());
+                CheckCopy(surface, null);
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
+    }
+
+    private sealed class SelectionCheck
+    {
+        private readonly TerminalSurface surface;
+        private readonly ITextProvider provider;
+        private readonly ITextRangeProvider original;
+
+        public SelectionCheck(TerminalSurface surface)
+        {
+            this.surface = surface;
+            provider = (ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface);
+            original = provider.GetSelection().Single();
+        }
+
+        public string Document => provider.DocumentRange.GetText(-1);
+
+        public void Check(string expectedText, string expectedCopy)
+        {
+            Equal(original.GetText(-1), expectedText);
+            Equal(provider.GetSelection().Single().GetText(-1), expectedText);
+            CheckCopy(surface, expectedCopy);
+        }
+    }
+
+    private static void CheckCopy(TerminalSurface surface, string? expected)
+    {
+        string? copied = null;
+        surface.CopyTarget = value => copied = value;
+        surface.Copy();
+        if (expected is null)
+        {
+            if (copied is not null) throw new InvalidOperationException("Copied a display-only row.");
+            return;
+        }
+        Equal(copied ?? throw new InvalidOperationException("Copy did not produce text."), expected);
+    }
+
+    private static readonly string[] EraseBackgrounds = ["", "\x1b[44m"];
+
+    private static void SelectionOmitsErasedWrapPadding()
+    {
+        foreach (string color in EraseBackgrounds)
+        foreach (var (input, expected) in new[]
+        {
+            ("ABCDE\x1b[1;2H", "A"),
+            ("A  DE\x1b[1;4H", "A  "),
+            ("界 BC\x1b[1;4H", "界 "),
+        })
+        {
+            CheckReflowSelection(input, color, expected, [5]);
+            CheckReflowSelection(input, color, expected, [2, 4]);
+            CheckReflowSelection(input, color, expected, [2, 4], showIntermediate: false);
+        }
+    }
+
+    private static void SelectionOmitsGapsBeforeErasedContinuations()
+    {
+        foreach (string color in EraseBackgrounds)
+        foreach (string erase in new[] { "J", "K", "2X" })
+        foreach (var (prefix, expected) in new[]
+        {
+            ("A\x1b[J\x1b[4G", "A"),
+            ("A\x1b[4G", "A"),
+            ("A\x1b[3G\t", "A  "),
+            ("A  ", "A  "),
+            ("A\t", "A  "),
+            ("ABC", "ABC"),
+        })
+        {
+            string input = prefix + "界\x1b[2;1H";
+            CheckReflowSelection(input, color, expected, [5, 4], erase: erase);
+            CheckReflowSelection(input, color, expected, [2, 4], erase: erase);
+        }
+    }
+
+    private static void ReusingAnErasedWrapRestoresTheCopiedGap()
+    {
+        foreach (int width in new[] { 4, 8, 80 })
+        foreach (string erase in new[] { "J", "K", "2X", "2P" })
+        foreach (string color in EraseBackgrounds)
+        foreach (bool displayErase in new[] { true, false })
+            Check($"A\x1b[{width}G", "A", width, erase, color, displayErase);
+
+        Check("A  ", "A  ", 4, "J", "", true);
+        Check("A\t", "A  ", 4, "J", "", true);
+
+        static void Check(string prefix, string erased, int width, string erase, string color, bool displayErase)
+        {
+            var terminal = new TerminalOutput(width, retainedRowLimit: 100, screenRows: 3);
+            try
+            {
+                var surface = new TerminalSurface();
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(
+                    $"{prefix}界\x1b[2;1H{color}\x1b[{erase}"));
+                if (displayErase) CheckDocument(surface, terminal.GetRows(), erased, erased);
+
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes($"\x1b[1;{width}H界"));
+                string expected = "A" + new string(' ', width - 2) + "界";
+                CheckDocument(surface, terminal.GetRows(), expected, expected);
+                var selected = new SelectionCheck(surface);
+                terminal.Resize(width + 1, 3);
+                surface.SetSnapshot(terminal.GetRows());
+                Equal(selected.Document, expected);
+                selected.Check(expected, expected);
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
+    }
+
+    private static void WideMarginEraseLeavesNoCopyText()
+    {
+        foreach (string color in EraseBackgrounds)
+        foreach (int column in new[] { 3, 4 })
+        {
+            var terminal = new TerminalOutput(4, 100, 3);
+            try
+            {
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(
+                    $"AB界Z\x1b[2;1H\x1b[J\x1b[1;{column}H{color}\x1b[1J\x1b[m"));
+                var surface = new TerminalSurface();
+                CheckDocument(surface, terminal.GetRows(), "", null);
+                foreach (int width in new[] { 2, 5 })
+                {
+                    terminal.Resize(width, 3);
+                    CheckDocument(surface, terminal.GetRows(), "", null);
+                }
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
+    }
+
+    private static void SelectionKeepsExpandedTabAcrossReflow()
+    {
+        foreach (string color in EraseBackgrounds)
+        {
+            CheckReflowSelection("A\t界\x1b[2;1H", color, "A  ", [5]);
+            CheckReflowSelection("A\t界\x1b[2;1H", color, "A  ", [2, 5]);
+            CheckReflowSelection("A\t界\x1b[2;1H", color, "A  ", [2, 4]);
+            CheckReflowSelection("界\t界\x1b[2;1H", color, "界 ", [2, 4]);
+            CheckReflowSelection("A\t界\x1b[3;1H", color, "A  界", [2, 4]);
+            foreach (int[] widths in new int[][] { [11], [8, 11], [2, 11] })
+                CheckReflowSelection("A\tABC\x1b[1;9H", color, "A       ", widths, columns: 10);
+        }
+    }
+
+    private static void CheckReflowSelection(string input, string color, string expected, int[] widths,
+        bool showIntermediate = true, int columns = 4, string erase = "J")
+    {
+        var terminal = new TerminalOutput(columns, retainedRowLimit: 100, screenRows: 3);
+        try
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input + color + "\x1b[" + erase + "\x1b[m"));
+            var surface = new TerminalSurface();
+            var initial = terminal.GetRows();
+            surface.SetSnapshot(initial);
+            surface.AutomationSelect(new TerminalMatch(0, 0, initial.Count - 1, initial[^1].Length));
+            var selected = new SelectionCheck(surface);
+            Equal(selected.Document, expected);
+            selected.Check(expected, expected);
+            for (int i = 0; i < widths.Length; i++)
+            {
+                terminal.Resize(widths[i], 3);
+                if (!showIntermediate && i + 1 < widths.Length) continue;
+                surface.SetSnapshot(terminal.GetRows());
+                Equal(selected.Document, expected);
+                selected.Check(expected, expected);
+            }
+        }
+        finally { terminal.ReleaseNativeState(); }
+    }
+
+    private static void SelectionKeepsSplitTabWhenItRejoins()
+    {
+        foreach (string erase in new[] { "", "\x1b[J", "\x1b[44m\x1b[J\x1b[m" })
+        foreach (var (width, narrow, text, expected) in new[]
+        {
+            (4, 2, "A\t", "A  "),
+            (8, 4, "A\t", "A      "),
+            (10, 7, "A\t\t", "A       "),
+            (10, 8, "A\t\t", "A       "),
+            (16, 8, "A\t\t", "A       "),
+        })
+        {
+            var terminal = new TerminalOutput(width, 100, 3);
+            try
+            {
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(text + erase));
+                var surface = new TerminalSurface();
+                CheckDocument(surface, terminal.GetRows(), "A", "A");
+                terminal.Resize(narrow, 3);
+                CheckDocument(surface, terminal.GetRows(), expected, expected);
+                var selected = new SelectionCheck(surface);
+                terminal.Resize(width, 3);
+                surface.SetSnapshot(terminal.GetRows());
+                Equal(selected.Document, expected);
+                selected.Check(expected, expected);
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
+    }
+
+    private static void SelectionKeepsTabSuffixAfterPrefixRetires()
+    {
+        foreach (string color in EraseBackgrounds)
+        foreach (int lines in new[] { 97, 98 })
+        {
+            var terminal = new TerminalOutput(8, 100, 3);
+            try
+            {
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes($"A\t界\x1b[2;1H{color}\x1b[J\x1b[m"));
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("\u001bEX", lines))));
+                var surface = new TerminalSurface();
+                var before = terminal.GetRows();
+                surface.SetSnapshot(before);
+                var suffix = new TerminalMatch(0, 4, 0, 7);
+                surface.AutomationSelect(suffix);
+                var selected = new SelectionCheck(surface);
+                selected.Check("   ", "   ");
+                terminal.Resize(3, 3);
+                var after = terminal.GetRows();
+                surface.SetSnapshot(after);
+                selected.Check("   ", "   ");
+                int first = lines == 98 ? 0 : 1;
+                if (after.MapMatchFrom(before, suffix) != new TerminalMatch(first, 1, first + 1, 1))
+                    throw new InvalidOperationException("The selected tab suffix moved within the retained text.");
+                if (lines == 98 && after.MapMatchFrom(before, new TerminalMatch(0, 1, 0, 3)) is not null)
+                    throw new InvalidOperationException("Retired tab spaces matched a different part of the tab.");
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
+    }
+
+    private static void ReflowPaintDoesNotChangeCopiedInput()
+    {
+        foreach (string color in EraseBackgrounds)
+        foreach (var (edit, width, restore, expected) in new[]
+        {
+            ("\x1b[J", 7, "", "ABCDEFQ"),
+            ("\x1b[J\u001b7\x1b[H", 7, "\u001b8", "ABCDEFQ"),
+            ("", 8, "", "ABCDEFG  Q"),
+        })
+        {
+            var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 3);
+            try
+            {
+                terminal.Receive(TerminalReceiveSource.Data,
+                    Encoding.UTF8.GetBytes($"ABCDEFGH{color}\x1b[@\x1b[m界\x1b[2K"));
+                terminal.Resize(3, 3);
+                if (edit.Length != 0) terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(edit));
+                terminal.Resize(width, 3);
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(restore + "Q"));
+                CheckDocument(new TerminalSurface(), terminal.GetRows(), expected, expected);
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
+    }
+
+    private static void CheckDocument(TerminalSurface surface, TerminalSnapshot view, string expectedText, string? expectedCopy)
+    {
+        surface.SetSnapshot(view);
+        surface.AutomationSelect(new TerminalMatch(0, 0, view.Count - 1, view[^1].Length));
+        CheckCopy(surface, expectedCopy);
+        var provider = (ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface);
+        Equal(provider.DocumentRange.GetText(-1), expectedText);
+        Equal(provider.GetSelection().Single().GetText(-1), expectedText);
+        provider.DocumentRange.Select();
+        CheckCopy(surface, expectedCopy);
     }
 
     private static void TextProviderKeepsLogicalTextAndSurvivingRanges()

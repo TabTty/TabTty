@@ -1222,7 +1222,7 @@ fn a_saved_middle_row_survives_erasing_the_rest_of_the_display() {
         r#"ABCDEFGHI!![[CUP:2;1]]!!!![[ED]]!!!![[CSI:"s"]]!!!![[CUP]]!!"#, "");
     s.width_round_trip(8);
     RestoreExpectation {
-        reported: (2, 1), cursor: (2, 2), lines: &["ABCD", "X   ", ""], stopped: "ABCDX",
+        reported: (2, 1), cursor: (2, 2), lines: &["ABCD", "X", ""], stopped: "ABCDX",
     }.restore_and_write(&mut s, "\rX");
 }
 
@@ -1237,6 +1237,65 @@ fn a_saved_styled_blank_after_a_wide_wrap_keeps_its_column() {
         RestoreExpectation {
             reported: (2, 2), cursor: (2, 3), lines: &["ABC", " X"], stopped: "ABC X",
         }.restore_and_write(&mut s, "X");
+    }
+}
+
+#[test]
+fn erase_display_includes_both_cells_of_a_wide_grapheme_at_the_boundary() {
+    for alternate in [false, true] {
+        for (edit, column, expected) in [("J", 3, "A"), ("0J", 3, "A"), ("1J", 2, "   B")] {
+            let mut s = Session::with_size(4, 3, 0, false, 0);
+            if alternate { s.receive(0, b"\x1b[?47h"); }
+            s.receive(0, format!("A界B\x1b[1;{column}H\x1b[44m\x1b[{edit}").as_bytes());
+            let view = s.display.snapshot();
+            check_cursor_position(&view, 1, column);
+            let (line, cells) = unsafe { snapshot_line(&view, 0) };
+            assert_eq!(line, expected);
+            assert!(cells[1..3].iter().all(|cell| cell.width == 0 && cell.background == 0x010000ee));
+        }
+    }
+}
+
+#[test]
+fn ed_three_preserves_the_page_cursor_and_margins_and_only_clears_active_normal_scrollback() {
+    let mut s = Session::with_size(4, 3, 0, false, 0);
+    s.receive(0, b"1\r\n2\r\n3\r\n4");
+    s.check_screen(1, false);
+    s.receive(0, b"\x1b[?47hA\x1b[1;2r\x1b[2;3H\x1b[3J");
+    assert_eq!(s.row(), "A");
+    check_cursor_position(&s.display.snapshot(), 2, 3);
+    s.receive(0, b"\n");
+    check_cursor_position(&s.display.snapshot(), 2, 3);
+    s.receive(0, b"\x1b[?47l");
+    s.check_screen(1, false);
+    s.receive(0, b"\x1b[1;2r\x1b[2;3H\x1b[3J");
+    s.check_normal_cursor(0, 2, 3, &["2", "3", "4"]);
+    s.receive(0, b"\n");
+    s.check_normal_cursor(0, 2, 3, &["3", "", "4"]);
+}
+
+#[test]
+fn display_erasure_cancels_wrap_without_changing_autowrap_on_either_screen() {
+    for alternate in [false, true] {
+        for wrap in [false, true] {
+            for edit in ["J", "0J", "1J", "2J"] {
+                let mut s = Session::with_size(4, 3, 0, false, 0);
+                if alternate { s.receive(0, b"\x1b[?47h"); }
+                if !wrap { s.receive(0, b"\x1b[?7l"); }
+                s.receive(0, format!("ABCD\x1b[{edit}X").as_bytes());
+                s.check_position_report(b"\x06\x1b[1;4R");
+                s.receive(0, b"Y");
+                let view = s.display.snapshot();
+                check_screen_view(&view, 0, alternate);
+                if wrap {
+                    check_cursor_position(&view, 2, 2);
+                    assert_eq!(unsafe { snapshot_line(&view, 1) }.0, "Y");
+                } else {
+                    check_cursor_position(&view, 1, 4);
+                    assert!(unsafe { snapshot_line(&view, 0) }.0.ends_with('Y'));
+                }
+            }
+        }
     }
 }
 
@@ -1270,15 +1329,53 @@ fn a_saved_row_follows_retirement_until_evicted_then_stays_at_its_screen_coordin
 }
 
 #[test]
+fn repainting_a_shifted_margin_preserves_the_saved_cursor_during_reflow() {
+    for (edit, marker) in [("P", "DCH"), ("@", "ICH")] {
+        for (color, sgr, background) in [("", "", 0), ("\x1b[44m", "!![[SGR:44]]!!", 0x010000ee)] {
+            let mut s = Session::with_size(8, 3, 0, false, ALL_FORMATS);
+            s.receive_checked(0, format!("\x1b[8GZ\x1b[1;8H{color}\x1b[@").as_bytes(),
+                &format!("!![[CHA:8]]!!Z!![[CUP:1;8]]!!{sgr}!![[ICH]]!!"), "");
+            assert_eq!(s.line(0).1[7].background, background);
+            s.receive_checked(0, format!("\x1b[m\x1b[{edit}\x1b[2;2H\x1b7\x1b[H").as_bytes(),
+                &format!(r#"!![[SGR]]!!!![[{marker}]]!!!![[CUP:2;2]]!!!![[ESC:"7"]]!!!![[CUP]]!!"#), "");
+            assert!(s.line(0).1.iter().all(|cell| cell.background == 0));
+            s.resize_without_output(2, 3);
+            s.receive_checked(0, b"\x1b8", r#"!![[ESC:"8"]]!!"#, "");
+            let view = s.display.snapshot();
+            check_screen_view(&view, 1, false);
+            check_cursor_position(&view, 3, 2);
+            s.check_stop("");
+        }
+    }
+}
+
+#[test]
 fn the_last_erased_row_survives_a_series_of_width_changes() {
-    for (input, prefix) in [("AAAAAAA", "AAA"), ("AA界CC", "AA")] {
+    // At width two the reflow occupies four rows for the ASCII case and
+    // three for the early wide wrap. Only untouched page rows keep paint.
+    for (input, prefix, used_at_two) in [("AAAAAAA", "AAA", 4), ("AA界CC", "AA", 3)] {
         for (color, marker) in [("", ""), ("\x1b[41m", "!![[SGR:41]]!!")] {
             let mut s = Session::with_size(3, 6, 0, false, ALL_FORMATS);
             s.receive_checked(0, format!("{input}\x1b[2;1H{color}\x1b[J\x1b[3;2H\x1b[s\x1b[H").as_bytes(),
                 &format!(r#"{input}!![[CUP:2;1]]!!{marker}!![[ED]]!!!![[CUP:3;2]]!!!![[CSI:"s"]]!!!![[CUP]]!!"#), "");
             for width in [8, 2, 7, 3] { s.resize_without_output(width, 6); }
+            let view = s.display.snapshot();
+            let mut lines = vec![prefix, "   ", " X"];
+            if !color.is_empty() {
+                for index in 3..6 {
+                    let (text, cells) = unsafe { snapshot_line(&view, index) };
+                    assert!(text.is_empty());
+                    assert_eq!(cells.len(), if index < used_at_two { 0 } else { 2 });
+                    assert!(cells.iter().all(|cell| cell.width == 0 && cell.background == 0x01cd0000));
+                    lines.push("");
+                }
+            }
+            assert_eq!((view.row_count as usize, view.screen_start), (lines.len(), 0), "{input} {color:?}");
+            let mut retained = 0;
+            assert_eq!(unsafe { tc_history_prepare(s.display.0, 31, 37, 1, &mut retained) }, 0);
+            assert_eq!(retained, 3);
             RestoreExpectation {
-                reported: (3, 2), cursor: (3, 3), lines: &[prefix, "   ", " X"], stopped: &format!("{prefix}    X"),
+                reported: (3, 2), cursor: (3, 3), lines: &lines, stopped: &format!("{prefix}    X"),
             }.restore_and_write(&mut s, "X");
         }
     }
@@ -1371,12 +1468,12 @@ fn saved_empty_continuation_restores_the_partially_erased_prefix() {
 }
 
 #[test]
-fn erased_margin_is_visible_but_not_recorded_before_the_next_write() {
+fn erased_margin_preserves_the_cursor_without_adding_text_before_the_next_write() {
     for before in erased_margin_inputs() {
         let mut session = Session::with_size(4, 3, 0, false, ALL_FORMATS);
         session.play_then_resize(&before, 8, Playback::Whole);
         RestoreExpectation {
-            reported: (2, 1), cursor: (2, 1), lines: &["AB  ", ""], stopped: "AB",
+            reported: (2, 1), cursor: (2, 1), lines: &["AB", ""], stopped: "AB",
         }.restore_and_write(&mut session, "");
     }
 }

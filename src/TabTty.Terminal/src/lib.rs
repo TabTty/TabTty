@@ -83,6 +83,7 @@ pub struct CellView {
 enum CellOrigin {
     Ordinary,
     CoveredSpace,
+    EditedGap,
     WideWrapStart,
     EmptyWrapStart,
     ErasedWrapEnd,
@@ -94,6 +95,8 @@ struct BlankProvenance(u8);
 
 impl BlankProvenance {
     const DISPLAY_ONLY: u8 = 1;
+    const ERASED_WRAP_PADDING: u8 = 2;
+    const EXPOSED_PADDING: u8 = 4;
     const BEYOND_WRAP: u8 = 8;
     const AFTER_TAB: u8 = 16;
     const REPLACED_TAB_SLOT: u8 = 32;
@@ -107,6 +110,24 @@ impl BlankProvenance {
     fn beyond_wrap(self) -> bool { self.0 & Self::BEYOND_WRAP != 0 }
     fn remember_wrap(&mut self) { self.0 |= Self::BEYOND_WRAP; }
     fn display_only(self) -> bool { self.0 & Self::DISPLAY_ONLY != 0 }
+    fn erased_wrap_padding(self) -> bool { self.0 & Self::ERASED_WRAP_PADDING != 0 }
+    fn exposed_padding(self) -> bool { self.0 & Self::EXPOSED_PADDING != 0 }
+    fn remember_erased_wrap_padding(&mut self) {
+        if !self.exposed_padding() { self.0 |= Self::ERASED_WRAP_PADDING; }
+    }
+    fn anchor_erased_wrap_padding(&mut self) {
+        self.0 &= !(Self::ERASED_WRAP_PADDING | Self::DISPLAY_ONLY);
+        self.0 |= Self::EXPOSED_PADDING;
+    }
+    // A replacement can be erased again. Keep the kind of gap underneath
+    // the glyph independently of its style and tab membership.
+    fn under_glyph(self) -> Self {
+        if self.erased_wrap_padding() || self.exposed_padding() {
+            Self(Self::EXPOSED_PADDING)
+        } else {
+            Self::default()
+        }
+    }
     fn set_display_only(&mut self, value: bool) {
         self.0 = (self.0 & !Self::DISPLAY_ONLY) | u8::from(value);
     }
@@ -135,6 +156,7 @@ pub struct RowView {
     pub text_length: u32,
     pub cell_text_length: u32,
     pub soft_wrap: u32,
+    pub display_only: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -150,6 +172,7 @@ pub struct SnapshotView {
     pub cursor_shape: u32,
     pub mouse_tracking: u32,
     pub mouse_generation: i32,
+    pub retired_display_units: i64,
 }
 #[repr(C)]
 pub struct ScreenState {
@@ -2393,7 +2416,7 @@ mod tests {
     fn abi() {
         assert_eq!(size_of::<CellView>(), 32);
         assert_eq!(size_of::<RowView>(), 88);
-        assert_eq!(size_of::<SnapshotView>(), 48);
+        assert_eq!(size_of::<SnapshotView>(), 56);
         assert_eq!(size_of::<Effects>(), 72);
         assert_eq!(size_of::<ReceivePlan>(), 16);
         assert_eq!(size_of::<ScreenState>(), 48);

@@ -1327,13 +1327,14 @@ impl Scrollback {
 
     // The visible continuation may be the only text following a gap
     // that starts in scrollback. Invalidate just the affected suffix.
-    pub(super) fn update_tail(&mut self, end: usize, follows: HistoryTail, stamp: i64) {
+    pub(super) fn update_tail(&mut self, end: usize, mut follows: HistoryTail, stamp: i64) {
         for index in (0..end).rev() {
             let row = &self[index];
             if !row.soft || row.history_tail() == follows { break; }
             let anchored = row.has_history_content();
             self.edit_content(index, |row| row.set_history_tail(follows, Some(stamp)));
             if anchored { break; }
+            follows = self[index].history_start();
         }
     }
 
@@ -1616,21 +1617,20 @@ impl Model {
             .parked
             .as_mut()
             .map_or(&mut self.screen, |parked| &mut parked.screen);
-        for (index, row) in page.iter_mut().enumerate() {
+        let used = Row::used_rows(page);
+        for (index, row) in page.iter_mut().take(used).enumerate() {
             row.prepare_position(&mut prior);
             LineEntry::index(&mut archive.page, row, index);
         }
-        let count = self.history.len() + page.len();
+        let count = self.history.len() + used;
         self.update_accounting();
         self.history.index.as_mut().unwrap().prepared_generation = self.generation;
         Ok(count)
     }
 
     fn normal_rows(&self) -> std::collections::vec_deque::Iter<'_, Row> {
-        self.parked
-            .as_ref()
-            .map_or(&self.screen, |parked| &parked.screen)
-            .iter()
+        let screen = self.parked.as_ref().map_or(&self.screen, |parked| &parked.screen);
+        screen.range(..Row::used_rows(screen))
     }
 
     fn history_row(&self, index: usize) -> Result<&Row, i32> {
@@ -1643,6 +1643,7 @@ impl Model {
                 .as_ref()
                 .map_or(&self.screen, |parked| &parked.screen)
                 .get(index - self.history.len())
+                .filter(|row| row.used())
         }
         .ok_or(1)
     }

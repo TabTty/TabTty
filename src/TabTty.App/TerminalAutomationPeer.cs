@@ -46,6 +46,8 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
     public ITextRangeProvider[] GetVisibleRanges() => OnUi(() =>
     {
         var (first, end) = surface.VisibleRows();
+        end = Math.Min(end, document.RowCount);
+        if (first >= end) return Array.Empty<ITextRangeProvider>();
         var (left, right) = surface.VisibleColumns();
         return Enumerable.Range(first, end - first).Select(row =>
         {
@@ -68,7 +70,7 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
         foreach (var reference in ranges)
         {
             if (!reference.TryGetTarget(out TextRange? range)) continue;
-            if (previous.View is not { Count: > 0 } old)
+            if (previous.View is not { TextRowCount: > 0 } old)
             {
                 range.Start = range.End = 0;
                 continue;
@@ -99,8 +101,9 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
     private TextRange Caret()
     {
         TerminalSnapshot? view = document.View;
-        if (view is null || view.Count == 0) return Range(0, 0);
-        int row = Math.Min(view.CursorRow, view.Count - 1);
+        if (view is null || view.TextRowCount == 0) return Range(0, 0);
+        if (view.CursorRow >= view.TextRowCount) return Range(document.Length, document.Length);
+        int row = view.CursorRow;
         int offset = view[row].Length;
         foreach (TerminalCell cell in view.GetCells(row).Span)
             if (view.CursorColumn <= cell.Column)
@@ -147,13 +150,14 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
     private sealed class Document
     {
         private readonly int[] starts;
+        public int RowCount => starts.Length;
         public TerminalSnapshot? View { get; }
         public int Length { get; }
 
         public Document(TerminalSnapshot? view)
         {
             View = view;
-            starts = new int[view?.Count ?? 0];
+            starts = new int[view?.TextRowCount ?? 0];
             long length = 0;
             for (int row = 0; row < starts.Length; row++)
             {
@@ -181,12 +185,8 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
         {
             var first = Point(start);
             var last = Point(end);
-            if (end > start && last.Offset == 0 && last.Row > 0 && View!.IsSoftWrapped(last.Row - 1))
-            {
-                var previous = Point(end - 1);
-                last = (previous.Row, previous.Offset + 1);
-            }
-            return new TerminalMatch(first.Row, first.Offset, last.Row, last.Offset);
+            var match = new TerminalMatch(first.Row, first.Offset, last.Row, last.Offset);
+            return View?.TextSelection(match) ?? match;
         }
 
         public char CharacterAt(int position)
@@ -203,14 +203,14 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
                 if (destination.IsEmpty || document.View is null) return;
                 var point = document.Point(state.Start);
                 int row = point.Row, offset = point.Offset;
-                while (!destination.IsEmpty && row < document.View.Count)
+                while (!destination.IsEmpty && row < document.RowCount)
                 {
                     ReadOnlySpan<char> content = document.View[row].AsSpan(offset);
                     int length = Math.Min(content.Length, destination.Length);
                     content[..length].CopyTo(destination);
                     destination = destination[length..];
                     if (destination.IsEmpty) break;
-                    if (row + 1 < document.View.Count && !document.View.IsSoftWrapped(row))
+                    if (row + 1 < document.RowCount && !document.View.IsSoftWrapped(row))
                     {
                         destination[0] = '\n';
                         destination = destination[1..];
@@ -330,14 +330,12 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
             if (unit == TextUnit.Page)
             {
                 var (first, end) = peer.surface.VisibleRows();
-                return (peer.document.Offset(first, 0), end < (peer.document.View?.Count ?? 0)
-                    ? peer.document.Offset(end, 0) : peer.document.Length);
+                return (peer.document.Offset(first, 0), peer.document.Offset(end, 0));
             }
             if (unit == TextUnit.Line)
             {
                 int displayRow = peer.document.Point(point).Row;
-                return (peer.document.Offset(displayRow, 0), displayRow + 1 < peer.document.View!.Count
-                    ? peer.document.Offset(displayRow + 1, 0) : peer.document.Length);
+                return (peer.document.Offset(displayRow, 0), peer.document.Offset(displayRow + 1, 0));
             }
             if (unit == TextUnit.Paragraph)
             {

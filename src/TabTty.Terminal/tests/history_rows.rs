@@ -578,6 +578,23 @@ fn returning_to_normal_skips_the_hidden_alternate_rows() {
 }
 
 #[test]
+fn inserting_columns_inside_a_wide_wrap_keeps_the_tab_and_surviving_line_positions() {
+    let clear_first = "\x1b[1G\x1b[X";
+    for (background, clear) in [("", ""), ("\x1b[44m", ""), ("", clear_first), ("\x1b[44m", clear_first)] {
+        let h = Handle::create(3, 5, 100, 0, false);
+        h.receive("界界界界界界界\x1b[4;3H  Z\x1b[2;2H");
+        h.receive(&format!("{background}\x1b[3@\x1b[m{clear}\x1b[3;3H\x1b[L"));
+        effects::assert_empty(&h.prepare_resize(4, 5).apply(0));
+        h.receive("\x1b[2;2H界\x1b[1;3H\t");
+        for width in [4, 2, 9, 4] {
+            effects::assert_empty(&h.prepare_resize(width, 5).apply(0));
+            h.assert_history_lines(&["界界界  界", "", "界界 "],
+                format_args!("{background:?} {clear:?} at width {width}"));
+        }
+    }
+}
+
+#[test]
 fn edits_reflow_and_eviction_preserve_both_wrapped_positions() {
     enum First {
         Snapshot,

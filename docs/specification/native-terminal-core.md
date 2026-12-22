@@ -137,6 +137,23 @@ alternate screen include only its active rows. An empty snapshot has no row
 cost. Keep all hidden storage charged, including parked screens and retained
 history. AI history reads still use the normal screen and its scrollback.
 
+In each exported `RowView`, `display_only` is 1 for the trailing rows
+included solely for page paint and 0 for the text prefix. Recompute
+the prefix length from each snapshot even when reusing cached cells.
+A received line break can make an unchanged blank row part of the text.
+
+An intact trailing TAB need not add spaces to display text. Once a wrap
+exposes a tab's spaces, keep them selectable when the fragments rejoin.
+This includes a tab split across rows and a tab ending at or before the
+wrap whose following text was erased. Terminal still records the intact TAB.
+
+If retention removes the beginning of the first logical line, report the
+removed display length in UTF-16 units in `SnapshotView.retired_display_units`.
+Otherwise report zero. Use this length to map selections across reflow.
+For example, retiring `A` and two spaces from an expanded TAB advances the
+display position by three even when `RowView.logical_offset` advances by
+only one history unit.
+
 At 80 columns, 5 rows and a 4,000-row retention limit, receive `ab` and CRLF
 zero, 100 or 2,000 times, then `CSI ? 47 h` and `X`. Each snapshot exports
 one row containing `X` with the same additional reservation above its own

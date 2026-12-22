@@ -72,15 +72,187 @@ unchanged and adds nothing to Terminal. For example, `<ESC>[31界mABC`
 displays `mABC` in the existing rendition. `A<ESC>[界<ESC>[1b` displays
 `AA`. See [Text recording](text-log-format.md) for the retained evidence.
 
-ED2 erases the active page without first scrolling it into history. ED3 erases
-history only, preserving active page/cursor/margins. IND keeps its column even
-under LNM. Neither LNM nor RIS rewrites profile Enter/encoding settings,
+IND keeps its column even under LNM. Neither LNM nor RIS rewrites profile
+Enter/encoding settings,
 disconnects transport, restarts logs, or changes the app theme. Text records
 erase operations as markers. Movement and reset do not insert LF into Text.
 DECCOLM, outer-window
 commands, remote title/icon/clipboard changes, images, and hyperlink activation
 are excluded. Consume OSC 0/1/2/8/52 without those external effects; OSC 8 labels
 remain ordinary subsequent text. OSC's terminating BEL does not ring the bell.
+
+## Display erasure
+
+On both screens ED covers the active page, including unused rows outside
+the scrolling margins. Keep the cursor in place. Include the cursor cell
+and erase the whole grapheme if either edge touches a wide character.
+
+| Control | Erased range | Text log marker |
+| --- | --- | --- |
+| `CSI J` | Cursor through end of page | `!![[ED]]!!` |
+| `CSI 0 J` | Cursor through end of page | `!![[ED:0]]!!` |
+| `CSI 1 J` | Start of page through cursor | `!![[ED:1]]!!` |
+| `CSI 2 J` | Entire page in place | `!![[ED:2]]!!` |
+
+These forms cancel pending wrap and preserve autowrap mode. EL preserves
+pending wrap. ED 3 clears normal scrollback only when the normal screen
+is active. It preserves the page, cursor, pending wrap and margins.
+
+Determine whether ED clears a whole row after expanding the range to
+include complete wide glyphs. If all cells are covered, also remove format
+marks received at the right edge while wrap was pending. A partial row
+erase preserves marks outside the effective columns.
+
+ED, EL, ECH and blanks created by insertion, deletion or scrolling use
+the current SGR background before inverse video. Blanks have default
+foreground and no style flags. This includes the remaining half of a wide
+glyph split by an insertion or deletion. Erasure preserves the rendition for later
+characters. SGR reset leaves existing cells unchanged.
+
+Reserve storage before applying the edit. A refused edit leaves the page
+and cursor intact. Raw preserves received bytes. Color alone adds no
+logical columns, scrollback, unwritten content or Terminal output. It
+cannot move saved positions or cause earlier retirement, even after
+repainting the same area in the default color. Reflow preserves received
+spaces, tab positions, distances to positioned format marks and wrap
+boundaries outside the erased range. Keep the background of erased cells
+that fit on the resulting row. Keep paint at each page coordinate that
+is unused both before and after resizing, even when text wraps or unwraps.
+Apply this rule per cell beyond the occupied part of each row. A moved
+glyph keeps its attributes. At an unused coordinate, preserve the existing
+page paint in preference to a different color carried from a trailing blank.
+An explicit erase to the default background retains this priority even
+when an intermediate resize omits that row from the visible snapshot. A
+coordinate with no prior paint can inherit the moving blank's background.
+Carry only the background of such a blank. Painting it cannot establish a
+tab position or revive an edited gap. An empty continuation reserves its
+row for wrap and cursor positions while the preceding fragment keeps any
+paint that still fits.
+
+Include any extra rows needed to display this paint in the snapshot.
+Exclude these display-only rows from retained text and scrollback, and
+omit them and their separators from copies and UI Automation text.
+Applying ED, EL, ECH, ICH or DCH to an unused row alone does not turn it
+into a text row. Preserve received spaces, explicit line breaks and
+genuine blank lines. When erasing the end of a wrapped line, keep its
+physical margin for cursor placement. Omit unwritten trailing padding
+from copies and UI Automation text even when the erase starts on the
+continuation row. Keep spaces needed to position later input, including
+format characters.
+Anchor a selection extending into those display-only rows at the end of
+the text when selected. At a soft wrap, anchor the exclusive end to the
+preceding text, skipping empty continuation rows. An explicit line break
+remains part of the selection. Map both endpoints across reflow using displayed
+text with tabs expanded. Resizing or receiving more lines must not change
+the surviving selection or append new text to it. When a wrap exposes the
+expanded spaces of a tab, keep those spaces in the displayed text even if
+widening removes that wrap. This includes tabs split by narrowing the
+page. If earlier fragments leave history, subtract their displayed
+length, including expanded tab spaces, when mapping surviving selections.
+Preserve the original tab in Terminal. Map surviving text even when
+intermediate layouts were never displayed and the final width equals
+the starting width. Invalidate selections whose text changed or retired.
+
+### Erasure checks
+
+- Repeat each table entry on a fresh 8 × 3 page on each screen with a
+  blue background. At home expect 24, 24, 1 and 24 blue cells in order.
+  At row 2 column 4 expect 13, 13, 12 and 24. Terminal stays empty.
+- Enable red foreground, blue background, bold, underline and inverse.
+  Erase and write a character. The blanks stay blue and the character
+  appears blue on red.
+- At 4 × 3 with autowrap, write `ABCD`, apply ED 2, write `X` and query
+  the cursor. Expect row 1 column 4. The next `Y` starts row 2.
+- On the normal screen at 3 × 6, write `AAAAAAA`, erase from row 2
+  column 1 with ED, save at row 3 column 2 and return home. Resize to
+  widths 8, 2, 7 and 3. With default or blue background expect three
+  retained rows, no scrollback and restoration at row 3 column 2.
+  Expect three rows in the default snapshot and six with blue, including
+  display-only rows 4–6. Before receiving more text, both a full copy
+  and UI Automation `DocumentRange.GetText(-1)` return `AAA` in both cases.
+- On an 8 × 3 normal screen, write `A`, select blue, erase and reset SGR.
+  Widen to 9 columns. ED, EL and ECH 3 preserve 23, 7 and 3 blue blanks
+  respectively. History, Terminal, a full copy and UI Automation contain only `A`.
+- Write `ABCDE` on a 4 × 3 page, select blue, erase to the end of the
+  page and reset SGR. Widen to 5 columns. The text fits on row 1,
+  row 2 keeps blue in columns 2–4 and row 3 keeps four blue blanks.
+  Expect the same seven blue cells when narrowing from 8 columns to 4
+  after writing `ABCDE` and erasing in blue from row 2 column 1, even
+  if the original blanks after `E` were red.
+- On a 4 × 3 screen write `ABC界`, erase the wrapped glyph with EL and
+  clear row 1 column 4 in blue with EL or ECH. Widen to 5 columns. Only
+  column 4 stays blue, even if the wrapped glyph was erased in red.
+  History and Terminal contain only `ABC`.
+- On an 8 × 3 normal screen, write `A`, erase to the end of the page
+  in red, start a new line, write `B` and repeat the erase in blue.
+  Reset SGR after each erase. Start a third line and write `C`.
+  Reduce the height to two rows. The seven cells after `B` stay red
+  and the seven after `C` stay blue. Repeat with the normal screen
+  parked during the resize.
+- On an 8 × 3 normal screen with Terminal recording enabled, write 25
+  copies of `A`, apply ED 2, reset SGR and place U+FEFF at column 8.
+  At the original width and after resizing to 7, 9 or 16 columns, expect
+  eight copies of `A`, seven spaces and U+FEFF at stop. Repeat with blue
+  selected before ED. The erased wraps retain their cursor geometry
+  without adding spaces before the mark. In the 16-column case, write
+  `X` at row 1 column 11 and erase to the end of the page before stopping.
+  Expect eight copies of `A`, two spaces and `X`. Record interior spaces
+  that establish the position of a newly written character or tab. If
+  ECH removes only the new `X` and U+FEFF survives, expect the original
+  seven spaces before U+FEFF.
+- In a separate run after widening to 16 columns, write a character,
+  a tab or another U+FEFF at row 2 column 4. Erase from row 2 column 9
+  through the end of the page. Keep all eleven spaces between the eight
+  surviving copies of `A` and the new item, including the eight spaces
+  on the preceding row. Resizing again must preserve this gap.
+- On a 4 × 3 page, receive `AAAAA` and erase from row 1 column 2 to the
+  end of the page. Place U+FEFF at row 2 column 2 and delete the first
+  column of that row with DCH. As with direct placement at row 2 column 1,
+  keep three spaces between `A` and U+FEFF even after narrowing the page.
+- Repeat the 25-character case with ED 2 and no mark. Widen to 9 columns
+  and send a tab at row 2 column 5. Expect eight copies of `A`, four
+  spaces and a tab, including after resizing to 4 columns and back to 9.
+- On a 4 × 3 page, write `A`, a tab and `界`. Erase from row 2 column 1
+  with ED and select through the last row. Widen to 5 columns directly or
+  via 2 columns. Expect `A` and two spaces in the copy, the UI Automation
+  document and both the original and current selections.
+- On a 10 × 3 page, write `A` and two tabs and apply ED. Narrow to 8
+  columns so the first tab ends exactly at the wrap. Select all and
+  return to 10 columns. Keep `A` and seven spaces in the selection,
+  copy and UI Automation document. Record `A` and both tabs in Terminal.
+- On a 4 × 3 page, write `ABCDE` and erase the remainder in blue. Select
+  through the last painted row. Resize to 2 columns and back to 4 before
+  displaying another snapshot. The selection must still contain `ABCDE`.
+- After the 25-character ED 2 case without a mark, widen to 16 columns.
+  Write a tab and `X` at row 2 column 4. Erase from row 2 column 9 with
+  ED. The remaining tab still needs eleven spaces after the eight copies
+  of `A`, including after narrowing to 8 columns.
+- On a 4 × 3 page, write thirteen copies of `A`, apply ED 2 and place
+  U+FEFF at column 2. Write `X` at row 3 column 1 and delete it with
+  CR and DCH. Preserve the eight spaces before the surviving mark after
+  narrowing to 2 or 3 columns and after returning to 4 columns.
+- On a 4 × 3 page, write `ABCDE` and apply ED from row 1 column 2.
+  Select all, narrow to 2 columns and return to 4. The document,
+  selection and copy contain only `A` at each step. With `A  DE` and
+  ED from column 4, keep both received spaces after `A`. In the first
+  case, appending `Z` with or without a preceding CRLF immediately after
+  selection keeps only `A` selected.
+- On a 10 × 3 page, write `A`, TAB and `ABC`. Erase from row 1 column 9
+  with ED, select all and widen to 11 columns directly or via 8 or 2.
+  Keep `A` and seven spaces selected. Terminal records `A` and TAB.
+- On a 4 × 3 page, write `AB界Z`. Erase from row 2 column 1 with ED,
+  then apply ED 1 through either half of `界`. The effective erase reaches
+  the margin in both cases. No wrap padding appears in copied text or
+  UI Automation before or after resizing.
+- On a 4 × 3 page, write `AAAAA`, erase from row 2 column 1 with ED or EL,
+  and place U+FEFF at column 4. Narrow to 3 columns and apply DCH at row 3
+  column 1. Widening to 5 columns must preserve the two spaces between
+  `AAAA` and U+FEFF in history and Terminal.
+- On a 4 × 3 page, write thirteen copies of `A`, apply ED 2 and widen to
+  5 columns. At row 3 column 1 write `X` followed by U+FEFF. Use CR and
+  DCH to delete `X`. History and Terminal retain four copies of `A`, six
+  spaces and U+FEFF, including after narrowing to 4 columns or resizing
+  to 2 columns and back to 5.
 
 ## Terminal character sets and saved cursors
 

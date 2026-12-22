@@ -354,7 +354,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
 
     internal void AutomationSelect(TerminalMatch? range)
     {
-        selection = range;
+        selection = range is { } match && snapshot is { } view ? view.TextSelection(match) : null;
         InvalidateVisual();
     }
 
@@ -836,7 +836,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
         var end = Boundary(e.GetPosition(this));
         if ((end.Row, end.Leading).CompareTo((start.Row, start.Leading)) < 0) (start, end) = (end, start);
         selection = start.Row == end.Row && start.Leading >= end.Trailing ? null
-            : new TerminalMatch(start.Row, start.Leading, end.Row, end.Trailing);
+            : snapshot.TextSelection(new TerminalMatch(start.Row, start.Leading, end.Row, end.Trailing));
         if (UIElementAutomationPeer.FromElement(this) is TerminalAutomationPeer automation) automation.SelectionChanged();
         Point view = e.GetPosition(Scroller);
         if (view.Y < 0) Scroller.LineUp();

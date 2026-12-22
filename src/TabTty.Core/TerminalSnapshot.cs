@@ -24,6 +24,8 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     public bool IsAlternateScreen { get; }
     internal long LayoutEpoch { get; init; }
     public int Count => rows.Length;
+    internal int TextRowCount { get; init; }
+    internal long RetiredDisplayUnits { get; init; }
     public string this[int index] => rows[index].Text;
     public int CursorRow { get; }
     public int CursorColumn { get; }
@@ -166,6 +168,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         long charge = rows.LongLength * 256 + 256;
         memory = admittedCopies?.Separate(charge) ?? budget?.Reserve(charge);
         this.rows = rows;
+        TextRowCount = rows.Length;
         indices = IndexRows(rows, previous);
         IsAlternateScreen = isAlternateScreen;
         CursorRow = cursorRow;
@@ -270,13 +273,34 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         }
     }
 
+    // Anchor a selection before a resize or a received line break can turn
+    // a paint-only row into a different row of text.
+    internal TerminalMatch? TextSelection(TerminalMatch range)
+    {
+        if (range.StartRow < 0 || range.StartRow >= TextRowCount ||
+            range.EndRow < range.StartRow || range.EndRow >= Count) return null;
+        int last = range.EndRow, offset = range.EndOffset;
+        if (last >= TextRowCount)
+        {
+            if (offset != 0) return null;
+            last = TextRowCount - 1;
+            offset = rows[last].Text.Length;
+        }
+        // At a soft boundary the exclusive end belongs to the preceding
+        // text. A hard break, even before an empty line, is selectable.
+        while (last > range.StartRow && offset == 0 && rows[last - 1].SoftWrapToNext)
+            offset = rows[--last].Text.Length;
+        return range with { EndRow = last, EndOffset = offset };
+    }
+
     public TerminalMatch? MapMatchFrom(TerminalSnapshot previous, TerminalMatch match)
     {
-        if (IsAlternateScreen != previous.IsAlternateScreen) return null;
+        if (IsAlternateScreen != previous.IsAlternateScreen ||
+            previous.TextSelection(match) is not { } selected) return null;
+        match = selected;
         int length = match.EndRow - match.StartRow + 1;
-        if (match.StartRow < 0 || length <= 0 || match.EndRow >= previous.Count) return null;
         long anchor = previous.rows[match.StartRow].Id;
-        if (TryGetIndex(anchor, out int start) && start + length <= Count)
+        if (TryGetIndex(anchor, out int start) && start + length <= TextRowCount)
         {
             bool sameRows = true;
             for (int index = 0; index < length; index++)
@@ -289,10 +313,12 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                 match.EndOffset <= rows[start + length - 1].Text.Length && EqualRange(previous, match, candidate))
                 return candidate;
         }
-        if (Columns == previous.Columns) return null;
+        // A coalesced resize can return to the original width after reflow
+        // replaced every physical row between the two displayed snapshots.
+        if (Columns == previous.Columns && LayoutEpoch == previous.LayoutEpoch) return null;
         var first = MapPoint(previous, match.StartRow, match.StartOffset, end: false);
         var last = MapPoint(previous, match.EndRow, match.EndOffset, end: true);
-        if (first is null || last is null) return null;
+        if (first is null || last is null || last.Value.Row >= TextRowCount) return null;
         var remapped = new TerminalMatch(first.Value.Row, first.Value.Offset, last.Value.Row, last.Value.Offset);
         return EqualRange(previous, match, remapped) ? remapped : null;
     }
@@ -314,16 +340,21 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
             for (int index = 0; index < rows.Length; index++) result.TryAdd(rows[index].LogicalId, index);
             return result;
         });
-        Row old = previous.rows[row];
-        long position = old.LogicalOffset + offset;
-        if (!lookup.TryGetValue(old.LogicalId, out int target) || position < rows[target].LogicalOffset) return null;
-        while (target + 1 < Count && rows[target + 1].LogicalId == old.LogicalId &&
-            (position > rows[target].LogicalOffset + rows[target].Text.Length ||
-                (!end && position == rows[target].LogicalOffset + rows[target].Text.Length)))
+        long line = previous.rows[row].LogicalId;
+        if (!lookup.TryGetValue(line, out int target)) return null;
+        // Only the first line can have a retired prefix. Count it in displayed
+        // UTF-16 units too, including expanded spaces omitted from history.
+        long position = offset;
+        while (row > 0 && previous.rows[row - 1].LogicalId == line)
+            position += previous.rows[--row].Text.Length;
+        if (row == 0) position += previous.RetiredDisplayUnits;
+        long relative = target == 0 ? position - RetiredDisplayUnits : position;
+        while (target + 1 < TextRowCount && rows[target + 1].LogicalId == line &&
+            (relative > rows[target].Text.Length || !end && relative == rows[target].Text.Length))
         {
+            relative -= rows[target].Text.Length;
             target++;
         }
-        long relative = position - rows[target].LogicalOffset;
         return relative >= 0 && relative <= rows[target].Text.Length ? (target, (int)relative) : null;
     }
 
