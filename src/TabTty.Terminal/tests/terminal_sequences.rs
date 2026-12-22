@@ -1478,6 +1478,25 @@ fn a_mark_received_after_deleting_the_continuation_keeps_the_erased_gap() {
 }
 
 #[test]
+fn early_wrap_keeps_the_same_gap_for_received_and_shifted_marks() {
+    for (input, text) in [
+        ("\u{feff}", "\u{feff}"),
+        ("\x1b[2G\u{feff}\r\x1b[P", "!![[CHA:2]]!!\u{feff}\r!![[DCH]]!!"),
+    ] {
+        for widths in [&[][..], &[5], &[7], &[8], &[5, 4], &[2, 5]] {
+            let session = Session::all(4, 3);
+            session.receive_text(format!("AAAAA\r\x1b[J\x1b[4G界\r\x1b[P{input}").as_bytes(),
+                &format!("AAAAA\r!![[ED]]!!!![[CHA:4]]!!界\r!![[DCH]]!!{text}"));
+            for &width in widths {
+                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+            }
+            session.display.assert_history_lines(&["AAAA   \u{feff}"], format_args!("{input:?} {widths:?}"));
+            session.stop("AAAA   \u{feff}");
+        }
+    }
+}
+
+#[test]
 fn deleting_a_blank_at_an_early_wrap_keeps_the_gap_through_reflow() {
     for (color, marker) in ERASE_BACKGROUNDS {
         for item in ["\u{feff}", "\t"] {

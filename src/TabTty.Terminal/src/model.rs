@@ -610,16 +610,18 @@ impl Row {
             || self.has_recording_cells()
     }
 
-    fn anchors_following_format(&self, origin: FormatOrigin) -> bool {
+    fn anchors_following_format(&self, origin: FormatOrigin, columns: usize) -> bool {
         if self.erased_wrap() || self.restored_wrap { return true; }
         if !self.soft { return false; }
         // A mark at the start of a continuation anchors the gap after
         // surviving input, even when an erase shortened that input.
-        // A shifted mark also keeps a gap across an empty fragment.
+        // An early wrap before a wide glyph establishes a gap even on
+        // an empty fragment, whether the mark was received or shifted.
         let end = self.recording_end(false);
+        let early_wrap = usize::from(self.display_wrap_columns) + 1 == columns;
         self.has_recording_cells() && usize::from(self.display_wrap_columns) == end
             || usize::from(self.wrapped_columns) > end
-                && (self.has_recording_cells() || matches!(origin, FormatOrigin::Shifted))
+                && (self.has_recording_cells() || early_wrap || matches!(origin, FormatOrigin::Shifted))
     }
 
     fn format_units(&self) -> usize {
@@ -3939,7 +3941,7 @@ impl Model {
             0 => self.history.back(),
             index => self.screen.get(index - 1),
         };
-        let preserves_gap = previous.is_some_and(|row| row.anchors_following_format(origin));
+        let preserves_gap = previous.is_some_and(|row| row.anchors_following_format(origin, self.columns));
         if self.screen[self.cursor_row].erased_wrap() || preserves_gap {
             FormatPlacement::Positioned
         } else {
