@@ -274,22 +274,27 @@ mod tests {
     use super::super::sftp::*;
 
     use super::super::sftp::test_commands::*;
+    use super::super::sftp::test_replies::*;
 
     #[test]
     fn status_success_and_end_of_file_depend_on_the_original_request() {
         for (command, limit, ok, eof) in [
-            (WRITE, 0, 3, -1), (CREATE_DIRECTORY, 0, 3, -1),
-            (READ, 1, -1, 4), (READ_DIRECTORY, 0, -1, 4),
-            (OPEN_READ, 0, -1, -1), (STAT, 0, -1, -1), (RESOLVE, 0, -1, -1),
+            (WRITE, 0, OK, INVALID), (CREATE_DIRECTORY, 0, OK, INVALID),
+            (READ, 1, INVALID, EOF), (READ_DIRECTORY, 0, INVALID, EOF),
+            (OPEN_READ, 0, INVALID, INVALID), (STAT, 0, INVALID, INVALID), (RESOLVE, 0, INVALID, INVALID),
         ] {
             let mut session = ready();
-            for (code, result) in [(0, ok), (1, eof), (2, 7), (3, 8), (8, 9), (42, 10)] {
+            for (code, result) in [
+                (FX_OK, ok), (FX_EOF, eof),
+                (FX_NO_SUCH_FILE, MISSING), (FX_PERMISSION_DENIED, DENIED),
+                (FX_OP_UNSUPPORTED, UNSUPPORTED), (UNKNOWN_STATUS, ERROR),
+            ] {
                 let mut status = [0; 17];
-                status[0] = 101;
+                status[0] = STATUS;
                 status[4] = request(&mut session, command, limit) as u8;
                 status[8] = code;
                 assert_eq!(complete(&mut session, &status), result, "command {command}, code {code}");
-                assert_eq!(complete(&mut session, &status), -1);
+                assert_eq!(complete(&mut session, &status), INVALID);
             }
         }
     }

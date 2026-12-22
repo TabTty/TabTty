@@ -273,19 +273,37 @@ pub(crate) mod test_commands {
 }
 
 #[cfg(test)]
+pub(crate) mod test_replies {
+    // SFTP v3 STATUS frame and status codes.
+    pub(crate) const STATUS: u8 = 101;
+    pub(crate) const FX_OK: u8 = 0;
+    pub(crate) const FX_EOF: u8 = 1;
+    pub(crate) const FX_NO_SUCH_FILE: u8 = 2;
+    pub(crate) const FX_PERMISSION_DENIED: u8 = 3;
+    pub(crate) const FX_OP_UNSUPPORTED: u8 = 8;
+    pub(crate) const UNKNOWN_STATUS: u8 = 42;
+
+    // NativeSftp.Result and the adapter's invalid-reply sentinel.
+    pub(crate) const INVALID: i32 = -1;
+    pub(crate) const OK: i32 = 3;
+    pub(crate) const EOF: i32 = 4;
+    pub(crate) const MISSING: i32 = 7;
+    pub(crate) const DENIED: i32 = 8;
+    pub(crate) const UNSUPPORTED: i32 = 9;
+    pub(crate) const ERROR: i32 = 10;
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     use super::test_commands::*;
+    use super::test_replies::{EOF, FX_EOF, FX_OK, INVALID, OK, STATUS};
 
-    // NativeSftp.Result and SFTP wire values expected at the adapter boundary.
     const WRONG_VERSION: i32 = -2;
     const VERSION: i32 = 1;
     const REPLACE: i32 = 2;
-    const OK: i32 = 3;
-    const EOF: i32 = 4;
     const PAYLOAD: i32 = 6;
-    const STATUS: u8 = 101;
 
     fn begin(session: &mut Session, command: i32) -> u32 {
         let read_limit = if command == READ { 32_768 } else { 0 };
@@ -352,7 +370,7 @@ mod tests {
         let mut eof = [0; 17];
         eof[0] = STATUS;
         eof[4] = 1;
-        eof[8] = 1;
+        eof[8] = FX_EOF;
         assert_eq!(finish(&mut s, &eof), EOF);
     }
 
@@ -509,12 +527,13 @@ mod tests {
         assert_eq!(tc_sftp_commit(&mut s, read, 0), 1);
         assert_eq!(tc_sftp_commit(&mut s, mkdir, 0), 1);
         let mut status = [0; 17];
-        status[0] = 101;
+        status[0] = STATUS;
         status[4] = 2;
+        status[8] = FX_OK;
         assert_eq!(finish(&mut s, &status), OK);
         assert_eq!(finish(&mut s, &status), INVALID);
         status[4] = 1;
-        status[8] = 1;
+        status[8] = FX_EOF;
         assert_eq!(finish(&mut s, &status), EOF);
     }
 
