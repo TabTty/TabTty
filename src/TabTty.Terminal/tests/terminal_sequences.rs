@@ -1400,7 +1400,7 @@ fn a_partially_erased_wrap_shows_only_surviving_input() {
 }
 
 #[test]
-fn deleting_before_a_format_on_the_next_row_keeps_the_wrap_gap_without_resizing() {
+fn deleting_before_a_format_on_the_next_row_keeps_the_wrap_gap_with_and_without_reflow() {
     for (prefix, visible, recorded) in [("ABCDE", "BCD ", "BCD "), ("A\t界", "   ", "\t ")] {
         for (color, sgr) in ERASE_BACKGROUNDS {
             for widths in [&[][..], &[2], &[3], &[5], &[8], &[5, 4]] {

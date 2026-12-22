@@ -1927,7 +1927,7 @@ impl Row {
             tab.end = start;
             self.tabs.insert(first, right);
         } else if !insert {
-            // clear_cells already removed the deleted interval, including its tab columns.
+            // Tab columns in the deleted interval have already been removed.
             moving = self.tabs.partition_point(|tab| tab.start < start + count);
         }
         for tab in &mut self.tabs[moving..] {
