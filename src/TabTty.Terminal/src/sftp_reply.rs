@@ -48,11 +48,20 @@ pub(super) enum Response {
     Attributes,
 }
 
+// Inclusive bounds on the body length. A complete length prefix fixes
+// both bounds even when the reply type has not arrived yet.
+#[derive(Clone, Copy)]
+pub(super) struct ReplyHeader {
+    pub low: u32,
+    pub high: u32,
+    pub kind: Option<u8>,
+}
+
 impl Operation {
     // A possible header identifies a candidate, not a validated reply.
-    pub(super) fn possible_reply(&self, read_limit: u16, low: u32, high: u32, kind: Option<u8>) -> bool {
-        let fits = |min, max| low <= max && high >= min;
-        let accepts = |wire| kind.is_none() || kind == Some(wire);
+    pub(super) fn possible_reply(&self, read_limit: u16, header: ReplyHeader) -> bool {
+        let fits = |min, max| header.low <= max && header.high >= min;
+        let accepts = |wire| header.kind.is_none() || header.kind == Some(wire);
         // STATUS includes the status code and two length-prefixed strings.
         if accepts(STATUS) && fits(17, if self.file_data() { 4096 } else { MAX_BODY }) {
             return true;

@@ -1,7 +1,7 @@
 //! SFTP v3 stream and request ledger. Positions count channel DATA bytes,
 //! including the length prefix. No borrowed payload survives a call.
 use super::sftp_request::{operation, MAX_BODY};
-use super::sftp_reply::{self, Response, INVALID};
+use super::sftp_reply::{self, ReplyHeader, Response, INVALID};
 use std::slice;
 
 #[repr(C)]
@@ -107,9 +107,9 @@ pub extern "C" fn tc_sftp_retire(s: &mut Session, id: u32) {
 }
 
 impl Slot {
-    fn candidate(&self, low: u32, high: u32, kind: Option<u8>) -> Option<Response> {
+    fn candidate(&self, header: ReplyHeader) -> Option<Response> {
         let op = operation(i32::from(self.command))?;
-        op.possible_reply(self.read_limit, low, high, kind).then_some(op.response)
+        op.possible_reply(self.read_limit, header).then_some(op.response)
     }
 }
 
@@ -119,6 +119,17 @@ enum Reply<'a> {
 }
 
 impl Session {
+    fn partial_header(&self) -> ReplyHeader {
+        // Each missing length byte can still take any value from 0 to 255.
+        let shift = 8 * 4u32.saturating_sub(self.used);
+        let low = self.size << shift;
+        ReplyHeader {
+            low,
+            high: low | ((1 << shift) - 1),
+            kind: (self.used >= 5).then_some(self.kind as u8),
+        }
+    }
+
     // The adapter may cancel a request between the last feed and completion.
     // Borrow the matching slot only for the duration of the current call.
     fn match_reply(&mut self, kind: u8, id: u32, size: u32) -> Option<Reply<'_>> {
@@ -130,7 +141,7 @@ impl Session {
             return None;
         }
         let slot = self.slots.iter_mut().find(|r| r.id == id && r.floor <= self.start)?;
-        let response = slot.candidate(size, size, Some(kind))?;
+        let response = slot.candidate(ReplyHeader { low: size, high: size, kind: Some(kind) })?;
         Some(Reply::Request(slot, response))
     }
 }
@@ -179,14 +190,11 @@ fn feed(s: &mut Session, input: &[u8], out: &mut Step) -> bool {
     // A partial header can only advance a unique request already committed
     // when this frame started. Never refresh unrelated concurrent requests.
     if s.phase == 2 && s.used < 9 {
-        // Each missing length byte can still take any value from 0 to 255.
-        let shift = 8 * 4u32.saturating_sub(s.used);
-        let low = s.size << shift;
-        let high = low | ((1 << shift) - 1);
+        let header = s.partial_header();
         let mut candidates = s.slots.iter().filter(|r| {
             r.id != 0
                 && r.floor <= s.start
-                && r.candidate(low, high, (s.used >= 5).then_some(s.kind as u8)).is_some()
+                && r.candidate(header).is_some()
                 && (s.used <= 5 || r.id >> (8 * (9 - s.used)) == s.id)
         });
         if let Some(only) = candidates.next() {
