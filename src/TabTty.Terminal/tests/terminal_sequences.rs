@@ -1037,6 +1037,24 @@ fn repainting_the_inserted_margin_moves_no_cursor_or_recorded_space_on_reflow() 
 }
 
 #[test]
+fn widening_keeps_page_paint_after_the_live_prefix_of_an_erased_wrap() {
+    for input in ["ABCDE", "ABCDEFGH", "ABCDEFGHI", "ABCDEFGHIJKL"] {
+        let mut session = Session::all(4, 3);
+        session.receive_text(format!("{input}\x1b[2;2H\x1b[44m\x1b[J\x1b[m").as_bytes(),
+            &format!("{input}!![[CUP:2;2]]!!!![[SGR:44]]!!!![[ED]]!!!![[SGR]]!!"));
+        session.display.resize_at_advertised_limit(8, 3);
+        assert_eq!(session.first_row(), "ABCDE");
+        let (_, cells) = session.snapshot_rows().nth(1).expect("missing page paint on row two");
+        for column in 1..4 {
+            assert_eq!(cells.get(column).map(|cell| cell.background), Some(BLUE),
+                "{input} at column {}", column + 1);
+        }
+        session.display.assert_history_lines(&["ABCDE"], format_args!("{input}"));
+        session.stop("ABCDE");
+    }
+}
+
+#[test]
 fn widening_keeps_margin_paint_before_an_erased_wide_continuation() {
     for (edit, marker) in [("K", "EL"), ("X", "ECH")] {
         let mut session = Session::all(4, 3);

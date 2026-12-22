@@ -630,9 +630,9 @@ pub(super) fn format_capacity(model: &Model, screen: &VecDeque<Row>) -> Result<u
 // On a row with content the columns beyond its extent can retain page paint.
 fn unused_start(row: &Row, continuation: bool, columns: usize) -> usize {
     if !row.used() { return 0; }
-    // An inserted blank can anchor reflow without occupying a text
-    // column. It and any split glyph beside it still carry page paint.
-    let end = row.ends().with_wrap.max(usize::from(row.display_wrap_columns));
+    // Wrap geometry and inserted blanks can anchor a cursor without
+    // occupying the tail of a painted row. Reserve empty continuations.
+    let end = row.ends().with_tabs;
     if end == 0 && continuation { columns } else { end }
 }
 

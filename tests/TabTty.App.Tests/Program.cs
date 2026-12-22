@@ -2841,23 +2841,34 @@ internal static partial class Program
         Console.WriteLine("PASS SelectionKeepsTabSuffixAfterPrefixRetires");
         ReflowPaintDoesNotChangeCopiedInput();
         Console.WriteLine("PASS ReflowPaintDoesNotChangeCopiedInput");
-        TextProviderKeepsLogicalTextAndSurvivingRanges();
+        WithTerminal(6, 3, TextProviderKeepsLogicalTextAndSurvivingRanges);
         Console.WriteLine("PASS TextProviderKeepsLogicalTextAndSurvivingRanges");
         TextProviderMovesByPinnedUnicodeCharacters();
         Console.WriteLine("PASS TextProviderMovesByPinnedUnicodeCharacters");
+    }
+
+    private static void WithTerminal(int columns, int rows, Action<TerminalOutput> check)
+    {
+        var terminal = new TerminalOutput(columns, retainedRowLimit: 100, screenRows: rows);
+        try { check(terminal); }
+        finally { terminal.ReleaseNativeState(); }
+    }
+
+    private static void RestoreErasedWrapCursor(TerminalOutput terminal, string color)
+    {
+        terminal.Receive(TerminalReceiveSource.Data,
+            Encoding.UTF8.GetBytes($"AAAAAAA\x1b[2;1H{color}\x1b[J\x1b[3;2H\x1b[s\x1b[H"));
+        foreach (int width in new[] { 8, 2, 7, 3 }) terminal.Resize(width, 6);
+        terminal.Receive(TerminalReceiveSource.Data, "\x1b[u"u8);
     }
 
     private static void CopyAndAutomationExcludePaintOnlyRows()
     {
         foreach (string color in EraseBackgrounds)
         {
-            var terminal = new TerminalOutput(columns: 3, retainedRowLimit: 100, screenRows: 6);
-            try
+            WithTerminal(3, 6, terminal =>
             {
-                terminal.Receive(TerminalReceiveSource.Data,
-                    Encoding.UTF8.GetBytes($"AAAAAAA\x1b[2;1H{color}\x1b[J\x1b[3;2H\x1b[s\x1b[H"));
-                foreach (int width in new[] { 8, 2, 7, 3 }) terminal.Resize(width, 6);
-                terminal.Receive(TerminalReceiveSource.Data, "\x1b[u"u8);
+                RestoreErasedWrapCursor(terminal, color);
                 TerminalSnapshot view = terminal.GetRows();
                 if (view.Count != (color.Length == 0 ? 3 : 6) || view.ScreenStartRow != 0 ||
                     view.CursorRow != 2 || view.CursorColumn != 1)
@@ -2869,14 +2880,12 @@ internal static partial class Program
                 terminal.Receive(TerminalReceiveSource.Data, "Z"u8);
                 surface.SetSnapshot(terminal.GetRows());
                 selected.Check("AAA", "AAA");
-            }
-            finally { terminal.ReleaseNativeState(); }
+            });
         }
 
         foreach (string edit in new[] { "J", "K", "X", "@", "P" })
         {
-            var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 3);
-            try
+            WithTerminal(8, 3, terminal =>
             {
                 var surface = new TerminalSurface();
                 terminal.Receive(TerminalReceiveSource.Data,
@@ -2887,15 +2896,13 @@ internal static partial class Program
                 if (resized.ScreenStartRow != 0)
                     throw new InvalidOperationException($"Editing an unused row with CSI {edit} added scrollback.");
                 CheckDocument(surface, resized, "A", "A");
-            }
-            finally { terminal.ReleaseNativeState(); }
+            });
         }
     }
 
     private static void ReceivedBlankLinesReplaceDisplayOnlyRows()
     {
-        var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 3);
-        try
+        WithTerminal(8, 3, terminal =>
         {
             var surface = new TerminalSurface();
             terminal.Receive(TerminalReceiveSource.Data, "A\x1b[44m\x1b[J\x1b[m"u8);
@@ -2917,8 +2924,7 @@ internal static partial class Program
             terminal.Receive(TerminalReceiveSource.Data, "\r\n  "u8);
             CheckDocument(surface, terminal.GetRows(), "A\n\n  ", "A\r\n\r\n  ");
             CheckDocument(surface, painted, "A", "A");
-        }
-        finally { terminal.ReleaseNativeState(); }
+        });
     }
 
     private static void SelectionEndsAtTheOriginalTextBoundary()
@@ -2926,8 +2932,7 @@ internal static partial class Program
         foreach (bool blankLine in new[] { false, true })
         foreach (string update in new[] { "", "\r\n", "\r\nTEST" })
         {
-            var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 3);
-            try
+            WithTerminal(8, 3, terminal =>
             {
                 terminal.Receive(TerminalReceiveSource.Data, "A\x1b[44m\x1b[J\x1b[m"u8);
                 if (blankLine) terminal.Receive(TerminalReceiveSource.Data, "\r\n"u8);
@@ -2948,8 +2953,7 @@ internal static partial class Program
                 var expectedRange = blankLine ? new TerminalMatch(0, 0, 1, 0) : new TerminalMatch(0, 0, 0, 1);
                 if (after.MapMatchFrom(before, selection) != expectedRange)
                     throw new InvalidOperationException("Remapped the selection past its original text boundary.");
-            }
-            finally { terminal.ReleaseNativeState(); }
+            });
         }
     }
 
@@ -2959,8 +2963,7 @@ internal static partial class Program
         foreach (string update in new[] { "Z", "\r\nZ" })
         foreach (bool selectDocument in new[] { false, true })
         {
-            var terminal = new TerminalOutput(4, 100, 3);
-            try
+            WithTerminal(4, 3, terminal =>
             {
                 terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes($"ABCDE\x1b[1;2H{color}\x1b[J\x1b[m"));
                 var surface = new TerminalSurface();
@@ -2979,8 +2982,7 @@ internal static partial class Program
                 terminal.Receive(TerminalReceiveSource.Data, "\x1b[HX"u8);
                 surface.SetSnapshot(terminal.GetRows());
                 CheckCopy(surface, null);
-            }
-            finally { terminal.ReleaseNativeState(); }
+            });
         }
     }
 
@@ -2988,8 +2990,7 @@ internal static partial class Program
     {
         foreach (bool showIntermediate in new[] { false, true })
         {
-            var terminal = new TerminalOutput(4, 100, 3);
-            try
+            WithTerminal(4, 3, terminal =>
             {
                 terminal.Receive(TerminalReceiveSource.Data, "ABCDE\x1b[44m\x1b[J\x1b[m"u8);
                 var surface = new TerminalSurface();
@@ -3008,8 +3009,7 @@ internal static partial class Program
                 terminal.Resize(4, 3);
                 surface.SetSnapshot(terminal.GetRows());
                 CheckCopy(surface, null);
-            }
-            finally { terminal.ReleaseNativeState(); }
+            });
         }
     }
 
@@ -3100,8 +3100,7 @@ internal static partial class Program
 
         static void Check(string prefix, string erased, int width, string erase, string color, bool displayErase)
         {
-            var terminal = new TerminalOutput(width, retainedRowLimit: 100, screenRows: 3);
-            try
+            WithTerminal(width, 3, terminal =>
             {
                 var surface = new TerminalSurface();
                 terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(
@@ -3116,8 +3115,7 @@ internal static partial class Program
                 surface.SetSnapshot(terminal.GetRows());
                 Equal(selected.Document, expected);
                 selected.Check(expected, expected);
-            }
-            finally { terminal.ReleaseNativeState(); }
+            });
         }
     }
 
@@ -3126,8 +3124,7 @@ internal static partial class Program
         foreach (string color in EraseBackgrounds)
         foreach (int column in new[] { 3, 4 })
         {
-            var terminal = new TerminalOutput(4, 100, 3);
-            try
+            WithTerminal(4, 3, terminal =>
             {
                 terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(
                     $"AB界Z\x1b[2;1H\x1b[J\x1b[1;{column}H{color}\x1b[1J\x1b[m"));
@@ -3138,8 +3135,7 @@ internal static partial class Program
                     terminal.Resize(width, 3);
                     CheckDocument(surface, terminal.GetRows(), "", null);
                 }
-            }
-            finally { terminal.ReleaseNativeState(); }
+            });
         }
     }
 
@@ -3160,8 +3156,7 @@ internal static partial class Program
     private static void CheckReflowSelection(string input, string color, string expected, int[] widths,
         bool showIntermediate = true, int columns = 4, string erase = "J")
     {
-        var terminal = new TerminalOutput(columns, retainedRowLimit: 100, screenRows: 3);
-        try
+        WithTerminal(columns, 3, terminal =>
         {
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input + color + "\x1b[" + erase + "\x1b[m"));
             var surface = new TerminalSurface();
@@ -3179,8 +3174,7 @@ internal static partial class Program
                 Equal(selected.Document, expected);
                 selected.Check(expected, expected);
             }
-        }
-        finally { terminal.ReleaseNativeState(); }
+        });
     }
 
     private static void SelectionKeepsSplitTabWhenItRejoins()
@@ -3195,8 +3189,7 @@ internal static partial class Program
             (16, 8, "A\t\t", "A       "),
         })
         {
-            var terminal = new TerminalOutput(width, 100, 3);
-            try
+            WithTerminal(width, 3, terminal =>
             {
                 terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(text + erase));
                 var surface = new TerminalSurface();
@@ -3208,8 +3201,7 @@ internal static partial class Program
                 surface.SetSnapshot(terminal.GetRows());
                 Equal(selected.Document, expected);
                 selected.Check(expected, expected);
-            }
-            finally { terminal.ReleaseNativeState(); }
+            });
         }
     }
 
@@ -3218,8 +3210,7 @@ internal static partial class Program
         foreach (string color in EraseBackgrounds)
         foreach (int lines in new[] { 97, 98 })
         {
-            var terminal = new TerminalOutput(8, 100, 3);
-            try
+            WithTerminal(8, 3, terminal =>
             {
                 terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes($"A\t界\x1b[2;1H{color}\x1b[J\x1b[m"));
                 terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("\u001bEX", lines))));
@@ -3239,13 +3230,23 @@ internal static partial class Program
                     throw new InvalidOperationException("The selected tab suffix moved within the retained text.");
                 if (lines == 98 && after.MapMatchFrom(before, new TerminalMatch(0, 1, 0, 3)) is not null)
                     throw new InvalidOperationException("Retired tab spaces matched a different part of the tab.");
-            }
-            finally { terminal.ReleaseNativeState(); }
+            });
         }
     }
 
     private static void ReflowPaintDoesNotChangeCopiedInput()
     {
+        foreach (string input in new[] { "ABCDE", "ABCDEFGH", "ABCDEFGHI", "ABCDEFGHIJKL" })
+        {
+            WithTerminal(4, 3, terminal =>
+            {
+                terminal.Receive(TerminalReceiveSource.Data,
+                    Encoding.UTF8.GetBytes($"{input}\x1b[2;2H\x1b[44m\x1b[J\x1b[m"));
+                terminal.Resize(8, 3);
+                CheckDocument(new TerminalSurface(), terminal.GetRows(), "ABCDE", "ABCDE");
+            });
+        }
+
         foreach (string color in EraseBackgrounds)
         foreach (var (edit, width, restore, expected) in new[]
         {
@@ -3254,8 +3255,7 @@ internal static partial class Program
             ("", 8, "", "ABCDEFG  Q"),
         })
         {
-            var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 3);
-            try
+            WithTerminal(8, 3, terminal =>
             {
                 terminal.Receive(TerminalReceiveSource.Data,
                     Encoding.UTF8.GetBytes($"ABCDEFGH{color}\x1b[@\x1b[m界\x1b[2K"));
@@ -3264,8 +3264,7 @@ internal static partial class Program
                 terminal.Resize(width, 3);
                 terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(restore + "Q"));
                 CheckDocument(new TerminalSurface(), terminal.GetRows(), expected, expected);
-            }
-            finally { terminal.ReleaseNativeState(); }
+            });
         }
     }
 
@@ -3281,9 +3280,8 @@ internal static partial class Program
         CheckCopy(surface, expectedCopy);
     }
 
-    private static void TextProviderKeepsLogicalTextAndSurvivingRanges()
+    private static void TextProviderKeepsLogicalTextAndSurvivingRanges(TerminalOutput terminal)
     {
-        var terminal = new TerminalOutput(columns: 6, retainedRowLimit: 100, screenRows: 3);
         var surface = new TerminalSurface();
         terminal.Receive(TerminalReceiveSource.Data, "ABCDEFGHIJKL\r\nZ"u8);
         surface.SetSnapshot(terminal.GetRows());
