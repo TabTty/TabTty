@@ -479,8 +479,28 @@ fn write_byte(gate: &WriteGate) -> WriteResult {
     WriteResult { status, issued, done, disposition }
 }
 
+#[cfg(test)]
+mod break_contract {
+    // NativeSerialSessionWire gate operations, pulse events and driver signals.
+    pub const REQUEST: u32 = 1;
+    pub const CHECK_DRAINED: u32 = 2;
+
+    pub const START: i32 = 1;
+    pub const STARTED: i32 = 2;
+    pub const ELAPSED: i32 = 3;
+    pub const FINISH: i32 = 4;
+    pub const CLEARED: i32 = 5;
+    pub const CLOSE: i32 = 6;
+    pub const CLOSE_RESULT: i32 = 7;
+
+    pub const SET_BREAK: i32 = 8;
+    pub const CLEAR_BREAK: i32 = 9;
+    pub const DRIVER_ERROR: i32 = 31;
+}
+
 #[test]
 fn break_blocks_new_driver_submissions_until_cancelled_or_released() {
+    use break_contract::*;
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
@@ -502,49 +522,50 @@ fn break_blocks_new_driver_submissions_until_cancelled_or_released() {
             issued.recv_timeout(Duration::from_secs(5)).unwrap();
             writes.push((finish, task));
         }
-        assert_eq!(tc_serial_break_gate(&gate, 1), 0);
-        assert_eq!(tc_serial_break_gate(&gate, 1), -1);
+        assert_eq!(tc_serial_break_gate(&gate, REQUEST), 0);
+        assert_eq!(tc_serial_break_gate(&gate, REQUEST), -1);
         assert_eq!(tc_serial_write_available(&gate), 0);
         assert_eq!(write(), WriteResult::BREAK_BLOCKED);
-        assert_eq!(tc_serial_pulse(&gate, 4, 0), 0); // Cancel without CLRBREAK.
+        assert_eq!(tc_serial_pulse(&gate, FINISH, 0), 0); // Cancel without CLRBREAK.
         assert_eq!(tc_serial_write_available(&gate), 1);
-        assert_eq!(tc_serial_break_gate(&gate, 1), 0);
+        assert_eq!(tc_serial_break_gate(&gate, REQUEST), 0);
         for (finish, task) in writes {
-            assert_eq!(tc_serial_pulse(&gate, 1, 0), -1);
+            assert_eq!(tc_serial_pulse(&gate, START, 0), -1);
             finish.send(()).unwrap();
             assert_eq!(task.join().unwrap(), WriteResult::SENT);
         }
     });
-    assert_eq!(tc_serial_break_gate(&gate, 2), 1);
-    assert_eq!(tc_serial_pulse(&gate, 1, 0), 8);
-    assert_eq!(tc_serial_pulse(&gate, 2, 0), 1000);
-    assert_eq!(tc_serial_pulse(&gate, 4, 0), 9);
-    assert_eq!(tc_serial_pulse(&gate, 5, 31), -1);
+    assert_eq!(tc_serial_break_gate(&gate, CHECK_DRAINED), 1);
+    assert_eq!(tc_serial_pulse(&gate, START, 0), SET_BREAK);
+    assert_eq!(tc_serial_pulse(&gate, STARTED, 0), 1000);
+    assert_eq!(tc_serial_pulse(&gate, FINISH, 0), CLEAR_BREAK);
+    assert_eq!(tc_serial_pulse(&gate, CLEARED, DRIVER_ERROR), -1);
     assert_eq!(write(), WriteResult::BREAK_BLOCKED);
     tc_serial_write_gate_stop(&gate);
-    assert_eq!(tc_serial_pulse(&gate, 6, 0), 9);
-    assert_eq!(tc_serial_pulse(&gate, 7, 0), 0);
-    assert_eq!(tc_serial_pulse(&gate, 6, 0), 0);
+    assert_eq!(tc_serial_pulse(&gate, CLOSE, 0), CLEAR_BREAK);
+    assert_eq!(tc_serial_pulse(&gate, CLOSE_RESULT, 0), 0);
+    assert_eq!(tc_serial_pulse(&gate, CLOSE, 0), 0);
     assert_eq!(write(), WriteResult::STOPPED);
 }
 
 #[test]
 fn break_waits_for_elapsed_time_and_closes_only_after_the_last_clear_result() {
-    for retry in [0, 31] {
+    use break_contract::*;
+    for retry in [0, DRIVER_ERROR] {
         let gate = WriteGate::default();
-        assert_eq!(tc_serial_break_gate(&gate, 1), 1);
+        assert_eq!(tc_serial_break_gate(&gate, REQUEST), 1);
         let step = |event, value| tc_serial_pulse(&gate, event, value);
-        assert_eq!(step(1, 0), 8);
-        assert_eq!(step(2, 0), 1000);
-        assert_eq!(step(3, 999), 1);
-        assert_eq!(step(3, 1000), 0);
-        assert_eq!(step(4, 0), 9);
-        assert_eq!(step(5, 31), -1);
+        assert_eq!(step(START, 0), SET_BREAK);
+        assert_eq!(step(STARTED, 0), 1000);
+        assert_eq!(step(ELAPSED, 999), 1);
+        assert_eq!(step(ELAPSED, 1000), 0);
+        assert_eq!(step(FINISH, 0), CLEAR_BREAK);
+        assert_eq!(step(CLEARED, DRIVER_ERROR), -1);
         assert_eq!(tc_serial_write_available(&gate), 0);
         tc_serial_write_gate_stop(&gate);
-        assert_eq!(step(6, 0), 9);
-        assert_eq!(step(7, 31), 9);
-        assert_eq!(step(7, retry), if retry == 0 { 0 } else { -1 });
+        assert_eq!(step(CLOSE, 0), CLEAR_BREAK);
+        assert_eq!(step(CLOSE_RESULT, DRIVER_ERROR), CLEAR_BREAK);
+        assert_eq!(step(CLOSE_RESULT, retry), if retry == 0 { 0 } else { -1 });
         assert_eq!(tc_serial_write_available(&gate), 0);
     }
 }
