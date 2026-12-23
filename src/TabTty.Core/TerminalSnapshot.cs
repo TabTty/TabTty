@@ -65,10 +65,18 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         var content = rows[row];
         if (content.Positions is not { } spans) return (start, end);
         int index = SpanIndex(spans, start);
-        int left = index < spans.Length ? spans[index].Column : spans[^1].Column + spans[^1].Width;
+        int left = index < spans.Length ? spans[index].Column : ColumnEnd(spans, 0, spans.Length - 1);
         if (end <= start || index == spans.Length) return (left, left);
-        TerminalTextPosition last = spans[SpanIndex(spans, end - 1)];
-        return (left, last.Column + last.Width);
+        return (left, ColumnEnd(spans, index, SpanIndex(spans, end - 1)));
+    }
+
+    private static int ColumnEnd(TerminalTextPosition[] spans, int first, int last)
+    {
+        // Glyphs do not overlap, but trailing format marks can sit in
+        // the second cell of the last wide glyph in this range.
+        int end = spans[last].Column;
+        while (last > first && spans[last].Width == 0) last--;
+        return Math.Max(end, spans[last].Column + spans[last].Width);
     }
 
     internal (int Leading, int Trailing) TextBoundary(int row, double column)
@@ -276,12 +284,19 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         }
     }
 
+    // A drag can outlive the text that supplied either endpoint.
+    private bool ContainsRange(TerminalMatch range) =>
+        (uint)range.StartRow < (uint)TextRowCount &&
+        range.EndRow >= range.StartRow && range.EndRow < Count &&
+        (uint)range.StartOffset <= (uint)rows[range.StartRow].Text.Length &&
+        (uint)range.EndOffset <= (uint)rows[range.EndRow].Text.Length &&
+        (range.StartRow != range.EndRow || range.StartOffset <= range.EndOffset);
+
     // Anchor a selection before a resize or a received line break can turn
     // a paint-only row into a different row of text.
     internal TerminalMatch? TextSelection(TerminalMatch range)
     {
-        if (range.StartRow < 0 || range.StartRow >= TextRowCount ||
-            range.EndRow < range.StartRow || range.EndRow >= Count) return null;
+        if (!ContainsRange(range)) return null;
         int last = range.EndRow, offset = range.EndOffset;
         if (last >= TextRowCount)
         {
@@ -351,8 +366,9 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     // Preserve that boundary until the range is used as a text selection.
     internal AnchoredRange? MapNavigationRangeFrom(TerminalSnapshot previous, AnchoredRange range)
     {
-        if (IsAlternateScreen != previous.IsAlternateScreen || previous.TextRowCount == 0) return null;
         var (match, startAffinity, endAffinity) = range;
+        if (IsAlternateScreen != previous.IsAlternateScreen || !previous.ContainsRange(match) ||
+            match.EndRow >= previous.TextRowCount) return null;
         bool reflowed = Columns != previous.Columns || LayoutEpoch != previous.LayoutEpoch;
         bool caret = match.StartRow == match.EndRow && match.StartOffset == match.EndOffset;
         int length = match.EndRow - match.StartRow + 1;
@@ -372,8 +388,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                 sameRows &= now.Id == old.Id && (index == length - 1 || now.SoftWrapToNext == old.SoftWrapToNext);
             }
             var candidate = match with { StartRow = start, EndRow = start + length - 1 };
-            if (sameRows && candidate.StartOffset <= rows[start].Text.Length &&
-                candidate.EndOffset <= rows[start + length - 1].Text.Length && EqualRange(previous, match, candidate))
+            if (sameRows && ContainsRange(candidate) && EqualRange(previous, match, candidate))
             {
                 // An edit can change the gap before a surviving blank row.
                 // Preserve the column within that row, including a caret

@@ -2859,6 +2859,10 @@ internal static partial class Program
         Console.WriteLine("PASS SelectedBreakFollowsAnExpandedTab");
         SelectedBreakTracksEditsToThePrecedingLine();
         Console.WriteLine("PASS SelectedBreakTracksEditsToThePrecedingLine");
+        ShorteningRowsInvalidatesStaleSelectionEndpoints();
+        Console.WriteLine("PASS ShorteningRowsInvalidatesStaleSelectionEndpoints");
+        SelectionSurvivesMarksInsideWideCells();
+        Console.WriteLine("PASS SelectionSurvivesMarksInsideWideCells");
         SelectionKeepsMarksAtWrapBoundaries();
         Console.WriteLine("PASS SelectionKeepsMarksAtWrapBoundaries");
         CaretFollowsAnExpandedTab();
@@ -3123,6 +3127,11 @@ internal static partial class Program
     {
         foreach (int columns in new[] { 4, 8, 10 })
         foreach (string input in new[] { "A\t", "ABC\t", "A\t\t", "A　\t", "\t", "A\t\x1b[1D", "A\t\x1b[2D" })
+            CheckCaretAcrossReflow(columns, input);
+    }
+
+    private static void CheckCaretAcrossReflow(int columns, string input)
+    {
         foreach (bool intermediate in new[] { true, false })
         WithTerminal(columns, 6, terminal =>
         {
@@ -3170,6 +3179,43 @@ internal static partial class Program
             var (surface, provider) = LayoutTextProvider(terminal);
             var selection = new SelectionCheck(surface, provider, text);
             ResizeRoundTrip(terminal, surface, 2, intermediate, _ => selection.CheckMatch(text));
+        });
+    }
+
+    private static void ShorteningRowsInvalidatesStaleSelectionEndpoints()
+    {
+        foreach (string erase in new[] { "\x1b[1;3H\x1b[K", "\x1b[H\x1b[2K" })
+        WithTerminal(8, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "界ABCDEF\r\nX"u8);
+            var (surface, _) = LayoutTextProvider(terminal);
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(erase));
+            var shortened = terminal.GetRows();
+            surface.SetSnapshot(shortened);
+            // The drag started before the first row was shortened.
+            var stale = new TerminalMatch(0, 6, 1, 1);
+            surface.AutomationSelect(stale);
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[1;1H語"u8);
+            var updated = terminal.GetRows();
+            surface.SetSnapshot(updated);
+            if (surface.Selection != null) throw new InvalidOperationException("Stale drag survived an erase.");
+            foreach (var match in new[] { stale, new TerminalMatch(0, 0, 0, 6), new TerminalMatch(0, -1, 1, 1),
+                new TerminalMatch(0, 0, 1, -1), new TerminalMatch(1, 1, 1, 0) })
+                if (updated.MapMatchFrom(shortened, match) != null)
+                    throw new InvalidOperationException($"Invalid range survived an edit: {match}.");
+        });
+    }
+
+    private static void SelectionSurvivesMarksInsideWideCells()
+    {
+        foreach (string marks in new[] { "\ufeff", "\ufeff\ufeff" })
+        foreach (string query in new[] { "XYZ", "界", marks, "界" + marks, marks + "X" })
+        WithTerminal(8, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("界XYZ\x1b[1;2H" + marks));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            ResizeRoundTrip(terminal, surface, 2, true, _ => selection.CheckMatch(query));
         });
     }
 
