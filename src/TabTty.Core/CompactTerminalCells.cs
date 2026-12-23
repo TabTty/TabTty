@@ -8,6 +8,9 @@ internal sealed class CompactTerminalCells
 {
     private readonly ResourceReservation memory;
     private readonly long expandedCharge;
+    private readonly ushort[]? wideWrapStarts;
+    internal bool StartsWideWrap(int column) =>
+        wideWrapStarts != null && Array.BinarySearch(wideWrapStarts, (ushort)column) >= 0;
     private Cell[]? compact;
     private string? arena;
     private TerminalTextPosition[]? positions;
@@ -34,7 +37,7 @@ internal sealed class CompactTerminalCells
         for (int column = 0; column < cells.Length; column++)
         {
             ref readonly var cell = ref cells[column];
-            if (cell.Offset != (uint)column || cell.Length != 1 || cell.Width != 1 ||
+            if (cell.StartsWideWrap || cell.Offset != (uint)column || cell.Length != 1 || cell.Width != 1 ||
                 (cell.Foreground | cell.Background | cell.Flags) != 0)
                 return null;
         }
@@ -47,10 +50,12 @@ internal sealed class CompactTerminalCells
         this.positions = positions;
         this.textLength = textLength;
         var packed = new Cell[cells.Length];
+        int wraps = 0;
         long stringBytes = 0;
         for (int index = 0; index < cells.Length; index++)
         {
             var cell = cells[index];
+            if (cell.StartsWideWrap) wraps++;
             packed[index] = new(cell.Offset, cell.Length, cell.Width, cell.Foreground, cell.Background, cell.Flags);
             if (cell.Width < 0 || cell.Length == ushort.MaxValue) continue;
             int offset = checked((int)cell.Offset);
@@ -60,6 +65,15 @@ internal sealed class CompactTerminalCells
                 stringBytes += 24L + cell.Length * 2L;
         }
         expandedCharge = cells.Length * 64L + stringBytes;
+        // Keep the sparse continuation columns even after rendering releases
+        // the compact cells. Their storage fits the compact cell allowance.
+        if (wraps != 0)
+        {
+            wideWrapStarts = new ushort[wraps];
+            int next = 0;
+            for (int column = 0; column < cells.Length; column++)
+                if (cells[column].StartsWideWrap) wideWrapStarts[next++] = checked((ushort)column);
+        }
         // The compact UI cells omit the native history revision. The quota
         // retains a conservative allowance for owned and expanded cell storage.
         // Reserve the eventual expansion here as well, before publishing the snapshot.
@@ -127,7 +141,7 @@ internal sealed class CompactTerminalCells
             compact = null;
             arena = null;
             positions = null;
-            memory.Resize(expandedCharge);
+            memory.Resize(expandedCharge + (wideWrapStarts == null ? 0 : 24L + 2L * wideWrapStarts.Length));
             Interlocked.Increment(ref NativeTerminalCoreDiagnostics.MaterializedCellRows);
             Interlocked.Add(ref NativeTerminalCoreDiagnostics.MaterializedCells, destination);
             return result.AsMemory(0, destination);

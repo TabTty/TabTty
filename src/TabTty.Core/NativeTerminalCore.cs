@@ -293,7 +293,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     internal static void VerifyLayout()
     {
         if (sizeof(EffectsView) != 72 || sizeof(ReceivePlan) != 16 || sizeof(CellView) != 32 || sizeof(RowView) != 88 ||
-            sizeof(SnapshotView) != 64 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
+            sizeof(SnapshotView) != 72 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
             sizeof(NativeSftp.Session) != 208 || sizeof(NativeSftp.Step) != 20 || sizeof(NativeSftpReply.View) != 40 ||
             sizeof(NativeSftpRequest.Parameters) != 40 || sizeof(NativeSftpRequest.Plan) != 12 ||
@@ -645,6 +645,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 CaretAfterMargin = (snapshot.Flags & 8) != 0,
                 RetiredDisplayUnits = snapshot.RetiredDisplayUnits,
                 RetiredDisplayColumns = snapshot.RetiredDisplayColumns,
+                RetiredTrailingMarks = snapshot.RetiredTrailingMarks,
                 TextRowCount = textRows
             };
             GC.KeepAlive(handle);
@@ -881,6 +882,9 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         public ushort Length;
         public short Width;
         public uint Foreground, Background, Flags;
+        private const byte WideWrapStart = 4; // CellOrigin::WideWrapStart
+        private byte origin;
+        public readonly bool StartsWideWrap => origin == WideWrapStart;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct RowView
@@ -904,6 +908,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         public int MouseGeneration;
         public long RetiredDisplayUnits;
         public long RetiredDisplayColumns;
+        public long RetiredTrailingMarks;
     }
 
     [StructLayout(LayoutKind.Sequential)]

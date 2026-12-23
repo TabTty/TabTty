@@ -180,7 +180,9 @@ impl CellShift {
 }
 
 #[derive(Clone, Copy)]
-struct LogicalPosition { id: i64, utf16: i64, stored: i64, display_utf16: i64, display_columns: i64 }
+struct LogicalPosition {
+    id: i64, utf16: i64, stored: i64, display_utf16: i64, display_columns: i64, trailing_marks: i64,
+}
 #[derive(Clone, Copy)]
 enum RowContinuation {
     HardBreak,
@@ -200,7 +202,9 @@ impl RowAdvance {
 }
 
 impl LogicalPosition {
-    fn start(id: i64) -> Self { Self { id, utf16: 0, stored: 0, display_utf16: 0, display_columns: 0 } }
+    fn start(id: i64) -> Self {
+        Self { id, utf16: 0, stored: 0, display_utf16: 0, display_columns: 0, trailing_marks: 0 }
+    }
 }
 
 struct StoredOffset {
@@ -1941,12 +1945,23 @@ impl Row {
         // A trailing mark can sit inside the last wide glyph. Use the
         // occupied extent even when display positions are already cached.
         let columns = self.text_end().max(self.display_blank_extent());
+        // Count the trailing marks actually leaving the display. They can
+        // follow the last glyph at its end or inside its second cell.
+        let marks = self.format_views();
+        let trailing_marks = if columns == 0 {
+            self.logical.trailing_marks + marks.len() as i64
+        } else {
+            let wide = self.cells.get(columns - 1).is_some_and(|cell| cell.width < 0);
+            let start = columns - usize::from(wide);
+            (marks.len() - marks.partition_point(|mark| (mark.column as usize) < start)) as i64
+        };
         RowContinuation::SoftWrap(LogicalPosition {
             id: self.logical.id,
             utf16: self.logical.utf16 + utf16 as i64,
             stored: self.logical.stored + stored as i64,
             display_utf16: self.logical.display_utf16 + display_utf16 as i64,
             display_columns: self.logical.display_columns + columns as i64,
+            trailing_marks,
         })
     }
 
@@ -4844,6 +4859,7 @@ impl Model {
             row_count: self.view_rows.len() as u32,
             retired_display_units: prefix.map_or(0, |line| line.display_utf16),
             retired_display_columns: prefix.map_or(0, |line| line.display_columns),
+            retired_trailing_marks: prefix.map_or(0, |line| line.trailing_marks),
             cursor_row: (history_size + self.cursor_row) as i32,
             cursor_column: self.column as i32,
             columns: self.columns as i32,

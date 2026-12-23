@@ -85,7 +85,8 @@ enum CellOrigin {
     CoveredSpace,
     EditedGap,
     DisplacedPadding,
-    WideWrapStart,
+    // Also read by the managed snapshot when an edit replaced the glyph.
+    WideWrapStart = 4,
     EmptyWrapStart,
     ErasedWrapEnd,
 }
@@ -179,6 +180,7 @@ pub struct SnapshotView {
     pub mouse_generation: i32,
     pub retired_display_units: i64,
     pub retired_display_columns: i64,
+    pub retired_trailing_marks: i64,
 }
 #[repr(C)]
 pub struct ScreenState {
@@ -2422,7 +2424,8 @@ mod tests {
     fn abi() {
         assert_eq!(size_of::<CellView>(), 32);
         assert_eq!(size_of::<RowView>(), 88);
-        assert_eq!(size_of::<SnapshotView>(), 64);
+        assert_eq!(size_of::<SnapshotView>(), 72);
+        assert_eq!(std::mem::offset_of!(CellView, origin), 28);
         assert_eq!(size_of::<Effects>(), 72);
         assert_eq!(size_of::<ReceivePlan>(), 16);
         assert_eq!(size_of::<ScreenState>(), 48);

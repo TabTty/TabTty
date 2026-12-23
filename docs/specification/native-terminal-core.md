@@ -184,6 +184,18 @@ For example, retiring `A` and two spaces from an expanded TAB advances the
 display position by three even when `RowView.logical_offset` advances by
 only one history unit.
 
+`SnapshotView.retired_trailing_marks` counts consecutive zero-width format
+marks at the end of that removed display prefix, including marks on the
+second cell of its last wide glyph. Return zero if there is no such run.
+Receiving another mark at the surviving boundary cannot preserve a
+selection of a retired mark.
+
+When a wide glyph wraps before the margin and is later replaced by narrow
+cells, reflow identifies the start of that continuation with
+`CellOrigin::WideWrapStart` (4 in the origin byte of `CellView`). Preserve
+this position in managed snapshots so a change inside the continuation
+can be distinguished from a write into the preceding row's last cell.
+
 At 80 columns, 5 rows and a 4,000-row retention limit, receive `ab` and CRLF
 zero, 100 or 2,000 times, then `CSI ? 47 h` and `X`. Each snapshot exports
 one row containing `X` with the same additional reservation above its own

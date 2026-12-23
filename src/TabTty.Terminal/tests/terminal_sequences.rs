@@ -2180,6 +2180,26 @@ fn tabs_expanded_by_received_or_reflowed_wraps_stay_visible_when_rejoined() {
 }
 
 #[test]
+fn retired_marks_are_counted_on_the_outgoing_side_of_the_wrap() {
+    for (input, expected) in [
+        ("ABCD", 0), ("AB\u{feff}CD", 1), ("AB\u{feff}\u{feff}CD", 2),
+        ("界CD\x1b[1;2H\u{feff}", 1), ("A\u{feff}BCD", 0),
+    ] {
+        for snapshot in [false, true] {
+            let display = Handle::create(2, 6, 100, 0, false);
+            effects::assert_empty(&display.feed(0, input.as_bytes(), 0, b""));
+            if snapshot { assert_eq!(display.snapshot().retired_trailing_marks, 0); }
+            effects::assert_empty(&display.feed(0, "\x1b[2;1H\u{feff}".as_bytes(), 0, b""));
+            effects::assert_empty(&display.feed(0, "\x1bEX".repeat(99).as_bytes(), 0, b""));
+            effects::assert_empty(&display.prepare_resize(3, 6).apply(0));
+            let view = display.snapshot();
+            assert_eq!(view.retired_display_columns, 2);
+            assert_eq!(view.retired_trailing_marks, expected, "{input:?}, snapshot={snapshot}");
+        }
+    }
+}
+
+#[test]
 fn retiring_a_wide_glyph_counts_both_columns_under_trailing_marks() {
     for width in [2, 3, 6] {
         for marks in ["\u{feff}", "\u{feff}\u{feff}"] {

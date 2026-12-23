@@ -2863,6 +2863,8 @@ internal static partial class Program
         Console.WriteLine("PASS ShorteningRowsInvalidatesStaleSelectionEndpoints");
         SelectionSurvivesMarksInsideWideCells();
         Console.WriteLine("PASS SelectionSurvivesMarksInsideWideCells");
+        NewlyReceivedMarksCannotInheritARetiredSelection();
+        Console.WriteLine("PASS NewlyReceivedMarksCannotInheritARetiredSelection");
         ReplacingWideGlyphUpdatesCaretAffinity();
         Console.WriteLine("PASS ReplacingWideGlyphUpdatesCaretAffinity");
         SelectionKeepsMarksAtWrapBoundaries();
@@ -3240,6 +3242,31 @@ internal static partial class Program
             var (surface, provider) = LayoutTextProvider(terminal);
             var selection = new SelectionCheck(surface, provider, query);
             ResizeRoundTrip(terminal, surface, 2, true, _ => selection.CheckMatch(query));
+        });
+    }
+
+    private static void NewlyReceivedMarksCannotInheritARetiredSelection()
+    {
+        // Exercise both eviction before reflow and eviction by reflow itself.
+        foreach (var (columns, input, lines, width) in new[]
+        {
+            (2, "AB\ufeffCD", 99, 3),
+            (4, "ABCD\ufeffCDEF", 98, 2),
+        })
+        foreach (bool intermediate in new[] { false, true })
+        foreach (string marks in new[] { "\ufeff", "\ufeff\ufeff" })
+        WithTerminal(columns, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, "\ufeff");
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("\x1b[2;1H" + marks));
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("\u001bEX", lines))));
+            terminal.Resize(width, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(surface.Snapshot![0], marks + "CD");
+            selection.CheckRetired();
         });
     }
 
@@ -3801,6 +3828,13 @@ internal static partial class Program
                 if (!range.Compare(expected)) throw new InvalidOperationException($"Selection moved for [{query}].");
             }
             CheckCopy(surface, query.Replace("\n", "\r\n"));
+        }
+
+        public void CheckRetired()
+        {
+            if (surface.Selection != null) throw new InvalidOperationException("A retired range was reselected.");
+            Equal(original.GetText(-1), "");
+            CheckCopy(surface, null);
         }
 
         public void CheckEntireDocument(string expected)
