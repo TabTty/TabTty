@@ -1528,6 +1528,216 @@ fn wide_wrap_keeps_the_gap_after_clearing_the_outgoing_row() {
 }
 
 #[test]
+fn new_mark_keeps_the_gap_after_a_replaced_wide_continuation() {
+    for widths in [&[][..], &[2], &[2, 8, 5]] {
+        let session = Session::all(8, 3);
+        let prefix = "A".repeat(25);
+        session.receive_text(format!("{prefix}\x1b[2J\x1b[2;5H\u{feff}").as_bytes(),
+            &format!("{prefix}!![[ED:2]]!!!![[CUP:2;5]]!!\u{feff}"));
+        effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+        session.receive_text("\x1b[2;6H界\r\x1b[K\x1b[3;2HX".as_bytes(),
+            "!![[CUP:2;6]]!!界\r!![[EL]]!!!![[CUP:3;2]]!!X");
+        effects::assert_empty(&session.display.prepare_resize(5, 3).apply(0));
+        session.receive_text("\x1b[3;3H\u{feff}".as_bytes(), "!![[CUP:3;3]]!!\u{feff}");
+        for &width in widths {
+            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        }
+        let expected = "AAAAAAAA          X   \u{feff}";
+        session.display.assert_history_lines(&[expected], format_args!("{widths:?}"));
+        session.stop(expected);
+    }
+}
+
+#[test]
+fn editing_an_occupied_wide_margin_keeps_the_position_of_the_following_mark() {
+    for widths in [&[][..], &[2], &[2, 9, 5]] {
+        let session = Session::all(3, 3);
+        session.receive_text(b"AAAAAAAAAA\x1b[2J", "AAAAAAAAAA!![[ED:2]]!!");
+        effects::assert_empty(&session.display.prepare_resize(5, 3).apply(0));
+        session.receive_text("\x1b[2;5HX\x1b[2;5H界\r\x1b[K\x1b[3;1H\u{feff}\x1b[2;5H\x1b[@".as_bytes(),
+            "!![[CUP:2;5]]!!X!![[CUP:2;5]]!!界\r!![[EL]]!!!![[CUP:3;1]]!!\u{feff}!![[CUP:2;5]]!!!![[ICH]]!!");
+        for &width in widths {
+            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        }
+        session.display.assert_history_lines(&["AAA       \u{feff}"], format_args!("{widths:?}"));
+        session.stop("AAA       \u{feff}");
+    }
+}
+
+#[test]
+fn wide_wrap_positions_input_across_a_scrolled_fragment() {
+    for suffix in ["\u{feff}", "\t", "\u{feff}X", "X"] {
+        for widths in [&[][..], &[2], &[2, 6, 7]] {
+            let session = Session::all(6, 3);
+            session.receive_text("AAAAAAAAAAAAAAAAAAA\x1b[2J\x1b[2;2H\u{feff}".as_bytes(),
+                "AAAAAAAAAAAAAAAAAAA!![[ED:2]]!!!![[CUP:2;2]]!!\u{feff}");
+            effects::assert_empty(&session.display.prepare_resize(13, 3).apply(0));
+            session.receive_text("\x1b[1;13H界\r\x1b[K\x1b[3;2HX".as_bytes(),
+                "!![[CUP:1;13]]!!界\r!![[EL]]!!!![[CUP:3;2]]!!X");
+            effects::assert_empty(&session.display.prepare_resize(7, 3).apply(0));
+            session.receive_text(format!("\x1b[2;1H{suffix}").as_bytes(), &format!("!![[CUP:2;1]]!!{suffix}"));
+            for &width in widths {
+                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+            }
+            session.stop(&format!("AAAAAA        {suffix}\r\nX"));
+        }
+    }
+}
+
+#[test]
+fn a_mark_after_a_received_space_keeps_the_blank_continuation() {
+    for widths in [&[][..], &[2], &[2, 7, 3]] {
+        let session = Session::all(6, 3);
+        let prefix = "A".repeat(19);
+        session.receive_text(format!("{prefix}\x1b[2J\x1b[2;2H\u{feff}").as_bytes(),
+            &format!("{prefix}!![[ED:2]]!!!![[CUP:2;2]]!!\u{feff}"));
+        effects::assert_empty(&session.display.prepare_resize(10, 3).apply(0));
+        session.receive_text("\x1b[1;10HX\x1b[1;10H界\r\x1b[J ".as_bytes(),
+            "!![[CUP:1;10]]!!X!![[CUP:1;10]]!!界\r!![[ED]]!! ");
+        effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+        session.receive_text("\x1b[3;1H\x1b[K\x1b[3;1H\u{feff}".as_bytes(),
+            "!![[CUP:3;1]]!!!![[EL]]!!!![[CUP:3;1]]!!\u{feff}");
+        for &width in widths {
+            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        }
+        let expected = "AAAAAA   X     \u{feff}";
+        session.display.assert_history_lines(&[expected], format_args!("{widths:?}"));
+        session.stop(expected);
+    }
+}
+
+#[test]
+fn tab_after_a_surviving_format_keeps_only_the_addressed_gap() {
+    for widths in [&[][..], &[2], &[2, 9], &[2, 9, 5]] {
+        let session = Session::all(4, 3);
+        session.receive_text("AAAAAAAAAAAAA\x1b[2J\x1b[2;3H\u{feff}".as_bytes(),
+            "AAAAAAAAAAAAA!![[ED:2]]!!!![[CUP:2;3]]!!\u{feff}");
+        effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+        session.receive_text("\x1b[1;2H界\r\x1b[2K X".as_bytes(), "!![[CUP:1;2]]!!界\r!![[EL:2]]!! X");
+        effects::assert_empty(&session.display.prepare_resize(5, 3).apply(0));
+        session.receive_text(b"\x1b[3;3H\t", "!![[CUP:3;3]]!!\t");
+        for &width in widths {
+            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        }
+        session.stop("AAAA    X\u{feff}  \t");
+    }
+}
+
+#[test]
+fn tab_after_a_cleared_wide_continuation_does_not_restore_padding() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for (erase, operation) in [("J", "ED"), ("K", "EL")] {
+            for widths in [&[][..], &[7], &[2, 7, 3]] {
+                let session = Session::all(7, 3);
+                let prefix = "A".repeat(22);
+                session.receive_text(format!("{prefix}{color}\x1b[2J\x1b[3;2H\u{feff}").as_bytes(),
+                    &format!("{prefix}{marker}!![[ED:2]]!!!![[CUP:3;2]]!!\u{feff}"));
+                effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+                session.receive_text(format!("\x1b[2;4H界\r\x1b[{erase}").as_bytes(),
+                    &format!("!![[CUP:2;4]]!!界\r!![[{operation}]]!!"));
+                effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+                session.receive_text(b"\x1b[J\x1b[H\t", "!![[ED]]!!!![[CUP]]!!\t");
+                for &width in widths {
+                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                }
+                session.stop("AAAAAAA\t");
+            }
+        }
+    }
+}
+
+#[test]
+fn mark_after_a_blank_wrapped_fragment_keeps_the_recorded_margin() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for widths in [&[][..], &[7], &[2, 7, 3]] {
+            let session = Session::all(8, 3);
+            let prefix = "A".repeat(25);
+            session.receive_text(format!("{prefix}{color}\x1b[1;2H\x1b[J").as_bytes(),
+                &format!("{prefix}{marker}!![[CUP:1;2]]!!!![[ED]]!!"));
+            effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+            session.receive_text("\x1b[2;4H界\r".as_bytes(), "!![[CUP:2;4]]!!界\r");
+            effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+            session.receive_text("\x1b[J\x1b[H\u{feff}".as_bytes(), "!![[ED]]!!!![[CUP]]!!\u{feff}");
+            for &width in widths {
+                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+            }
+            let expected = "AAAAAAAAA      \u{feff}";
+            session.display.assert_history_lines(&[expected], format_args!("{color:?} {widths:?}"));
+            session.stop(expected);
+        }
+    }
+}
+
+#[test]
+fn mark_at_the_start_of_a_reflowed_wide_continuation_keeps_exposed_columns() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for widths in [&[][..], &[4], &[3], &[6], &[8], &[4, 2], &[3, 6, 4]] {
+            let session = Session::all(4, 3);
+            session.receive_text(format!("AAAAAAAAAAAAA{color}\x1b[2J\x1b[3;2H\u{feff}").as_bytes(),
+                &format!("AAAAAAAAAAAAA{marker}!![[ED:2]]!!!![[CUP:3;2]]!!\u{feff}"));
+            effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+            session.receive_text("\x1b[2;3H界".as_bytes(), "!![[CUP:2;3]]!!界");
+            effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+            session.receive_text("\x1b[J\x1b[H\u{feff}".as_bytes(), "!![[ED]]!!!![[CUP]]!!\u{feff}");
+            for &width in widths {
+                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+            }
+            let expected = "AAAA    \u{feff}";
+            session.display.assert_history_lines(&[expected], format_args!("{color:?} {widths:?}"));
+            session.stop(expected);
+        }
+    }
+}
+
+#[test]
+fn reflowed_wide_wrap_positions_new_input_after_erasure() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for suffix in ["\u{feff}X", "\u{feff}", "X", "\t"] {
+            for widths in [&[][..], &[2], &[2, 4, 6], &[8]] {
+                let session = Session::all(4, 3);
+                session.receive_text(format!("AAAAAAAAAAAAA{color}\x1b[2J\x1b[2;2H\u{feff}").as_bytes(),
+                    &format!("AAAAAAAAAAAAA{marker}!![[ED:2]]!!!![[CUP:2;2]]!!\u{feff}"));
+                effects::assert_empty(&session.display.prepare_resize(8, 3).apply(0));
+                session.receive_text("\x1b[1;8H界\r\x1b[K".as_bytes(), "!![[CUP:1;8]]!!界\r!![[EL]]!!");
+                effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+                session.receive_text(format!("\x1b[2;1H{suffix}").as_bytes(), &format!("!![[CUP:2;1]]!!{suffix}"));
+                for &width in widths {
+                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                }
+                let expected = format!("AAAA  {suffix}");
+                if suffix != "\t" {
+                    session.display.assert_history_lines(&[&expected], format_args!("{color:?} {suffix:?} {widths:?}"));
+                }
+                session.stop(&expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_wrap_reclaims_the_gap_before_replacement_input() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for (edit, command) in [("K", "EL"), ("J", "ED"), ("P", "DCH"), ("2X", "ECH:2")] {
+            for widths in [&[][..], &[2], &[17], &[2, 16]] {
+                let session = Session::all(8, 3);
+                let prefix = "A".repeat(25);
+                session.receive_text(format!("{prefix}{color}\x1b[2J\x1b[2;1H\u{feff}").as_bytes(),
+                    &format!("{prefix}{marker}!![[ED:2]]!!!![[CUP:2;1]]!!\u{feff}"));
+                effects::assert_empty(&session.display.prepare_resize(16, 3).apply(0));
+                session.receive_text(format!("\x1b[1;16H界\r\x1b[{edit}X").as_bytes(),
+                    &format!("!![[CUP:1;16]]!!界\r!![[{command}]]!!X"));
+                for &width in widths {
+                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                }
+                session.display.assert_history_lines(&["AAAAAAAA       X"],
+                    format_args!("{color:?} {edit} {widths:?}"));
+                session.stop("AAAAAAAA       X");
+            }
+        }
+    }
+}
+
+#[test]
 fn wide_wrap_reclaims_the_gap_across_erased_fragments() {
     for (color, marker) in ERASE_BACKGROUNDS {
         for widths in [&[][..], &[5], &[2, 6, 4]] {
@@ -1544,6 +1754,26 @@ fn wide_wrap_reclaims_the_gap_across_erased_fragments() {
             }
             session.display.assert_history_lines(&["AAAA   界\u{feff}"], format_args!("{color:?} {widths:?}"));
             session.stop("AAAA   界\u{feff}");
+        }
+    }
+}
+
+#[test]
+fn early_wrap_keeps_the_gap_before_a_tab_after_erasing_positioned_marks() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for (erase, text) in [("", ""), ("\x1b[K", "!![[EL]]!!")] {
+            for widths in [&[][..], &[8], &[3], &[8, 3, 6]] {
+                let session = Session::all(4, 3);
+                session.receive_text(format!("AAAAAAAAAAAAA\x1b[1;2H{color}\x1b[J\x1b[m\x1b[3;2H\u{feff}").as_bytes(),
+                    &format!("AAAAAAAAAAAAA!![[CUP:1;2]]!!{marker}!![[ED]]!!!![[SGR]]!!!![[CUP:3;2]]!!\u{feff}"));
+                effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+                session.receive_text(format!("\x1b[2;6H\u{feff}\x1b[J\x1b[3;5H\t{erase}").as_bytes(),
+                    &format!("!![[CUP:2;6]]!!\u{feff}!![[ED]]!!!![[CUP:3;5]]!!\t{text}"));
+                for &width in widths {
+                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                }
+                session.stop("AAAAA     \t");
+            }
         }
     }
 }

@@ -113,7 +113,10 @@ impl BlankProvenance {
     fn erased_wrap_padding(self) -> bool { self.0 & Self::ERASED_WRAP_PADDING != 0 }
     fn exposed_padding(self) -> bool { self.0 & Self::EXPOSED_PADDING != 0 }
     fn remember_erased_wrap_padding(&mut self) {
-        if !self.exposed_padding() { self.0 |= Self::ERASED_WRAP_PADDING; }
+        // Only columns inside the surviving wrap can still be exposed.
+        // Later input can reclaim the erased suffix at its new address.
+        self.0 &= !Self::EXPOSED_PADDING;
+        self.0 |= Self::ERASED_WRAP_PADDING;
     }
     fn anchor_erased_wrap_padding(&mut self) {
         self.0 &= !(Self::ERASED_WRAP_PADDING | Self::DISPLAY_ONLY);

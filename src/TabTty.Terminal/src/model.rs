@@ -608,9 +608,16 @@ impl Row {
         !self.tabs.is_empty() || self.has_live_graphic()
     }
     fn has_recording_column_anchor(&self) -> bool {
-        self.format_views().last().map_or(false, |mark| mark.column != 0)
-            || self.formats.as_ref().map_or(false, |formats| formats.positioned != 0)
-            || self.has_recording_cells()
+        self.has_recording_cells() || self.formats.as_ref().is_some_and(|formats| {
+            // A mark on column zero can still consume padding exposed on
+            // the preceding fragment. Reflow must retain that distance.
+            formats.positioned != 0 || formats.views.last().is_some_and(|mark| mark.column != 0)
+                || formats.flags.iter().any(|flags| flags & ANCHORS_EXPOSED_PADDING != 0)
+        })
+    }
+
+    fn wraps_wide_glyph(&self, columns: usize) -> bool {
+        self.state & WIDE_WRAP != 0 || usize::from(self.display_wrap_columns) + 1 == columns
     }
 
     fn anchors_following_format(&self, origin: FormatOrigin, columns: usize) -> bool {
@@ -621,11 +628,14 @@ impl Row {
         // An early wrap before a wide glyph establishes a gap even on
         // an empty fragment, whether the mark was received or shifted.
         let end = self.recording_end(false);
-        let wide = self.state & WIDE_WRAP != 0 || usize::from(self.display_wrap_columns) + 1 == columns;
-        wide && self.wrapped_columns > 0
+        self.wraps_wide_glyph(columns) && self.wrapped_columns > 0
             || self.has_recording_cells() && usize::from(self.display_wrap_columns) == end
             || usize::from(self.wrapped_columns) > end
                 && (self.has_recording_cells() || matches!(origin, FormatOrigin::Shifted))
+            // Reflow can put the whole interval between a glyph and a
+            // newly addressed mark on otherwise empty wrapped fragments.
+            || end == 0 && usize::from(self.wrapped_columns) == columns && self.cells.iter()
+                .any(|cell| matches!(cell.origin, CellOrigin::EmptyWrapStart | CellOrigin::WideWrapStart))
     }
 
     fn format_units(&self) -> usize {
@@ -1969,7 +1979,8 @@ impl Row {
 
     fn wrap(&mut self, column: usize, stamp: i64, wide: bool) -> RowAdvance {
         // A wide glyph can wrap before a write reaches the addressed cell.
-        // The intervening blanks then become visible on the outgoing row.
+        // It anchors the outgoing gap just as a write at that column would.
+        self.anchor_erased_gap(column);
         self.anchor_display_gap(column);
         self.expose_tabs_at_wrap();
         let previous = self.history_gap_end();

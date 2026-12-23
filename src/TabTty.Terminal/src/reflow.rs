@@ -220,7 +220,7 @@ impl<'a> Builder<'a> {
     }
 
     fn copy_row(&mut self, row: &Row, source_row: usize, following: Option<&Row>,
-        continues: bool, display_before_format: bool, previous_wrap: Option<usize>, last_graphic: usize,
+        continues: bool, display_before_format: bool, previous: Option<&Row>, last_graphic: usize,
     ) -> Result<(), i32> {
         #[cfg(test)]
         recording_work::visit(&recording_work::REFLOW);
@@ -270,10 +270,23 @@ impl<'a> Builder<'a> {
             }
         }
         let RowEnds { text: text_end, with_tabs: live_end, with_wrap } = row.ends();
+        // A projected mark can end the recorded fragment before the
+        // physical margin. Its trailing display slots must stay outside
+        // the gap that positions a tab on the next fragment.
+        let projected_margin = row.soft && row.state & PROJECTED_ERASE != 0
+            && row.format_views().last().is_some_and(|mark| mark.column as usize == with_wrap);
         // A surviving tab or format still consumes the restored gap if the
         // glyph which exposed it was subsequently deleted.
         let restored = row.restored_wrap && (continues || display_before_format);
         let content_end = if row.soft && (!display_before_format || restored) { with_wrap } else { live_end };
+        // A wide glyph can wrap over an occupied margin. Even after an edit
+        // removes that cell, a positioned continuation owns the recorded gap.
+        let wide_wrap = row.state & WIDE_WRAP != 0;
+        let interior_end = if row.erased_wrap() || restored || wide_wrap && continues {
+            content_end
+        } else {
+            live_end
+        };
         // A later glyph can anchor an erased interval across several rows.
         // A trailing format alone still uses the recording projection.
         // A format on this row owns the columns before it even if an edit
@@ -312,6 +325,7 @@ impl<'a> Builder<'a> {
             else if wide_margin && logical_columns > usize::from(row.display_wrap_columns) { usize::from(row.display_wrap_columns) }
             else if row.soft { logical_columns.max(usize::from(row.display_wrap_columns)) } else { logical_columns };
 
+        let previous_wrap = previous.map(|prior| usize::from(prior.display_wrap_columns));
         let erased_continuation = previous_wrap.is_some() && !row.has_text_content();
         let early_wrap = previous_wrap == Some(self.source_columns - 1);
         // Preserve the erased margin even if the row still has a live prefix.
@@ -351,7 +365,14 @@ impl<'a> Builder<'a> {
                 }) {
                     self.copy_format(self.next, mark, row.format_flags(index))?;
                 }
+                // A cleared wide continuation can straddle a new boundary.
+                // Leave its gap available to new input on either fragment.
+                let split_gap = previous.is_some_and(|prior| prior.wraps_wide_glyph(self.source_columns))
+                    && row.state & ERASED_WRAP != 0
+                    && self.content_columns < self.next;
+                if split_gap { self.current.state |= ERASED_WRAP; }
                 self.finish(true);
+                if split_gap { self.current.state |= PROJECTED_ERASE; }
             }
             self.erased_wrap_end = origin == CellOrigin::ErasedWrapEnd;
             if has_cursor {
@@ -385,7 +406,7 @@ impl<'a> Builder<'a> {
                     && last_input_space && row.recorded_wrap_padding.contains(&(column as u16));
             // A tab or an addressed mark can expose columns previously kept
             // only for display. Keep their recorded width across later wraps.
-            let interior = column < live_end || (row.erased_wrap() || restored) && column < content_end;
+            let interior = column < interior_end;
             if cell.width == 0 {
                 // Promoted columns take part in the current spelling but
                 // can become padding again if the continuation is restored.
@@ -394,10 +415,7 @@ impl<'a> Builder<'a> {
                 if reprojects_suffix && row.recorded_wrap_padding.contains(&(column as u16)) {
                     // The tail still occupies screen columns, but it comes
                     // after the inserted text and was never received.
-                    if self.current.recorded_wrap_padding.is_empty() {
-                        self.current.recorded_wrap_padding.start = self.next as u16;
-                    }
-                    self.current.recorded_wrap_padding.end = self.next as u16 + 1;
+                    self.current.extend_recorded_wrap_padding(self.next);
                 }
                 let promoted = row.promoted_wrap_padding() && row.recorded_wrap_padding.contains(&(column as u16))
                     && !reprojects_suffix
@@ -407,10 +425,7 @@ impl<'a> Builder<'a> {
                         && row.cells.get(usize::from(recorded_wrap_padding.start).saturating_sub(1)).map_or(false, |cell| cell.anchors_wrap_padding)
                         && self.next + usize::from(recorded_wrap_padding.start) - column >= self.columns);
                 if promoted && (self.current.recorded_wrap_padding.is_empty() || self.current.promoted_wrap_padding()) {
-                    if self.current.recorded_wrap_padding.is_empty() {
-                        self.current.recorded_wrap_padding.start = self.next as u16;
-                    }
-                    self.current.recorded_wrap_padding.end = self.next as u16 + 1;
+                    self.current.extend_recorded_wrap_padding(self.next);
                     self.current.set_promoted_wrap_padding(true);
                 }
                 // Display columns past a terminal mark keep its physical wrap,
@@ -419,10 +434,7 @@ impl<'a> Builder<'a> {
                     && !self.current.recorded_wrap_padding.is_empty() && usize::from(self.current.recorded_wrap_padding.end) < self.next;
                 if !display_only && !past_mark && recorded_wrap_padding.contains(&(column as u16))
                 {
-                    if self.current.recorded_wrap_padding.is_empty() {
-                        self.current.recorded_wrap_padding.start = self.next as u16;
-                    }
-                    self.current.recorded_wrap_padding.end = self.next as u16 + 1;
+                    self.current.extend_recorded_wrap_padding(self.next);
                 }
                 for &tab in tabs.iter().take_while(|tab| usize::from(tab.start) <= column) {
                     if column < usize::from(tab.end) {
@@ -472,11 +484,16 @@ impl<'a> Builder<'a> {
                 // ED can leave a whole soft wrap solely for cursor placement.
                 // Keep those columns distinct from the gap before a later mark
                 // even if both intervals now share a physical row.
-                if row.erased_wrap() && (continues || display_before_format) && column >= with_wrap {
+                if (row.erased_wrap() || projected_margin && display_only)
+                    && (continues || display_before_format) && column >= with_wrap {
                     target.blank.remember_erased_wrap_padding();
                 }
                 if target.blank.erased_wrap_padding() {
                     self.current.state |= PROJECTED_ERASE | ERASED_WRAP;
+                } else if wide_wrap && target.blank.exposed_padding() {
+                    // Exposed columns can position a new tab or mark. Keep
+                    // any earlier, unrelated display-only interval separate.
+                    self.current.state |= PROJECTED_ERASE;
                 }
                 if cell.width == 0 && !row.promoted_wrap_padding()
                     && recorded_wrap_padding.contains(&(column as u16)) {
@@ -590,13 +607,13 @@ fn project(build: &mut Builder<'_>, screen: &VecDeque<Row>) -> Result<(), i32> {
         build.retain_erased_rows = build.cursors.iter().flatten().any(|cursor| {
             cursor.source.row > last_content && cursor.source.row <= last_row
         });
-        let mut previous_wrap = None;
+        let mut previous = None;
         let mut break_revision = 0;
         while let Some((index, row)) = rows.next() {
             let following = rows.peek().filter(|_| row.soft).map(|(_, next)| *next);
             let continues = index < last_anchor;
-            build.copy_row(row, index, following, continues, !continues && index < last_content, previous_wrap, last_graphic)?;
-            previous_wrap = Some(usize::from(row.display_wrap_columns));
+            build.copy_row(row, index, following, continues, !continues && index < last_content, previous, last_graphic)?;
+            previous = Some(row);
             if following.is_none() {
                 break_revision = row.break_revision;
                 break;
@@ -656,6 +673,13 @@ fn painted_tail(row: &Row, continuation: bool, columns: usize) -> Option<PagePai
 }
 
 impl Row {
+    fn extend_recorded_wrap_padding(&mut self, column: usize) {
+        if self.recorded_wrap_padding.is_empty() {
+            self.recorded_wrap_padding.start = column as u16;
+        }
+        self.recorded_wrap_padding.end = column as u16 + 1;
+    }
+
     fn retain_background(&mut self, source: &Row, continuation: bool, columns: usize, paint: PagePaint) {
         let start = paint.start.max(unused_start(self, continuation, columns));
         if start >= paint.end { return; }
