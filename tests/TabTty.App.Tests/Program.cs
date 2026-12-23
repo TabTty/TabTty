@@ -3389,6 +3389,7 @@ internal static partial class Program
             (8, 4, "AB界界ZZ", "\x1b[1;3HY界", "ABY界ZZ", "Z", false),
             (8, 4, "ABCD\ufeffCD", "\x1b[1;4HD\ufeff", "ABCD\ufeff\ufeffCD", "\ufeffC", false),
             (8, 4, "AB界界Z", "\x1b[1;3HY界", "ABY界Z", "Z", false),
+            (8, 4, "ABCDEFG", "\x1b[H\r\n", "ABCD\nEFG", "ABCD", false),
             (5, 4, "ABC界DDZ", "\x1b[1;4HX", "ABCX界DDZ", "Z", false),
             (5, 4, "ABC界DDZ", "\x1b[1;4HX", "ABCX界DDZ", "D", true)
         })
@@ -3407,7 +3408,7 @@ internal static partial class Program
             terminal.Resize(final, 6);
             surface.SetSnapshot(terminal.GetRows());
             Equal(selection.Document, expected);
-            selection.CheckMatch(query);
+            selection.CheckMatch(query, $"{input} at {middle}/{final}, updates {showResize}/{showEdit}");
         });
     }
 
@@ -4207,13 +4208,13 @@ internal static partial class Program
         private ITextRangeProvider Find(string query) => provider.DocumentRange.FindText(query, backward, false)
             ?? throw new InvalidOperationException($"Missing text [{query}].");
 
-        public void CheckMatch(string query)
+        public void CheckMatch(string query, string? context = null)
         {
             var expected = Find(query);
             foreach (var range in new[] { original, provider.GetSelection().Single() })
             {
                 Equal(range.GetText(-1), query);
-                if (!range.Compare(expected)) throw new InvalidOperationException($"Selection moved for [{query}].");
+                if (!range.Compare(expected)) throw new InvalidOperationException($"Selection moved for [{query}]. {context}");
             }
             CheckCopy(surface, query.Replace("\n", "\r\n"));
         }
