@@ -1687,6 +1687,23 @@ fn a_trailing_tab_restores_recording_columns_without_adding_history_spaces() {
 }
 
 #[test]
+fn a_format_at_a_wrap_inside_an_intact_tab_preserves_the_tab() {
+    for marks in ["\u{feff}", "\u{feff}\u{feff}"] {
+        for widths in [&[][..], &[3], &[3, 8], &[2, 3], &[5, 3, 2]] {
+            let session = Session::all(3, 3);
+            session.receive_text(format!("AAA{marks}\r\x1b[K").as_bytes(),
+                &format!("AAA{marks}\r!![[EL]]!!"));
+            effects::assert_empty(&session.display.prepare_resize(8, 3).apply(0));
+            session.receive_text(b"\x1b[H\t", "!![[CUP]]!!\t");
+            for &width in widths {
+                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+            }
+            session.stop(&format!("\t{marks}"));
+        }
+    }
+}
+
+#[test]
 fn a_mark_after_a_received_space_keeps_the_blank_continuation() {
     for widths in [&[][..], &[2], &[2, 7, 3]] {
         let session = Session::all(6, 3);

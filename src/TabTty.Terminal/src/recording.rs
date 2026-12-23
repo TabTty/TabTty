@@ -472,7 +472,12 @@ impl Row {
                         if retiring { *flags |= RETIRING_FORMAT; }
                     }
                     if submit {
-                        visit(CaptureItem::Format { tab, column: at, anchors_exposed: flags & ANCHORS_EXPOSED_PADDING != 0 });
+                        // A mark can stay at the outgoing margin while the
+                        // next fragment of this tab starts on another row.
+                        let span = tab.or_else(|| tab_index.checked_sub(1)
+                            .and_then(|i| self.tabs.get(i)).copied()
+                            .filter(|prior| usize::from(prior.end) == at));
+                        visit(CaptureItem::Format { tab: span, column: at, anchors_exposed: flags & ANCHORS_EXPOSED_PADDING != 0 });
                     }
                 }
                 mark_index += 1;
