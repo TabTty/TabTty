@@ -30,20 +30,25 @@ impl ErasedPage {
     }
 }
 
+fn run_paths(columns: i32, paths: &[&[Step<'_>]]) {
+    for path in paths {
+        run_sequence(columns, 3, 100, path);
+    }
+}
+
 #[test]
 fn replacing_a_mark_after_reflow_preserves_its_gap_when_the_prefix_is_deleted() {
-    run(&[
-        verbatim("AAAAAAAAAAAAA", ""),
-        receive("\x1b[1;2H\x1b[J\x1b[2;3H\u{feff}".as_bytes(),
-            "!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:2;3]]!!\u{feff}", ""),
-        Resize(5, 3, ""),
-        receive("\x1b[3;1HX\u{feff}\r\x1b[P".as_bytes(), "!![[CUP:3;1]]!!X\u{feff}\r!![[DCH]]!!", ""),
-        Resize(4, 3, ""),
-        Resize(2, 3, ""),
-        Stop("", "AAAAA     \u{feff}"),
-    ], &[
-        (4, 3, 100, &[0, 1, 2, 3, 6]),
-        (4, 3, 100, &[0, 1, 2, 3, 4, 5, 2, 6]),
+    let fill = verbatim("AAAAAAAAAAAAA", "");
+    let erase_and_mark = receive("\x1b[1;2H\x1b[J\x1b[2;3H\u{feff}".as_bytes(),
+        "!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:2;3]]!!\u{feff}", "");
+    let widen = Resize(5, 3, "");
+    let replace_and_delete = receive("\x1b[3;1HX\u{feff}\r\x1b[P".as_bytes(), "!![[CUP:3;1]]!!X\u{feff}\r!![[DCH]]!!", "");
+    let restore = Resize(4, 3, "");
+    let narrow = Resize(2, 3, "");
+    let stop = Stop("", "AAAAA     \u{feff}");
+    run_paths(4, &[
+        &[fill, erase_and_mark, widen, replace_and_delete, stop],
+        &[fill, erase_and_mark, widen, replace_and_delete, restore, narrow, widen, stop],
     ]);
 }
 
@@ -52,18 +57,17 @@ fn deleting_the_glyph_before_a_mark_keeps_the_restored_wraps() {
     for (color, sgr) in ERASE_BACKGROUNDS {
         let input = format!("{color}\x1b[2J\x1b[2G\u{feff}\x1b[3;1HX\r\x1b[P");
         let text = format!("{sgr}!![[ED:2]]!!!![[CHA:2]]!!\u{feff}!![[CUP:3;1]]!!X\r!![[DCH]]!!");
-        run(&[
-            verbatim("AAAAAAAAAAAAA", ""),
-            receive(input.as_bytes(), &text, ""),
-            Resize(2, 3, ""),
-            Resize(3, 3, ""),
-            Resize(4, 3, ""),
-            Stop("", "AAAA        \u{feff}"),
-        ], &[
-            (4, 3, 100, &[0, 1, 5]),
-            (4, 3, 100, &[0, 1, 2, 5]),
-            (4, 3, 100, &[0, 1, 3, 5]),
-            (4, 3, 100, &[0, 1, 2, 4, 5]),
+        let fill = verbatim("AAAAAAAAAAAAA", "");
+        let edit = receive(input.as_bytes(), &text, "");
+        let two = Resize(2, 3, "");
+        let three = Resize(3, 3, "");
+        let restore = Resize(4, 3, "");
+        let stop = Stop("", "AAAA        \u{feff}");
+        run_paths(4, &[
+            &[fill, edit, stop],
+            &[fill, edit, two, stop],
+            &[fill, edit, three, stop],
+            &[fill, edit, two, restore, stop],
         ]);
     }
 }
@@ -113,17 +117,16 @@ fn shifting_a_mark_to_column_zero_after_ed_keeps_the_same_gap_as_direct_placemen
             ("\u{feff}\x1b[D\x1b[P", "\u{feff}!![[CUB]]!!!![[DCH]]!!"),
             ("\x1b[D\u{feff}", "!![[CUB]]!!\u{feff}"),
         ] {
-            run(&[
-                receive(input.as_bytes(), &text, ""),
-                receive(edit.as_bytes(), marker, ""),
-                Resize(3, 3, ""),
-                Resize(2, 3, ""),
-                Resize(4, 3, ""),
-                Stop("", "A   \u{feff}"),
-            ], &[
-                (4, 3, 100, &[0, 1, 5]),
-                (4, 3, 100, &[0, 1, 2, 5]),
-                (4, 3, 100, &[0, 1, 3, 4, 5]),
+            let setup = receive(input.as_bytes(), &text, "");
+            let edit = receive(edit.as_bytes(), marker, "");
+            let three = Resize(3, 3, "");
+            let two = Resize(2, 3, "");
+            let restore = Resize(4, 3, "");
+            let stop = Stop("", "A   \u{feff}");
+            run_paths(4, &[
+                &[setup, edit, stop],
+                &[setup, edit, three, stop],
+                &[setup, edit, two, restore, stop],
             ]);
         }
     }
@@ -188,15 +191,14 @@ fn a_tab_addressed_after_reflow_keeps_the_gap_through_narrow_fragments() {
 
 #[test]
 fn erasing_the_last_column_before_a_mark_on_an_ed_row_keeps_its_gap() {
-    run(&[
-        verbatim("AAAAAAAAAAAAAAAAAAAAAAAAA", ""),
-        receive("\x1b[2;1H\x1b[J\u{feff}\x1b[1;8H\x1b[K".as_bytes(),
-            "!![[CUP:2;1]]!!!![[ED]]!!\u{feff}!![[CUP:1;8]]!!!![[EL]]!!", ""),
-        Resize(16, 3, ""),
-        Stop("", "AAAAAAAAAAAAAAA \u{feff}"),
-    ], &[
-        (8, 3, 100, &[0, 1, 3]),
-        (8, 3, 100, &[0, 1, 2, 3]),
+    let fill = verbatim("AAAAAAAAAAAAAAAAAAAAAAAAA", "");
+    let erase_and_mark = receive("\x1b[2;1H\x1b[J\u{feff}\x1b[1;8H\x1b[K".as_bytes(),
+        "!![[CUP:2;1]]!!!![[ED]]!!\u{feff}!![[CUP:1;8]]!!!![[EL]]!!", "");
+    let widen = Resize(16, 3, "");
+    let stop = Stop("", "AAAAAAAAAAAAAAA \u{feff}");
+    run_paths(8, &[
+        &[fill, erase_and_mark, stop],
+        &[fill, erase_and_mark, widen, stop],
     ]);
 }
 
@@ -235,53 +237,50 @@ fn a_positioned_mark_after_ed_keeps_only_its_own_gap_across_reflow() {
 
 #[test]
 fn an_intact_tab_after_ed_keeps_its_leading_gap_across_reflow() {
-    run(&[
-        verbatim("AAAAAAAAAAAAAAAAAAAAAAAAA", ""),
-        receive(b"\x1b[2J\x1b[1;2H\t\x1b[3;4H", "!![[ED:2]]!!!![[CUP:1;2]]!!\t!![[CUP:3;4]]!!", ""),
-        Resize(9, 3, ""),
-        Resize(8, 3, ""),
-        Stop("", "AAAAAAAA \t"),
-    ], &[
-        (8, 3, 100, &[0, 1, 4]),
-        (8, 3, 100, &[0, 1, 2, 4]),
-        (8, 3, 100, &[0, 1, 2, 3, 4]),
+    let fill = verbatim("AAAAAAAAAAAAAAAAAAAAAAAAA", "");
+    let tab = receive(b"\x1b[2J\x1b[1;2H\t\x1b[3;4H", "!![[ED:2]]!!!![[CUP:1;2]]!!\t!![[CUP:3;4]]!!", "");
+    let widen = Resize(9, 3, "");
+    let restore = Resize(8, 3, "");
+    let stop = Stop("", "AAAAAAAA \t");
+    run_paths(8, &[
+        &[fill, tab, stop],
+        &[fill, tab, widen, stop],
+        &[fill, tab, widen, restore, stop],
     ]);
 }
 
 #[test]
 fn a_leading_mark_preserves_the_wrap_after_erasing_to_the_cursor() {
-    run(&[
-        receive("AAAAA\x1b[3;1H\x1b[1J\x1b[HX\x1b[2;1H\u{feff}".as_bytes(),
-            "AAAAA!![[CUP:3;1]]!!!![[ED:1]]!!!![[CUP]]!!X!![[CUP:2;1]]!!\u{feff}", ""),
-        Resize(3, 3, ""),
-        Resize(4, 3, ""),
-        Stop("", "X   \u{feff}"),
-    ], &[
-        (4, 3, 100, &[0, 3]),
-        (4, 3, 100, &[0, 1, 3]),
-        (4, 3, 100, &[0, 1, 2, 3]),
+    let edit = receive("AAAAA\x1b[3;1H\x1b[1J\x1b[HX\x1b[2;1H\u{feff}".as_bytes(),
+        "AAAAA!![[CUP:3;1]]!!!![[ED:1]]!!!![[CUP]]!!X!![[CUP:2;1]]!!\u{feff}", "");
+    let narrow = Resize(3, 3, "");
+    let restore = Resize(4, 3, "");
+    let stop = Stop("", "X   \u{feff}");
+    run_paths(4, &[
+        &[edit, stop],
+        &[edit, narrow, stop],
+        &[edit, narrow, restore, stop],
     ]);
 }
 
 #[test]
 fn a_mark_at_the_next_row_keeps_the_gap_in_a_partly_erased_wrap() {
-    run(&[
-        verbatim("AAAAAAAAAAAAAAAAAAAAAAAAA", ""),
-        receive("\x1b[1;2H\x1b[J\x1b[3;1H\u{feff}".as_bytes(),
-            "!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:3;1]]!!\u{feff}", ""),
-        Resize(3, 3, ""),
-        Resize(16, 3, ""),
-        Stop("", "AAAAAAAAA       \u{feff}"),
-        receive("\x1b[1;2H\x1b[J\x1b[2;1H\u{feff}".as_bytes(),
-            "!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:2;1]]!!\u{feff}", ""),
-        Resize(8, 3, ""),
-        Resize(4, 3, ""),
-    ], &[
-        (8, 3, 100, &[0, 1, 4]),
-        (8, 3, 100, &[0, 1, 2, 4]),
-        (8, 3, 100, &[0, 1, 3, 4]),
-        (8, 3, 100, &[0, 1, 2, 3, 4]),
-        (8, 3, 100, &[0, 5, 2, 6, 7, 3, 4]),
+    let fill = verbatim("AAAAAAAAAAAAAAAAAAAAAAAAA", "");
+    let third_row = receive("\x1b[1;2H\x1b[J\x1b[3;1H\u{feff}".as_bytes(),
+        "!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:3;1]]!!\u{feff}", "");
+    let narrow = Resize(3, 3, "");
+    let widen = Resize(16, 3, "");
+    let stop = Stop("", "AAAAAAAAA       \u{feff}");
+    let second_row = receive("\x1b[1;2H\x1b[J\x1b[2;1H\u{feff}".as_bytes(),
+        "!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:2;1]]!!\u{feff}", "");
+    let restore = Resize(8, 3, "");
+    let four = Resize(4, 3, "");
+    run_paths(8, &[
+        &[fill, third_row, stop],
+        &[fill, third_row, narrow, stop],
+        &[fill, third_row, widen, stop],
+        &[fill, third_row, narrow, widen, stop],
+        &[fill, second_row, narrow, restore, four, widen, stop],
     ]);
 }
 

@@ -2866,6 +2866,8 @@ internal static partial class Program
         CheckCaretAcrossReflow(4, "ABC界\x1b[1;2H\x1b[J\x1b[1;4H");
         CheckCaretAcrossReflow(3, "AB界界\x1b[1;2H\x1b[J\x1b[1;3H");
         Console.WriteLine("PASS CaretInErasedEarlyWrapGap");
+        SelectionFollowsShortenedWrap();
+        Console.WriteLine("PASS SelectionFollowsShortenedWrap");
         NewlyReceivedMarksCannotInheritARetiredSelection();
         Console.WriteLine("PASS NewlyReceivedMarksCannotInheritARetiredSelection");
         ReplacingWideGlyphUpdatesCaretAffinity();
@@ -3248,6 +3250,28 @@ internal static partial class Program
         });
     }
 
+    private static void AdvanceHistory(TerminalOutput terminal, int lines) =>
+        terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("\u001bEX", lines))));
+
+    private static void SelectionFollowsShortenedWrap()
+    {
+        foreach (string suffix in new[] { "ZZ", "Z" })
+        foreach (bool intermediate in new[] { false, true })
+        WithTerminal(4, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("AB界界" + suffix));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, "Z");
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[1;3HY界"u8);
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            ResizeRoundTrip(terminal, surface, 8, true, _ =>
+            {
+                Equal(selection.Document, "ABY界" + suffix);
+                selection.CheckMatch("Z");
+            });
+        });
+    }
+
     private static void NewlyReceivedMarksCannotInheritARetiredSelection()
     {
         // Exercise both eviction before reflow and eviction by reflow itself.
@@ -3265,7 +3289,7 @@ internal static partial class Program
             var selection = new SelectionCheck(surface, provider, "\ufeff");
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("\x1b[2;1H" + marks));
             if (intermediate) surface.SetSnapshot(terminal.GetRows());
-            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("\u001bEX", lines))));
+            AdvanceHistory(terminal, lines);
             terminal.Resize(width, 6);
             surface.SetSnapshot(terminal.GetRows());
             Equal(surface.Snapshot![0], marks + "CD");
@@ -4025,7 +4049,7 @@ internal static partial class Program
             WithTerminal(8, 3, terminal =>
             {
                 terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes($"A\t界\x1b[2;1H{color}\x1b[J\x1b[m"));
-                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("\u001bEX", lines))));
+                AdvanceHistory(terminal, lines);
                 var surface = new TerminalSurface();
                 var before = terminal.GetRows();
                 surface.SetSnapshot(before);
