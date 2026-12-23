@@ -2863,6 +2863,8 @@ internal static partial class Program
         Console.WriteLine("PASS ShorteningRowsInvalidatesStaleSelectionEndpoints");
         SelectionSurvivesMarksInsideWideCells();
         Console.WriteLine("PASS SelectionSurvivesMarksInsideWideCells");
+        ReplacingWideGlyphUpdatesCaretAffinity();
+        Console.WriteLine("PASS ReplacingWideGlyphUpdatesCaretAffinity");
         SelectionKeepsMarksAtWrapBoundaries();
         Console.WriteLine("PASS SelectionKeepsMarksAtWrapBoundaries");
         CaretFollowsAnExpandedTab();
@@ -3130,6 +3132,23 @@ internal static partial class Program
             CheckCaretAcrossReflow(columns, input);
     }
 
+    private static void ReplacingWideGlyphUpdatesCaretAffinity()
+    {
+        foreach (bool intermediate in new[] { true, false })
+        WithTerminal(8, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "界A\x1b[1;2H"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetSelection().Single();
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[HXY\x1b[1;2H"u8);
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            ResizeRoundTrip(terminal, surface, 2, true, width =>
+            {
+                CheckCaret(held, provider, $"after replacing a wide glyph at width {width}");
+            });
+        });
+    }
+
     private static void CheckCaretAcrossReflow(int columns, string input)
     {
         foreach (bool intermediate in new[] { true, false })
@@ -3140,15 +3159,20 @@ internal static partial class Program
             var held = provider.GetSelection().Single();
             ResizeRoundTrip(terminal, surface, 2, intermediate, width =>
             {
-                var live = provider.GetSelection().Single();
-                if (!held.Compare(live))
-                    throw new InvalidOperationException($"Caret after {input} moved at {columns} -> {width}, intermediate={intermediate}.");
-                var line = held.Clone();
-                line.ExpandToEnclosingUnit(TextUnit.Line);
-                live.ExpandToEnclosingUnit(TextUnit.Line);
-                if (!line.Compare(live)) throw new InvalidOperationException("Caret reads a different line.");
+                CheckCaret(held, provider, $"after {input} at {columns} -> {width}, intermediate={intermediate}");
             });
         });
+    }
+
+    private static void CheckCaret(ITextRangeProvider held, ITextProvider provider, string context)
+    {
+        var live = provider.GetSelection().Single();
+        if (!held.Compare(live)) throw new InvalidOperationException($"Caret position changed {context}.");
+        var heldLine = held.Clone();
+        var liveLine = live.Clone();
+        heldLine.ExpandToEnclosingUnit(TextUnit.Line);
+        liveLine.ExpandToEnclosingUnit(TextUnit.Line);
+        if (!heldLine.Compare(liveLine)) throw new InvalidOperationException($"Caret reads a different line {context}.");
     }
 
     private static void CaretBeyondTheMarginStaysAfterTheText()
@@ -3357,12 +3381,7 @@ internal static partial class Program
             if (boundary.CompareEndpoints(start, boundary, end) > 0)
                 throw new InvalidOperationException($"Inverted wrap at width {width}.");
             Equal(boundary.GetText(-1), "");
-            var live = provider.GetSelection().Single();
-            if (!held.Compare(live))
-                throw new InvalidOperationException($"Caret changed rows at width {width}, column {column}, {erase}.");
-            held.ExpandToEnclosingUnit(TextUnit.Line);
-            live.ExpandToEnclosingUnit(TextUnit.Line);
-            if (!held.Compare(live)) throw new InvalidOperationException($"Caret line changed at width {width}.");
+            CheckCaret(held, provider, $"at width {width}, column {column}, {erase}");
         });
     }
 
