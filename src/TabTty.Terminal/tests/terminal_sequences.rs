@@ -1669,6 +1669,24 @@ fn a_wrapped_wide_glyph_and_its_deletion_keep_the_gap_to_a_later_mark() {
 }
 
 #[test]
+fn a_trailing_tab_restores_recording_columns_without_adding_history_spaces() {
+    let session = Session::all(9, 3);
+    let prefix = "A".repeat(28);
+    session.receive_text(format!("{prefix}\x1b[2J\x1b[3;2H\u{feff}").as_bytes(),
+        &format!("{prefix}!![[ED:2]]!!!![[CUP:3;2]]!!\u{feff}"));
+    effects::assert_empty(&session.display.prepare_resize(14, 3).apply(0));
+    session.receive_text("\x1b[2;14H界\r\x1b[2KX".as_bytes(), "!![[CUP:2;14]]!!界\r!![[EL:2]]!!X");
+    effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+    session.receive_text(b"\x1b[3;2H\x1b[K\t", "!![[CUP:3;2]]!!!![[EL]]!!\t");
+    session.display.assert_history_lines(&["AAAAAAAAA"], format_args!("before reflow"));
+    for width in [2, 8, 6] {
+        effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        session.display.assert_history_lines(&["AAAAAAAAA"], format_args!("width={width}"));
+    }
+    session.stop("AAAAAAAAA                \t");
+}
+
+#[test]
 fn a_mark_after_a_received_space_keeps_the_blank_continuation() {
     for widths in [&[][..], &[2], &[2, 7, 3]] {
         let session = Session::all(6, 3);

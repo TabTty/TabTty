@@ -2032,8 +2032,9 @@ impl Row {
         self.restored_wrap = true;
         self.wrapped_columns = self.display_wrap_columns;
         self.state &= !ERASED_WRAP;
-        if !self.has_interior_wrap() { self.tail = HistoryTail::Graphic; }
-        self.stamp_history_gap(previous, self.display_blank_extent(), stamp);
+        // Only the surviving input determines the history tail. A tab can
+        // restore the recorded width without contributing history text.
+        self.stamp_history_gap(previous, self.history_gap_end(), stamp);
         self.invalidate();
     }
 
