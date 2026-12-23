@@ -2778,6 +2778,7 @@ pub struct Model {
     cursor_shape: u32,
     bells: u32,
     normal_reflowed: bool,
+    alternate_clipped: bool,
     terminal_log: TerminalLog,
     text_log: TextLog,
     terminal_previous_cr: bool,
@@ -2870,6 +2871,7 @@ impl Model {
             cursor_shape: 0,
             bells: 0,
             normal_reflowed: false,
+            alternate_clipped: false,
             terminal_log: TerminalLog::new(),
             text_log: TextLog::new(),
             terminal_previous_cr: false,
@@ -2969,6 +2971,7 @@ impl Model {
             text: self.text_log.bytes.as_ptr(),
             text_length: self.text_log.bytes.len() as u32,
             reserved0: (self.normal_reflowed as u32)
+                | ((self.alternate_clipped as u32) << 1)
                 | ((self.bracketed_paste as u32) << 4)
                 | ((self.application_cursor as u32) << 5)
                 | ((self.application_keypad as u32) << 6)
@@ -3404,6 +3407,7 @@ impl Model {
         self.observations.clear();
         self.bells = 0;
         self.normal_reflowed = false;
+        self.alternate_clipped = false;
     }
 
     fn apply_reflow(&mut self, mut planned: reflow::Reflow, columns: usize, rows: usize) {
@@ -3428,6 +3432,8 @@ impl Model {
     }
 
     fn clip_alternate(&mut self, old_columns: usize, columns: usize, rows: usize) {
+        // One receive may switch pages several times at the same width.
+        self.alternate_clipped |= columns < old_columns;
         let truncated = self.screen.len() > rows;
         self.screen.truncate(rows);
         for (index, row) in self.screen.iter_mut().enumerate() {

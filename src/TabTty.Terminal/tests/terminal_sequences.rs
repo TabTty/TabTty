@@ -2180,6 +2180,19 @@ fn tabs_expanded_by_received_or_reflowed_wraps_stay_visible_when_rejoined() {
 }
 
 #[test]
+fn alternate_clip_is_reported_even_when_the_same_input_restores_the_normal_screen() {
+    let display = Handle::create(4, 6, 100, 0, false);
+    let clipped = |effects: Effects| effects.reserved0 & 2 != 0;
+    assert!(!clipped(display.feed(0, b"\x1b[?47hABCD\x1b[?47l", 0, b"")));
+    assert!(!clipped(display.prepare_resize(2, 6).apply(0)));
+    assert!(clipped(display.feed(0, b"\x1b[?47h\x1b[?47l", 0, b"")));
+    assert!(!clipped(display.feed(0, b"\x1b[?47h", 0, b"")));
+    assert!(!clipped(display.prepare_resize(4, 6).apply(0)));
+    assert!(clipped(display.prepare_resize(3, 6).apply(0)));
+    assert!(!clipped(display.prepare_resize(3, 4).apply(0)));
+}
+
+#[test]
 fn normal_reflow_is_reported_once_when_the_parked_page_returns() {
     for width in [4, 8] {
         let display = Handle::create(4, 6, 100, 0, false);

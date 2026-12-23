@@ -222,6 +222,10 @@ The mark adjustment applies only at the boundary. Reading a snapshot does
 not reset these changes. Apply successive adjustments in layout order even
 when the intermediate snapshots were never displayed.
 
+Bit 1 of `Effects.reserved0` reports that the alternate screen was clipped
+to a narrower width during the operation. Keep it set even if the same
+input returns to the normal screen.
+
 When a wide glyph wraps before the margin and is later replaced by narrow
 cells, reflow identifies the start of that continuation with
 `CellOrigin::WideWrapStart` (4 in the origin byte of `CellView`). Preserve

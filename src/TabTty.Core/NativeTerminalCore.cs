@@ -43,6 +43,7 @@ internal readonly struct RecordingSinks
 
 internal sealed unsafe partial class NativeTerminalCore : IDisposable
 {
+    private const uint NormalReflowed = 1, AlternateClipped = 2, AlternateActive = 128;
     internal Action<TerminalReceiveEvent>? ReceiveObserver { get; set; }
     internal Action? RecordingRefused { get; set; }
     private readonly CoreHandle handle;
@@ -564,9 +565,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
 
         internal bool Complete(NativeTerminalCore owner, EffectsView effects)
         {
-            const uint normalReflowed = 1, alternate = 128;
-            if ((effects.ModeFlags & normalReflowed) == 0)
-                return (effects.ModeFlags & alternate) == 0 || owner.currentWidth == sourceWidth;
+            if ((effects.ModeFlags & NormalReflowed) == 0)
+                return (effects.ModeFlags & AlternateActive) == 0 || owner.currentWidth == sourceWidth;
 
             var next = tail;
             if (changes != null)
