@@ -4820,6 +4820,10 @@ impl Model {
         }
         owned += (self.view_rows.capacity() * size_of::<RowView>()) as u64;
         self.set_accounting(owned, self.quota - self.accounted);
+        // A pending wrap or an off-margin projection can paint the cursor
+        // on the last cell while the text insertion point is beyond it.
+        let caret_after_margin = self.wrap_pending || self.projected_cursor.is_some_and(|cursor|
+            cursor.row == history_size + self.cursor_row && cursor.column >= self.columns);
         Ok(SnapshotView {
             rows: self.view_rows.as_ptr(),
             row_count: self.view_rows.len() as u32,
@@ -4833,7 +4837,8 @@ impl Model {
             screen_start: history_size as i32,
             flags: (if self.cursor_visible { 1 } else { 0 })
                 | (if self.cursor_blink { 2 } else { 0 })
-                | (if self.parked.is_some() { 4 } else { 0 }),
+                | (if self.parked.is_some() { 4 } else { 0 })
+                | (if caret_after_margin { 8 } else { 0 }),
             cursor_shape: self.cursor_shape,
             mouse_tracking: self.mouse.packed(),
             mouse_generation: self.mouse.generation,
@@ -5277,7 +5282,8 @@ fn view(r: &Row) -> RowView {
         text_length: r.plain.len() as u32,
         cell_text_length: r.arena.len() as u32,
         soft_wrap: r.soft as u32,
-        display_only: u32::from(!r.used()),
+        display_only: u16::from(!r.used()),
+        display_wrap_columns: r.display_wrap_columns,
     }
 }
 

@@ -13,7 +13,8 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     internal readonly record struct Row(long Id, long LogicalId, long LogicalOffset, string Text,
         bool SoftWrapToNext, ReadOnlyMemory<TerminalCell> EagerCells,
         ResourceReservation? TextMemory, ResourceReservation? CellMemory, long DisplayRevision,
-        CompactTerminalCells? DeferredCells = null, TerminalTextPosition[]? Positions = null)
+        CompactTerminalCells? DeferredCells = null, TerminalTextPosition[]? Positions = null,
+        ushort DisplayWrapColumns = 0)
     {
         public ReadOnlyMemory<TerminalCell> Cells => DeferredCells is null ? EagerCells : DeferredCells.GetCells();
     }
@@ -29,6 +30,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     public string this[int index] => rows[index].Text;
     public int CursorRow { get; }
     public int CursorColumn { get; }
+    internal bool CaretAfterMargin { get; init; }
     public int Columns { get; }
     public int ScreenRows { get; }
     public int ScreenStartRow { get; }

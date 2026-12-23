@@ -630,7 +630,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 if (row.DisplayOnly == 0) textRows = index + 1;
                 if (previousSnapshot is null || !previousSnapshot.TryGetRow(row.Id, out var cached) ||
                     cached.DisplayRevision != row.DisplayRevision || cached.LogicalId != row.LogicalId ||
-                    cached.LogicalOffset != row.LogicalOffset || cached.SoftWrapToNext != (row.SoftWrap != 0))
+                    cached.LogicalOffset != row.LogicalOffset || cached.SoftWrapToNext != (row.SoftWrap != 0) ||
+                    cached.DisplayWrapColumns != row.DisplayWrapColumns)
                     cached = MaterializeRow(row, copies);
                 result[index] = cached;
             }
@@ -641,6 +642,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 admittedCopies: copies, previous: previousSnapshot)
             {
                 LayoutEpoch = LayoutEpoch,
+                CaretAfterMargin = (snapshot.Flags & 8) != 0,
                 RetiredDisplayUnits = snapshot.RetiredDisplayUnits,
                 TextRowCount = textRows
             };
@@ -679,7 +681,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 cells ??= new CompactTerminalCells(nativeCells, cellText, textLength, positions, admittedCopies);
             }
             return new TerminalSnapshot.Row(row.Id, row.LogicalId, row.LogicalOffset, displayText,
-                row.SoftWrap != 0, default, textMemory, null, row.DisplayRevision, cells, positions);
+                row.SoftWrap != 0, default, textMemory, null, row.DisplayRevision, cells, positions, row.DisplayWrapColumns);
         }
         catch { textMemory.Dispose(); throw; }
     }
@@ -887,7 +889,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         public char* Text;
         public char* CellText;
         public TerminalTextPosition* Positions;
-        public uint PositionCount, CellCount, TextLength, CellTextLength, SoftWrap, DisplayOnly;
+        public uint PositionCount, CellCount, TextLength, CellTextLength, SoftWrap;
+        public ushort DisplayOnly, DisplayWrapColumns;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct SnapshotView

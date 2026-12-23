@@ -159,7 +159,8 @@ pub struct RowView {
     pub text_length: u32,
     pub cell_text_length: u32,
     pub soft_wrap: u32,
-    pub display_only: u32,
+    pub display_only: u16,
+    pub display_wrap_columns: u16,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
