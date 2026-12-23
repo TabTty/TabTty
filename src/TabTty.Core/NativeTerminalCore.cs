@@ -49,6 +49,10 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     private readonly ResourceQuota quota;
     private readonly ResourceReservation memory;
     private readonly WeakReference<TerminalSnapshot?> cachedSnapshot = new(null);
+    private readonly WeakReference<TerminalSnapshot.DisplayLayout?> layout = new(null);
+    private readonly WeakReference<TerminalSnapshot.ReflowPath?> path = new(null);
+    private int currentWidth;
+    private PendingReflow? pendingReflow;
     private bool disposed, completed;
     // One source preview, its fixed parameter buffer and bounded parser stack.
     private const int PreviewWorkspaceBytes = 16 * 1024;
@@ -293,7 +297,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     internal static void VerifyLayout()
     {
         if (sizeof(EffectsView) != 72 || sizeof(ReceivePlan) != 16 || sizeof(CellView) != 32 || sizeof(RowView) != 88 ||
-            sizeof(SnapshotView) != 72 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
+            sizeof(SnapshotView) != 80 || sizeof(TerminalSnapshot.ReflowOrigin) != 24 ||
+            sizeof(TerminalSnapshot.ReflowChange) != 56 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
             sizeof(NativeSftp.Session) != 208 || sizeof(NativeSftp.Step) != 20 || sizeof(NativeSftpReply.View) != 40 ||
             sizeof(NativeSftpRequest.Parameters) != 40 || sizeof(NativeSftpRequest.Plan) != 12 ||
@@ -308,6 +313,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         uint receivePage = 0, bool receiveSevenBitKana = false)
     {
         this.quota = quota;
+        currentWidth = columns;
         // Admission precedes native allocation; unused temporary allowance is released
         // after each operation while the native engine keeps its own hard byte limit.
         Check(Native.CreateRequired(columns, rows, retainedRows, ambiguousWidth, receivePage, out ulong required), "creation preflight");
@@ -481,22 +487,134 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         }
     }
 
+    private unsafe delegate int ReadBoundaries<T>(CoreHandle handle, T* buffer, uint capacity, out uint count)
+        where T : unmanaged;
+
+    private TResult? CaptureBoundaries<T, TResult>(ReadBoundaries<T> read,
+        Func<T[], ResourceReservation, TResult> create)
+        where T : unmanaged where TResult : class
+    {
+        Check(read(handle, null, 0, out uint count), "reflow boundary count");
+        if (count == 0) return null;
+        var charge = quota.Reserve(192L + (long)count * sizeof(T));
+        try
+        {
+            var entries = new T[count];
+            fixed (T* buffer = entries)
+                Check(read(handle, buffer, count, out _), "reflow boundaries");
+            return create(entries, charge);
+        }
+        catch
+        {
+            charge.Dispose();
+            throw;
+        }
+    }
+
+    private TerminalSnapshot.ReflowOrigins? CaptureOrigins() =>
+        CaptureBoundaries<TerminalSnapshot.ReflowOrigin, TerminalSnapshot.ReflowOrigins>(
+            Native.ReflowOrigins, static (entries, charge) =>
+            {
+                Array.Sort(entries);
+                return new(entries, charge);
+            });
+
+    private TerminalSnapshot.BoundaryChanges? CaptureChanges() =>
+        CaptureBoundaries<TerminalSnapshot.ReflowChange, TerminalSnapshot.BoundaryChanges>(
+            Native.ReflowChanges, static (entries, charge) => new(entries, charge));
+
+    // Alternate resizes leave the normal page untouched until it is restored.
+    // Keep one reservation for that page, even across several alternate widths.
+    internal sealed class PendingReflow : IDisposable
+    {
+        private readonly int sourceWidth;
+        private readonly TerminalSnapshot.DisplayLayout? prior;
+        private readonly TerminalSnapshot.ReflowPath tail;
+        private TerminalSnapshot.ReflowOrigins? origins;
+        private TerminalSnapshot.BoundaryChanges? changes;
+
+        private PendingReflow(int width, TerminalSnapshot.DisplayLayout? prior,
+            TerminalSnapshot.ReflowPath? tail)
+        {
+            sourceWidth = width;
+            this.prior = prior;
+            this.tail = tail ?? new();
+        }
+
+        internal static PendingReflow? Prepare(NativeTerminalCore owner, int columns)
+        {
+            if (owner.currentWidth == columns || owner.pendingReflow != null) return null;
+            owner.layout.TryGetTarget(out var prior);
+            owner.path.TryGetTarget(out var tail);
+            if (prior == null && tail == null) return null;
+
+            var pending = new PendingReflow(owner.currentWidth, prior, tail);
+            try
+            {
+                if (prior != null) pending.origins = owner.CaptureOrigins();
+                if (tail != null) pending.changes = owner.CaptureChanges();
+                return pending;
+            }
+            catch
+            {
+                pending.Dispose();
+                throw;
+            }
+        }
+
+        internal bool Complete(NativeTerminalCore owner, EffectsView effects)
+        {
+            const uint normalReflowed = 1, alternate = 128;
+            if ((effects.ModeFlags & normalReflowed) == 0)
+                return (effects.ModeFlags & alternate) == 0 || owner.currentWidth == sourceWidth;
+
+            var next = tail;
+            if (changes != null)
+            {
+                changes.Epoch = effects.LayoutEpoch;
+                next = changes.Next;
+                tail.Changes = changes;
+                changes = null;
+            }
+            if (prior != null)
+            {
+                prior.Following = next;
+                prior.Origins = origins;
+                origins = null;
+            }
+            owner.path.SetTarget(next);
+            owner.layout.SetTarget(null);
+            return true;
+        }
+
+        public void Dispose()
+        {
+            changes?.Memory.Dispose();
+            changes = null;
+            origins?.Memory.Dispose();
+            origins = null;
+        }
+    }
+
     internal PreparedResize PrepareResize(int columns, int rows)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         Check(Native.ResizeRequired(handle, columns, rows, out ulong required), "resize estimate");
         // An intervening edit reconciles the live model independently of the staged page.
         var staging = quota.Reserve(checked((long)required - memory.Size));
+        PendingReflow? reflow = null;
         try
         {
+            reflow = PendingReflow.Prepare(this, columns);
             Check(Native.SetLimit(handle, required), "resize admission");
             int status = Native.ResizePrepare(handle, columns, rows, out nint plan);
             if (status == 5) throw new ResourceLimitException();
             Check(status, "resize preparation");
-            return new PreparedResize(this, plan, staging);
+            return new PreparedResize(this, plan, staging, columns, reflow);
         }
         catch
         {
+            reflow?.Dispose();
             staging.Dispose();
             throw;
         }
@@ -507,8 +625,14 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         private readonly NativeTerminalCore owner;
         private readonly ResourceReservation staging;
 
-        internal PreparedResize(NativeTerminalCore owner, nint plan, ResourceReservation staging) : base(true)
+        private readonly int columns;
+        private PendingReflow? reflow;
+
+        internal PreparedResize(NativeTerminalCore owner, nint plan, ResourceReservation staging,
+            int columns, PendingReflow? reflow) : base(true)
         {
+            this.columns = columns;
+            this.reflow = reflow;
             this.owner = owner;
             this.staging = staging;
             SetHandle(plan);
@@ -526,6 +650,12 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 int status = Native.ResizeApply(owner.handle, this, out effects);
                 if (status == 5) throw new ResourceLimitException();
                 Check(status, "resize");
+                owner.currentWidth = columns;
+                if (reflow != null)
+                {
+                    owner.pendingReflow = reflow;
+                    reflow = null;
+                }
                 owner.memory.Absorb(staging);
             }
             // Applying consumes the staged page. Release the plan allocation
@@ -540,6 +670,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         protected override bool ReleaseHandle()
         {
             Native.ResizeDrop(handle);
+            reflow?.Dispose();
             staging.Dispose();
             return true;
         }
@@ -608,7 +739,17 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         try { copies = quota.Reserve(checked((long)copyRequired)); }
         catch (ResourceLimitException) { return false; }
         using var unownedCopies = copies;
-        if (!TryPrepare(3, 0, [], 0)) return false;
+        TerminalSnapshot.BoundaryChanges? edits = null;
+        if (path.TryGetTarget(out var tail) && tail != null && !ReadScreenState().IsAlternate)
+        {
+            try { edits = CaptureChanges(); }
+            catch (ResourceLimitException) { return false; }
+        }
+        if (!TryPrepare(3, 0, [], 0))
+        {
+            edits?.Memory.Dispose();
+            return false;
+        }
         long nativeStarted = Stopwatch.GetTimestamp();
         SnapshotView snapshot;
         try { Check(Native.Snapshot(handle, out snapshot), "snapshot"); }
@@ -618,6 +759,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         long started = Stopwatch.GetTimestamp();
         try
         {
+            bool alternate = (snapshot.Flags & 4) != 0;
             int count = checked((int)snapshot.RowCount);
             int textRows = 0;
             var result = new TerminalSnapshot.Row[count];
@@ -635,17 +777,26 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                     cached = MaterializeRow(row, copies);
                 result[index] = cached;
             }
-            var rows = new TerminalSnapshot(result, (snapshot.Flags & 4) != 0, snapshot.CursorRow,
+            TerminalSnapshot.DisplayLayout? current = null;
+            if (!alternate && (!layout.TryGetTarget(out current) || current == null))
+            {
+                current = new();
+                layout.SetTarget(current);
+            }
+            var rows = new TerminalSnapshot(result, alternate, snapshot.CursorRow,
                 snapshot.CursorColumn, snapshot.Columns, snapshot.ScreenRows, snapshot.ScreenStart,
                 (snapshot.Flags & 1) != 0, (TerminalCursorShape)snapshot.CursorShape,
                 (snapshot.Flags & 2) != 0, DecodeMouseMode(snapshot.MouseTracking, snapshot.MouseGeneration),
                 admittedCopies: copies, previous: previousSnapshot)
             {
                 LayoutEpoch = LayoutEpoch,
+                Layout = current,
+                CurrentChanges = edits,
                 CaretAfterMargin = (snapshot.Flags & 8) != 0,
                 RetiredDisplayUnits = snapshot.RetiredDisplayUnits,
                 RetiredDisplayColumns = snapshot.RetiredDisplayColumns,
                 RetiredTrailingMarks = snapshot.RetiredTrailingMarks,
+                RetiredCellMarks = snapshot.RetiredCellMarks,
                 TextRowCount = textRows
             };
             GC.KeepAlive(handle);
@@ -729,6 +880,11 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         ApplicationKeypad = (effects.ModeFlags & 64) != 0;
         MouseMode = DecodeMouseMode(effects.MouseTracking, effects.MouseGeneration);
         LayoutEpoch = effects.LayoutEpoch;
+        if (pendingReflow?.Complete(this, effects) == true)
+        {
+            pendingReflow.Dispose();
+            pendingReflow = null;
+        }
         List<byte[]>? text;
         List<byte[]>? terminal;
         List<byte[]>? replies = null;
@@ -818,6 +974,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        pendingReflow?.Dispose();
+        pendingReflow = null;
         handle.Dispose();
         memory.Dispose();
         cachedSnapshot.SetTarget(null);
@@ -909,6 +1067,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         public long RetiredDisplayUnits;
         public long RetiredDisplayColumns;
         public long RetiredTrailingMarks;
+        public long RetiredCellMarks;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1014,6 +1173,12 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         [DllImport(Library, EntryPoint = "tc_receive_plan", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ReceivePlan(CoreHandle handle, uint source,
             byte* data, uint length, uint flags, byte* raw, uint workspace, out ReceivePlan plan);
+        [DllImport(Library, EntryPoint = "tc_reflow_changes", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int ReflowChanges(CoreHandle handle, TerminalSnapshot.ReflowChange* buffer,
+            uint capacity, out uint count);
+        [DllImport(Library, EntryPoint = "tc_reflow_origins", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int ReflowOrigins(CoreHandle handle, TerminalSnapshot.ReflowOrigin* buffer,
+            uint capacity, out uint count);
         [DllImport(Library, EntryPoint = "tc_resize_prepare", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ResizePrepare(CoreHandle handle, int columns, int rows, out nint plan);
         [DllImport(Library, EntryPoint = "tc_resize_apply", CallingConvention = CallingConvention.Cdecl)]

@@ -2180,6 +2180,82 @@ fn tabs_expanded_by_received_or_reflowed_wraps_stay_visible_when_rejoined() {
 }
 
 #[test]
+fn normal_reflow_is_reported_once_when_the_parked_page_returns() {
+    for width in [4, 8] {
+        let display = Handle::create(4, 6, 100, 0, false);
+        let reflowed = |effects: Effects| effects.reserved0 & 1 != 0;
+        assert!(!reflowed(display.feed(0, b"ABCDXY\x1b[?47h", 0, b"")));
+        assert!(!reflowed(display.prepare_resize(5, 6).apply(0)));
+        assert!(!reflowed(display.prepare_resize(width, 6).apply(0)));
+        assert_eq!(reflowed(display.feed(0, b"\x1b[?47l\x1b[?47h", 0, b"")), width != 4);
+        assert!(!reflowed(display.feed(0, b"\x1b[?47l", 0, b"")));
+        assert!(reflowed(display.prepare_resize(3, 6).apply(0)));
+        assert!(!reflowed(display.prepare_resize(3, 8).apply(0)));
+    }
+}
+
+#[test]
+fn marks_inside_a_wide_glyph_do_not_shift_marks_in_the_next_cell() {
+    let display = Handle::create(8, 6, 100, 0, false);
+    effects::assert_empty(&display.feed(0, "界\u{feff}B".as_bytes(), 0, b""));
+    effects::assert_empty(&display.prepare_resize(2, 6).apply(0));
+    effects::assert_empty(&display.feed(0, "\x1b[1;2H\u{feff}".as_bytes(), 0, b""));
+    let mut count = 0;
+    let mut entry = MaybeUninit::uninit();
+    assert_eq!(unsafe { tc_reflow_changes(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
+    assert_eq!(count, 1);
+    let change = unsafe { entry.assume_init() };
+    assert_eq!((change.start, change.delta), (2, 0));
+    assert_eq!((change.mark_delta, change.cell_mark_delta), (1, 0));
+}
+
+#[test]
+fn joining_hard_lines_does_not_displace_existing_wraps() {
+    for before in ["AB\r\nXY", "AB\r\nXYZ123"] {
+        let display = Handle::create(8, 6, 100, 0, false);
+        effects::assert_empty(&display.feed(0, before.as_bytes(), 0, b""));
+        effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+        effects::assert_empty(&display.feed(0, b"\x1b[1;3HCDAB", 0, b""));
+        for _ in 0..2 {
+            let mut count = 0;
+            assert_eq!(unsafe { tc_reflow_changes(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
+            assert_eq!(count, 0, "{before:?}");
+            display.snapshot();
+        }
+    }
+}
+
+#[test]
+fn edits_between_resizes_report_only_changed_continuation_boundaries() {
+    for (before, edit, start, delta, mark_delta) in [
+        ("AB界界ZZ", "\x1b[1;3HY界", 4, -1, 0),
+        ("ABC界DD", "\x1b[1;4HX", 3, 1, 0),
+        ("ABCDCDEF", "\x1b[1;4HD\u{feff}", 4, 0, 1),
+    ] {
+        let display = Handle::create(8, 6, 100, 0, false);
+        effects::assert_empty(&display.feed(0, before.as_bytes(), 0, b""));
+        let line = unsafe { (*display.snapshot().rows).logical_id };
+        effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+        let mut count = 0;
+        let mut entry = MaybeUninit::uninit();
+        assert_eq!(unsafe { tc_reflow_changes(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
+        assert_eq!(count, 0);
+        effects::assert_empty(&display.feed(0, edit.as_bytes(), 0, b""));
+        for _ in 0..2 {
+            assert_eq!(unsafe { tc_reflow_changes(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
+            assert_eq!(count, 1);
+            let change = unsafe { entry.assume_init() };
+            assert_eq!((change.line, change.start, change.marks), (line, start, 0));
+            assert_eq!((change.delta, change.mark_delta), (delta, mark_delta));
+            display.snapshot();
+        }
+        effects::assert_empty(&display.prepare_resize(8, 6).apply(0));
+        assert_eq!(unsafe { tc_reflow_changes(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
+        assert_eq!(count, 0);
+    }
+}
+
+#[test]
 fn reflow_origins_measure_edits_before_the_next_snapshot() {
     for (before, edit, columns, marks) in [
         ("AB界界ZZ", "\x1b[1;3HY界", 3, 0),
@@ -2211,9 +2287,10 @@ fn reflow_origins_measure_edits_before_the_next_snapshot() {
 
 #[test]
 fn retired_marks_are_counted_on_the_outgoing_side_of_the_wrap() {
-    for (input, expected) in [
-        ("ABCD", 0), ("AB\u{feff}CD", 1), ("AB\u{feff}\u{feff}CD", 2),
-        ("界CD\x1b[1;2H\u{feff}", 1), ("A\u{feff}BCD", 0),
+    for (input, expected, cell_marks) in [
+        ("ABCD", 0, 0), ("AB\u{feff}CD", 1, 1), ("AB\u{feff}\u{feff}CD", 2, 2),
+        ("界CD\x1b[1;2H\u{feff}", 1, 0), ("A\u{feff}BCD", 0, 0),
+        ("界\u{feff}CD\x1b[1;2H\u{feff}", 2, 1),
     ] {
         for snapshot in [false, true] {
             let display = Handle::create(2, 6, 100, 0, false);
@@ -2225,6 +2302,7 @@ fn retired_marks_are_counted_on_the_outgoing_side_of_the_wrap() {
             let view = display.snapshot();
             assert_eq!(view.retired_display_columns, 2);
             assert_eq!(view.retired_trailing_marks, expected, "{input:?}, snapshot={snapshot}");
+            assert_eq!(view.retired_cell_marks, cell_marks, "{input:?}, snapshot={snapshot}");
         }
     }
 }

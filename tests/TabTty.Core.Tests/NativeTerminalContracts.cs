@@ -24,6 +24,8 @@ internal static class NativeTerminalContracts
         LiveSnapshotSharesUnchangedRows();
         AlternateSnapshotAllocationIsIndependentOfCachedHistory();
         DisplayResizeHoldsOnlyItsOwnPeakUntilConsumed();
+        ReflowOriginsPublishOnlyForCommittedResizes();
+        ParkedOriginsWaitForNormalReflow();
         ReflowKeepsReceiveOrderAndEchoSeparate();
         RecordingTextPreservesDisplayRepliesAndTerminal();
         RecordingDeliversRawTextAndTerminalInOrder();
@@ -765,6 +767,80 @@ internal static class NativeTerminalContracts
             }
             finally { display.ReleaseNativeState(); }
         }
+    }
+
+    private static void ParkedOriginsWaitForNormalReflow()
+    {
+        var quota = new ResourceQuota(8 * 1024 * 1024, collectOnPressure: false);
+        using var display = new NativeTerminalCore(4, 6, 100, 1, quota);
+        if (!display.TryFeed(0, "ABCDXY"u8, 0, default) ||
+            !display.TrySnapshot(out var before) || before?.Layout is not { } layout ||
+            !display.TryFeed(0, "\x1b[?47h"u8, 0, default))
+            throw new InvalidOperationException("Could not park the wrapped display.");
+
+        foreach (int width in new[] { 5, 8, 4 })
+        {
+            using var resize = display.PrepareResize(width, 6);
+            resize.Apply(null);
+            if (layout.Origins != null || layout.Following != null)
+                throw new InvalidOperationException("A parked page published a reflow.");
+        }
+        if (!display.TryFeed(0, "\x1b[?47l\x1b[?47h"u8, 0, default) || layout.Following != null)
+            throw new InvalidOperationException("Restoring the original width published a reflow.");
+
+        using var pending = display.PrepareResize(5, 6);
+        pending.Apply(null);
+        using (display.PrepareResize(8, 6)) { }
+        if (!display.TryFeed(0, "\x1b[?47l\x1b[?47h"u8, 0, default) ||
+            layout.Origins == null || layout.Following == null)
+            throw new InvalidOperationException("The normal reflow was lost when the page was parked again.");
+        var path = layout.Following;
+        if (!display.TryFeed(0, "\x1b[?47l"u8, 0, default) || layout.Following != path ||
+            !display.TrySnapshot(out var after) ||
+            after!.MapMatchFrom(before, new(1, 0, 1, 2)) != new TerminalMatch(0, 4, 1, 1))
+            throw new InvalidOperationException("The restored wrap did not preserve XY.");
+    }
+
+    private static void ReflowOriginsPublishOnlyForCommittedResizes()
+    {
+        const int limit = 8 * 1024 * 1024;
+        var quota = new ResourceQuota(limit, collectOnPressure: false);
+        using var display = new NativeTerminalCore(4, 6, 100, 1, quota);
+        if (!display.TryFeed(0, "AB界界ZZ"u8, 0, default) ||
+            !display.TrySnapshot(out var before) || before?.Layout is not { } layout)
+            throw new InvalidOperationException("Could not prepare the wrapped display.");
+
+        long baseline = quota.Used, peak;
+        using (display.PrepareResize(8, 6)) peak = quota.Used;
+        if (quota.Used != baseline || layout.Origins != null)
+            throw new InvalidOperationException("Cancelled resize retained or published its origins.");
+        using (quota.Reserve(limit - peak + 1))
+        {
+            try
+            {
+                using var rejected = display.PrepareResize(8, 6);
+                throw new InvalidOperationException("Reflow origins bypassed peak admission.");
+            }
+            catch (ResourceLimitException) { }
+        }
+        if (quota.Used != baseline || layout.Origins != null)
+            throw new InvalidOperationException("Rejected resize retained or published its origins.");
+
+        using var stale = display.PrepareResize(8, 6);
+        if (!display.TryFeed(0, "\x1b[1;3HY界"u8, 0, default))
+            throw new InvalidOperationException("Could not shorten the wrap.");
+        try
+        {
+            stale.Apply(null);
+            throw new InvalidOperationException("A stale resize committed.");
+        }
+        catch (InvalidDataException) { }
+        if (layout.Origins != null) throw new InvalidOperationException("Stale resize published its origins.");
+        using var retry = display.PrepareResize(8, 6);
+        retry.Apply(null);
+        if (!display.TrySnapshot(out var after) ||
+            after!.MapMatchFrom(before, new(1, 1, 1, 2)) != new TerminalMatch(0, 4, 0, 5))
+            throw new InvalidOperationException("The first Z did not follow the committed wrap.");
     }
 
     private static void DisplayResizeHoldsOnlyItsOwnPeakUntilConsumed()

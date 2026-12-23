@@ -187,6 +187,9 @@ only one history unit.
 `SnapshotView.retired_trailing_marks` counts consecutive zero-width format
 marks at the end of that removed display prefix, including marks on the
 second cell of its last wide glyph. Return zero if there is no such run.
+Of these marks, `SnapshotView.retired_cell_marks` counts only those at
+the boundary column, excluding marks inside the glyph. Use this subset
+when mapping an ordinal within a single cell.
 Receiving another mark at the surviving boundary cannot preserve a
 selection of a retired mark.
 
@@ -198,6 +201,20 @@ at that boundary, all as signed 64-bit integers. Include any retired prefix.
 Query the entry count with zero capacity, then copy into caller-owned storage.
 Neither call exports a display snapshot or invalidates a prepared resize.
 Publish the mapping to holders of the old layout only when the resize commits.
+
+`tc_reflow_changes` uses the same count and copy convention. It reports edits
+since the last normal-screen reflow in row order. Report only continuations
+that already belonged to the same logical line at that reflow. Joining
+two lines creates a new boundary and leaves earlier positions unchanged.
+Each 56-byte entry holds seven signed 64-bit values — the logical line ID,
+the original continuation column and preceding mark count, the changes in
+those two counts, the original mark count at the boundary cell alone and
+the change in that cell's count. Use the cell counts for endpoints anchored
+to individual marks and the full run counts for text boundaries.
+The column adjustment applies until the next reported boundary on the line.
+The mark adjustment applies only at the boundary. Reading a snapshot does
+not reset these changes. Apply successive adjustments in layout order even
+when the intermediate snapshots were never displayed.
 
 When a wide glyph wraps before the margin and is later replaced by narrow
 cells, reflow identifies the start of that continuation with

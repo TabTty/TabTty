@@ -24,11 +24,53 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     private Dictionary<long, int>? logicalIndices;
     public bool IsAlternateScreen { get; }
     internal long LayoutEpoch { get; init; }
+    internal DisplayLayout? Layout { get; init; }
+    internal BoundaryChanges? CurrentChanges { get; init; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly record struct ReflowOrigin(long RowId, long Columns, long TrailingMarks)
+        : IComparable<ReflowOrigin>
+    {
+        public int CompareTo(ReflowOrigin other) => RowId.CompareTo(other.RowId);
+    }
+
+    // Keep only edits between layouts. Unchanged resizes share a single
+    // tail and no snapshot holds a reference to a later snapshot.
+    internal sealed class DisplayLayout
+    {
+        internal ReflowPath? Following;
+        internal volatile ReflowOrigins? Origins;
+    }
+
+    internal sealed class ReflowPath
+    {
+        internal volatile BoundaryChanges? Changes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly record struct ReflowChange(long Line, long Start, long Marks, long Delta,
+        long MarkDelta, long CellMarks, long CellMarkDelta);
+
+    internal sealed record BoundaryChanges(ReflowChange[] Rows, ResourceReservation Memory)
+    {
+        internal long Epoch;
+        internal readonly ReflowPath Next = new();
+    }
+
+    internal sealed record ReflowOrigins(ReflowOrigin[] Rows, ResourceReservation Memory)
+    {
+        internal ReflowOrigin? Find(long id)
+        {
+            int index = Array.BinarySearch(Rows, new ReflowOrigin(id, 0, 0));
+            return index < 0 ? null : Rows[index];
+        }
+    }
     public int Count => rows.Length;
     internal int TextRowCount { get; init; }
     internal long RetiredDisplayUnits { get; init; }
     internal long RetiredDisplayColumns { get; init; }
     internal long RetiredTrailingMarks { get; init; }
+    internal long RetiredCellMarks { get; init; }
     public string this[int index] => rows[index].Text;
     public int CursorRow { get; }
     public int CursorColumn { get; }

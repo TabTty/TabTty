@@ -179,9 +179,22 @@ impl CellShift {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct DisplayBoundary {
+    columns: i64,
+    trailing_marks: i64,
+    cell_marks: i64,
+}
+
+#[derive(Clone, Copy)]
+struct ReflowStart {
+    line: i64,
+    boundary: DisplayBoundary,
+}
+
 #[derive(Clone, Copy)]
 struct LogicalPosition {
-    id: i64, utf16: i64, stored: i64, display_utf16: i64, display_columns: i64, trailing_marks: i64,
+    id: i64, utf16: i64, stored: i64, display_utf16: i64, display: DisplayBoundary,
 }
 #[derive(Clone, Copy)]
 enum RowContinuation {
@@ -203,7 +216,7 @@ impl RowAdvance {
 
 impl LogicalPosition {
     fn start(id: i64) -> Self {
-        Self { id, utf16: 0, stored: 0, display_utf16: 0, display_columns: 0, trailing_marks: 0 }
+        Self { id, utf16: 0, stored: 0, display_utf16: 0, display: DisplayBoundary::default() }
     }
 }
 
@@ -221,6 +234,9 @@ struct RowEnds {
 struct Row {
     id: i64,
     logical: LogicalPosition,
+    // The incoming boundary when this row was created by reflow. Unlike
+    // logical, this does not move when a later edit is observed.
+    reflow_start: Option<Box<ReflowStart>>,
     // Included only by ranges crossing into this logical line.
     entry_revision: i64,
     break_revision: i64,
@@ -535,6 +551,7 @@ impl Row {
         Self {
             id,
             logical: LogicalPosition::start(id),
+            reflow_start: None,
             entry_revision: 0,
             break_revision: 0,
             revision: 1,
@@ -585,6 +602,7 @@ impl Row {
     fn dirty(&self) -> bool { self.state & ROW_DIRTY != 0 }
     fn bytes(&self) -> usize {
         self.cells.capacity() * size_of::<CellView>()
+            + self.reflow_start.as_ref().map_or(0, |_| size_of::<ReflowStart>())
             + self.sparse.as_ref().map_or(0, |_| size_of::<RowColumns>())
             + self.arena.capacity() * 2
             + self.plain.capacity() * 2
@@ -1940,34 +1958,38 @@ impl Row {
         self.continuation_after(self.history_text().len(), stored - self.history_padding(), self.plain.len())
     }
 
-    fn display_continuation(&self, prior_columns: i64, prior_marks: i64) -> (i64, i64) {
-        // A trailing mark can sit inside the last wide glyph. Use the
-        // occupied extent even when display positions are already cached.
+    fn display_continuation(&self, prior: DisplayBoundary) -> DisplayBoundary {
+        // A format mark inside the last wide glyph extends the trailing
+        // run in the text, but belongs to a different cell from the wrap.
         let columns = self.text_end().max(self.display_blank_extent());
-        // Count the trailing marks actually leaving the display. They can
-        // follow the last glyph at its end or inside its second cell.
         let marks = self.format_views();
-        let trailing_marks = if columns == 0 {
-            prior_marks + marks.len() as i64
-        } else {
-            let wide = self.cells.get(columns - 1).is_some_and(|cell| cell.width < 0);
-            let start = columns - usize::from(wide);
+        if columns == 0 {
+            return DisplayBoundary {
+                columns: prior.columns,
+                trailing_marks: prior.trailing_marks + marks.len() as i64,
+                cell_marks: prior.cell_marks + marks.len() as i64,
+            };
+        }
+        let count_from = |start| {
             (marks.len() - marks.partition_point(|mark| (mark.column as usize) < start)) as i64
         };
-        (prior_columns + columns as i64, trailing_marks)
+        let cell_marks = count_from(columns);
+        let trailing_marks = if self.cells.get(columns - 1).is_some_and(|cell| cell.width < 0) {
+            count_from(columns - 1)
+        } else {
+            cell_marks
+        };
+        DisplayBoundary { columns: prior.columns + columns as i64, trailing_marks, cell_marks }
     }
 
     fn continuation_after(&self, utf16: usize, stored: usize, display_utf16: usize) -> RowContinuation {
         if !self.soft { return RowContinuation::HardBreak; }
-        let (display_columns, trailing_marks) =
-            self.display_continuation(self.logical.display_columns, self.logical.trailing_marks);
         RowContinuation::SoftWrap(LogicalPosition {
             id: self.logical.id,
             utf16: self.logical.utf16 + utf16 as i64,
             stored: self.logical.stored + stored as i64,
             display_utf16: self.logical.display_utf16 + display_utf16 as i64,
-            display_columns,
-            trailing_marks,
+            display: self.display_continuation(self.logical.display),
         })
     }
 
@@ -2751,6 +2773,7 @@ pub struct Model {
     cursor_blink: bool,
     cursor_shape: u32,
     bells: u32,
+    normal_reflowed: bool,
     terminal_log: TerminalLog,
     text_log: TextLog,
     terminal_previous_cr: bool,
@@ -2842,6 +2865,7 @@ impl Model {
             cursor_blink: true,
             cursor_shape: 0,
             bells: 0,
+            normal_reflowed: false,
             terminal_log: TerminalLog::new(),
             text_log: TextLog::new(),
             terminal_previous_cr: false,
@@ -2940,7 +2964,8 @@ impl Model {
         Effects {
             text: self.text_log.bytes.as_ptr(),
             text_length: self.text_log.bytes.len() as u32,
-            reserved0: ((self.bracketed_paste as u32) << 4)
+            reserved0: (self.normal_reflowed as u32)
+                | ((self.bracketed_paste as u32) << 4)
                 | ((self.application_cursor as u32) << 5)
                 | ((self.application_keypad as u32) << 6)
                 | ((self.parked.is_some() as u32) << 7)
@@ -3363,7 +3388,8 @@ impl Model {
             .min(self.retained + 1);
         self.quota
             + (copy as u64 * 6)
-            + (fragments as u64 * (columns as u64 * 96 + 512 + size_of::<RowColumns>() as u64))
+            + (fragments as u64 * (columns as u64 * 96 + 512
+                + size_of::<RowColumns>() as u64 + size_of::<ReflowStart>() as u64))
             + 2 * 1024 * 1024
     }
 
@@ -3373,9 +3399,11 @@ impl Model {
         self.replies.clear();
         self.observations.clear();
         self.bells = 0;
+        self.normal_reflowed = false;
     }
 
     fn apply_reflow(&mut self, mut planned: reflow::Reflow, columns: usize, rows: usize) {
+        self.normal_reflowed = true;
         let first = planned.rows.len().saturating_sub(rows);
         self.history.reflow_joins(&self.screen, &planned.rows);
         let mut screen = planned.rows.split_off(first);
@@ -4257,6 +4285,7 @@ impl Model {
         if let Some(mut row) = self.spares.pop() {
             row.id = id;
             row.logical = LogicalPosition::start(id);
+            row.reflow_start = None;
             row
         } else {
             Row::new(id, self.columns)
@@ -4807,22 +4836,41 @@ impl Model {
 
     // A coalesced edit can move a wrap in either direction. Read the live
     // rows before reflow replaces them, without materializing a snapshot.
-    pub fn visit_reflow_origins(&self, mut visit: impl FnMut(crate::ReflowOrigin)) {
+    pub fn visit_reflow_origins(&self, mut visit: impl FnMut(crate::ReflowOrigin, Option<crate::ReflowChange>)) {
         // Resizing on the alternate page defers normal reflow until return.
         let screen = self.parked.as_ref().map_or(&self.screen, |page| &page.screen);
         let normal = self.history.iter().chain(screen.iter().take(Row::displayed_rows(screen)));
         let mut prior = None;
+        let mut shift = 0;
+        let mut line = 0;
         for (index, row) in normal.enumerate() {
+            if index == 0 { line = row.logical.id; }
+            else if prior.is_none() { line = row.id; }
             if index == 0 && row.logical.display_utf16 != 0 {
-                prior = Some((row.logical.display_columns, row.logical.trailing_marks));
+                prior = Some(row.logical.display);
             }
-            if let Some((columns, trailing_marks)) = prior {
-                visit(crate::ReflowOrigin { row_id: row.id, columns, trailing_marks });
+            if let Some(current) = prior {
+                // Joining hard lines creates a new boundary. Neither that
+                // row nor continuations of the former line moved within this line.
+                let change = row.reflow_start.as_ref().filter(|start| start.line == line).and_then(|start| {
+                    let old = start.boundary;
+                    let delta = current.columns - old.columns;
+                    let mark_delta = current.trailing_marks - old.trailing_marks;
+                    let cell_mark_delta = current.cell_marks - old.cell_marks;
+                    let changed = delta != shift || mark_delta != 0 || cell_mark_delta != 0;
+                    shift = delta;
+                    changed.then_some(crate::ReflowChange {
+                        line, start: old.columns, marks: old.trailing_marks, delta, mark_delta,
+                        cell_marks: old.cell_marks, cell_mark_delta,
+                    })
+                });
+                visit(crate::ReflowOrigin {
+                    row_id: row.id, columns: current.columns, trailing_marks: current.trailing_marks,
+                }, change);
+            } else {
+                shift = 0;
             }
-            prior = row.soft.then(|| {
-                let (columns, marks) = prior.unwrap_or_default();
-                row.display_continuation(columns, marks)
-            });
+            prior = row.soft.then(|| row.display_continuation(prior.unwrap_or_default()));
         }
     }
 
@@ -4885,8 +4933,9 @@ impl Model {
             rows: self.view_rows.as_ptr(),
             row_count: self.view_rows.len() as u32,
             retired_display_units: prefix.map_or(0, |line| line.display_utf16),
-            retired_display_columns: prefix.map_or(0, |line| line.display_columns),
-            retired_trailing_marks: prefix.map_or(0, |line| line.trailing_marks),
+            retired_display_columns: prefix.map_or(0, |line| line.display.columns),
+            retired_trailing_marks: prefix.map_or(0, |line| line.display.trailing_marks),
+            retired_cell_marks: prefix.map_or(0, |line| line.display.cell_marks),
             cursor_row: (history_size + self.cursor_row) as i32,
             cursor_column: self.column as i32,
             columns: self.columns as i32,

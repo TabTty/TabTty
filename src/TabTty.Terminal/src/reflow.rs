@@ -784,7 +784,11 @@ pub(super) fn normal(
     Row::mark_history_tails(&mut build.result.rows);
     let mut prior = build.result.rows.front().and_then(|row| build.retired_prefix.before(row));
     for row in &mut build.result.rows {
+        let continuation = matches!(prior, Some(RowContinuation::SoftWrap(_)));
         row.prepare_position(&mut prior);
+        row.reflow_start = continuation.then(|| Box::new(ReflowStart {
+            line: row.logical.id, boundary: row.logical.display,
+        }));
     }
     // Cursor operations can address a row that has yet to be materialized.
     let materialized = model.history.len() + Row::used_rows(screen);

@@ -173,6 +173,17 @@ pub struct ReflowOrigin {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct ReflowChange {
+    pub line: i64,
+    pub start: i64,
+    pub marks: i64,
+    pub delta: i64,
+    pub mark_delta: i64,
+    pub cell_marks: i64,
+    pub cell_mark_delta: i64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SnapshotView {
     pub rows: *const RowView,
     pub row_count: u32,
@@ -188,6 +199,7 @@ pub struct SnapshotView {
     pub retired_display_units: i64,
     pub retired_display_columns: i64,
     pub retired_trailing_marks: i64,
+    pub retired_cell_marks: i64,
 }
 #[repr(C)]
 pub struct ScreenState {
@@ -812,12 +824,27 @@ pub unsafe extern "C" fn tc_resize_required(
 pub unsafe extern "C" fn tc_reflow_origins(
     handle: *mut c_void, buffer: *mut ReflowOrigin, capacity: u32, count: *mut u32,
 ) -> i32 {
+    copy_boundaries(handle, buffer, capacity, count, |origin, _| Some(origin))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_reflow_changes(
+    handle: *mut c_void, buffer: *mut ReflowChange, capacity: u32, count: *mut u32,
+) -> i32 {
+    copy_boundaries(handle, buffer, capacity, count, |_, change| change)
+}
+
+unsafe fn copy_boundaries<T>(
+    handle: *mut c_void, buffer: *mut T, capacity: u32, count: *mut u32,
+    select: impl Fn(ReflowOrigin, Option<ReflowChange>) -> Option<T>,
+) -> i32 {
     if !valid(count) || capacity != 0 && !valid(buffer) { return 1; }
     run(|| {
         let display = model(handle)?;
         let mut length = 0;
-        display.visit_reflow_origins(|origin| {
-            if length < capacity { buffer.add(length as usize).write(origin); }
+        display.visit_reflow_origins(|origin, change| {
+            let Some(entry) = select(origin, change) else { return; };
+            if length < capacity { buffer.add(length as usize).write(entry); }
             length += 1;
         });
         count.write(length);
@@ -2449,7 +2476,8 @@ mod tests {
     fn abi() {
         assert_eq!(size_of::<CellView>(), 32);
         assert_eq!(size_of::<RowView>(), 88);
-        assert_eq!(size_of::<SnapshotView>(), 72);
+        assert_eq!(size_of::<SnapshotView>(), 80);
+        assert_eq!(size_of::<ReflowChange>(), 56);
         assert_eq!(std::mem::offset_of!(CellView, origin), 28);
         assert_eq!(size_of::<Effects>(), 72);
         assert_eq!(size_of::<ReceivePlan>(), 16);
