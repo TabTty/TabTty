@@ -190,6 +190,15 @@ second cell of its last wide glyph. Return zero if there is no such run.
 Receiving another mark at the surviving boundary cannot preserve a
 selection of a retired mark.
 
+Before changing the width, `tc_reflow_origins` reports where each retained
+continuation starts in its normal-screen logical line, including when that
+screen is parked. Each 24-byte entry contains the physical row ID, the
+preceding display column count and the preceding run length of format marks
+at that boundary, all as signed 64-bit integers. Include any retired prefix.
+Query the entry count with zero capacity, then copy into caller-owned storage.
+Neither call exports a display snapshot or invalidates a prepared resize.
+Publish the mapping to holders of the old layout only when the resize commits.
+
 When a wide glyph wraps before the margin and is later replaced by narrow
 cells, reflow identifies the start of that continuation with
 `CellOrigin::WideWrapStart` (4 in the origin byte of `CellView`). Preserve

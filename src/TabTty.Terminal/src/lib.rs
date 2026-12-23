@@ -166,6 +166,13 @@ pub struct RowView {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct ReflowOrigin {
+    pub row_id: i64,
+    pub columns: i64,
+    pub trailing_marks: i64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SnapshotView {
     pub rows: *const RowView,
     pub row_count: u32,
@@ -797,6 +804,24 @@ pub unsafe extern "C" fn tc_resize_required(
     }
     run(|| {
         out.write(model(handle)?.resize_required(columns as usize, rows as usize));
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_reflow_origins(
+    handle: *mut c_void, buffer: *mut ReflowOrigin, capacity: u32, count: *mut u32,
+) -> i32 {
+    if !valid(count) || capacity != 0 && !valid(buffer) { return 1; }
+    run(|| {
+        let display = model(handle)?;
+        let mut length = 0;
+        display.visit_reflow_origins(|origin| {
+            if length < capacity { buffer.add(length as usize).write(origin); }
+            length += 1;
+        });
+        count.write(length);
+        if capacity != 0 && length > capacity { return Err(1); }
         Ok(())
     })
 }

@@ -2180,6 +2180,36 @@ fn tabs_expanded_by_received_or_reflowed_wraps_stay_visible_when_rejoined() {
 }
 
 #[test]
+fn reflow_origins_measure_edits_before_the_next_snapshot() {
+    for (before, edit, columns, marks) in [
+        ("AB界界ZZ", "\x1b[1;3HY界", 3, 0),
+        ("ABC界DD", "\x1b[1;4HX\x1b[2;1HYZ", 4, 0),
+        ("ABC界DD", "\x1b[2;1HY界", 3, 0),
+        ("ABCDCDEF\x1b[2;1H\u{feff}", "\x1b[1;4HD\u{feff}\u{feff}", 4, 2),
+    ] {
+        let display = Handle::create(4, 6, 100, 0, false);
+        effects::assert_empty(&display.feed(0, before.as_bytes(), 0, b""));
+        let snapshot = display.snapshot();
+        assert_eq!(snapshot.row_count, 2);
+        let continuation = unsafe { (*snapshot.rows.add(1)).id };
+        effects::assert_empty(&display.feed(0, edit.as_bytes(), 0, b""));
+        let resize = display.prepare_resize(8, 6);
+        let mut count = 0;
+        let mut origin = MaybeUninit::uninit();
+        let origin = unsafe {
+            assert_eq!(tc_reflow_origins(display.0, std::ptr::null_mut(), 0, &mut count), 0);
+            assert_eq!(count, 1);
+            assert_eq!(tc_reflow_origins(display.0, origin.as_mut_ptr(), 1, &mut count), 0);
+            assert_eq!(count, 1);
+            origin.assume_init()
+        };
+        assert_eq!(origin.row_id, continuation);
+        assert_eq!((origin.columns, origin.trailing_marks), (columns, marks), "{before:?}");
+        effects::assert_empty(&resize.apply(0));
+    }
+}
+
+#[test]
 fn retired_marks_are_counted_on_the_outgoing_side_of_the_wrap() {
     for (input, expected) in [
         ("ABCD", 0), ("AB\u{feff}CD", 1), ("AB\u{feff}\u{feff}CD", 2),

@@ -1940,8 +1940,7 @@ impl Row {
         self.continuation_after(self.history_text().len(), stored - self.history_padding(), self.plain.len())
     }
 
-    fn continuation_after(&self, utf16: usize, stored: usize, display_utf16: usize) -> RowContinuation {
-        if !self.soft { return RowContinuation::HardBreak; }
+    fn display_continuation(&self, prior_columns: i64, prior_marks: i64) -> (i64, i64) {
         // A trailing mark can sit inside the last wide glyph. Use the
         // occupied extent even when display positions are already cached.
         let columns = self.text_end().max(self.display_blank_extent());
@@ -1949,18 +1948,25 @@ impl Row {
         // follow the last glyph at its end or inside its second cell.
         let marks = self.format_views();
         let trailing_marks = if columns == 0 {
-            self.logical.trailing_marks + marks.len() as i64
+            prior_marks + marks.len() as i64
         } else {
             let wide = self.cells.get(columns - 1).is_some_and(|cell| cell.width < 0);
             let start = columns - usize::from(wide);
             (marks.len() - marks.partition_point(|mark| (mark.column as usize) < start)) as i64
         };
+        (prior_columns + columns as i64, trailing_marks)
+    }
+
+    fn continuation_after(&self, utf16: usize, stored: usize, display_utf16: usize) -> RowContinuation {
+        if !self.soft { return RowContinuation::HardBreak; }
+        let (display_columns, trailing_marks) =
+            self.display_continuation(self.logical.display_columns, self.logical.trailing_marks);
         RowContinuation::SoftWrap(LogicalPosition {
             id: self.logical.id,
             utf16: self.logical.utf16 + utf16 as i64,
             stored: self.logical.stored + stored as i64,
             display_utf16: self.logical.display_utf16 + display_utf16 as i64,
-            display_columns: self.logical.display_columns + columns as i64,
+            display_columns,
             trailing_marks,
         })
     }
@@ -4797,6 +4803,27 @@ impl Model {
     fn snapshot_rows(&self) -> impl Iterator<Item = &Row> {
         let (history, screen) = self.snapshot_extent();
         self.history.iter().take(history).chain(self.screen.iter().take(screen))
+    }
+
+    // A coalesced edit can move a wrap in either direction. Read the live
+    // rows before reflow replaces them, without materializing a snapshot.
+    pub fn visit_reflow_origins(&self, mut visit: impl FnMut(crate::ReflowOrigin)) {
+        // Resizing on the alternate page defers normal reflow until return.
+        let screen = self.parked.as_ref().map_or(&self.screen, |page| &page.screen);
+        let normal = self.history.iter().chain(screen.iter().take(Row::displayed_rows(screen)));
+        let mut prior = None;
+        for (index, row) in normal.enumerate() {
+            if index == 0 && row.logical.display_utf16 != 0 {
+                prior = Some((row.logical.display_columns, row.logical.trailing_marks));
+            }
+            if let Some((columns, trailing_marks)) = prior {
+                visit(crate::ReflowOrigin { row_id: row.id, columns, trailing_marks });
+            }
+            prior = row.soft.then(|| {
+                let (columns, marks) = prior.unwrap_or_default();
+                row.display_continuation(columns, marks)
+            });
+        }
     }
 
     pub fn snapshot_copy_required(&self) -> u64 {
