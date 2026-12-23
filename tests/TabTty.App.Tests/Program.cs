@@ -2859,6 +2859,8 @@ internal static partial class Program
         Console.WriteLine("PASS SelectedBreakFollowsAnExpandedTab");
         SelectedBreakTracksEditsToThePrecedingLine();
         Console.WriteLine("PASS SelectedBreakTracksEditsToThePrecedingLine");
+        SelectionKeepsMarksAtWrapBoundaries();
+        Console.WriteLine("PASS SelectionKeepsMarksAtWrapBoundaries");
         CaretFollowsAnExpandedTab();
         Console.WriteLine("PASS CaretFollowsAnExpandedTab");
         CaretBeyondTheMarginStaysAfterTheText();
@@ -3166,20 +3168,24 @@ internal static partial class Program
         {
             terminal.Receive(TerminalReceiveSource.Data, "A\t\r\nX"u8);
             var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.DocumentRange.FindText(text, false, false)
-                ?? throw new InvalidOperationException("Missing hard break after tab.");
-            held.Select();
-            ResizeRoundTrip(terminal, surface, 2, intermediate, width =>
-            {
-                var expected = provider.DocumentRange.FindText(text, false, false);
-                foreach (var range in new[] { held, provider.GetSelection().Single() })
-                {
-                    Equal(range.GetText(-1), text);
-                    if (expected is null || !range.Compare(expected))
-                        throw new InvalidOperationException($"Lost break after tab at width {width}.");
-                }
-                CheckCopy(surface, text.Replace("\n", "\r\n"));
-            });
+            var selection = new SelectionCheck(surface, provider, text);
+            ResizeRoundTrip(terminal, surface, 2, intermediate, _ => selection.CheckMatch(text));
+        });
+    }
+
+    private static void SelectionKeepsMarksAtWrapBoundaries()
+    {
+        foreach (var (text, query) in new[]
+        {
+            ("ABC\ufeffDEF", "DEF"), ("AB\ufeff界EF", "界"), ("ABC\ufeffDEF", "\ufeff"),
+            ("ABC\ufeff\ufeffDEF", "C\ufeff"), ("ABC\ufeff\ufeffDEF", "\ufeffD"),
+        })
+        WithTerminal(6, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(text));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            ResizeRoundTrip(terminal, surface, 3, true, _ => selection.CheckMatch(query));
         });
     }
 
@@ -3192,18 +3198,11 @@ internal static partial class Program
         {
             terminal.Receive(TerminalReceiveSource.Data, "ABC\r\nX"u8);
             var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.DocumentRange.FindText(text, false, false)!;
-            held.Select();
+            var selection = new SelectionCheck(surface, provider, text);
             void CheckBreak()
             {
                 surface.SetSnapshot(terminal.GetRows());
-                var expected = provider.DocumentRange.FindText(text, false, false)!;
-                foreach (var range in new[] { held, provider.GetSelection().Single() })
-                {
-                    Equal(range.GetText(-1), text);
-                    if (!range.Compare(expected)) throw new InvalidOperationException("Selected break moved.");
-                }
-                CheckCopy(surface, text.Replace("\n", "\r\n"));
+                selection.CheckMatch(text);
             }
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(edit));
             if (notify) CheckBreak();
@@ -3716,6 +3715,28 @@ internal static partial class Program
         }
 
         public string Document => provider.DocumentRange.GetText(-1);
+
+        public SelectionCheck(TerminalSurface surface, ITextProvider provider, string query)
+        {
+            this.surface = surface;
+            this.provider = provider;
+            original = Find(query);
+            original.Select();
+        }
+
+        private ITextRangeProvider Find(string query) => provider.DocumentRange.FindText(query, false, false)
+            ?? throw new InvalidOperationException($"Missing text [{query}].");
+
+        public void CheckMatch(string query)
+        {
+            var expected = Find(query);
+            foreach (var range in new[] { original, provider.GetSelection().Single() })
+            {
+                Equal(range.GetText(-1), query);
+                if (!range.Compare(expected)) throw new InvalidOperationException($"Selection moved for [{query}].");
+            }
+            CheckCopy(surface, query.Replace("\n", "\r\n"));
+        }
 
         public void CheckEntireDocument(string expected)
         {
