@@ -2876,14 +2876,20 @@ internal static partial class Program
         terminal.Receive(TerminalReceiveSource.Data, "\x1b[u"u8);
     }
 
-    private static (TerminalSurface Surface, ITextProvider Provider) LayoutTextProvider(TerminalOutput terminal)
+    private static (TerminalSurface Surface, ITextProvider Provider) CreateTextProvider(TerminalSnapshot snapshot)
     {
         var surface = new TerminalSurface();
-        surface.SetSnapshot(terminal.GetRows());
+        surface.SetSnapshot(snapshot);
+        return (surface, (ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface));
+    }
+
+    private static (TerminalSurface Surface, ITextProvider Provider) LayoutTextProvider(TerminalOutput terminal)
+    {
+        var (surface, provider) = CreateTextProvider(terminal.GetRows());
         surface.Scroller.Measure(new Size(320, 240));
         surface.Scroller.Arrange(new Rect(0, 0, 320, 240));
         surface.Scroller.UpdateLayout();
-        return (surface, (ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface));
+        return (surface, provider);
     }
 
     private static void RetainedUnitsExcludeAppendedText()
@@ -2988,10 +2994,8 @@ internal static partial class Program
         WithTerminal(3, 3, terminal =>
         {
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
-            var surface = new TerminalSurface();
             var view = terminal.GetRows();
-            surface.SetSnapshot(view);
-            var provider = (ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface);
+            var (surface, provider) = CreateTextProvider(view);
             foreach (var snapshot in new[] { view, terminal.GetRows() })
             {
                 var line = provider.DocumentRange;
@@ -3009,9 +3013,7 @@ internal static partial class Program
         WithTerminal(3, 6, terminal =>
         {
             terminal.Receive(TerminalReceiveSource.Data, "AAAAAAA\x1b[2;1H\x1b[J"u8);
-            var surface = new TerminalSurface();
-            surface.SetSnapshot(terminal.GetRows());
-            var provider = (ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface);
+            var (surface, provider) = CreateTextProvider(terminal.GetRows());
             var held = provider.GetSelection().Single();
             foreach (int height in new[] { 7, 5, 6 })
             {
@@ -3036,9 +3038,7 @@ internal static partial class Program
             WithTerminal(width, 3, terminal =>
             {
                 terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes($"{input}\x1b[1;{column}H"));
-                var surface = new TerminalSurface();
-                surface.SetSnapshot(terminal.GetRows());
-                var provider = (ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface);
+                var (surface, provider) = CreateTextProvider(terminal.GetRows());
                 var caret = provider.GetSelection().Single();
                 terminal.Resize(resized, 3);
                 for (int snapshot = 0; snapshot < 2; snapshot++)
@@ -3533,10 +3533,8 @@ internal static partial class Program
     private static void TextProviderMovesByPinnedUnicodeCharacters()
     {
         var terminal = new TerminalOutput();
-        var surface = new TerminalSurface();
         terminal.Receive(TerminalReceiveSource.Data, "A👩‍💻B"u8);
-        surface.SetSnapshot(terminal.GetRows());
-        ITextProvider provider = (ITextProvider)UIElementAutomationPeer.CreatePeerForElement(surface);
+        var (surface, provider) = CreateTextProvider(terminal.GetRows());
         ITextRangeProvider range = provider.DocumentRange;
         range.ExpandToEnclosingUnit(TextUnit.Character);
         Equal(range.GetText(-1), "A");
