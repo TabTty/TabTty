@@ -293,7 +293,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     internal static void VerifyLayout()
     {
         if (sizeof(EffectsView) != 72 || sizeof(ReceivePlan) != 16 || sizeof(CellView) != 32 || sizeof(RowView) != 88 ||
-            sizeof(SnapshotView) != 56 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
+            sizeof(SnapshotView) != 64 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
             sizeof(NativeSftp.Session) != 208 || sizeof(NativeSftp.Step) != 20 || sizeof(NativeSftpReply.View) != 40 ||
             sizeof(NativeSftpRequest.Parameters) != 40 || sizeof(NativeSftpRequest.Plan) != 12 ||
@@ -644,6 +644,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 LayoutEpoch = LayoutEpoch,
                 CaretAfterMargin = (snapshot.Flags & 8) != 0,
                 RetiredDisplayUnits = snapshot.RetiredDisplayUnits,
+                RetiredDisplayColumns = snapshot.RetiredDisplayColumns,
                 TextRowCount = textRows
             };
             GC.KeepAlive(handle);
@@ -902,6 +903,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         public uint MouseTracking;
         public int MouseGeneration;
         public long RetiredDisplayUnits;
+        public long RetiredDisplayColumns;
     }
 
     [StructLayout(LayoutKind.Sequential)]

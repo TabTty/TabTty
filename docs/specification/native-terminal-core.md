@@ -176,8 +176,10 @@ This includes a tab split across rows and a tab ending at or before the
 wrap whose following text was erased. Terminal still records the intact TAB.
 
 If retention removes the beginning of the first logical line, report the
-removed display length in UTF-16 units in `SnapshotView.retired_display_units`.
-Otherwise report zero. Use this length to map selections across reflow.
+removed display length in UTF-16 units in `SnapshotView.retired_display_units`
+and in terminal columns in `SnapshotView.retired_display_columns`. Otherwise
+report zero for both. Use columns to map surviving cells when an edit changes
+the retired text's UTF-16 length before the next snapshot.
 For example, retiring `A` and two spaces from an expanded TAB advances the
 display position by three even when `RowView.logical_offset` advances by
 only one history unit.

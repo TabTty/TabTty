@@ -180,7 +180,7 @@ impl CellShift {
 }
 
 #[derive(Clone, Copy)]
-struct LogicalPosition { id: i64, utf16: i64, stored: i64, display_utf16: i64 }
+struct LogicalPosition { id: i64, utf16: i64, stored: i64, display_utf16: i64, display_columns: i64 }
 #[derive(Clone, Copy)]
 enum RowContinuation {
     HardBreak,
@@ -200,7 +200,7 @@ impl RowAdvance {
 }
 
 impl LogicalPosition {
-    fn start(id: i64) -> Self { Self { id, utf16: 0, stored: 0, display_utf16: 0 } }
+    fn start(id: i64) -> Self { Self { id, utf16: 0, stored: 0, display_utf16: 0, display_columns: 0 } }
 }
 
 struct StoredOffset {
@@ -1938,11 +1938,15 @@ impl Row {
 
     fn continuation_after(&self, utf16: usize, stored: usize, display_utf16: usize) -> RowContinuation {
         if !self.soft { return RowContinuation::HardBreak; }
+        // A trailing mark can sit inside the last wide glyph. Use the
+        // occupied extent even when display positions are already cached.
+        let columns = self.text_end().max(self.display_blank_extent());
         RowContinuation::SoftWrap(LogicalPosition {
             id: self.logical.id,
             utf16: self.logical.utf16 + utf16 as i64,
             stored: self.logical.stored + stored as i64,
             display_utf16: self.logical.display_utf16 + display_utf16 as i64,
+            display_columns: self.logical.display_columns + columns as i64,
         })
     }
 
@@ -4834,12 +4838,12 @@ impl Model {
         // on the last cell while the text insertion point is beyond it.
         let caret_after_margin = self.wrap_pending || self.projected_cursor.is_some_and(|cursor|
             cursor.row == history_size + self.cursor_row && cursor.insertion_column() >= self.columns);
+        let prefix = (self.parked.is_none() && !self.view_rows.is_empty()).then(|| self.normal_row(0).logical);
         Ok(SnapshotView {
             rows: self.view_rows.as_ptr(),
             row_count: self.view_rows.len() as u32,
-            retired_display_units: if self.parked.is_none() && !self.view_rows.is_empty() {
-                self.normal_row(0).logical.display_utf16
-            } else { 0 },
+            retired_display_units: prefix.map_or(0, |line| line.display_utf16),
+            retired_display_columns: prefix.map_or(0, |line| line.display_columns),
             cursor_row: (history_size + self.cursor_row) as i32,
             cursor_column: self.column as i32,
             columns: self.columns as i32,

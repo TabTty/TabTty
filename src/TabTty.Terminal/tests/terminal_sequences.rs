@@ -2180,6 +2180,43 @@ fn tabs_expanded_by_received_or_reflowed_wraps_stay_visible_when_rejoined() {
 }
 
 #[test]
+fn retiring_a_wide_glyph_counts_both_columns_under_trailing_marks() {
+    for width in [2, 3, 6] {
+        for marks in ["\u{feff}", "\u{feff}\u{feff}"] {
+            for snapshot in [false, true] {
+                let display = Handle::create(width, 3, 100, 0, false);
+                let prefix = "A".repeat(width as usize - 2);
+                let input = format!("{prefix}界Z\x1b[1;{width}H{marks}\x1b[2;1H");
+                effects::assert_empty(&display.feed(0, input.as_bytes(), 0, b""));
+                if snapshot { assert_eq!(display.snapshot().retired_display_columns, 0); }
+                effects::assert_empty(&display.feed(0, "\x1bEX".repeat(99).as_bytes(), 0, b""));
+                let view = display.snapshot();
+                assert_eq!(view.retired_display_columns, i64::from(width), "width={width} snapshot={snapshot}");
+                assert_eq!(view.retired_display_units, i64::from(width) - 1 + marks.chars().count() as i64);
+                assert_eq!(display.history().fragments[0].text, "Z");
+            }
+        }
+    }
+}
+
+#[test]
+fn retiring_an_edited_prefix_counts_display_columns_and_utf16_separately() {
+    for (edit, units) in [("e\u{301}", 4), ("界", 2), ("A\u{feff}", 4)] {
+        for snapshot_after_edit in [false, true] {
+            let display = Handle::create(6, 6, 100, 0, false);
+            effects::assert_empty(&display.feed(0, format!("ABCDEF\x1b[H{edit}").as_bytes(), 0, b""));
+            if snapshot_after_edit { assert_eq!(display.snapshot().retired_display_columns, 0); }
+            effects::assert_empty(&display.feed(0, "\x1bEX".repeat(99).as_bytes(), 0, b""));
+            effects::assert_empty(&display.prepare_resize(3, 6).apply(0));
+            let view = display.snapshot();
+            assert_eq!(view.retired_display_columns, 3);
+            assert_eq!(view.retired_display_units, units);
+            assert_eq!(display.history().fragments[0].text, "DEF");
+        }
+    }
+}
+
+#[test]
 fn retired_display_prefix_includes_spaces_excluded_from_the_history_offset() {
     for prepare_before_resize in [false, true] {
         let display = Handle::create(8, 3, 100, 0, false);
@@ -2192,6 +2229,7 @@ fn retired_display_prefix_includes_spaces_excluded_from_the_history_offset() {
         for width in [3, 8] {
             effects::assert_empty(&display.prepare_resize(width, 3).apply(0));
             assert_eq!(display.snapshot().retired_display_units, 3);
+            assert_eq!(display.snapshot().retired_display_columns, 3);
             assert_eq!(display.history().fragments[0].at.offset, 1);
         }
     }

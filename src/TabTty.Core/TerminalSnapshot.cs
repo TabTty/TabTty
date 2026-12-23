@@ -27,6 +27,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     public int Count => rows.Length;
     internal int TextRowCount { get; init; }
     internal long RetiredDisplayUnits { get; init; }
+    internal long RetiredDisplayColumns { get; init; }
     public string this[int index] => rows[index].Text;
     public int CursorRow { get; }
     public int CursorColumn { get; }
