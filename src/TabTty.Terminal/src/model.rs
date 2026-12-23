@@ -253,6 +253,9 @@ const ERASED_WRAP: u8 = 2;
 // A wide glyph can wrap over an already occupied margin. The displayed
 // width alone cannot distinguish this boundary after that cell is erased.
 const WIDE_WRAP: u8 = 4;
+// An erased gap split across rows. Its recorded width distinguishes a
+// positioning gap from cursor padding without extending the display.
+const SPLIT_RECORDING_GAP: u8 = 8;
 const SHIFTED_CONTINUATION: u8 = 16;
 // ED can paint the unused suffix of a page. These rows have a display
 // identity, but no line to retain, reflow or scroll into history.
@@ -634,8 +637,9 @@ impl Row {
                 && (self.has_recording_cells() || matches!(origin, FormatOrigin::Shifted))
             // Reflow can put the whole interval between a glyph and a
             // newly addressed mark on otherwise empty wrapped fragments.
-            || end == 0 && usize::from(self.wrapped_columns) == columns && self.cells.iter()
-                .any(|cell| matches!(cell.origin, CellOrigin::EmptyWrapStart | CellOrigin::WideWrapStart))
+            || end == 0 && usize::from(self.wrapped_columns) == columns
+                && (self.state & SPLIT_RECORDING_GAP != 0 || self.cells.iter()
+                    .any(|cell| matches!(cell.origin, CellOrigin::EmptyWrapStart | CellOrigin::WideWrapStart)))
     }
 
     fn format_units(&self) -> usize {
@@ -2001,7 +2005,7 @@ impl Row {
         let previous = self.wrap_display_extent();
         self.restored_wrap = false;
         self.tail = if soft { HistoryTail::Graphic } else { HistoryTail::End };
-        self.state &= !(ERASED_WRAP | WIDE_WRAP);
+        self.state &= !(ERASED_WRAP | WIDE_WRAP | SPLIT_RECORDING_GAP);
         if self.soft && !soft { self.trim_recording_wrap(); }
         self.soft = soft;
         self.display_wrap_columns = if soft { column.max(self.recording_end(false)) as u16 } else { 0 };

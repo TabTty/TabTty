@@ -282,6 +282,8 @@ impl<'a> Builder<'a> {
         // A wide glyph can wrap over an occupied margin. Even after an edit
         // removes that cell, a positioned continuation owns the recorded gap.
         let wide_wrap = row.state & WIDE_WRAP != 0;
+        let projected_continuation = wide_wrap && following.is_some_and(|next|
+            next.state & ERASED_WRAP != 0 || !next.has_live_graphic());
         let interior_end = if row.erased_wrap() || restored || wide_wrap && continues {
             content_end
         } else {
@@ -373,6 +375,11 @@ impl<'a> Builder<'a> {
                 if split_gap { self.current.state |= ERASED_WRAP; }
                 self.finish(true);
                 if split_gap { self.current.state |= PROJECTED_ERASE; }
+                // A recorded gap can split off from the erased row.
+                // A mark on the next row still consumes that gap.
+                if continues && row.erased_wrap() && column >= live_end && column < with_wrap {
+                    self.current.state |= SPLIT_RECORDING_GAP;
+                }
             }
             self.erased_wrap_end = origin == CellOrigin::ErasedWrapEnd;
             if has_cursor {
@@ -494,6 +501,9 @@ impl<'a> Builder<'a> {
                     // Exposed columns can position a new tab or mark. Keep
                     // any earlier, unrelated display-only interval separate.
                     self.current.state |= PROJECTED_ERASE;
+                    if projected_continuation && self.content_columns == self.next {
+                        self.current.state |= SPLIT_RECORDING_GAP;
+                    }
                 }
                 if cell.width == 0 && !row.promoted_wrap_padding()
                     && recorded_wrap_padding.contains(&(column as u16)) {

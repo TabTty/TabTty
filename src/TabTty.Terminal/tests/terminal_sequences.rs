@@ -1585,6 +1585,90 @@ fn wide_wrap_positions_input_across_a_scrolled_fragment() {
 }
 
 #[test]
+fn splitting_cursor_padding_does_not_move_a_later_tab_in_history() {
+    let session = Session::all(9, 3);
+    let prefix = "A".repeat(28);
+    session.receive_text(format!("{prefix}\x1b[1;2H\x1b[J\x1b[1;2H\t").as_bytes(),
+        &format!("{prefix}!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:1;2]]!!\t"));
+    effects::assert_empty(&session.display.prepare_resize(10, 3).apply(0));
+    session.receive_text("\x1b[1;10H界".as_bytes(), "!![[CUP:1;10]]!!界");
+    effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+    session.receive_text(b"\x1b[3;1H\x1b[J\t ", "!![[CUP:3;1]]!!!![[ED]]!!\t ");
+    session.display.assert_history_lines(&["AAAAAAAAAA界            "], format_args!("split cursor padding"));
+    session.stop("AAAAAAAAAA界         \t ");
+}
+
+#[test]
+fn an_erased_wide_continuation_keeps_the_gap_exposed_by_a_margin_mark() {
+    for widths in [&[][..], &[2, 8]] {
+        let session = Session::all(9, 3);
+        let prefix = "A".repeat(28);
+        session.receive_text(format!("{prefix}\x1b[2;1H\x1b[J\x1b[3;6H\t").as_bytes(),
+            &format!("{prefix}!![[CUP:2;1]]!!!![[ED]]!!!![[CUP:3;6]]!!\t"));
+        effects::assert_empty(&session.display.prepare_resize(11, 3).apply(0));
+        session.receive_text("\x1b[2;11H\u{feff}\x1b[2;11H界\r\x1b[J".as_bytes(),
+            "!![[CUP:2;11]]!!\u{feff}!![[CUP:2;11]]!!界\r!![[ED]]!!");
+        effects::assert_empty(&session.display.prepare_resize(8, 3).apply(0));
+        session.receive_text("\x1b[3;1H\x1b[J\u{feff}".as_bytes(),
+            "!![[CUP:3;1]]!!!![[ED]]!!\u{feff}");
+        for &width in widths {
+            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        }
+        session.stop("AAAAAAAAAAAAAAAAAA     \u{feff}");
+    }
+}
+
+#[test]
+fn splitting_a_cleared_wide_glyph_keeps_recorded_and_display_only_gaps_separate() {
+    for widths in [&[][..], &[2, 8, 3]] {
+        let session = Session::all(9, 3);
+        let prefix = "A".repeat(28);
+        session.receive_text(format!("{prefix}\x1b[2J\x1b[3;8H\t").as_bytes(),
+            &format!("{prefix}!![[ED:2]]!!!![[CUP:3;8]]!!\t"));
+        effects::assert_empty(&session.display.prepare_resize(7, 3).apply(0));
+        session.receive_text("\x1b[1;7H界\r\x1b[X".as_bytes(),
+            "!![[CUP:1;7]]!!界\r!![[ECH]]!!");
+        effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+        session.receive_text("\x1b[3;1H\x1b[K\u{feff}".as_bytes(),
+            "!![[CUP:3;1]]!!!![[EL]]!!\u{feff}");
+        for &width in widths {
+            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        }
+        session.stop("AAAAAAAAA      \u{feff}");
+    }
+}
+
+#[test]
+fn a_wrapped_wide_glyph_and_its_deletion_keep_the_gap_to_a_later_mark() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for first in ["\t", "\u{feff}"] {
+            for (edit, text, remaining) in [("\r\x1b[P", "\r!![[DCH]]!!", ""), ("", "", "界")] {
+                for widths in [&[][..], &[2], &[2, 8], &[2, 8, 3], &[2, 3], &[2, 4]] {
+                    let session = Session::all(7, 3);
+                    let prefix = "A".repeat(22);
+                    session.receive_text(format!("{prefix}{color}\x1b[2J\x1b[3;6H{first}").as_bytes(),
+                        &format!("{prefix}{marker}!![[ED:2]]!!!![[CUP:3;6]]!!{first}"));
+                    effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+                    session.receive_text(format!("\x1b[1;4HX\x1b[1;4H界{edit}").as_bytes(),
+                        &format!("!![[CUP:1;4]]!!X!![[CUP:1;4]]!!界{text}"));
+                    effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+                    session.receive_text("\x1b[3;1H\x1b[K\u{feff}".as_bytes(),
+                        "!![[CUP:3;1]]!!!![[EL]]!!\u{feff}");
+                    for &width in widths {
+                        effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                    }
+                    // Without deletion the first mark survives beyond the glyph.
+                    let mark = if first == "\u{feff}" && edit.is_empty() { first } else { "" };
+                    let expected = format!("AAAAAAA            X{remaining} {mark}   \u{feff}");
+                    session.display.assert_history_lines(&[&expected], format_args!("{color:?} {first:?} {edit:?} {widths:?}"));
+                    session.stop(&expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_mark_after_a_received_space_keeps_the_blank_continuation() {
     for widths in [&[][..], &[2], &[2, 7, 3]] {
         let session = Session::all(6, 3);
