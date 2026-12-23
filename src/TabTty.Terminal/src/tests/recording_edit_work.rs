@@ -94,73 +94,63 @@ fn erasing_an_already_blank_margin_does_not_revisit_the_surviving_prefix() {
     }
 }
 
-#[test]
-fn erasing_each_new_margin_glyph_reuses_the_surviving_prefix() {
+fn check_margin_erases(prefixes: &[&str], check: impl Fn(&mut RecordingSession, usize, &str, (&str, &str))) {
     for width in EDIT_WIDTHS {
-        for (edit, marker) in MARGIN_ERASES {
-            for prefix in ["A", "AB", "AB界"] {
+        for erase in MARGIN_ERASES {
+            for &prefix in prefixes {
                 let mut session = work_grid(width, 3, 100);
-                session.edit(
-                    &format!("{prefix}\x1b[?7l\x1b[{width}G"),
-                    &format!("{prefix}!![[RM:?7]]!!!![[CHA:{width}]]!!"),
-                );
-                for tail in ["Z", "YZ"] {
-                    for _ in 0..4 {
-                        check_display_reads(width, 1, format_args!("{edit:?}, {prefix}, {tail}"), || {
-                            session.edit(tail, tail);
-                            session.edit(edit, marker);
-                        });
-                    }
-                }
+                session.edit(&format!("{prefix}\x1b[?7l"), &format!("{prefix}!![[RM:?7]]!!"));
+                check(&mut session, width, prefix, erase);
                 session.end_formats(2, b"", prefix);
             }
         }
     }
+}
+
+#[test]
+fn erasing_each_new_margin_glyph_reuses_the_surviving_prefix() {
+    check_margin_erases(&["A", "AB", "AB界"], |session, width, prefix, (edit, marker)| {
+        session.edit(&format!("\x1b[{width}G"), &format!("!![[CHA:{width}]]!!"));
+        for tail in ["Z", "YZ"] {
+            for _ in 0..4 {
+                check_display_reads(width, 1, format_args!("{edit:?}, {prefix}, {tail}"), || {
+                    session.edit(tail, tail);
+                    session.edit(edit, marker);
+                });
+            }
+        }
+    });
 }
 
 #[test]
 fn erasing_a_margin_run_one_glyph_at_a_time_keeps_the_sparse_prefix() {
-    for width in EDIT_WIDTHS {
-        for (edit, marker) in MARGIN_ERASES {
-            for prefix in ["AB", "AB界"] {
-                let mut session = work_grid(width, 3, 100);
-                session.edit(&format!("{prefix}\x1b[?7l"), &format!("{prefix}!![[RM:?7]]!!"));
-                for (tail, columns) in [("YZ", 2), ("VWXYZ", 5), ("Y界Z", 4)] {
-                    let first = width - columns + 1;
-                    for _ in 0..4 {
-                        session.edit(&format!("\x1b[{first}G{tail}"), &format!("!![[CHA:{first}]]!!{tail}"));
-                        for column in (first..=width).rev() {
-                            if column != width { session.edit("\x1b[D", "!![[CUB]]!!"); }
-                            check_display_reads(column, 1, format_args!("{width}, {edit:?}, {prefix}, {tail}"),
-                                || session.edit(edit, marker));
-                        }
-                    }
+    check_margin_erases(&["AB", "AB界"], |session, width, prefix, (edit, marker)| {
+        for (tail, columns) in [("YZ", 2), ("VWXYZ", 5), ("Y界Z", 4)] {
+            let first = width - columns + 1;
+            for _ in 0..4 {
+                session.edit(&format!("\x1b[{first}G{tail}"), &format!("!![[CHA:{first}]]!!{tail}"));
+                for column in (first..=width).rev() {
+                    if column != width { session.edit("\x1b[D", "!![[CUB]]!!"); }
+                    check_display_reads(column, 1, format_args!("{width}, {edit:?}, {prefix}, {tail}"),
+                        || session.edit(edit, marker));
                 }
-                session.end_formats(2, b"", prefix);
             }
         }
-    }
+    });
 }
 
 #[test]
 fn erasing_separate_runs_at_the_margin_reuses_each_previous_end() {
-    for width in EDIT_WIDTHS {
-        for (edit, marker) in MARGIN_ERASES {
-            for prefix in ["AB", "AB界"] {
-                let mut session = work_grid(width, 3, 100);
-                session.edit(&format!("{prefix}\x1b[?7l"), &format!("{prefix}!![[RM:?7]]!!"));
-                for _ in 0..4 {
-                    let first = width - 2;
-                    session.edit(&format!("\x1b[{first}GY\x1b[{width}GZ"),
-                        &format!("!![[CHA:{first}]]!!Y!![[CHA:{width}]]!!Z"));
-                    check_display_reads(width, 1, format_args!("{edit:?}, {prefix}"), || session.edit(edit, marker));
-                    session.edit("\x1b[2D", "!![[CUB:2]]!!");
-                    check_display_reads(first, 1, format_args!("{edit:?}, {prefix}"), || session.edit(edit, marker));
-                }
-                session.end_formats(2, b"", prefix);
-            }
+    check_margin_erases(&["AB", "AB界"], |session, width, prefix, (edit, marker)| {
+        for _ in 0..4 {
+            let first = width - 2;
+            session.edit(&format!("\x1b[{first}GY\x1b[{width}GZ"),
+                &format!("!![[CHA:{first}]]!!Y!![[CHA:{width}]]!!Z"));
+            check_display_reads(width, 1, format_args!("{edit:?}, {prefix}"), || session.edit(edit, marker));
+            session.edit("\x1b[2D", "!![[CUB:2]]!!");
+            check_display_reads(first, 1, format_args!("{edit:?}, {prefix}"), || session.edit(edit, marker));
         }
-    }
+    });
 }
 
 #[test]
