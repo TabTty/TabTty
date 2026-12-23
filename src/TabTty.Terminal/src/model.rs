@@ -2421,9 +2421,13 @@ impl CursorAnchor {
         self
     }
 
-    fn visible_column(self, columns: usize) -> (usize, bool) {
+    fn insertion_column(self) -> usize {
         let trailing = matches!(self.affinity, CursorAffinity::AfterCell | CursorAffinity::WideMargin);
-        let position = self.column + usize::from(trailing);
+        self.column + usize::from(trailing)
+    }
+
+    fn visible_column(self, columns: usize) -> (usize, bool) {
+        let position = self.insertion_column();
         (position.min(columns - 1), self.after_cell() && position == columns)
     }
 }
@@ -4823,7 +4827,7 @@ impl Model {
         // A pending wrap or an off-margin projection can paint the cursor
         // on the last cell while the text insertion point is beyond it.
         let caret_after_margin = self.wrap_pending || self.projected_cursor.is_some_and(|cursor|
-            cursor.row == history_size + self.cursor_row && cursor.column >= self.columns);
+            cursor.row == history_size + self.cursor_row && cursor.insertion_column() >= self.columns);
         Ok(SnapshotView {
             rows: self.view_rows.as_ptr(),
             row_count: self.view_rows.len() as u32,

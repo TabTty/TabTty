@@ -35,7 +35,6 @@ internal sealed partial class TerminalSurface : FrameworkElement
     private TerminalSnapshot? snapshot;
     private long snapshotVersion;
     private long renderedSnapshotVersion = -1;
-    private TerminalMatch? selection;
     private TerminalMatch? search;
     private IReadOnlyList<TerminalMatch> searchMatches = [];
     private IReadOnlyDictionary<int, ReadOnlyMemory<TerminalHighlightSpan>> highlights = new Dictionary<int, ReadOnlyMemory<TerminalHighlightSpan>>();
@@ -86,7 +85,8 @@ internal sealed partial class TerminalSurface : FrameworkElement
         InvalidateVisual();
     }
     internal event Action? ViewportRendered;
-    internal TerminalMatch? Selection => selection;
+    internal TerminalSnapshot.AnchoredRange? SelectionAnchor { get; private set; }
+    internal TerminalMatch? Selection => SelectionAnchor?.Match;
     internal string AutomationFontFamily => font.Source;
     internal double AutomationFontPoints => fontSize * 72 / 96;
     public bool UsesFontFallback { get; private set; }
@@ -285,7 +285,8 @@ internal sealed partial class TerminalSurface : FrameworkElement
         if (snapshot is { } prior && (value.IsAlternateScreen != prior.IsAlternateScreen ||
             value.Columns != prior.Columns || value.ScreenRows != prior.ScreenRows)) ClearRowDrawings();
         if (remoteGesture && value.Mouse.Generation != gestureGeneration) CancelRemoteGesture(notify: true);
-        selection = selection is { } selected && snapshot is { } old ? value.MapMatchFrom(old, selected) : null;
+        SelectionAnchor = SelectionAnchor is { } selected && snapshot is { } old
+            ? value.MapNavigationRangeFrom(old, selected) : null;
         if (!ReferenceEquals(snapshot, value)) snapshotVersion++;
         snapshot = value;
         mouseSnapshotCurrent = true;
@@ -352,9 +353,13 @@ internal sealed partial class TerminalSurface : FrameworkElement
     public new bool Focus() => imeInput.Focus();
     protected override AutomationPeer OnCreateAutomationPeer() => new TerminalAutomationPeer(this);
 
-    internal void AutomationSelect(TerminalMatch? range)
+    internal void AutomationSelect(TerminalMatch? range) =>
+        SetAutomationSelection(range is { } match && snapshot?.TextSelection(match) is { } text
+            ? snapshot.AnchorRange(text) : null);
+
+    internal void SetAutomationSelection(TerminalSnapshot.AnchoredRange? range)
     {
-        selection = range is { } match && snapshot is { } view ? view.TextSelection(match) : null;
+        SelectionAnchor = range;
         InvalidateVisual();
     }
 
@@ -596,7 +601,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
         CommandManager.AddPreviewCanExecuteHandler(this, (_, e) =>
         {
             if (e.Command != ApplicationCommands.Copy) return;
-            e.CanExecute = selection is { } range &&
+            e.CanExecute = Selection is { } range &&
                 (range.StartRow != range.EndRow || range.StartOffset != range.EndOffset);
             e.Handled = true;
         });
@@ -617,7 +622,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
 
     public void Copy()
     {
-        if (snapshot is null || selection is not { } range) return;
+        if (snapshot is null || Selection is not { } range) return;
         var text = new StringBuilder();
         for (int row = range.StartRow; row <= range.EndRow; row++)
         {
@@ -688,7 +693,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
         {
             bool cache = !matches.ContainsKey(row) &&
                 !(search is { } match && row >= match.StartRow && row <= match.EndRow) &&
-                !(selection is { } selected && row >= selected.StartRow && row <= selected.EndRow);
+                !(Selection is { } selected && row >= selected.StartRow && row <= selected.EndRow);
             var identity = snapshot.DisplayIdentity(row);
             DrawingVisual body;
             if (cache && rowDrawings.TryGetValue(identity.Id, out var saved))
@@ -816,7 +821,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
         Focus();
         if (snapshot is not { Count: > 0 }) return;
         dragStart = Boundary(e.GetPosition(this));
-        selection = null;
+        SelectionAnchor = null;
         CaptureMouse();
         InvalidateVisual();
         e.Handled = true;
@@ -835,13 +840,12 @@ internal sealed partial class TerminalSurface : FrameworkElement
         if (dragStart is not { } start || snapshot is not { Count: > 0 } || !IsMouseCaptured) return;
         var end = Boundary(e.GetPosition(this));
         if ((end.Row, end.Leading).CompareTo((start.Row, start.Leading)) < 0) (start, end) = (end, start);
-        selection = start.Row == end.Row && start.Leading >= end.Trailing ? null
-            : snapshot.TextSelection(new TerminalMatch(start.Row, start.Leading, end.Row, end.Trailing));
+        AutomationSelect(start.Row == end.Row && start.Leading >= end.Trailing ? null
+            : new TerminalMatch(start.Row, start.Leading, end.Row, end.Trailing));
         if (UIElementAutomationPeer.FromElement(this) is TerminalAutomationPeer automation) automation.SelectionChanged();
         Point view = e.GetPosition(Scroller);
         if (view.Y < 0) Scroller.LineUp();
         if (view.Y > ViewportHeight) Scroller.LineDown();
-        InvalidateVisual();
     }
 
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)

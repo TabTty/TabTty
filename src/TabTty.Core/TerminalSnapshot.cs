@@ -297,12 +297,72 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
 
     public TerminalMatch? MapMatchFrom(TerminalSnapshot previous, TerminalMatch match)
     {
-        if (IsAlternateScreen != previous.IsAlternateScreen ||
-            previous.TextSelection(match) is not { } selected) return null;
-        match = selected;
+        return previous.TextSelection(match) is { } selected
+            ? MapNavigationRangeFrom(previous, previous.AnchorRange(selected))?.Match : null;
+    }
+
+    // Keep the side of a soft boundary even while a wider layout has
+    // joined its rows. Empty rows can share both the offset and the side.
+    internal readonly record struct WrapAffinity(bool Trailing, long? EmptyColumns);
+    internal readonly record struct AnchoredRange(TerminalMatch Match, WrapAffinity Start, WrapAffinity End);
+
+    internal AnchoredRange AnchorRange(TerminalMatch match, WrapAffinity? start = null, WrapAffinity? end = null)
+    {
+        var first = start ?? AffinityAt(match.StartRow, match.StartOffset, end: false);
+        bool collapsed = match.StartRow == match.EndRow && match.StartOffset == match.EndOffset;
+        return new(match, first, end ?? (collapsed ? first : AffinityAt(match.EndRow, match.EndOffset, end: true)));
+    }
+
+    internal WrapAffinity AffinityAt(int row, int offset, bool end, int? column = null)
+    {
+        // A caret at the outgoing margin belongs to this row, even when
+        // narrowing the page projects it past the last painted cell.
+        if (column is > 0 && column == rows[row].DisplayWrapColumns &&
+            rows[row].SoftWrapToNext && offset == rows[row].Text.Length)
+            return new(true, null);
+        if (rows[row].Text.Length != 0)
+        {
+            // At the text end a caret can still be in the erased suffix.
+            if (column is int cursor && offset == rows[row].Text.Length)
+                return new(false, Math.Max(0, cursor - ColumnRange(row, 0, offset).End));
+            return new(offset != 0 && (end || offset == rows[row].Text.Length), null);
+        }
+        return new(false, GapBeforeEmptyRow(row) + column.GetValueOrDefault());
+    }
+
+    private long GapBeforeEmptyRow(int row)
+    {
+        // A wide glyph can wrap before the margin. Only the columns
+        // traversed by the native cursor separate these fragments.
+        long gap = 0;
+        while (row > 0 && rows[row - 1].SoftWrapToNext)
+        {
+            var prior = rows[--row];
+            gap += prior.DisplayWrapColumns;
+            if (prior.Text.Length == 0) continue;
+            gap -= ColumnRange(row, 0, prior.Text.Length).End;
+            break;
+        }
+        return gap;
+    }
+
+    // A line range can end at the start of the following physical row.
+    // Preserve that boundary until the range is used as a text selection.
+    internal AnchoredRange? MapNavigationRangeFrom(TerminalSnapshot previous, AnchoredRange range)
+    {
+        if (IsAlternateScreen != previous.IsAlternateScreen || previous.TextRowCount == 0) return null;
+        var (match, startAffinity, endAffinity) = range;
+        bool reflowed = Columns != previous.Columns || LayoutEpoch != previous.LayoutEpoch;
+        bool caret = match.StartRow == match.EndRow && match.StartOffset == match.EndOffset;
         int length = match.EndRow - match.StartRow + 1;
         long anchor = previous.rows[match.StartRow].Id;
-        if (TryGetIndex(anchor, out int start) && start + length <= TextRowCount)
+        // Height changes retain physical rows, including empty continuations.
+        // Width changes can reuse the first row ID after the caret wraps.
+        // The first row may keep its ID after a width round trip exposes
+        // hidden tab columns. A collapsed range alone cannot detect that.
+        bool projectsGap = reflowed && (startAffinity.EmptyColumns > 0 || endAffinity.EmptyColumns > 0);
+        if (!projectsGap && Columns == previous.Columns &&
+            TryGetIndex(anchor, out int start) && start + length <= TextRowCount)
         {
             bool sameRows = true;
             for (int index = 0; index < length; index++)
@@ -311,18 +371,43 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                 sameRows &= now.Id == old.Id && (index == length - 1 || now.SoftWrapToNext == old.SoftWrapToNext);
             }
             var candidate = match with { StartRow = start, EndRow = start + length - 1 };
-            if (sameRows && match.StartOffset <= rows[start].Text.Length &&
-                match.EndOffset <= rows[start + length - 1].Text.Length && EqualRange(previous, match, candidate))
-                return candidate;
+            if (sameRows && candidate.StartOffset <= rows[start].Text.Length &&
+                candidate.EndOffset <= rows[start + length - 1].Text.Length && EqualRange(previous, match, candidate))
+            {
+                // An edit can change the gap before a surviving blank row.
+                // Preserve the column within that row, including a caret
+                // carried from a wider layout.
+                WrapAffinity Refresh(WrapAffinity affinity, int oldRow, int newRow)
+                {
+                    if (affinity.EmptyColumns is not long gap || previous[oldRow].Length != 0 ||
+                        ReferenceEquals(previous, this)) return affinity;
+                    // The preceding gap is now part of the displayed text.
+                    // Stay before any spaces received on this continuation.
+                    if (this[newRow].Length != 0) return AffinityAt(newRow, 0, end: false);
+                    long column = gap - previous.GapBeforeEmptyRow(oldRow);
+                    return new(false, GapBeforeEmptyRow(newRow) + Math.Max(0, column));
+                }
+                var left = Refresh(startAffinity, match.StartRow, candidate.StartRow);
+                var right = caret && startAffinity == endAffinity ? left
+                    : Refresh(endAffinity, match.EndRow, candidate.EndRow);
+                return new(candidate, left, right);
+            }
         }
         // A coalesced resize can return to the original width after reflow
         // replaced every physical row between the two displayed snapshots.
-        if (Columns == previous.Columns && LayoutEpoch == previous.LayoutEpoch) return null;
-        var first = MapPoint(previous, match.StartRow, match.StartOffset, end: false);
-        var last = MapPoint(previous, match.EndRow, match.EndOffset, end: true);
-        if (first is null || last is null || last.Value.Row >= TextRowCount) return null;
+        bool startsWithBreak = match.StartRow < match.EndRow &&
+            match.StartOffset == previous[match.StartRow].Length && !previous.IsSoftWrapped(match.StartRow);
+        // Editing the preceding line can move a hard break even without reflow.
+        if (!reflowed && !startsWithBreak) return null;
+        bool singlePoint = caret && startAffinity == endAffinity;
+        var first = MapPoint(previous, match.StartRow, match.StartOffset, ref startAffinity, startsWithBreak);
+        var last = singlePoint ? first : MapPoint(previous, match.EndRow, match.EndOffset, ref endAffinity);
+        if (first is null || last is null || last.Value.Row >= TextRowCount || first.Value.Row >= TextRowCount) return null;
+        // A range spanning only a wrap can collapse when that wrap vanishes.
+        if (last.Value.CompareTo(first.Value) < 0) last = first;
         var remapped = new TerminalMatch(first.Value.Row, first.Value.Offset, last.Value.Row, last.Value.Offset);
-        return EqualRange(previous, match, remapped) ? remapped : null;
+        return EqualRange(previous, match, remapped)
+            ? new(remapped, startAffinity, singlePoint ? startAffinity : endAffinity) : null;
     }
 
     public int MapViewportRowFrom(TerminalSnapshot previous, int row)
@@ -330,10 +415,12 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         if (previous.IsAlternateScreen != IsAlternateScreen || Count == 0) return 0;
         if (row < 0 || row >= previous.Count) return 0;
         if (Columns == previous.Columns && TryGetIndex(previous.rows[row].Id, out int index)) return index;
-        return MapPoint(previous, row, 0, end: false)?.Row ?? 0;
+        var affinity = previous.AffinityAt(row, 0, end: false);
+        return MapPoint(previous, row, 0, ref affinity)?.Row ?? 0;
     }
 
-    private (int Row, int Offset)? MapPoint(TerminalSnapshot previous, int row, int offset, bool end)
+    private (int Row, int Offset)? MapPoint(TerminalSnapshot previous, int row, int offset,
+        ref WrapAffinity affinity, bool beforeBreak = false)
     {
         if ((uint)offset > (uint)previous[row].Length) return null;
         var lookup = LazyInitializer.EnsureInitialized(ref logicalIndices, () =>
@@ -344,16 +431,82 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         });
         long line = previous.rows[row].LogicalId;
         if (!lookup.TryGetValue(line, out int target)) return null;
+        // An exposed trailing tab can lengthen the line before a selected
+        // newline. Bind that newline to the two lines it separates.
+        if (beforeBreak)
+        {
+            if (!lookup.TryGetValue(previous.rows[row + 1].LogicalId, out int next) ||
+                next <= target || next >= TextRowCount || rows[next - 1].LogicalId != line ||
+                rows[next - 1].SoftWrapToNext) return null;
+            return (next - 1, this[next - 1].Length);
+        }
         // Only the first line can have a retired prefix. Count it in displayed
         // UTF-16 units too, including expanded spaces omitted from history.
+        int source = row;
         long position = offset;
         while (row > 0 && previous.rows[row - 1].LogicalId == line)
             position += previous.rows[--row].Text.Length;
         if (row == 0) position += previous.RetiredDisplayUnits;
         long relative = target == 0 ? position - RetiredDisplayUnits : position;
-        while (target + 1 < TextRowCount && rows[target + 1].LogicalId == line &&
-            (relative > rows[target].Text.Length || !end && relative == rows[target].Text.Length))
+        // An erase and a resize can arrive together. The erased suffix no
+        // longer contributes text units, but still positions the blank row.
+        if (affinity.EmptyColumns is long columns && previous[source].Length == 0)
         {
+            long remaining = relative;
+            for (int i = target; remaining > 0 && i < TextRowCount && rows[i].LogicalId == line; i++)
+                remaining -= this[i].Length;
+            if (remaining > 0)
+            {
+                relative -= remaining;
+                for (int i = source - 1; remaining > 0 && i >= row; i--)
+                {
+                    int end = previous[i].Length;
+                    int count = (int)Math.Min(remaining, end);
+                    var span = previous.ColumnRange(i, end - count, end);
+                    columns += span.End - span.Start;
+                    remaining -= count;
+                }
+                affinity = new(false, columns);
+            }
+        }
+        while (relative >= 0)
+        {
+            // A trailing tab can become visible on one or more fragments.
+            // Transfer each exposed column from the physical gap to text
+            // once, leaving the rest available for a later reflow.
+            if (relative < this[target].Length && affinity.EmptyColumns is > 0)
+            {
+                long remaining = affinity.EmptyColumns.Value;
+                while (remaining > 0 && relative < this[target].Length && this[target][(int)relative] == ' ')
+                {
+                    relative++;
+                    remaining--;
+                }
+                affinity = new(false, remaining);
+            }
+            if (target + 1 >= TextRowCount || rows[target + 1].LogicalId != line ||
+                relative < this[target].Length || affinity.Trailing && relative == this[target].Length) break;
+            if (relative == rows[target].Text.Length && affinity.EmptyColumns is { } gap)
+            {
+                if (gap > 0 && this[target + 1].StartsWith(' '))
+                {
+                    target++;
+                    relative = 0;
+                    continue;
+                }
+                long distance = gap + ColumnRange(target, 0, (int)relative).End;
+                while (distance >= rows[target].DisplayWrapColumns && target + 1 < TextRowCount &&
+                    rows[target + 1].LogicalId == line)
+                {
+                    distance -= rows[target].DisplayWrapColumns;
+                    relative = 0;
+                    target++;
+                    // Input may now occupy the old continuation. Its start
+                    // is still a boundary, but do not skip the new text.
+                    if (rows[target].Text.Length != 0) break;
+                }
+                break;
+            }
             relative -= rows[target].Text.Length;
             target++;
         }

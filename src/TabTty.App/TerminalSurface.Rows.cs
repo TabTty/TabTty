@@ -60,7 +60,7 @@ internal sealed partial class TerminalSurface
         bool current = search is { } item && Covers(item, row, cell);
         if (current || (found?.Any(match => Covers(match, row, cell)) ?? false))
             (foreground, background) = (0, 0xFFD54F);
-        if (selection is { } selected && Covers(selected, row, cell))
+        if (Selection is { } selected && Covers(selected, row, cell))
             (foreground, background) = (0xFFFFFF, 0x0050A0);
         return (foreground, background, flags, current);
     }

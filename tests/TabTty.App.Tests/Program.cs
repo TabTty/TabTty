@@ -2817,20 +2817,54 @@ internal static partial class Program
     {
         CopyAndAutomationExcludePaintOnlyRows();
         Console.WriteLine("PASS CopyAndAutomationExcludePaintOnlyRows");
+        TextProviderNavigatesEmptyWrapContinuations();
+        Console.WriteLine("PASS TextProviderNavigatesEmptyWrapContinuations");
         CaretStaysCollapsedAcrossReflow();
         Console.WriteLine("PASS CaretStaysCollapsedAcrossReflow");
         SearchEndsInsideTheRequestedRow();
         Console.WriteLine("PASS SearchEndsInsideTheRequestedRow");
         RepeatedSnapshotsKeepLineEndpoints();
         Console.WriteLine("PASS RepeatedSnapshotsKeepLineEndpoints");
+        WrapBoundariesRemainOrdered();
+        Console.WriteLine("PASS WrapBoundariesRemainOrdered");
+        CaretInErasedSuffixKeepsItsColumn();
+        Console.WriteLine("PASS CaretInErasedSuffixKeepsItsColumn");
+        LineEndpointsSurviveWidthRoundTrips();
+        Console.WriteLine("PASS LineEndpointsSurviveWidthRoundTrips");
+        UnsuccessfulMovesPreserveTheRange();
+        Console.WriteLine("PASS UnsuccessfulMovesPreserveTheRange");
         HeightChangesKeepTheCaretOnItsEmptyRow();
         Console.WriteLine("PASS HeightChangesKeepTheCaretOnItsEmptyRow");
+        CaretUsesTheActualWrapWidthBeforeAnEmptyRow();
+        Console.WriteLine("PASS CaretUsesTheActualWrapWidthBeforeAnEmptyRow");
+        CaretKeepsItsSideOfAnEarlyWrap();
+        Console.WriteLine("PASS CaretKeepsItsSideOfAnEarlyWrap");
         RetainedUnitsExcludeAppendedText();
         Console.WriteLine("PASS RetainedUnitsExcludeAppendedText");
         EmptyWrapCaretsSurviveWidthRoundTrips();
         Console.WriteLine("PASS EmptyWrapCaretsSurviveWidthRoundTrips");
+        DocumentEndpointsIncludeEmptyContinuations();
+        Console.WriteLine("PASS DocumentEndpointsIncludeEmptyContinuations");
+        CopiedLineEndpointsSurviveReflow();
+        Console.WriteLine("PASS CopiedLineEndpointsSurviveReflow");
         LineEndpointFollowsARepopulatedContinuation();
         Console.WriteLine("PASS LineEndpointFollowsARepopulatedContinuation");
+        SelectedEmptyRowsSurviveReflow();
+        Console.WriteLine("PASS SelectedEmptyRowsSurviveReflow");
+        EmptyRowSelectionTracksEditsBeforeTheWrap();
+        Console.WriteLine("PASS EmptyRowSelectionTracksEditsBeforeTheWrap");
+        FillingAnEmptyContinuationKeepsTheSelectionBeforeItsFirstSpace();
+        Console.WriteLine("PASS FillingAnEmptyContinuationKeepsTheSelectionBeforeItsFirstSpace");
+        SelectedBreakFollowsAnExpandedTab();
+        Console.WriteLine("PASS SelectedBreakFollowsAnExpandedTab");
+        SelectedBreakTracksEditsToThePrecedingLine();
+        Console.WriteLine("PASS SelectedBreakTracksEditsToThePrecedingLine");
+        CaretFollowsAnExpandedTab();
+        Console.WriteLine("PASS CaretFollowsAnExpandedTab");
+        CaretBeyondTheMarginStaysAfterTheText();
+        Console.WriteLine("PASS CaretBeyondTheMarginStaysAfterTheText");
+        DocumentExpansionIncludesEmptyWraps();
+        Console.WriteLine("PASS DocumentExpansionIncludesEmptyWraps");
         ReceivedBlankLinesReplaceDisplayOnlyRows();
         Console.WriteLine("PASS ReceivedBlankLinesReplaceDisplayOnlyRows");
         SelectionEndsAtTheOriginalTextBoundary();
@@ -2941,6 +2975,54 @@ internal static partial class Program
         });
     }
 
+    private static void DocumentEndpointsIncludeEmptyContinuations()
+    {
+        const TextPatternRangeEndpoint start = TextPatternRangeEndpoint.Start, end = TextPatternRangeEndpoint.End;
+        foreach (string input in new[] { "AAAAAAA\x1b[2;1H\x1b[J", "AAAAAAA\x1b[2J" })
+        WithTerminal(3, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var document = provider.DocumentRange;
+            foreach (var unit in new[] { TextUnit.Document, TextUnit.Format })
+            {
+                var range = document.Clone();
+                range.MoveEndpointByRange(end, range, start);
+                if (range.MoveEndpointByUnit(end, unit, 1) != 1 || !range.Compare(document) ||
+                    range.MoveEndpointByUnit(end, TextUnit.Line, 1) != 0)
+                    throw new InvalidOperationException($"{unit} skipped the last empty row.");
+                range.MoveEndpointByRange(start, range, end);
+                if (range.MoveEndpointByUnit(start, unit, -1) != -1 || !range.Compare(document) ||
+                    range.MoveEndpointByUnit(start, unit, -1) != 0)
+                    throw new InvalidOperationException($"{unit} skipped the first row.");
+            }
+        });
+    }
+
+    private static void CopiedLineEndpointsSurviveReflow()
+    {
+        const TextPatternRangeEndpoint end = TextPatternRangeEndpoint.End;
+        foreach (string input in new[] { "ABCDEF", "AAAAAAA\x1b[2;1H\x1b[J", "AAAAAAA\x1b[2J" })
+        WithTerminal(3, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var first = provider.DocumentRange;
+            first.ExpandToEnclosingUnit(TextUnit.Line);
+            terminal.Resize(8, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            var copy = provider.DocumentRange;
+            copy.MoveEndpointByRange(end, first, end);
+            if (!copy.Compare(first)) throw new InvalidOperationException("Endpoint copy changed the range.");
+            terminal.Resize(3, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (!copy.Compare(first) || copy.MoveEndpointByUnit(end, TextUnit.Line, 1) != 1 ||
+                first.MoveEndpointByUnit(end, TextUnit.Line, 1) != 1 || !copy.Compare(first))
+                throw new InvalidOperationException("Copied endpoint lost its side of the wrap.");
+            if (input == "ABCDEF") Equal(copy.GetText(-1), input);
+        });
+    }
+
     private static void LineEndpointFollowsARepopulatedContinuation()
     {
         foreach (int width in new[] { 4, 6, 8 })
@@ -2962,6 +3044,207 @@ internal static partial class Program
             if (!held.Compare(current) || held.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Line, 1) != 1)
                 throw new InvalidOperationException($"Lost the boundary before X via {width}, notify={notify}.");
             Equal(held.GetText(-1), "AAAX");
+        });
+    }
+
+    private static void EmptyRowSelectionTracksEditsBeforeTheWrap()
+    {
+        foreach (bool notify in new[] { false, true })
+        foreach (int row in new[] { 1, 2 })
+        foreach (int column in new[] { 3, 2, 1 })
+        WithTerminal(3, 6, terminal =>
+        {
+            string input = new string('A', row * 3 + 1) + "\x1b[2;1H\x1b[J";
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetVisibleRanges()[row];
+            held.Select();
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes($"\x1b[1;{column}H\x1b[K\x1b[2;1H"));
+            if (notify) surface.SetSnapshot(terminal.GetRows());
+            foreach (int width in new[] { 4, 3 })
+            {
+                terminal.Resize(width, 6);
+                surface.SetSnapshot(terminal.GetRows());
+            }
+            var expected = provider.GetVisibleRanges()[row];
+            foreach (var range in new[] { held, provider.GetSelection().Single() })
+            {
+                if (!range.Compare(expected) || range.Clone().Move(TextUnit.Line, -row) != -row)
+                    throw new InvalidOperationException($"Lost empty row {row} after erasing from column {column}, notify={notify}.");
+                range.ExpandToEnclosingUnit(TextUnit.Line);
+                Equal(range.GetText(-1), "");
+            }
+        });
+    }
+
+    private static void FillingAnEmptyContinuationKeepsTheSelectionBeforeItsFirstSpace()
+    {
+        foreach (bool notify in new[] { true, false })
+        foreach (string input in new[] { " Z", "  Z" })
+        WithTerminal(3, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCD\x1b[1;2H\x1b[J"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetVisibleRanges()[1];
+            held.Select();
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("\x1b[2;1H" + input));
+            if (notify) surface.SetSnapshot(terminal.GetRows());
+            ResizeRoundTrip(terminal, surface, 4, true, width =>
+            {
+                foreach (var range in new[] { held, provider.GetSelection().Single() })
+                {
+                    var prefix = provider.DocumentRange;
+                    prefix.MoveEndpointByRange(TextPatternRangeEndpoint.End, range, TextPatternRangeEndpoint.Start);
+                    Equal(prefix.GetText(-1), "A  ");
+                    var next = range.Clone();
+                    next.ExpandToEnclosingUnit(TextUnit.Character);
+                    Equal(next.GetText(-1), " ");
+                }
+            });
+        });
+    }
+
+    private static void ResizeRoundTrip(TerminalOutput terminal, TerminalSurface surface,
+        int via, bool intermediate, Action<int>? check = null)
+    {
+        var original = surface.Snapshot!;
+        foreach (int width in new[] { via, original.Columns })
+        {
+            terminal.Resize(width, original.ScreenRows);
+            if (!intermediate && width == via) continue;
+            surface.SetSnapshot(terminal.GetRows());
+            check?.Invoke(width);
+        }
+    }
+
+    private static void CaretFollowsAnExpandedTab()
+    {
+        foreach (int columns in new[] { 4, 8, 10 })
+        foreach (string input in new[] { "A\t", "ABC\t", "A\t\t", "A　\t", "\t", "A\t\x1b[1D", "A\t\x1b[2D" })
+        foreach (bool intermediate in new[] { true, false })
+        WithTerminal(columns, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetSelection().Single();
+            ResizeRoundTrip(terminal, surface, 2, intermediate, width =>
+            {
+                var live = provider.GetSelection().Single();
+                if (!held.Compare(live))
+                    throw new InvalidOperationException($"Caret after {input} moved at {columns} -> {width}, intermediate={intermediate}.");
+                var line = held.Clone();
+                line.ExpandToEnclosingUnit(TextUnit.Line);
+                live.ExpandToEnclosingUnit(TextUnit.Line);
+                if (!line.Compare(live)) throw new InvalidOperationException("Caret reads a different line.");
+            });
+        });
+    }
+
+    private static void CaretBeyondTheMarginStaysAfterTheText()
+    {
+        foreach (var (input, width) in new[] { ("AAA\x1b[1;6H", 3), ("A\t\x1b[1C", 4) })
+        WithTerminal(10, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetSelection().Single();
+            ResizeRoundTrip(terminal, surface, width, true, _ =>
+            {
+                var live = provider.GetSelection().Single();
+                if (!held.Compare(live) ||
+                    live.CompareEndpoints(TextPatternRangeEndpoint.Start, provider.DocumentRange, TextPatternRangeEndpoint.End) != 0)
+                    throw new InvalidOperationException("A clamped cursor moved the caret into the last character.");
+            });
+        });
+    }
+
+    private static void SelectedBreakFollowsAnExpandedTab()
+    {
+        foreach (bool intermediate in new[] { true, false })
+        foreach (string text in new[] { "\n", "\nX" })
+        WithTerminal(4, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "A\t\r\nX"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.DocumentRange.FindText(text, false, false)
+                ?? throw new InvalidOperationException("Missing hard break after tab.");
+            held.Select();
+            ResizeRoundTrip(terminal, surface, 2, intermediate, width =>
+            {
+                var expected = provider.DocumentRange.FindText(text, false, false);
+                foreach (var range in new[] { held, provider.GetSelection().Single() })
+                {
+                    Equal(range.GetText(-1), text);
+                    if (expected is null || !range.Compare(expected))
+                        throw new InvalidOperationException($"Lost break after tab at width {width}.");
+                }
+                CheckCopy(surface, text.Replace("\n", "\r\n"));
+            });
+        });
+    }
+
+    private static void SelectedBreakTracksEditsToThePrecedingLine()
+    {
+        foreach (bool notify in new[] { true, false })
+        foreach (string text in new[] { "\n", "\nX" })
+        foreach (string edit in new[] { "\x1b[1;4HZ", "\x1b[1;2H\x1b[K" })
+        WithTerminal(4, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABC\r\nX"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.DocumentRange.FindText(text, false, false)!;
+            held.Select();
+            void CheckBreak()
+            {
+                surface.SetSnapshot(terminal.GetRows());
+                var expected = provider.DocumentRange.FindText(text, false, false)!;
+                foreach (var range in new[] { held, provider.GetSelection().Single() })
+                {
+                    Equal(range.GetText(-1), text);
+                    if (!range.Compare(expected)) throw new InvalidOperationException("Selected break moved.");
+                }
+                CheckCopy(surface, text.Replace("\n", "\r\n"));
+            }
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(edit));
+            if (notify) CheckBreak();
+            terminal.Resize(2, 6);
+            CheckBreak();
+        });
+    }
+
+    private static void SelectedEmptyRowsSurviveReflow()
+    {
+        foreach (int row in new[] { 1, 2 })
+        foreach (bool intermediate in new[] { true, false })
+        WithTerminal(3, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "AAAAAAA\x1b[2;1H\x1b[J"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetVisibleRanges()[row];
+            held.Select();
+            ResizeRoundTrip(terminal, surface, 8, intermediate);
+            var selected = provider.GetSelection().Single();
+            if (!selected.Compare(held) || !selected.Compare(provider.GetVisibleRanges()[row]))
+                throw new InvalidOperationException($"Lost selected row {row}, intermediate={intermediate}.");
+            selected.ExpandToEnclosingUnit(TextUnit.Line);
+            Equal(selected.GetText(-1), "");
+        });
+    }
+
+    private static void DocumentExpansionIncludesEmptyWraps()
+    {
+        WithTerminal(3, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "AAAAAAA\x1b[2J"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var doc = provider.DocumentRange;
+            var all = doc.Clone();
+            all.ExpandToEnclosingUnit(TextUnit.Document);
+            Equal(all.GetText(-1), "");
+            if (!all.Compare(doc)) throw new InvalidOperationException("Document expansion skipped empty rows.");
+            all.ExpandToEnclosingUnit(TextUnit.Line);
+            if (all.Move(TextUnit.Line, 1) != 1 || all.Move(TextUnit.Line, 1) != 1 || all.Move(TextUnit.Line, 1) != 0)
+                throw new InvalidOperationException("Could not visit every empty line.");
         });
     }
 
@@ -2988,6 +3271,104 @@ internal static partial class Program
         });
     }
 
+    private static void CaretInErasedSuffixKeepsItsColumn()
+    {
+        foreach (int column in new[] { 4, 3, 2 })
+        WithTerminal(4, 6, terminal =>
+        {
+            string input = $"AAAAA\x1b[1;{column}H\x1b[J" + (column == 4 ? "" : "\x1b[4G");
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetSelection().Single();
+            terminal.Resize(3, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            var live = provider.GetSelection().Single();
+            if (!held.Compare(live) || held.Clone().Move(TextUnit.Line, -1) != -1)
+                throw new InvalidOperationException($"Lost the caret after erasing from column {column}.");
+            held.ExpandToEnclosingUnit(TextUnit.Line);
+            Equal(held.GetText(-1), "");
+        });
+    }
+
+    private static void WrapBoundariesRemainOrdered()
+    {
+        const TextPatternRangeEndpoint start = TextPatternRangeEndpoint.Start, end = TextPatternRangeEndpoint.End;
+        foreach (int width in new[] { 2, 3, 4, 5, 6, 7, 8 })
+        foreach (string erase in new[] { "\x1b[2;1H\x1b[J", "\x1b[2J\x1b[2;1H", "\x1b[2J\x1b[3;1H" })
+        foreach (int column in new[] { 1, 2, 3 })
+        WithTerminal(3, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes($"AAAAAAA{erase}\x1b[{column}G"));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var visible = provider.GetVisibleRanges();
+            var boundary = visible[0].Clone();
+            boundary.MoveEndpointByRange(start, visible[0], end);
+            boundary.MoveEndpointByRange(end, visible[1], start);
+            var held = provider.GetSelection().Single();
+            if (boundary.CompareEndpoints(start, boundary, end) >= 0)
+                throw new InvalidOperationException("The two sides of the initial wrap must be distinct.");
+            terminal.Resize(width, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (boundary.CompareEndpoints(start, boundary, end) > 0)
+                throw new InvalidOperationException($"Inverted wrap at width {width}.");
+            Equal(boundary.GetText(-1), "");
+            var live = provider.GetSelection().Single();
+            if (!held.Compare(live))
+                throw new InvalidOperationException($"Caret changed rows at width {width}, column {column}, {erase}.");
+            held.ExpandToEnclosingUnit(TextUnit.Line);
+            live.ExpandToEnclosingUnit(TextUnit.Line);
+            if (!held.Compare(live)) throw new InvalidOperationException($"Caret line changed at width {width}.");
+        });
+    }
+
+    private static void LineEndpointsSurviveWidthRoundTrips()
+    {
+        foreach (int width in new[] { 2, 4, 6, 8 })
+        foreach (bool intermediate in new[] { true, false })
+        foreach (string input in new[] { "ABCDEF", "AAAAAAA\x1b[2J", "AAAAAAA\x1b[2;1H\x1b[J" })
+        WithTerminal(3, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var line = provider.DocumentRange;
+            line.ExpandToEnclosingUnit(TextUnit.Line);
+            ResizeRoundTrip(terminal, surface, width, intermediate);
+            var current = provider.DocumentRange;
+            current.ExpandToEnclosingUnit(TextUnit.Line);
+            if (!line.Compare(current) || line.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Line, 1) != 1)
+                throw new InvalidOperationException($"Lost the line boundary via {width}, intermediate={intermediate}, {input}.");
+            Equal(line.GetText(-1), input == "ABCDEF" ? input : current.GetText(-1));
+        });
+    }
+
+    private static void UnsuccessfulMovesPreserveTheRange()
+    {
+        static void Check(ITextRangeProvider range, TextUnit unit, int count)
+        {
+            var before = range.Clone();
+            if (range.Move(unit, count) != 0 || !range.Compare(before))
+                throw new InvalidOperationException($"Unexpected move by {count} {unit} from '{before.GetText(-1)}'.");
+        }
+        WithTerminal(3, 3, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCDEF"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var document = provider.DocumentRange;
+            var e = document.FindText("E", false, false)!;
+            Check(e, TextUnit.Line, 0);
+            Check(e, TextUnit.Line, 1);
+            Check(document, TextUnit.Character, 0);
+            Check(document, TextUnit.Character, -1);
+            Check(document.FindText("F", false, false)!, TextUnit.Character, 1);
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[2J"u8);
+            surface.SetSnapshot(terminal.GetRows());
+            var last = provider.GetVisibleRanges()[^1];
+            Check(last, TextUnit.Line, 0);
+            Check(last, TextUnit.Line, 1);
+            Check(last, TextUnit.Character, 1);
+        });
+    }
+
     private static void RepeatedSnapshotsKeepLineEndpoints()
     {
         foreach (string input in new[] { "ABCDEF", "AAABBBCCC" })
@@ -3005,6 +3386,66 @@ internal static partial class Program
                     throw new InvalidOperationException("Could not extend the first line.");
                 Equal(line.GetText(-1), input[..6]);
             }
+        });
+    }
+
+    private static void CaretKeepsItsSideOfAnEarlyWrap()
+    {
+        foreach (var (input, expected) in new[]
+        {
+            ("AA界\x1b[1;3H", "AA"),
+            ("AA界界\x1b[1;3H\x1b[J", "AA"),
+            ("AA界\x1b[2;1H", "界"),
+            ("AA界界\x1b[2;1H\x1b[J", ""),
+        })
+        foreach (int via in new[] { 2, 4 })
+        foreach (bool intermediate in new[] { true, false })
+        WithTerminal(3, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetSelection().Single();
+            ITextRangeProvider? narrow = null;
+            ResizeRoundTrip(terminal, surface, via, intermediate, width =>
+            {
+                var current = provider.GetSelection().Single();
+                if (width == 2) narrow = current;
+                if (!held.Compare(current) || narrow != null && !narrow.Compare(current))
+                    throw new InvalidOperationException($"Caret mismatch at width {width} for {input}.");
+            });
+            var live = provider.GetSelection().Single();
+            foreach (var range in new[] { held, live })
+            {
+                range.ExpandToEnclosingUnit(TextUnit.Line);
+                Equal(range.GetText(-1), expected);
+            }
+            if (!held.Compare(live)) throw new InvalidOperationException($"Caret changed sides via {via} for {input}.");
+        });
+    }
+
+    private static void CaretUsesTheActualWrapWidthBeforeAnEmptyRow()
+    {
+        foreach (var (input, expected) in new[]
+        {
+            ("AA界界\x1b[2;1H", "AA"),
+            ("AAAAAAA\x1b[1;3H", ""),
+            ("AAAAAAA\x1b[2;1H", ""),
+        })
+        WithTerminal(3, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input + "\x1b[J\x1b[2;2H"));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetSelection().Single();
+            terminal.Resize(4, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            var live = provider.GetSelection().Single();
+            foreach (var range in new[] { live, held })
+            {
+                var line = range.Clone();
+                line.ExpandToEnclosingUnit(TextUnit.Line);
+                Equal(line.GetText(-1), expected);
+            }
+            if (!held.Compare(live)) throw new InvalidOperationException($"Caret moved after {input}.");
         });
     }
 
@@ -3052,6 +3493,60 @@ internal static partial class Program
                     Equal(moved.GetText(-1), "");
                     moved.ExpandToEnclosingUnit(TextUnit.Line);
                     Equal(moved.GetText(-1), previousLine);
+                }
+            });
+        }
+    }
+
+    private static void TextProviderNavigatesEmptyWrapContinuations()
+    {
+        foreach (string color in EraseBackgrounds)
+        {
+            WithTerminal(3, 6, terminal =>
+            {
+                RestoreErasedWrapCursor(terminal, color);
+                var (surface, provider) = LayoutTextProvider(terminal);
+                Equal(provider.DocumentRange.GetText(-1), "AAA");
+                var visible = provider.GetVisibleRanges();
+                if (visible.Length != 3) throw new InvalidOperationException("Expected three retained rows.");
+                foreach (var range in visible.Skip(1).Append(provider.GetSelection().Single()))
+                {
+                    var line = range.Clone();
+                    line.ExpandToEnclosingUnit(TextUnit.Line);
+                    Equal(line.GetText(-1), "");
+                }
+                var current = provider.DocumentRange;
+                current.ExpandToEnclosingUnit(TextUnit.Line);
+                Equal(current.GetText(-1), "AAA");
+                for (int i = 1; i < visible.Length; i++)
+                {
+                    if (current.Move(TextUnit.Line, 1) != 1 ||
+                        current.CompareEndpoints(TextPatternRangeEndpoint.Start, visible[i], TextPatternRangeEndpoint.Start) != 0)
+                        throw new InvalidOperationException($"Could not reach continuation row {i + 1}.");
+                    Equal(current.GetText(-1), "");
+                }
+                if (current.Move(TextUnit.Line, 1) != 0 || current.Move(TextUnit.Line, -3) != -2)
+                    throw new InvalidOperationException("Line movement did not stop at the document edges.");
+                Equal(current.GetText(-1), "AAA");
+                var caret = provider.GetSelection().Single();
+                if (caret.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Line, -1) != -1 ||
+                    caret.CompareEndpoints(TextPatternRangeEndpoint.Start, visible[1], TextPatternRangeEndpoint.Start) != 0)
+                    throw new InvalidOperationException("The caret skipped an empty wrapped row.");
+            });
+
+            WithTerminal(3, 6, terminal =>
+            {
+                terminal.Receive(TerminalReceiveSource.Data,
+                    Encoding.UTF8.GetBytes($"AAAAAAA\x1b[2;1H{color}\x1b[J\x1b[3;2H\x1b[s\x1b[H\x1b[u\r\nX"));
+                var (surface, provider) = CreateTextProvider(terminal.GetRows());
+                var line = provider.DocumentRange;
+                Equal(line.GetText(-1), "AAA\nX");
+                foreach (string expected in new[] { "AAA", "", "\n", "X" })
+                {
+                    line.ExpandToEnclosingUnit(TextUnit.Line);
+                    Equal(line.GetText(-1), expected);
+                    if (line.Move(TextUnit.Line, 1) != (expected == "X" ? 0 : 1))
+                        throw new InvalidOperationException("Unexpected line boundary after a soft wrap.");
                 }
             });
         }
