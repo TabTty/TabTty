@@ -507,6 +507,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
             match.StartOffset == previous[match.StartRow].Length && !previous.IsSoftWrapped(match.StartRow);
         // Editing the preceding line can move a hard break even without reflow.
         if (!reflowed && !startsWithBreak) return null;
+        if (!caret && !SelectedFragmentsSurvive(previous, match)) return null;
         bool singlePoint = caret && startAffinity == endAffinity;
         var first = MapPoint(previous, match.StartRow, match.StartOffset, ref startAffinity, startsWithBreak);
         var last = singlePoint ? first : MapPoint(previous, match.EndRow, match.EndOffset, ref endAffinity, end: !caret);
@@ -696,10 +697,41 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         return prefix + columns + offset - span.Start;
     }
 
+    private bool SelectedFragmentsSurvive(TerminalSnapshot previous, TerminalMatch match)
+    {
+        if (previous.Layout == Layout)
+        {
+            // Neither height changes nor alternate-page resizes reflow rows.
+            // MapPoint checks the two outer rows, but not those between them.
+            for (int row = match.StartRow + 1; row < match.EndRow; row++)
+                if (!TryGetIndex(previous.rows[row].Id, out _)) return false;
+        }
+        return true;
+    }
+
+    internal (int Row, int Offset)? NearestBoundary(TerminalSnapshot previous, TerminalMatch lost)
+    {
+        if (IsAlternateScreen != previous.IsAlternateScreen || !previous.ContainsRange(lost)) return null;
+        for (int row = lost.StartRow; row >= 0; row--)
+        {
+            if (TryGetIndex(previous.rows[row].Id, out int retained) && retained < TextRowCount)
+            {
+                // Appended text cannot move a former neighbour's end.
+                int limit = previous.ColumnRange(row, 0, previous[row].Length).End;
+                return (retained, TextBoundary(retained, limit).Leading);
+            }
+        }
+        return null;
+    }
+
     private (int Row, int Offset)? MapPoint(TerminalSnapshot previous, int row, int offset,
         ref WrapAffinity affinity, bool beforeBreak = false, bool end = false)
     {
         if ((uint)offset > (uint)previous[row].Length) return null;
+        // Height-only resizes and alternate-page clipping preserve row IDs.
+        // A removed row cannot be replaced by another at the same column.
+        if (Layout == previous.Layout && (Layout != null || IsAlternateScreen) &&
+            !TryGetIndex(previous.rows[row].Id, out _)) return null;
         var lookup = LazyInitializer.EnsureInitialized(ref logicalIndices, () =>
         {
             var result = new Dictionary<long, int>();

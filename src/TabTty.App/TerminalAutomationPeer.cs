@@ -105,9 +105,12 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
                 // If one endpoint disappeared, collapse at the survivor.
                 // A missing start must not select the whole document prefix.
                 var survivor = start ?? end;
-                range.First = survivor is { } a ? new Endpoint(next.At(a.StartRow, a.StartOffset)) : default;
-                range.Last = end is { } b ? new Endpoint(next.At(b.EndRow, b.EndOffset)) : range.First;
-                if (range.End.CompareTo(range.Start) < 0) range.Last = range.First;
+                var boundary = survivor is { } a ? next.At(a.StartRow, a.StartOffset)
+                    : updated.NearestBoundary(old, before) is { } nearest
+                        ? next.At(nearest.Row, nearest.Offset) : next.Bounds.Start;
+                // A replacement can leave both endpoints intact. Joining
+                // them again would expose the replacement as selected text.
+                range.First = range.Last = new Endpoint(boundary);
             }
         }
         ranges.RemoveAll(reference => !reference.TryGetTarget(out _));

@@ -2884,6 +2884,10 @@ internal static partial class Program
         Console.WriteLine("PASS LaterResizesDoNotChangeQueuedSelections");
         AlternateResizeKeepsOnlySurvivingCells();
         Console.WriteLine("PASS AlternateResizeKeepsOnlySurvivingCells");
+        AlternateResizeCollapsesAtTheLastSurvivingRow();
+        Console.WriteLine("PASS AlternateResizeCollapsesAtTheLastSurvivingRow");
+        DeletedLineCollapsesAtThePrecedingBreak();
+        Console.WriteLine("PASS DeletedLineCollapsesAtThePrecedingBreak");
         SelectionTracksEditsBetweenResizes();
         Console.WriteLine("PASS SelectionTracksEditsBetweenResizes");
         SelectionTracksOneReflowOnReturnFromAlternate();
@@ -3396,8 +3400,46 @@ internal static partial class Program
             var selection = new SelectionCheck(surface, provider, query);
             terminal.Resize(width, 6);
             surface.SetSnapshot(terminal.GetRows());
-            if (width < 4 && query.Contains('D')) selection.CheckRetired();
+            if (width < 4 && query.Contains('D'))
+                selection.CheckRetired(width == 3 && query == "D" ? "ABC" : "AB");
             else selection.CheckMatch(query);
+        });
+    }
+
+    private static void AlternateResizeCollapsesAtTheLastSurvivingRow()
+    {
+        foreach (bool intermediate in new[] { false, true })
+        foreach (string query in new[] { "CC", "DD" })
+        foreach (bool extendPrevious in new[] { false, true })
+        WithTerminal(4, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[?47hAA\r\nBB\r\nCC\r\nDD"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            terminal.Resize(4, 2);
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            terminal.Resize(4, 6);
+            if (extendPrevious) terminal.Receive(TerminalReceiveSource.Data, "\x1b[2;3HZZZ"u8);
+            else terminal.Receive(TerminalReceiveSource.Data, "\x1b[3;1HXX\r\nYY"u8);
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(selection.Document, extendPrevious ? "AA\nBBZZZ" : "AA\nBB\nXX\nYY");
+            selection.CheckRetired("AA\nBB");
+        });
+    }
+
+    private static void DeletedLineCollapsesAtThePrecedingBreak()
+    {
+        foreach (string page in new[] { "", "\x1b[?47h" })
+        foreach (int width in new[] { 4, 8 })
+        WithTerminal(4, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(page + "AA\r\nBB\r\nCC\r\nDD"));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, "CC");
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[3;1H\x1b[M"u8);
+            terminal.Resize(width, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            selection.CheckRetired("AA\nBB");
         });
     }
 
@@ -4241,10 +4283,18 @@ internal static partial class Program
             CheckCopy(surface, query.Replace("\n", "\r\n"));
         }
 
-        public void CheckRetired()
+        public void CheckRetired(string? survivingPrefix = null)
         {
             if (surface.Selection != null) throw new InvalidOperationException("A retired range was reselected.");
             Equal(original.GetText(-1), "");
+            if (survivingPrefix != null)
+            {
+                const TextPatternRangeEndpoint end = TextPatternRangeEndpoint.End;
+                var prefix = Find(survivingPrefix);
+                if (original.CompareEndpoints(TextPatternRangeEndpoint.Start, prefix, end) != 0 ||
+                    original.CompareEndpoints(end, prefix, end) != 0)
+                    throw new InvalidOperationException($"Clipped range did not collapse after [{survivingPrefix}].");
+            }
             CheckCopy(surface, null);
         }
 
