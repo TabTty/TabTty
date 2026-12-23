@@ -170,6 +170,8 @@ pub struct ReflowOrigin {
     pub row_id: i64,
     pub columns: i64,
     pub trailing_marks: i64,
+    pub cell_marks: i64,
+    pub line: i64,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2478,6 +2480,7 @@ mod tests {
         assert_eq!(size_of::<RowView>(), 88);
         assert_eq!(size_of::<SnapshotView>(), 80);
         assert_eq!(size_of::<ReflowChange>(), 56);
+        assert_eq!(size_of::<ReflowOrigin>(), 40);
         assert_eq!(std::mem::offset_of!(CellView, origin), 28);
         assert_eq!(size_of::<Effects>(), 72);
         assert_eq!(size_of::<ReceivePlan>(), 16);

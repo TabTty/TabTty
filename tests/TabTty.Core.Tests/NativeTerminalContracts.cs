@@ -26,6 +26,7 @@ internal static class NativeTerminalContracts
         DisplayResizeHoldsOnlyItsOwnPeakUntilConsumed();
         ReflowOriginsPublishOnlyForCommittedResizes();
         ParkedOriginsWaitForNormalReflow();
+        SuccessiveWrapEditsMoveTheSameSelectedCell();
         ReflowKeepsReceiveOrderAndEchoSeparate();
         RecordingTextPreservesDisplayRepliesAndTerminal();
         RecordingDeliversRawTextAndTerminalInOrder();
@@ -767,6 +768,23 @@ internal static class NativeTerminalContracts
             }
             finally { display.ReleaseNativeState(); }
         }
+    }
+
+    private static void SuccessiveWrapEditsMoveTheSameSelectedCell()
+    {
+        using var display = new NativeTerminalCore(12, 6, 100, 1, new ResourceQuota(8 * 1024 * 1024));
+        if (!display.TryFeed(0, "AB界界DDDZZ"u8, 0, default) || !display.TrySnapshot(out var before))
+            throw new InvalidOperationException("Could not prepare consecutive wrap edits.");
+        using (var first = display.PrepareResize(4, 6)) first.Apply(null);
+        if (!display.TryFeed(0, "\x1b[1;3HY界"u8, 0, default))
+            throw new InvalidOperationException("Could not edit the first wrap.");
+        using (var second = display.PrepareResize(5, 6)) second.Apply(null);
+        if (!display.TryFeed(0, "\x1b[1;4HX界"u8, 0, default))
+            throw new InvalidOperationException("Could not edit the second wrap.");
+        using (var last = display.PrepareResize(12, 6)) last.Apply(null);
+        if (!display.TrySnapshot(out var after) || after![0] != "ABYX界DZZ" ||
+            after.MapMatchFrom(before!, new(0, 7, 0, 8)) != new TerminalMatch(0, 6, 0, 7))
+            throw new InvalidOperationException("Two shortened wraps did not preserve the first Z.");
     }
 
     private static void ParkedOriginsWaitForNormalReflow()

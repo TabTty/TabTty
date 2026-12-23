@@ -2194,17 +2194,22 @@ fn normal_reflow_is_reported_once_when_the_parked_page_returns() {
     }
 }
 
+fn single_reflow_change(display: &Handle) -> ReflowChange {
+    let mut count = 0;
+    let mut entry = MaybeUninit::uninit();
+    assert_eq!(unsafe { tc_reflow_changes(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
+    assert_eq!(count, 1);
+    // A successful copy of one entry initialized the entire value.
+    unsafe { entry.assume_init() }
+}
+
 #[test]
 fn marks_inside_a_wide_glyph_do_not_shift_marks_in_the_next_cell() {
     let display = Handle::create(8, 6, 100, 0, false);
     effects::assert_empty(&display.feed(0, "界\u{feff}B".as_bytes(), 0, b""));
     effects::assert_empty(&display.prepare_resize(2, 6).apply(0));
     effects::assert_empty(&display.feed(0, "\x1b[1;2H\u{feff}".as_bytes(), 0, b""));
-    let mut count = 0;
-    let mut entry = MaybeUninit::uninit();
-    assert_eq!(unsafe { tc_reflow_changes(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
-    assert_eq!(count, 1);
-    let change = unsafe { entry.assume_init() };
+    let change = single_reflow_change(&display);
     assert_eq!((change.start, change.delta), (2, 0));
     assert_eq!((change.mark_delta, change.cell_mark_delta), (1, 0));
 }
@@ -2237,31 +2242,29 @@ fn edits_between_resizes_report_only_changed_continuation_boundaries() {
         let line = unsafe { (*display.snapshot().rows).logical_id };
         effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
         let mut count = 0;
-        let mut entry = MaybeUninit::uninit();
-        assert_eq!(unsafe { tc_reflow_changes(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
+        assert_eq!(unsafe { tc_reflow_changes(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
         assert_eq!(count, 0);
         effects::assert_empty(&display.feed(0, edit.as_bytes(), 0, b""));
         for _ in 0..2 {
-            assert_eq!(unsafe { tc_reflow_changes(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
-            assert_eq!(count, 1);
-            let change = unsafe { entry.assume_init() };
+            let change = single_reflow_change(&display);
             assert_eq!((change.line, change.start, change.marks), (line, start, 0));
             assert_eq!((change.delta, change.mark_delta), (delta, mark_delta));
             display.snapshot();
         }
         effects::assert_empty(&display.prepare_resize(8, 6).apply(0));
-        assert_eq!(unsafe { tc_reflow_changes(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
+        assert_eq!(unsafe { tc_reflow_changes(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
         assert_eq!(count, 0);
     }
 }
 
 #[test]
 fn reflow_origins_measure_edits_before_the_next_snapshot() {
-    for (before, edit, columns, marks) in [
-        ("AB界界ZZ", "\x1b[1;3HY界", 3, 0),
-        ("ABC界DD", "\x1b[1;4HX\x1b[2;1HYZ", 4, 0),
-        ("ABC界DD", "\x1b[2;1HY界", 3, 0),
-        ("ABCDCDEF\x1b[2;1H\u{feff}", "\x1b[1;4HD\u{feff}\u{feff}", 4, 2),
+    for (before, edit, columns, marks, cell_marks) in [
+        ("AB界界ZZ", "\x1b[1;3HY界", 3, 0, 0),
+        ("ABC界DD", "\x1b[1;4HX\x1b[2;1HYZ", 4, 0, 0),
+        ("ABC界DD", "\x1b[2;1HY界", 3, 0, 0),
+        ("ABCDCDEF\x1b[2;1H\u{feff}", "\x1b[1;4HD\u{feff}\u{feff}", 4, 2, 2),
+        ("AB界\u{feff}C", "\x1b[1;4H\u{feff}", 4, 2, 1),
     ] {
         let display = Handle::create(4, 6, 100, 0, false);
         effects::assert_empty(&display.feed(0, before.as_bytes(), 0, b""));
@@ -2280,6 +2283,7 @@ fn reflow_origins_measure_edits_before_the_next_snapshot() {
             origin.assume_init()
         };
         assert_eq!(origin.row_id, continuation);
+        assert_eq!(origin.cell_marks, cell_marks);
         assert_eq!((origin.columns, origin.trailing_marks), (columns, marks), "{before:?}");
         effects::assert_empty(&resize.apply(0));
     }

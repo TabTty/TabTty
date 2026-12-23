@@ -4866,6 +4866,7 @@ impl Model {
                 });
                 visit(crate::ReflowOrigin {
                     row_id: row.id, columns: current.columns, trailing_marks: current.trailing_marks,
+                    cell_marks: current.cell_marks, line,
                 }, change);
             } else {
                 shift = 0;

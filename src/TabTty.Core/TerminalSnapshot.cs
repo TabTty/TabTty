@@ -28,7 +28,8 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     internal BoundaryChanges? CurrentChanges { get; init; }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal readonly record struct ReflowOrigin(long RowId, long Columns, long TrailingMarks)
+    internal readonly record struct ReflowOrigin(long RowId, long Columns, long TrailingMarks,
+        long CellMarks, long Line)
         : IComparable<ReflowOrigin>
     {
         public int CompareTo(ReflowOrigin other) => RowId.CompareTo(other.RowId);
@@ -55,13 +56,32 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     {
         internal long Epoch;
         internal readonly ReflowPath Next = new();
+
+        internal void Apply(ref long line, bool end, bool atCell, ref long column, ref long ordinal)
+        {
+            long delta = 0, marks = 0;
+            foreach (var change in Rows)
+            {
+                if (change.Line != line) continue;
+                if (change.Start > column) break;
+                if (change.Start == column)
+                {
+                    long preceding = atCell ? change.CellMarks : change.Marks;
+                    if (ordinal < preceding || end && ordinal == preceding) break;
+                    marks = atCell ? change.CellMarkDelta : change.MarkDelta;
+                }
+                delta = change.Delta;
+            }
+            column += delta;
+            ordinal += marks;
+        }
     }
 
     internal sealed record ReflowOrigins(ReflowOrigin[] Rows, ResourceReservation Memory)
     {
         internal ReflowOrigin? Find(long id)
         {
-            int index = Array.BinarySearch(Rows, new ReflowOrigin(id, 0, 0));
+            int index = Array.BinarySearch(Rows, new ReflowOrigin(id, 0, 0, 0, 0));
             return index < 0 ? null : Rows[index];
         }
     }
@@ -362,7 +382,8 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
 
     // Keep the side of a soft boundary even while a wider layout has
     // joined its rows. Empty rows can share both the offset and the side.
-    internal readonly record struct WrapAffinity(bool Trailing, long? EmptyColumns);
+    internal readonly record struct WrapAffinity(bool Trailing, long? EmptyColumns,
+        bool WideContinuation = false, bool IsCaret = false);
     internal readonly record struct AnchoredRange(TerminalMatch Match, WrapAffinity Start, WrapAffinity End);
 
     internal AnchoredRange AnchorRange(TerminalMatch match, WrapAffinity? start = null, WrapAffinity? end = null)
@@ -370,6 +391,16 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         var first = start ?? AffinityAt(match.StartRow, match.StartOffset, end: false);
         bool collapsed = match.StartRow == match.EndRow && match.StartOffset == match.EndOffset;
         return new(match, first, end ?? (collapsed ? first : AffinityAt(match.EndRow, match.EndOffset, end: true)));
+    }
+
+    internal (int Offset, WrapAffinity Affinity) CaretAt(int row, int column)
+    {
+        var (leading, trailing) = TextBoundary(row, column);
+        // At the midpoint of a wide glyph the text offset already points
+        // past it, but the caret still belongs to the glyph's second cell.
+        if (trailing > 0 && ColumnRange(row, trailing - 1, trailing).End > column)
+            return (leading, new(true, null, WideContinuation: true, IsCaret: true));
+        return (leading, AffinityAt(row, leading, end: false, column: column) with { IsCaret = true });
     }
 
     internal WrapAffinity AffinityAt(int row, int offset, bool end, int? column = null)
@@ -421,7 +452,9 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         // The first row may keep its ID after a width round trip exposes
         // hidden tab columns. A collapsed range alone cannot detect that.
         bool projectsGap = reflowed && (startAffinity.EmptyColumns > 0 || endAffinity.EmptyColumns > 0);
-        if (!projectsGap && Columns == previous.Columns &&
+        // Alternate rows are clipped in place. A width change can remove
+        // their soft wraps without moving any surviving cell.
+        if ((IsAlternateScreen || !projectsGap && Columns == previous.Columns) &&
             TryGetIndex(anchor, out int start) && start + length <= TextRowCount)
         {
             bool sameRows = true;
@@ -431,6 +464,22 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                 sameRows &= now.Id == old.Id && (index == length - 1 || now.SoftWrapToNext == old.SoftWrapToNext);
             }
             var candidate = match with { StartRow = start, EndRow = start + length - 1 };
+            var left = startAffinity;
+            var right = endAffinity;
+            if (sameRows && !ReferenceEquals(this, previous))
+            {
+                int Rebase(int before, int after, int offset, ref WrapAffinity affinity, bool end)
+                {
+                    if (previous.rows[before].DisplayRevision == rows[after].DisplayRevision ||
+                        previous.rows[before].Positions == null && rows[after].Positions == null) return offset;
+                    return (int)MapDisplayOffset(new(previous, before, before), new(after, after), offset, ref affinity, end);
+                }
+                candidate = candidate with
+                {
+                    StartOffset = Rebase(match.StartRow, candidate.StartRow, match.StartOffset, ref left, end: false),
+                    EndOffset = Rebase(match.EndRow, candidate.EndRow, match.EndOffset, ref right, end: !caret)
+                };
+            }
             if (sameRows && ContainsRange(candidate) && EqualRange(previous, match, candidate))
             {
                 // An edit can change the gap before a surviving blank row.
@@ -446,9 +495,9 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                     long column = gap - previous.GapBeforeEmptyRow(oldRow);
                     return affinity with { EmptyColumns = GapBeforeEmptyRow(newRow) + Math.Max(0, column) };
                 }
-                var left = Refresh(startAffinity, match.StartRow, candidate.StartRow);
-                var right = caret && startAffinity == endAffinity ? left
-                    : Refresh(endAffinity, match.EndRow, candidate.EndRow);
+                left = Refresh(left, match.StartRow, candidate.StartRow);
+                right = caret && startAffinity == endAffinity ? left
+                    : Refresh(right, match.EndRow, candidate.EndRow);
                 return new(candidate, left, right);
             }
         }
@@ -460,7 +509,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         if (!reflowed && !startsWithBreak) return null;
         bool singlePoint = caret && startAffinity == endAffinity;
         var first = MapPoint(previous, match.StartRow, match.StartOffset, ref startAffinity, startsWithBreak);
-        var last = singlePoint ? first : MapPoint(previous, match.EndRow, match.EndOffset, ref endAffinity);
+        var last = singlePoint ? first : MapPoint(previous, match.EndRow, match.EndOffset, ref endAffinity, end: !caret);
         if (first is null || last is null || last.Value.Row >= TextRowCount || first.Value.Row >= TextRowCount) return null;
         // A range spanning only a wrap can collapse when that wrap vanishes.
         if (last.Value.CompareTo(first.Value) < 0) last = first;
@@ -478,8 +527,177 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         return MapPoint(previous, row, 0, ref affinity)?.Row ?? 0;
     }
 
+    private readonly record struct SourceRows(TerminalSnapshot View, int First, int Row,
+        ReflowOrigin? Origin = null);
+    private readonly record struct DestinationRows(int First, int Last);
+    private readonly record struct RetiredPrefix(long Columns, long TrailingMarks, long CellMarks);
+
+    // Two consecutive marks in the string can belong to different cells
+    // of a wide glyph and its following boundary. Anchor the endpoint to
+    // the selected mark, including for an exclusive end.
+    private (int Column, int Ordinal)? MarkAt(int row, int offset, bool end)
+    {
+        int unit = end ? offset - 1 : offset;
+        if (unit < 0 || rows[row].Positions is not { } spans) return null;
+        int index = SpanIndex(spans, unit);
+        if (index >= spans.Length || spans[index].Width != 0) return null;
+        int first = index, column = spans[index].Column;
+        while (first > 0 && spans[first - 1].Column == column && spans[first - 1].Width == 0) first--;
+        return (column, index - first);
+    }
+
+    private long FindMark(int row, int last, long column, long ordinal, long prefix, bool end)
+    {
+        for (int i = row; i <= last && rows[i].LogicalId == rows[row].LogicalId; i++)
+        {
+            if (rows[i].Positions is { } spans)
+                foreach (var span in spans)
+                {
+                    if (span.Column > column) break;
+                    if (span.Column == column && span.Width == 0 && ordinal-- == 0)
+                        return prefix + (end ? span.End : span.Start);
+                }
+            if (column != ColumnRange(i, 0, this[i].Length).End) break;
+            prefix += this[i].Length;
+            column = 0;
+        }
+        return -1;
+    }
+
+    private long LeadingMarksAfterWrap(int row, int last)
+    {
+        long count = 0;
+        for (int next = row + 1; next <= last && rows[next].LogicalId == rows[row].LogicalId; next++)
+        {
+            int marks = TextBoundary(next, 0).Leading;
+            count += marks;
+            if (marks < this[next].Length) break;
+        }
+        return count;
+    }
+
+    // A replacement can occupy the same terminal cells with a different
+    // number of UTF-16 units. Carry the displayed cell distance across the
+    // edit, then recover a text offset in the destination fragments.
+    private long MapDisplayOffset(SourceRows from, DestinationRows to, int offset,
+        ref WrapAffinity affinity, bool end, RetiredPrefix retired = default)
+    {
+        var (previous, first, source, origin) = from;
+        var (target, last) = to;
+        var span = previous.StoredSpanAt(source, offset);
+        var selectedMark = affinity.IsCaret ? null : previous.MarkAt(source, offset, end);
+        int column = selectedMark?.Column ?? previous.ColumnRange(source, 0, span.Start).End;
+        long columns = column + (origin?.Columns ?? 0);
+        if (origin == null)
+            for (int prior = first; prior < source; prior++)
+                columns += previous.ColumnRange(prior, 0, previous[prior].Length).End;
+        long cellOrdinal = selectedMark?.Ordinal ?? 0;
+        if (selectedMark is { Column: 0 })
+        {
+            if (origin is { } incoming) cellOrdinal += incoming.CellMarks;
+            else
+            {
+                for (int prior = source - 1; prior >= first; prior--)
+                {
+                    int width = previous.ColumnRange(prior, 0, previous[prior].Length).End;
+                    if (previous.MarkAt(prior, previous[prior].Length, end: true) is { } lastMark &&
+                        lastMark.Column == width) cellOrdinal += lastMark.Ordinal + 1;
+                    if (width != 0) break;
+                }
+            }
+        }
+        long markShift = 0;
+        if (previous.Layout != Layout && previous.Layout?.Following is { } path)
+        {
+            long line = origin?.Line ?? previous.rows[source].LogicalId;
+            long baseColumn = origin == null && first == 0 ? previous.RetiredDisplayColumns : 0;
+            columns += baseColumn;
+            // FindMark counts marks at one stored cell. The text boundary
+            // also includes marks inside the preceding wide glyph.
+            bool atCell = selectedMark.HasValue;
+            long originalMark = atCell ? cellOrdinal + (end ? 1 : 0)
+                : span.Start - previous.TextBoundary(source, column).Trailing
+                    + (column == 0 ? origin?.TrailingMarks ?? 0 : 0);
+            long mark = originalMark;
+            while (path.Changes is { } edits && edits.Epoch <= LayoutEpoch)
+            {
+                edits.Apply(ref line, end, atCell, ref columns, ref mark);
+                path = edits.Next;
+            }
+            CurrentChanges?.Apply(ref line, end, atCell, ref columns, ref mark);
+            markShift = mark - originalMark;
+            columns -= baseColumn;
+        }
+        columns -= retired.Columns;
+        if (columns < 0) return -1;
+        long prefix = 0;
+        for (int i = target; i <= last && rows[i].LogicalId == rows[target].LogicalId; i++)
+        {
+            int width = ColumnRange(i, 0, this[i].Length).End;
+            if (columns <= width)
+            {
+                if (selectedMark.HasValue)
+                {
+                    long ordinalAtCell = cellOrdinal + markShift;
+                    if (i == target && columns == 0) ordinalAtCell -= retired.CellMarks;
+                    return FindMark(i, last, columns, ordinalAtCell, prefix, end);
+                }
+                // Resolve the actual cell when a pair of narrow glyphs
+                // replaces a wide glyph, or the reverse.
+                if (affinity.IsCaret)
+                {
+                    int cell = (int)columns - (affinity.WideContinuation ? 1 : 0);
+                    if (cell < 0) return -1;
+                    var caret = CaretAt(i, cell);
+                    if (affinity.WideContinuation || caret.Affinity.WideContinuation)
+                        affinity = caret.Affinity;
+                    // At the incoming side the insertion point follows any
+                    // marks carried onto the next row by the new wrap.
+                    if (cell == width && !affinity.Trailing && affinity.EmptyColumns is not > 0)
+                        return prefix + caret.Offset + LeadingMarksAfterWrap(i, last);
+                    return prefix + caret.Offset;
+                }
+                var boundary = TextBoundary(i, columns);
+                // Marks at this column may be on either side of a soft
+                // wrap, including a fragment containing only marks.
+                long leading = boundary.Leading;
+                if (columns == width) leading += LeadingMarksAfterWrap(i, last);
+                // Keep a character's start after any marks newly inserted
+                // before it. A range within the marks keeps its local offset.
+                var original = previous.TextBoundary(source, column);
+                long ordinal = span.Start - original.Trailing + markShift;
+                long oldMarks = original.Leading - original.Trailing;
+                if (column == 0 && origin is { } incoming)
+                {
+                    ordinal += incoming.TrailingMarks;
+                    oldMarks += incoming.TrailingMarks;
+                }
+                for (int prior = source - 1; origin == null && column == 0 && prior >= first; prior--)
+                {
+                    column = previous.ColumnRange(prior, 0, previous[prior].Length).End;
+                    int count = previous[prior].Length - previous.TextBoundary(prior, column).Trailing;
+                    ordinal += count;
+                    oldMarks += count;
+                }
+                if (i == target && columns == 0 && retired.TrailingMarks > 0)
+                {
+                    // A newly received mark can replace a retired one at
+                    // the same column without changing the run length.
+                    ordinal -= Math.Min(oldMarks, retired.TrailingMarks);
+                    if (ordinal < 0) return -1;
+                }
+                long mapped = !end && span.Start == original.Leading && span.End > span.Start
+                    ? leading : Math.Min(leading, boundary.Trailing + ordinal);
+                return prefix + mapped + offset - span.Start;
+            }
+            columns -= width;
+            prefix += this[i].Length;
+        }
+        return prefix + columns + offset - span.Start;
+    }
+
     private (int Row, int Offset)? MapPoint(TerminalSnapshot previous, int row, int offset,
-        ref WrapAffinity affinity, bool beforeBreak = false)
+        ref WrapAffinity affinity, bool beforeBreak = false, bool end = false)
     {
         if ((uint)offset > (uint)previous[row].Length) return null;
         var lookup = LazyInitializer.EnsureInitialized(ref logicalIndices, () =>
@@ -488,25 +706,53 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
             for (int index = 0; index < rows.Length; index++) result.TryAdd(rows[index].LogicalId, index);
             return result;
         });
-        long line = previous.rows[row].LogicalId;
+        int source = row;
+        long oldLine = previous.rows[source].LogicalId;
+        while (row > 0 && previous.rows[row - 1].LogicalId == oldLine) row--;
+        // Published origins include the whole prefix as edited immediately
+        // before reflow. Blank rows instead carry a physical gap.
+        var origin = previous.Layout != Layout && previous[source].Length != 0
+            ? previous.Layout?.Origins?.Find(previous.rows[source].Id) : null;
+        long line = origin?.Line ?? oldLine;
         if (!lookup.TryGetValue(line, out int target)) return null;
         // An exposed trailing tab can lengthen the line before a selected
         // newline. Bind that newline to the two lines it separates.
         if (beforeBreak)
         {
-            if (!lookup.TryGetValue(previous.rows[row + 1].LogicalId, out int next) ||
+            if (!lookup.TryGetValue(previous.rows[source + 1].LogicalId, out int next) ||
                 next <= target || next >= TextRowCount || rows[next - 1].LogicalId != line ||
                 rows[next - 1].SoftWrapToNext) return null;
             return (next - 1, this[next - 1].Length);
         }
-        // Only the first line can have a retired prefix. Count it in displayed
-        // UTF-16 units too, including expanded spaces omitted from history.
-        int source = row;
-        long position = offset;
-        while (row > 0 && previous.rows[row - 1].LogicalId == line)
-            position += previous.rows[--row].Text.Length;
-        if (row == 0) position += previous.RetiredDisplayUnits;
-        long relative = target == 0 ? position - RetiredDisplayUnits : position;
+        // The retired prefix may have been edited between snapshots.
+        // Its new UTF-16 length cannot index the old text.
+        RetiredPrefix retired = default;
+        if (origin != null || line != oldLine)
+        {
+            if (target == 0) retired = new(RetiredDisplayColumns, RetiredTrailingMarks, RetiredCellMarks);
+        }
+        else if (target == 0 && RetiredDisplayUnits > 0)
+        {
+            // If eviction preceded reflow, the first surviving fragment
+            // still identifies its old row. Edits in earlier rows can no
+            // longer affect the position relative to that boundary.
+            if (previous.TryGetIndex(rows[target].Id, out int survivor) && survivor > row &&
+                previous.rows[survivor].LogicalId == line)
+            {
+                if (source < survivor) return null;
+                row = survivor;
+            }
+            else
+            {
+                long removed = RetiredDisplayColumns - (row == 0 ? previous.RetiredDisplayColumns : 0);
+                bool sameBoundary = row == 0 && removed == 0;
+                retired = new(removed,
+                    RetiredTrailingMarks - (sameBoundary ? previous.RetiredTrailingMarks : 0),
+                    RetiredCellMarks - (sameBoundary ? previous.RetiredCellMarks : 0));
+            }
+        }
+        long relative = MapDisplayOffset(new(previous, row, source, origin), new(target, TextRowCount - 1),
+            offset, ref affinity, end, retired);
         // An erase and a resize can arrive together. The erased suffix no
         // longer contributes text units, but still positions the blank row.
         if (affinity.EmptyColumns is long columns && previous[source].Length == 0)

@@ -125,11 +125,10 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
         int row = view.CursorRow;
         // Expanded tab spaces have text positions even without painted cells.
         int column = view.CaretAfterMargin ? view.Columns : view.CursorColumn;
-        int offset = view.TextBoundary(row, column).Leading;
+        var (offset, affinity) = view.CaretAt(row, column);
         var position = document.At(row, offset);
         var caret = Range(position, position);
-        if (offset == view[row].Length)
-            caret.First = caret.Last = new(position, view.AffinityAt(row, offset, end: false, column: column));
+        caret.First = caret.Last = new(position, affinity);
         return caret;
     }
 

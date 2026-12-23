@@ -2859,23 +2859,51 @@ internal static partial class Program
         Console.WriteLine("PASS SelectedBreakFollowsAnExpandedTab");
         SelectedBreakTracksEditsToThePrecedingLine();
         Console.WriteLine("PASS SelectedBreakTracksEditsToThePrecedingLine");
+        SelectionTracksCellsAfterPrefixEdits();
+        Console.WriteLine("PASS SelectionTracksCellsAfterPrefixEdits");
         ShorteningRowsInvalidatesStaleSelectionEndpoints();
         Console.WriteLine("PASS ShorteningRowsInvalidatesStaleSelectionEndpoints");
         SelectionSurvivesMarksInsideWideCells();
         Console.WriteLine("PASS SelectionSurvivesMarksInsideWideCells");
+        CaretStaysOnTheSecondCellOfWideGlyphs();
+        Console.WriteLine("PASS CaretStaysOnTheSecondCellOfWideGlyphs");
         CheckCaretAcrossReflow(4, "ABC界\x1b[1;2H\x1b[J\x1b[1;4H");
         CheckCaretAcrossReflow(3, "AB界界\x1b[1;2H\x1b[J\x1b[1;3H");
+        CaretFollowsMarksWhenAWrapDisappears();
+        Console.WriteLine("PASS CaretFollowsMarksWhenAWrapDisappears");
         CaretKeepsTheOutgoingSideOfAnEmptyWrap();
         Console.WriteLine("PASS CaretKeepsTheOutgoingSideOfAnEmptyWrap");
         Console.WriteLine("PASS CaretInErasedEarlyWrapGap");
+        SelectionTracksFilledEarlyWrapMargins();
+        Console.WriteLine("PASS SelectionTracksFilledEarlyWrapMargins");
+        SelectionTracksEditedWideWraps();
+        Console.WriteLine("PASS SelectionTracksEditedWideWraps");
         SelectionFollowsShortenedWrap();
         Console.WriteLine("PASS SelectionFollowsShortenedWrap");
+        AlternateResizeKeepsOnlySurvivingCells();
+        Console.WriteLine("PASS AlternateResizeKeepsOnlySurvivingCells");
+        SelectionTracksEditsBetweenResizes();
+        Console.WriteLine("PASS SelectionTracksEditsBetweenResizes");
+        SelectionTracksOneReflowOnReturnFromAlternate();
+        Console.WriteLine("PASS SelectionTracksOneReflowOnReturnFromAlternate");
+        SelectionDistinguishesMarksInsideAndAfterWideGlyphs();
+        Console.WriteLine("PASS SelectionDistinguishesMarksInsideAndAfterWideGlyphs");
+        SelectionKeepsMarksOnTheIncomingRow();
+        Console.WriteLine("PASS SelectionKeepsMarksOnTheIncomingRow");
+        SelectionAfterRetiringEditedWraps();
+        Console.WriteLine("PASS SelectionAfterRetiringEditedWraps");
+        SelectionDistinguishesRetiredFormatMarks();
+        Console.WriteLine("PASS SelectionDistinguishesRetiredFormatMarks");
         NewlyReceivedMarksCannotInheritARetiredSelection();
         Console.WriteLine("PASS NewlyReceivedMarksCannotInheritARetiredSelection");
         ReplacingWideGlyphUpdatesCaretAffinity();
         Console.WriteLine("PASS ReplacingWideGlyphUpdatesCaretAffinity");
+        SelectionSurvivesEditedPrefixRetirement();
+        Console.WriteLine("PASS SelectionSurvivesEditedPrefixRetirement");
         SelectionKeepsMarksAtWrapBoundaries();
         Console.WriteLine("PASS SelectionKeepsMarksAtWrapBoundaries");
+        SelectionExcludesNewMarksAtEitherEdge();
+        Console.WriteLine("PASS SelectionExcludesNewMarksAtEitherEdge");
         CaretFollowsAnExpandedTab();
         Console.WriteLine("PASS CaretFollowsAnExpandedTab");
         CaretBeyondTheMarginStaysAfterTheText();
@@ -3141,19 +3169,32 @@ internal static partial class Program
             CheckCaretAcrossReflow(columns, input);
     }
 
+    private static void CaretStaysOnTheSecondCellOfWideGlyphs()
+    {
+        foreach (string input in new[] { "界A\x1b[1;2H", "AB界D\x1b[1;4H", "AB界\ufeffD\x1b[1;4H",
+            "ABC界DEF\x1b[1;5H", "界XYZ\x1b[1;2H\ufeff" })
+            CheckCaretAcrossReflow(8, input);
+    }
+
     private static void ReplacingWideGlyphUpdatesCaretAffinity()
     {
+        foreach (var (before, after, column) in new[]
+        {
+            ("界A", "XY", 2), ("XYA", "界", 2),
+            ("XYAB", "界\ufeff", 3), ("界\ufeffAB", "XY", 3)
+        })
         foreach (bool intermediate in new[] { true, false })
         WithTerminal(8, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, "界A\x1b[1;2H"u8);
+            string move = $"\x1b[1;{column}H";
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(before + move));
             var (surface, provider) = LayoutTextProvider(terminal);
             var held = provider.GetSelection().Single();
-            terminal.Receive(TerminalReceiveSource.Data, "\x1b[HXY\x1b[1;2H"u8);
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("\x1b[H" + after + move));
             if (intermediate) surface.SetSnapshot(terminal.GetRows());
             ResizeRoundTrip(terminal, surface, 2, true, width =>
             {
-                CheckCaret(held, provider, $"after replacing a wide glyph at width {width}");
+                CheckCaret(held, provider, $"after writing {after} at width {width}");
             });
         });
     }
@@ -3173,6 +3214,23 @@ internal static partial class Program
             terminal.Resize(final, 6);
             surface.SetSnapshot(terminal.GetRows());
             CheckCaret(held, provider, $"after widening an empty wrap from {width} to {final}");
+        });
+    }
+
+    private static void CaretFollowsMarksWhenAWrapDisappears()
+    {
+        foreach (string marks in new[] { "\ufeff", "\ufeff\ufeff" })
+        WithTerminal(4, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(
+                "ABC界\x1b[2;1H" + marks + "\x1b[1;4H"));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetSelection().Single();
+            terminal.Resize(5, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            CheckCaret(held, provider, "after joining a wrap with leading marks");
+            held.ExpandToEnclosingUnit(TextUnit.Character);
+            Equal(held.GetText(-1), "界");
         });
     }
 
@@ -3270,6 +3328,16 @@ internal static partial class Program
         });
     }
 
+    private static (TerminalSurface Surface, SelectionCheck Selection) SelectAndEditPrefix(
+        TerminalOutput terminal, string edit, bool intermediate, string query, bool backward = false)
+    {
+        var (surface, provider) = LayoutTextProvider(terminal);
+        var selection = new SelectionCheck(surface, provider, query, backward);
+        terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(edit));
+        if (intermediate) surface.SetSnapshot(terminal.GetRows());
+        return (surface, selection);
+    }
+
     private static void AdvanceHistory(TerminalOutput terminal, int lines) =>
         terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("\u001bEX", lines))));
 
@@ -3289,6 +3357,133 @@ internal static partial class Program
                 Equal(selection.Document, "ABY界" + suffix);
                 selection.CheckMatch("Z");
             });
+        });
+    }
+
+    private static void AlternateResizeKeepsOnlySurvivingCells()
+    {
+        foreach (int width in new[] { 5, 2, 3, 6 })
+        foreach (string query in new[] { "XY", "D", "CD" })
+        WithTerminal(4, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[?47hABCDXY"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            terminal.Resize(width, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (width < 4 && query.Contains('D')) selection.CheckRetired();
+            else selection.CheckMatch(query);
+        });
+    }
+
+    private static void SelectionTracksEditsBetweenResizes()
+    {
+        foreach (var (columns, middle, input, edit, expected, query, backward) in new[]
+        {
+            (2, 4, "ABC\x1b[2;1H\ufeff", "\x1b[H界\x1b[1;2H\ufeff", "界\ufeff\ufeffC", "\ufeffC", false),
+            (2, 4, "ABC\x1b[2;1H\ufeff", "\x1b[H界\x1b[1;2H\ufeff", "界\ufeff\ufeffC", "\ufeff", true),
+            (8, 2, "界\ufeffB", "\x1b[1;2H\ufeff", "界\ufeff\ufeffB", "\ufeffB", false),
+            (8, 2, "界\ufeffB", "\x1b[1;2H\ufeff", "界\ufeff\ufeffB", "\ufeff", true),
+            (8, 4, "AB\r\nXY", "\x1b[1;3HCDX", "ABCDXY", "AB", false),
+            (8, 4, "AB\r\nXY", "\x1b[1;3HCDAB", "ABCDAB", "AB", false),
+            (8, 4, "AB界界ZZ", "\x1b[1;3HY界", "ABY界ZZ", "Z", false),
+            (8, 4, "ABCD\ufeffCD", "\x1b[1;4HD\ufeff", "ABCD\ufeff\ufeffCD", "\ufeffC", false),
+            (8, 4, "AB界界Z", "\x1b[1;3HY界", "ABY界Z", "Z", false),
+            (5, 4, "ABC界DDZ", "\x1b[1;4HX", "ABCX界DDZ", "Z", false),
+            (5, 4, "ABC界DDZ", "\x1b[1;4HX", "ABCX界DDZ", "D", true)
+        })
+        foreach (int final in new[] { columns, middle, 10 })
+        foreach (bool showResize in new[] { false, true })
+        foreach (bool showEdit in new[] { false, true })
+        WithTerminal(columns, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query, backward);
+            terminal.Resize(middle, 6);
+            if (showResize) surface.SetSnapshot(terminal.GetRows());
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(edit));
+            if (showEdit) surface.SetSnapshot(terminal.GetRows());
+            terminal.Resize(final, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(selection.Document, expected);
+            selection.CheckMatch(query);
+        });
+    }
+
+    private static void SelectionTracksOneReflowOnReturnFromAlternate()
+    {
+        foreach (var (width, input, expected) in new[]
+        {
+            (12, "AB界界DDDZZ", "ABY界DDDZZ"),
+            (8, "AB界界Z", "ABY界Z")
+        })
+        foreach (bool backward in new[] { true, false })
+        foreach (bool showEdit in new[] { false, true })
+        foreach (bool restoreWidth in new[] { false, true })
+        WithTerminal(width, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, "Z", backward);
+            terminal.Resize(4, 6);
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[1;3HY界"u8);
+            if (showEdit) surface.SetSnapshot(terminal.GetRows());
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[?47h"u8);
+            terminal.Resize(width == 12 ? 8 : 5, 6);
+            terminal.Resize(restoreWidth ? 4 : width, 6);
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[?47l"u8);
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(selection.Document, expected);
+            selection.CheckMatch("Z");
+            terminal.Resize(10, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            selection.CheckMatch("Z");
+        });
+    }
+
+    private static void SelectionDistinguishesMarksInsideAndAfterWideGlyphs()
+    {
+        foreach (bool erase in new[] { true, false })
+        foreach (bool last in new[] { false, true })
+        foreach (int width in new[] { 8, 2, 3 })
+        WithTerminal(8, 6, terminal =>
+        {
+            string input = "界\ufeffB" + (erase ? "\x1b[1;2H\ufeff" : "");
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            string query = !erase && !last ? "\ufeffB" : "\ufeff";
+            var selection = new SelectionCheck(surface, provider, query, backward: last);
+            terminal.Receive(TerminalReceiveSource.Data, erase ? "\x1b[1;2H\x1b[X"u8 : "\x1b[1;2H\ufeff"u8);
+            if (width != 8) terminal.Resize(width, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (erase && !last) selection.CheckRetired();
+            else selection.CheckMatch(query);
+        });
+    }
+
+    private static void SelectionKeepsMarksOnTheIncomingRow()
+    {
+        foreach (bool retire in new[] { false, true })
+        foreach (bool intermediate in new[] { false, true })
+        foreach (bool parked in new[] { false, true })
+        foreach (string marks in new[] { "\ufeff", "\ufeff\ufeff" })
+        WithTerminal(retire ? 4 : 2, 6, terminal =>
+        {
+            string input = retire ? "ABCDCDEF" : "ABCD";
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input + "\x1b[2;1H" + marks));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            string query = marks + (retire ? "CD" : "C");
+            var selection = new SelectionCheck(surface, provider, query);
+            string edit = retire ? "\x1b[1;4HD\ufeff\x1b[2;1H" : "\x1b[1;2HB\ufeff";
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(edit));
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            if (retire) AdvanceHistory(terminal, 98);
+            if (parked) terminal.Receive(TerminalReceiveSource.Data, "\x1b[?47h"u8);
+            terminal.Resize(retire ? 2 : 4, 6);
+            if (parked) terminal.Receive(TerminalReceiveSource.Data, "\x1b[?47l"u8);
+            surface.SetSnapshot(terminal.GetRows());
+            selection.CheckMatch(query);
         });
     }
 
@@ -3317,6 +3512,127 @@ internal static partial class Program
         });
     }
 
+    private static void SelectionDistinguishesRetiredFormatMarks()
+    {
+        foreach (var (input, edit) in new[]
+        {
+            ("AB\ufeffCD", ""), ("AB\ufeff\ufeffCD", ""), ("界CD\x1b[1;2H\ufeff", ""),
+            ("AB\ufeffCD", "e\u0301B"), ("AB\ufeffCD", "界"), ("e\u0301B\ufeffCD", "AB")
+        })
+        foreach (string marks in new[] { "\ufeff", "\ufeff\ufeff" })
+        foreach (bool retired in new[] { false, true })
+        WithTerminal(2, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input + "\x1b[2;1H" + marks));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            string query = retired ? "\ufeff" : marks + "CD";
+            var selection = new SelectionCheck(surface, provider, query);
+            if (edit.Length != 0)
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("\x1b[H" + edit + "\x1b[2;1H"));
+            AdvanceHistory(terminal, 99);
+            terminal.Resize(3, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (retired) selection.CheckRetired();
+            else selection.CheckMatch(query);
+        });
+    }
+
+    private static void SelectionAfterRetiringEditedWraps()
+    {
+        foreach (string edit in new[] { "\x1b[1;4HX", "\x1b[1;4HX\x1b[2;1HYZ", "\x1b[2;1HY界" })
+        foreach (int lines in new[] { 97, 98, 99 })
+        foreach (int width in new[] { 2, 8 })
+        foreach (bool intermediate in new[] { false, true })
+        WithTerminal(4, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABC界DDEF"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, "EF");
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(edit + "\x1b[3;1H"));
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            AdvanceHistory(terminal, lines);
+            terminal.Resize(width, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (lines == 99) Equal(surface.Snapshot![0], "EF");
+            selection.CheckMatch("EF");
+        });
+    }
+
+    private static void SelectionTracksEditedWideWraps()
+    {
+        foreach (var (input, edit, query, width) in new[]
+        {
+            ("ABC界DEF", "\x1b[1;4HX\x1b[2;1HYZ", "DEF", 9),
+            ("ABC界DEF", "\x1b[1;4HX\x1b[2;1H\x1b[2X", "DEF", 9),
+            ("ABC界DDDEF", "\x1b[2;1HY界", "E", 10),
+            ("ABC界DDDEF", "\x1b[2;1HY界", "D", 10),
+            ("ABC界DD", "\x1b[1;4HX\x1b[2;1HYZ", "D", 9),
+            ("ABC界DD", "\x1b[2;1HYZ", "D", 9),
+        })
+        foreach (bool intermediate in new[] { false, true })
+        WithTerminal(4, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, selection) = SelectAndEditPrefix(terminal, edit, intermediate, query, backward: true);
+            ResizeRoundTrip(terminal, surface, width, true, _ => selection.CheckMatch(query));
+        });
+    }
+
+    private static void SelectionTracksFilledEarlyWrapMargins()
+    {
+        foreach (string query in new[] { "D", "界", "界D", "DD" })
+        foreach (bool intermediate in new[] { false, true })
+        foreach (string prefix in new[] { "e\u0301BC", "ABC", "界B" })
+        WithTerminal(4, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(prefix + "界DD"));
+            var (surface, selection) = SelectAndEditPrefix(terminal, "\x1b[1;1HABCX", intermediate, query, backward: true);
+            ResizeRoundTrip(terminal, surface, 9, true, _ =>
+            {
+                Equal(selection.Document, "ABCX界DD");
+                selection.CheckMatch(query);
+            });
+        });
+    }
+
+    private static void SelectionTracksCellsAfterPrefixEdits()
+    {
+        foreach (var (prefix, replacement) in new[]
+        {
+            ("ABC", "e\u0301"), ("ABC", "A\ufeff"), ("e\u0301BC", "A"), ("ABC", "界"),
+            ("ABC", "\x1b[1;3HC\ufeff"),
+        })
+        foreach (int columns in new[] { 3, 6 })
+        foreach (bool intermediate in new[] { false, true })
+        WithTerminal(columns, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(prefix + "DEF"));
+            var (surface, selection) = SelectAndEditPrefix(terminal, "\x1b[1;1H" + replacement, intermediate, "DEF");
+            foreach (int width in new[] { 4, columns })
+            {
+                terminal.Resize(width, 6);
+                surface.SetSnapshot(terminal.GetRows());
+                selection.CheckMatch("DEF");
+            }
+        });
+    }
+
+    private static void SelectionSurvivesEditedPrefixRetirement()
+    {
+        foreach (string replacement in new[] { "e\u0301", "界", "A\ufeff" })
+        foreach (int lines in new[] { 99, 98 })
+        foreach (bool intermediate in new[] { false, true })
+        WithTerminal(6, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCDEF"u8);
+            var (surface, selection) = SelectAndEditPrefix(terminal, "\x1b[1;1H" + replacement, intermediate, "DEF");
+            AdvanceHistory(terminal, lines);
+            terminal.Resize(3, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            selection.CheckMatch("DEF");
+        });
+    }
+
     private static void SelectionKeepsMarksAtWrapBoundaries()
     {
         foreach (var (text, query) in new[]
@@ -3330,6 +3646,28 @@ internal static partial class Program
             var (surface, provider) = LayoutTextProvider(terminal);
             var selection = new SelectionCheck(surface, provider, query);
             ResizeRoundTrip(terminal, surface, 3, true, _ => selection.CheckMatch(query));
+        });
+    }
+
+    private static void SelectionExcludesNewMarksAtEitherEdge()
+    {
+        foreach (string query in new[] { "ABC", "DEF" })
+        foreach (int width in new[] { 6, 3, 4 })
+        foreach (bool intermediate in new[] { false, true })
+        WithTerminal(6, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCDEF"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[1;4H\ufeff"u8);
+            if (intermediate)
+            {
+                surface.SetSnapshot(terminal.GetRows());
+                selection.CheckMatch(query);
+            }
+            terminal.Resize(width, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            selection.CheckMatch(query);
         });
     }
 
@@ -3855,15 +4193,18 @@ internal static partial class Program
 
         public string Document => provider.DocumentRange.GetText(-1);
 
-        public SelectionCheck(TerminalSurface surface, ITextProvider provider, string query)
+        private readonly bool backward;
+
+        public SelectionCheck(TerminalSurface surface, ITextProvider provider, string query, bool backward = false)
         {
             this.surface = surface;
             this.provider = provider;
+            this.backward = backward;
             original = Find(query);
             original.Select();
         }
 
-        private ITextRangeProvider Find(string query) => provider.DocumentRange.FindText(query, false, false)
+        private ITextRangeProvider Find(string query) => provider.DocumentRange.FindText(query, backward, false)
             ?? throw new InvalidOperationException($"Missing text [{query}].");
 
         public void CheckMatch(string query)

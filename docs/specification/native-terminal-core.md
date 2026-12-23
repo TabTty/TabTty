@@ -195,12 +195,18 @@ selection of a retired mark.
 
 Before changing the width, `tc_reflow_origins` reports where each retained
 continuation starts in its normal-screen logical line, including when that
-screen is parked. Each 24-byte entry contains the physical row ID, the
-preceding display column count and the preceding run length of format marks
-at that boundary, all as signed 64-bit integers. Include any retired prefix.
+screen is parked. Each 40-byte entry contains five signed 64-bit integers
+in order — the physical row ID, the preceding display column count, the
+preceding run length of format marks, the count from that run belonging
+to the boundary cell and the current logical line ID. Include any retired
+prefix. Use the cell count when mapping a mark at the start of a continuation.
 Query the entry count with zero capacity, then copy into caller-owned storage.
 Neither call exports a display snapshot or invalidates a prepared resize.
-Publish the mapping to holders of the old layout only when the resize commits.
+Publish the mapping to holders of the old layout when the normal page
+actually reflows. Bit 0 of `Effects.reserved0` reports that event, even if
+the same input parks the page again. While the alternate screen is active,
+hold one pending mapping across width changes. Discard it if the width
+returns to the parked page's width without a normal reflow.
 
 `tc_reflow_changes` uses the same count and copy convention. It reports edits
 since the last normal-screen reflow in row order. Report only continuations
@@ -255,9 +261,12 @@ has a new ID and starts at zero in both units.
 ## Terminal operations
 
 Receive and transmit use the session's selected encodings. Each SSH source
-keeps separate incomplete units and JIS state. Resize reflows normal content
-even when the alternate screen is active. Preserve row anchors, wide clusters
-and recording state through reflow. Switching screens, attaching an observer
+keeps separate incomplete units and JIS state. A width change reflows the
+active normal screen. While the alternate screen is active, resize clips
+its rows and leaves the normal screen parked. On return, reflow normal
+content only if the final width differs from the width at entry. Preserve
+row anchors, wide clusters and recording state through reflow.
+Switching screens, attaching an observer
 or pausing recording leaves the Rust session in place.
 
 Creation and resize accept 2–1,024 columns and 1–512 rows. Creation rejects
