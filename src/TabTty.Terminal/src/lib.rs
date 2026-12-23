@@ -84,6 +84,7 @@ enum CellOrigin {
     Ordinary,
     CoveredSpace,
     EditedGap,
+    DisplacedPadding,
     WideWrapStart,
     EmptyWrapStart,
     ErasedWrapEnd,

@@ -1704,6 +1704,76 @@ fn a_format_at_a_wrap_inside_an_intact_tab_preserves_the_tab() {
 }
 
 #[test]
+fn displaced_padding_does_not_shorten_an_independent_erased_gap() {
+    for widths in [&[][..], &[8, 4, 9], &[3, 6, 7], &[3, 2, 9, 4]] {
+        let session = Session::all(6, 3);
+        session.receive_text("AAAAAAAAAAAAA\x1b[H\x1b[2J界".as_bytes(),
+            "AAAAAAAAAAAAA!![[CUP]]!!!![[ED:2]]!!界");
+        effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+        session.receive_text("\x1b[2;2H界\r\x1b[2@\x1b[3;1H ".as_bytes(),
+            "!![[CUP:2;2]]!!界\r!![[ICH:2]]!!!![[CUP:3;1]]!! ");
+        effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+        session.receive_text("\x1b[2;1H\x1b[2P\u{feff}".as_bytes(),
+            "!![[CUP:2;1]]!!!![[DCH:2]]!!\u{feff}");
+        for &width in widths {
+            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        }
+        session.display.assert_history_lines(&["界      \u{feff}"], format_args!("widths={widths:?}"));
+        session.stop("界      \u{feff}");
+    }
+}
+
+#[test]
+fn insertion_before_an_erased_row_preserves_the_gap_to_a_format_mark() {
+    for columns in [4, 6] {
+        let width = columns as usize;
+        let prefix = "A".repeat(3 * width + 1);
+        let expected = format!("{} {}{}\u{feff}", "A".repeat(width), "A".repeat(width - 1), " ".repeat(width));
+        for widths in [&[][..], &[2], &[2, columns], &[3, columns]] {
+            let session = Session::all(columns, 3);
+            session.receive_text(format!("{prefix}\x1b[2;1H\x1b[K\x1b[H\x1b[@\x1b[3;1H\x1b[X\u{feff}").as_bytes(),
+                &format!("{prefix}!![[CUP:2;1]]!!!![[EL]]!!!![[CUP]]!!!![[ICH]]!!!![[CUP:3;1]]!!!![[ECH]]!!\u{feff}"));
+            for &width in widths {
+                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+            }
+            session.display.assert_history_lines(&[&expected], format_args!("columns={columns} widths={widths:?}"));
+            session.stop(&expected);
+        }
+    }
+}
+
+#[test]
+fn rejoining_erased_wide_wraps_does_not_record_display_padding() {
+    for (color, marker) in ERASE_BACKGROUNDS {
+        for (columns, restored_spaces) in [(5, 6), (6, 8)] {
+            let shifted = format!("{}\u{feff}", " ".repeat(restored_spaces));
+            for (input, text, expected) in [
+                ("\u{feff}", "\u{feff}", "\u{feff}"),
+                ("\t", "\t", "\t"),
+                ("X\u{feff}\r\x1b[P", "X\u{feff}\r!![[DCH]]!!", shifted.as_str()),
+            ] {
+                for widths in [&[][..], &[12], &[6, 2], &[6], &[4], &[12, 2], &[3, 5, 12, 2]] {
+                    let session = Session::all(columns, 3);
+                    let prefix = "A".repeat(3 * columns as usize + 1);
+                    session.receive_text(format!("{prefix}{color}\x1b[2J").as_bytes(),
+                        &format!("{prefix}{marker}!![[ED:2]]!!"));
+                    let wide = columns + 1;
+                    effects::assert_empty(&session.display.prepare_resize(wide, 3).apply(0));
+                    session.receive_text(format!("\x1b[1;{wide}H界\r\x1b[J").as_bytes(),
+                        &format!("!![[CUP:1;{wide}]]!!界\r!![[ED]]!!"));
+                    effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+                    session.receive_text(format!("\x1b[3;1H{input}").as_bytes(), &format!("!![[CUP:3;1]]!!{text}"));
+                    for &width in widths {
+                        effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                    }
+                    session.stop(&format!("{}{expected}", "A".repeat(columns as usize)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_mark_after_a_received_space_keeps_the_blank_continuation() {
     for widths in [&[][..], &[2], &[2, 7, 3]] {
         let session = Session::all(6, 3);

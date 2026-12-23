@@ -1341,7 +1341,13 @@ impl Row {
             // An insertion in the body can displace the last glyph entirely.
             // The inserted columns still position the fragment during reflow.
             let mut inserted = CellView::blank(style);
-            if shifts_text { inserted.origin = CellOrigin::EditedGap; }
+            if shifts_text {
+                // Record what the insertion displaced before clipping it.
+                // Losing a glyph leaves the next wrap's gap independent.
+                inserted.origin = if unpositioned_tail && self.cells.iter().skip(columns).any(|cell| cell.blank.display_only()) {
+                    CellOrigin::DisplacedPadding
+                } else { CellOrigin::EditedGap };
+            }
             self.cells[start..start + count].fill(inserted);
             self.shift_column_index(start..start, count);
             clipped_wide = self.clip_cells(columns, style);

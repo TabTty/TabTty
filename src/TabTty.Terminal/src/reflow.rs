@@ -110,6 +110,7 @@ struct Builder<'a> {
     next: usize,
     content_columns: usize,
     retain_erased_rows: bool,
+    padding_shift_row: Option<usize>,
     erased_wrap_end: bool,
     cursors: [Option<CursorProjection>; 2],
 }
@@ -139,6 +140,7 @@ impl<'a> Builder<'a> {
             next: 0,
             content_columns: 0,
             retain_erased_rows: false,
+            padding_shift_row: None,
             erased_wrap_end: false,
             // A cursor can keep an empty continuation visible. Include it
             // in the capacity preview as well as the actual layout.
@@ -152,6 +154,7 @@ impl<'a> Builder<'a> {
 
     fn start_line(&mut self, first: &Row, source_start: usize) {
         if self.preview.is_some() { return; }
+        self.padding_shift_row = None;
         self.current = Row::new(first.id, self.columns);
         if source_start == 0 {
             self.current.logical = first.logical;
@@ -210,6 +213,7 @@ impl<'a> Builder<'a> {
             if preview.run.count > MAX_FORMATS_PER_COLUMN { return Err(RESOURCE); }
             return Ok(());
         }
+        self.padding_shift_row = None;
         // A positioned mark at the projected row's start still owns its
         // earlier columns. Preserve that origin through a local ICH/DCH pair.
         let flags = if column == 0 && flags & POSITIONED_FORMAT != 0 { flags | PROJECTED_FORMAT_ANCHOR }
@@ -270,14 +274,10 @@ impl<'a> Builder<'a> {
             }
         }
         let RowEnds { text: text_end, with_tabs: live_end, with_wrap } = row.ends();
-        // A projected mark can end the recorded fragment before the
-        // physical margin. Its trailing display slots must stay outside
-        // the gap that positions a tab on the next fragment.
-        let projected_margin = row.soft && row.state & PROJECTED_ERASE != 0
-            && row.format_views().last().is_some_and(|mark| mark.column as usize == with_wrap);
+        let has_following_input = continues || display_before_format;
         // A surviving tab or format still consumes the restored gap if the
         // glyph which exposed it was subsequently deleted.
-        let restored = row.restored_wrap && (continues || display_before_format);
+        let restored = row.restored_wrap && has_following_input;
         let content_end = if row.soft && (!display_before_format || restored) { with_wrap } else { live_end };
         // A wide glyph can wrap over an occupied margin. Even after an edit
         // removes that cell, a positioned continuation owns the recorded gap.
@@ -488,11 +488,10 @@ impl<'a> Builder<'a> {
                 }
                 if past_wrap { target.blank.remember_wrap(); }
                 target.blank.set_display_only(display_only && !interior);
-                // ED can leave a whole soft wrap solely for cursor placement.
-                // Keep those columns distinct from the gap before a later mark
-                // even if both intervals now share a physical row.
-                if (row.erased_wrap() || projected_margin && display_only)
-                    && (continues || display_before_format) && column >= with_wrap {
+                // The source recording ends at with_wrap. Any remaining
+                // columns only position the cursor, even if this fragment
+                // rejoins a later tab or mark on the same physical row.
+                if has_following_input && column >= with_wrap {
                     target.blank.remember_erased_wrap_padding();
                 }
                 if target.blank.erased_wrap_padding() {
@@ -538,12 +537,23 @@ impl<'a> Builder<'a> {
                     && !cell.anchors_wrap_padding && row.text(cell) == [32];
             }
             self.next = next_column;
-            // Erased wrap boundaries preserve cursor geometry only.
-            // They must not extend the logical line with synthetic spaces.
-            if !continues && column >= history_end && column >= live_end
+            // A shift can displace the projected suffix up to the first
+            // mark. Only a contiguous run of projected cells can continue
+            // that suffix onto another source row.
+            if cell.origin == CellOrigin::DisplacedPadding {
+                self.padding_shift_row = Some(source_row);
+            } else if self.padding_shift_row.is_some_and(|start| {
+                (source_row != start && !cell.blank.display_only())
+                    || tabs.first().is_some_and(|tab| usize::from(tab.start) <= column)
+            }) {
+                self.padding_shift_row = None;
+            }
+            let overlaps_insertion = self.padding_shift_row.is_some() && cell.blank.display_only();
+            let recorded_gap = has_following_input && column < with_wrap && !overlaps_insertion;
+            if !has_following_input && column >= history_end && column >= live_end
                 && (keep_end || row.erased_wrap() || self.erased_wrap_end) {
                 self.current.state |= ERASED_WRAP;
-            } else if column < history_end || interior || !display_only && column < content_end {
+            } else if column < history_end || interior || recorded_gap || !display_only && column < content_end {
                 self.content_columns = self.next;
             }
         }
@@ -552,7 +562,7 @@ impl<'a> Builder<'a> {
         }
         // An empty continuation does not displace the paint at the end of
         // this fragment. A later glyph or format still owns its position.
-        if self.preview.is_none() && !continues && !display_before_format && columns < row.cells.len() {
+        if self.preview.is_none() && !has_following_input && columns < row.cells.len() {
             let tail = &row.cells[columns..];
             let visible = &tail[..tail.len().min(self.columns - self.next)];
             if let Some(last) = visible.iter().rposition(|cell| cell.background != 0) {
