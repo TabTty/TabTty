@@ -102,7 +102,10 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
             {
                 var start = updated.MapMatchFrom(old, before with { EndRow = before.StartRow, EndOffset = before.StartOffset });
                 var end = updated.MapMatchFrom(old, before with { StartRow = before.EndRow, StartOffset = before.EndOffset });
-                range.First = start is { } a ? new Endpoint(next.At(a.StartRow, a.StartOffset)) : default;
+                // If one endpoint disappeared, collapse at the survivor.
+                // A missing start must not select the whole document prefix.
+                var survivor = start ?? end;
+                range.First = survivor is { } a ? new Endpoint(next.At(a.StartRow, a.StartOffset)) : default;
                 range.Last = end is { } b ? new Endpoint(next.At(b.EndRow, b.EndOffset)) : range.First;
                 if (range.End.CompareTo(range.Start) < 0) range.Last = range.First;
             }

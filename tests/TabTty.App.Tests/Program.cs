@@ -2865,6 +2865,8 @@ internal static partial class Program
         Console.WriteLine("PASS SelectionSurvivesMarksInsideWideCells");
         CheckCaretAcrossReflow(4, "ABC界\x1b[1;2H\x1b[J\x1b[1;4H");
         CheckCaretAcrossReflow(3, "AB界界\x1b[1;2H\x1b[J\x1b[1;3H");
+        CaretKeepsTheOutgoingSideOfAnEmptyWrap();
+        Console.WriteLine("PASS CaretKeepsTheOutgoingSideOfAnEmptyWrap");
         Console.WriteLine("PASS CaretInErasedEarlyWrapGap");
         SelectionFollowsShortenedWrap();
         Console.WriteLine("PASS SelectionFollowsShortenedWrap");
@@ -3153,6 +3155,24 @@ internal static partial class Program
             {
                 CheckCaret(held, provider, $"after replacing a wide glyph at width {width}");
             });
+        });
+    }
+
+    private static void CaretKeepsTheOutgoingSideOfAnEmptyWrap()
+    {
+        foreach (var (width, input, final) in new[]
+        {
+            (2, "ABC界\x1b[1;2H\x1b[J\x1b[2;2H", 3),
+            (4, "ABCDEFG界\x1b[2;1H\x1b[J\x1b[2;4H", 7)
+        })
+        WithTerminal(width, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var held = provider.GetSelection().Single();
+            terminal.Resize(final, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            CheckCaret(held, provider, $"after widening an empty wrap from {width} to {final}");
         });
     }
 

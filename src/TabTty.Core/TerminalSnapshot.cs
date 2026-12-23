@@ -332,6 +332,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
 
     internal WrapAffinity AffinityAt(int row, int offset, bool end, int? column = null)
     {
+        bool margin = column is > 0 && column == rows[row].DisplayWrapColumns && rows[row].SoftWrapToNext;
         if (rows[row].Text.Length != 0)
         {
             if (column is int cursor && offset == rows[row].Text.Length)
@@ -339,12 +340,11 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                 // The outgoing margin stays on the preceding row at an
                 // exact fit, even if an erase left a gap before it.
                 int textEnd = ColumnRange(row, 0, offset).End;
-                bool margin = cursor == rows[row].DisplayWrapColumns && rows[row].SoftWrapToNext;
                 return new(margin, Math.Max(0, cursor - textEnd));
             }
             return new(offset != 0 && (end || offset == rows[row].Text.Length), null);
         }
-        return new(false, GapBeforeEmptyRow(row) + column.GetValueOrDefault());
+        return new(margin, GapBeforeEmptyRow(row) + column.GetValueOrDefault());
     }
 
     private long GapBeforeEmptyRow(int row)
