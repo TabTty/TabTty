@@ -281,9 +281,9 @@ impl<'a> Builder<'a> {
         let content_end = if row.soft && (!display_before_format || restored) { with_wrap } else { live_end };
         // A wide glyph can wrap over an occupied margin. Even after an edit
         // removes that cell, a positioned continuation owns the recorded gap.
-        let wide_wrap = row.state & WIDE_WRAP != 0;
+        let wide_wrap = row.wide_wrap();
         let projected_continuation = wide_wrap && following.is_some_and(|next|
-            next.state & ERASED_WRAP != 0 || !next.has_live_graphic());
+            next.has_erased_margin() || !next.has_live_graphic());
         let interior_end = if row.erased_wrap() || restored || wide_wrap && continues {
             content_end
         } else {
@@ -370,7 +370,7 @@ impl<'a> Builder<'a> {
                 // A cleared wide continuation can straddle a new boundary.
                 // Leave its gap available to new input on either fragment.
                 let split_gap = previous.is_some_and(|prior| prior.wraps_wide_glyph(self.source_columns))
-                    && row.state & ERASED_WRAP != 0
+                    && row.has_erased_margin()
                     && self.content_columns < self.next;
                 if split_gap { self.current.state |= ERASED_WRAP; }
                 self.finish(true);

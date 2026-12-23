@@ -641,8 +641,10 @@ impl Row {
         })
     }
 
+    fn wide_wrap(&self) -> bool { self.state & WIDE_WRAP != 0 }
+
     fn wraps_wide_glyph(&self, columns: usize) -> bool {
-        self.state & WIDE_WRAP != 0 || usize::from(self.display_wrap_columns) + 1 == columns
+        self.wide_wrap() || usize::from(self.display_wrap_columns) + 1 == columns
     }
 
     fn anchors_following_format(&self, origin: FormatOrigin, columns: usize) -> bool {
@@ -2091,8 +2093,10 @@ impl Row {
         self.invalidate();
     }
 
+    fn has_erased_margin(&self) -> bool { self.state & ERASED_WRAP != 0 }
+
     fn erased_wrap(&self) -> bool {
-        self.soft && self.state & ERASED_WRAP != 0
+        self.soft && self.has_erased_margin()
     }
 
     fn erase_wrap_suffix(&mut self, erase_following: bool) {
@@ -4377,18 +4381,18 @@ impl Model {
         }
         self.use_rows_through(bottom);
         let count = count.min(bottom - top + 1);
+        let removed = displaced_rows(top, bottom, count, down);
         if normal && (shift == RowShift::Scroll || archives_rows) && self.recording_terminal() {
             let archived = self.history.len();
             let displaced = if archives_rows {
                 0..(archived + Row::used_rows(&self.screen) + count).saturating_sub(self.retained)
             } else {
-                let rows = displaced_rows(top, bottom, count, down);
-                archived + rows.start..archived + rows.end
+                archived + removed.start..archived + removed.end
             };
             self.before_terminal_displacement(displaced, archives_rows, None);
         }
         if !archives_rows {
-            let edges = RowShiftEdges::before_shift(top, bottom, count, down, shift, |row| self.screen[row].soft);
+            let edges = RowShiftEdges::before_shift(top, bottom, removed, down, shift, |row| self.screen[row].soft);
             let stamp = self.content_stamp;
             if edges.cut_above && (top != 0 || normal && !self.history.is_empty()) {
                 let preceding = self.history.len() + top - 1;
@@ -6138,10 +6142,9 @@ struct RowShiftEdges {
 }
 
 impl RowShiftEdges {
-    fn before_shift(top: usize, bottom: usize, count: usize, down: bool, shift: RowShift,
+    fn before_shift(top: usize, bottom: usize, removed: Range<usize>, down: bool, shift: RowShift,
         soft: impl FnMut(usize) -> bool) -> Self
     {
-        let removed = displaced_rows(top, bottom, count, down);
         let count = removed.len();
         let keeps_rows = count < bottom - top + 1;
         let continues_through = (keeps_rows || shift == RowShift::Wrap) && removed.into_iter().all(soft);
