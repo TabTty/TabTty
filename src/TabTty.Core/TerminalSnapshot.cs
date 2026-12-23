@@ -332,16 +332,16 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
 
     internal WrapAffinity AffinityAt(int row, int offset, bool end, int? column = null)
     {
-        // A caret at the outgoing margin belongs to this row, even when
-        // narrowing the page projects it past the last painted cell.
-        if (column is > 0 && column == rows[row].DisplayWrapColumns &&
-            rows[row].SoftWrapToNext && offset == rows[row].Text.Length)
-            return new(true, null);
         if (rows[row].Text.Length != 0)
         {
-            // At the text end a caret can still be in the erased suffix.
             if (column is int cursor && offset == rows[row].Text.Length)
-                return new(false, Math.Max(0, cursor - ColumnRange(row, 0, offset).End));
+            {
+                // The outgoing margin stays on the preceding row at an
+                // exact fit, even if an erase left a gap before it.
+                int textEnd = ColumnRange(row, 0, offset).End;
+                bool margin = cursor == rows[row].DisplayWrapColumns && rows[row].SoftWrapToNext;
+                return new(margin, Math.Max(0, cursor - textEnd));
+            }
             return new(offset != 0 && (end || offset == rows[row].Text.Length), null);
         }
         return new(false, GapBeforeEmptyRow(row) + column.GetValueOrDefault());
@@ -402,7 +402,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                     // Stay before any spaces received on this continuation.
                     if (this[newRow].Length != 0) return AffinityAt(newRow, 0, end: false);
                     long column = gap - previous.GapBeforeEmptyRow(oldRow);
-                    return new(false, GapBeforeEmptyRow(newRow) + Math.Max(0, column));
+                    return affinity with { EmptyColumns = GapBeforeEmptyRow(newRow) + Math.Max(0, column) };
                 }
                 var left = Refresh(startAffinity, match.StartRow, candidate.StartRow);
                 var right = caret && startAffinity == endAffinity ? left
@@ -477,13 +477,13 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                 relative -= remaining;
                 for (int i = source - 1; remaining > 0 && i >= row; i--)
                 {
-                    int end = previous[i].Length;
-                    int count = (int)Math.Min(remaining, end);
-                    var span = previous.ColumnRange(i, end - count, end);
+                    int length = previous[i].Length;
+                    int count = (int)Math.Min(remaining, length);
+                    var span = previous.ColumnRange(i, length - count, length);
                     columns += span.End - span.Start;
                     remaining -= count;
                 }
-                affinity = new(false, columns);
+                affinity = affinity with { EmptyColumns = columns };
             }
         }
         while (relative >= 0)
@@ -499,10 +499,11 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                     relative++;
                     remaining--;
                 }
-                affinity = new(false, remaining);
+                affinity = affinity with { EmptyColumns = remaining };
             }
             if (target + 1 >= TextRowCount || rows[target + 1].LogicalId != line ||
-                relative < this[target].Length || affinity.Trailing && relative == this[target].Length) break;
+                relative < this[target].Length ||
+                affinity.Trailing && affinity.EmptyColumns is not > 0 && relative == this[target].Length) break;
             if (relative == rows[target].Text.Length && affinity.EmptyColumns is { } gap)
             {
                 if (gap > 0 && this[target + 1].StartsWith(' '))
@@ -512,9 +513,10 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                     continue;
                 }
                 long distance = gap + ColumnRange(target, 0, (int)relative).End;
-                while (distance >= rows[target].DisplayWrapColumns && target + 1 < TextRowCount &&
-                    rows[target + 1].LogicalId == line)
+                while (target + 1 < TextRowCount && rows[target + 1].LogicalId == line &&
+                    distance >= rows[target].DisplayWrapColumns)
                 {
+                    if (affinity.Trailing && distance == rows[target].DisplayWrapColumns) break;
                     distance -= rows[target].DisplayWrapColumns;
                     relative = 0;
                     target++;

@@ -2863,6 +2863,9 @@ internal static partial class Program
         Console.WriteLine("PASS ShorteningRowsInvalidatesStaleSelectionEndpoints");
         SelectionSurvivesMarksInsideWideCells();
         Console.WriteLine("PASS SelectionSurvivesMarksInsideWideCells");
+        CheckCaretAcrossReflow(4, "ABC界\x1b[1;2H\x1b[J\x1b[1;4H");
+        CheckCaretAcrossReflow(3, "AB界界\x1b[1;2H\x1b[J\x1b[1;3H");
+        Console.WriteLine("PASS CaretInErasedEarlyWrapGap");
         NewlyReceivedMarksCannotInheritARetiredSelection();
         Console.WriteLine("PASS NewlyReceivedMarksCannotInheritARetiredSelection");
         ReplacingWideGlyphUpdatesCaretAffinity();
