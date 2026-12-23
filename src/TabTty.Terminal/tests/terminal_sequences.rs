@@ -2194,6 +2194,16 @@ fn normal_reflow_is_reported_once_when_the_parked_page_returns() {
     }
 }
 
+fn single_reflow_origin(display: &Handle) -> ReflowOrigin {
+    let mut count = 0;
+    let mut entry = MaybeUninit::uninit();
+    assert_eq!(unsafe { tc_reflow_origins(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
+    assert_eq!(count, 1);
+    assert_eq!(unsafe { tc_reflow_origins(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
+    assert_eq!(count, 1);
+    unsafe { entry.assume_init() }
+}
+
 fn single_reflow_change(display: &Handle) -> ReflowChange {
     let mut count = 0;
     let mut entry = MaybeUninit::uninit();
@@ -2273,15 +2283,7 @@ fn reflow_origins_measure_edits_before_the_next_snapshot() {
         let continuation = unsafe { (*snapshot.rows.add(1)).id };
         effects::assert_empty(&display.feed(0, edit.as_bytes(), 0, b""));
         let resize = display.prepare_resize(8, 6);
-        let mut count = 0;
-        let mut origin = MaybeUninit::uninit();
-        let origin = unsafe {
-            assert_eq!(tc_reflow_origins(display.0, std::ptr::null_mut(), 0, &mut count), 0);
-            assert_eq!(count, 1);
-            assert_eq!(tc_reflow_origins(display.0, origin.as_mut_ptr(), 1, &mut count), 0);
-            assert_eq!(count, 1);
-            origin.assume_init()
-        };
+        let origin = single_reflow_origin(&display);
         assert_eq!(origin.row_id, continuation);
         assert_eq!(origin.cell_marks, cell_marks);
         assert_eq!((origin.columns, origin.trailing_marks), (columns, marks), "{before:?}");

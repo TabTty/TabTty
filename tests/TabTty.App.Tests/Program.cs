@@ -2880,6 +2880,8 @@ internal static partial class Program
         Console.WriteLine("PASS SelectionTracksEditedWideWraps");
         SelectionFollowsShortenedWrap();
         Console.WriteLine("PASS SelectionFollowsShortenedWrap");
+        LaterResizesDoNotChangeQueuedSelections();
+        Console.WriteLine("PASS LaterResizesDoNotChangeQueuedSelections");
         AlternateResizeKeepsOnlySurvivingCells();
         Console.WriteLine("PASS AlternateResizeKeepsOnlySurvivingCells");
         SelectionTracksEditsBetweenResizes();
@@ -2971,6 +2973,13 @@ internal static partial class Program
         return (surface, provider);
     }
 
+    private static (TerminalSurface Surface, ITextProvider Provider, ITextRangeProvider Held)
+        LayoutWithCaret(TerminalOutput terminal)
+    {
+        var (surface, provider) = LayoutTextProvider(terminal);
+        return (surface, provider, provider.GetSelection().Single());
+    }
+
     private static void RetainedUnitsExcludeAppendedText()
     {
         foreach (string update in new[] { "Z", "\r\nZ", "\x1b[2;1HZ" })
@@ -3004,8 +3013,7 @@ internal static partial class Program
         WithTerminal(3, 6, terminal =>
         {
             terminal.Receive(TerminalReceiveSource.Data, "AAAAAAA\x1b[2;1H\x1b[J"u8);
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.GetSelection().Single();
+            var (surface, provider, held) = LayoutWithCaret(terminal);
             var empty = provider.GetVisibleRanges().Skip(1).ToArray();
             foreach (int width in widths)
             {
@@ -3188,8 +3196,7 @@ internal static partial class Program
         {
             string move = $"\x1b[1;{column}H";
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(before + move));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.GetSelection().Single();
+            var (surface, provider, held) = LayoutWithCaret(terminal);
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("\x1b[H" + after + move));
             if (intermediate) surface.SetSnapshot(terminal.GetRows());
             ResizeRoundTrip(terminal, surface, 2, true, width =>
@@ -3209,8 +3216,7 @@ internal static partial class Program
         WithTerminal(width, 6, terminal =>
         {
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.GetSelection().Single();
+            var (surface, provider, held) = LayoutWithCaret(terminal);
             terminal.Resize(final, 6);
             surface.SetSnapshot(terminal.GetRows());
             CheckCaret(held, provider, $"after widening an empty wrap from {width} to {final}");
@@ -3224,8 +3230,7 @@ internal static partial class Program
         {
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(
                 "ABC界\x1b[2;1H" + marks + "\x1b[1;4H"));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.GetSelection().Single();
+            var (surface, provider, held) = LayoutWithCaret(terminal);
             terminal.Resize(5, 6);
             surface.SetSnapshot(terminal.GetRows());
             CheckCaret(held, provider, "after joining a wrap with leading marks");
@@ -3240,8 +3245,7 @@ internal static partial class Program
         WithTerminal(columns, 6, terminal =>
         {
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.GetSelection().Single();
+            var (surface, provider, held) = LayoutWithCaret(terminal);
             ResizeRoundTrip(terminal, surface, 2, intermediate, width =>
             {
                 CheckCaret(held, provider, $"after {input} at {columns} -> {width}, intermediate={intermediate}");
@@ -3266,8 +3270,7 @@ internal static partial class Program
         WithTerminal(10, 6, terminal =>
         {
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.GetSelection().Single();
+            var (surface, provider, held) = LayoutWithCaret(terminal);
             ResizeRoundTrip(terminal, surface, width, true, _ =>
             {
                 var live = provider.GetSelection().Single();
@@ -3357,6 +3360,28 @@ internal static partial class Program
                 Equal(selection.Document, "ABY界" + suffix);
                 selection.CheckMatch("Z");
             });
+        });
+    }
+
+    private static void LaterResizesDoNotChangeQueuedSelections()
+    {
+        WithTerminal(8, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCD"u8);
+            var before = terminal.GetRows();
+            var (surface, provider) = CreateTextProvider(before);
+            var selection = new SelectionCheck(surface, provider, "B");
+            terminal.Receive(TerminalReceiveSource.Data, "EF"u8);
+            var queued = terminal.GetRows();
+            var match = new TerminalMatch(0, 1, 0, 2);
+            foreach (int width in new[] { 8, 4, 8 })
+            {
+                terminal.Resize(width, 6);
+                if (queued.MapMatchFrom(before, match) != match)
+                    throw new InvalidOperationException($"Queued selection changed at width {width}.");
+            }
+            surface.SetSnapshot(queued);
+            selection.CheckMatch("B");
         });
     }
 
@@ -3760,8 +3785,7 @@ internal static partial class Program
         {
             string input = $"AAAAA\x1b[1;{column}H\x1b[J" + (column == 4 ? "" : "\x1b[4G");
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.GetSelection().Single();
+            var (surface, provider, held) = LayoutWithCaret(terminal);
             terminal.Resize(3, 6);
             surface.SetSnapshot(terminal.GetRows());
             var live = provider.GetSelection().Single();
@@ -3880,8 +3904,7 @@ internal static partial class Program
         WithTerminal(3, 6, terminal =>
         {
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.GetSelection().Single();
+            var (surface, provider, held) = LayoutWithCaret(terminal);
             ITextRangeProvider? narrow = null;
             ResizeRoundTrip(terminal, surface, via, intermediate, width =>
             {
@@ -3911,8 +3934,7 @@ internal static partial class Program
         WithTerminal(3, 6, terminal =>
         {
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input + "\x1b[J\x1b[2;2H"));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var held = provider.GetSelection().Single();
+            var (surface, provider, held) = LayoutWithCaret(terminal);
             terminal.Resize(4, 6);
             surface.SetSnapshot(terminal.GetRows());
             var live = provider.GetSelection().Single();
