@@ -666,33 +666,12 @@ pub(super) fn format_capacity(model: &Model, screen: &VecDeque<Row>) -> Result<u
     Ok(MAX_FORMATS_PER_COLUMN - maximum)
 }
 
-// An empty continuation reserves a row for the wrap and saved positions.
-// On a row with content the columns beyond its extent can retain page paint.
-fn unused_start(row: &Row, continuation: bool, columns: usize) -> usize {
-    if !row.used() { return 0; }
-    // Wrap geometry and inserted blanks can anchor a cursor without
-    // occupying the tail of a painted row. Reserve empty continuations.
-    let end = row.ends().with_tabs;
-    if end == 0 && continuation { columns } else { end }
-}
-
 struct PagePaint {
     start: usize,
     // Only the colored part needs cell storage. Default erases beyond
     // that boundary are tracked by the row's column index alone.
     colored_end: usize,
     end: usize,
-}
-
-fn painted_tail(row: &Row, continuation: bool, columns: usize) -> Option<PagePaint> {
-    let erased = row.sparse.as_ref().map_or(0, |bits| usize::from(bits.erased_background.end()));
-    let stored = columns.min(row.cells.len());
-    if erased == 0 && (stored == 0 || row.cells[stored - 1].width != 0) { return None; }
-    let start = unused_start(row, continuation, columns);
-    let colored_end = (start..stored).rfind(|&column| row.cells[column].background != 0)
-        .map_or(0, |column| column + 1);
-    let end = colored_end.max(erased.min(columns));
-    (start < end).then_some(PagePaint { start, colored_end, end })
 }
 
 impl Row {
@@ -703,8 +682,27 @@ impl Row {
         self.recorded_wrap_padding.end = column as u16 + 1;
     }
 
+    // Wrap geometry and inserted blanks can anchor a cursor without
+    // occupying the painted tail. An empty continuation reserves the row.
+    fn unused_start(&self, continuation: bool, columns: usize) -> usize {
+        if !self.used() { return 0; }
+        let end = self.ends().with_tabs;
+        if end == 0 && continuation { columns } else { end }
+    }
+
+    fn painted_tail(&self, continuation: bool, columns: usize) -> Option<PagePaint> {
+        let erased = self.sparse.as_ref().map_or(0, |bits| usize::from(bits.erased_background.end()));
+        let stored = columns.min(self.cells.len());
+        if erased == 0 && (stored == 0 || self.cells[stored - 1].width != 0) { return None; }
+        let start = self.unused_start(continuation, columns);
+        let colored_end = (start..stored).rfind(|&column| self.cells[column].background != 0)
+            .map_or(0, |column| column + 1);
+        let end = colored_end.max(erased.min(columns));
+        (start < end).then_some(PagePaint { start, colored_end, end })
+    }
+
     fn retain_background(&mut self, source: &Row, continuation: bool, columns: usize, paint: PagePaint) {
-        let start = paint.start.max(unused_start(self, continuation, columns));
+        let start = paint.start.max(self.unused_start(continuation, columns));
         if start >= paint.end { return; }
         if self.cells.len() < paint.colored_end {
             self.cells.reserve_exact(paint.colored_end - self.cells.len());
@@ -731,7 +729,7 @@ pub(super) fn retain_page_background(
     old: &VecDeque<Row>, screen: &mut VecDeque<Row>, columns: usize, rows: usize,
 ) {
     for (index, row) in old.iter().take(rows).enumerate() {
-        let Some(paint) = painted_tail(row, index > 0 && old[index - 1].soft, columns) else { continue };
+        let Some(paint) = row.painted_tail(index > 0 && old[index - 1].soft, columns) else { continue };
         while screen.len() <= index {
             screen.push_back(Row::new(next_row_id(), 0).into_page_mask());
         }
@@ -744,7 +742,7 @@ pub(super) fn retain_page_background(
 pub(super) fn height_background_growth(screen: &VecDeque<Row>, placement: HeightPlacement) -> u64 {
     if !placement.moves_rows() { return 0; }
     screen.iter().take(placement.visible).enumerate().map(|(index, row)| {
-        let Some(paint) = painted_tail(row, index > 0 && screen[index - 1].soft, MAX_COLUMNS)
+        let Some(paint) = row.painted_tail(index > 0 && screen[index - 1].soft, MAX_COLUMNS)
             else { return 0 };
         // Avoid traversing history to predict the capacity of returning rows.
         let target = (index + placement.into_history).checked_sub(placement.returned)
@@ -765,7 +763,7 @@ pub(super) fn retain_height_background(screen: &mut VecDeque<Row>, placement: He
         let index = if placement.returned == 0 { count - 1 - step } else { step };
         let from = index + placement.returned;
         let to = index + placement.into_history;
-        let Some(paint) = painted_tail(&screen[from], index > 0 && screen[from - 1].soft, columns)
+        let Some(paint) = screen[from].painted_tail(index > 0 && screen[from - 1].soft, columns)
             else { continue };
         let continuation = index > 0 && screen[to - 1].soft;
         let [source, target] = screen.make_contiguous().get_disjoint_mut([from, to]).unwrap();
