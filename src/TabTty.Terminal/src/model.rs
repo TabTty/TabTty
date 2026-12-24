@@ -289,6 +289,8 @@ struct Row {
     // Physical extent of a reflowed fragment, including unrecorded margin cells.
     display_wrap_columns: u16,
     split_cut: u16,
+    clip_columns: u16,
+    clip_text_end: u16,
     // A later write made the full erased wrap part of the recorded gap.
     restored_wrap: bool,
     recorded_wrap_padding: Range<u16>,
@@ -621,6 +623,8 @@ impl Row {
             wrapped_columns: 0,
             display_wrap_columns: 0,
             split_cut: 0,
+            clip_columns: 0,
+            clip_text_end: 0,
             restored_wrap: false,
             recorded_wrap_padding: 0..0,
             promoted_padding: false,
@@ -3557,6 +3561,12 @@ impl Model {
             row.retain_formats(|mark| mark.column as usize <= columns);
             row.soft = false;
             row.wrapped_columns = 0;
+            // An intact trailing tab no longer contributes display spaces
+            // once the glyph it positioned has been clipped.
+            if columns < old_columns && (row.clip_columns == 0 || columns <= usize::from(row.clip_columns)) {
+                row.clip_columns = columns as u16;
+                row.clip_text_end = row.text_end().max(row.displayed_tab_extent()).min(columns) as u16;
+            }
             row.invalidate();
         }
         let cursor_clipped = self.cursor_row >= rows || self.column >= columns;
@@ -5158,6 +5168,8 @@ impl Model {
             row.prepare_position(&mut previous);
             self.view_rows.push(view(row));
             row.split_cut = 0;
+            row.clip_columns = 0;
+            row.clip_text_end = 0;
             owned += row.bytes() as u64;
         }
         owned += (self.view_rows.capacity() * size_of::<RowView>()) as u64;
@@ -5598,6 +5610,7 @@ impl Drop for Model {
     }
 }
 fn view(r: &Row) -> RowView {
+    const _: () = assert!(MAX_COLUMNS <= u16::MAX as usize);
     RowView {
         id: r.id,
         logical_id: r.logical.id,
@@ -5608,12 +5621,14 @@ fn view(r: &Row) -> RowView {
         cell_text: r.arena.as_ptr(),
         positions: r.positions.as_ptr(),
         position_count: r.positions.len() as u32,
-        cell_count: r.cells.len() as u32,
+        cell_count: r.cells.len() as u16,
         text_length: r.plain.len() as u32,
         cell_text_length: r.arena.len() as u32,
-        soft_wrap: u16::from(r.soft),
+        soft_wrap: u8::from(r.soft),
         split_cut: r.split_cut,
-        display_only: u16::from(!r.used()),
+        clip_columns: r.clip_columns,
+        clip_text_end: r.clip_text_end,
+        display_only: u8::from(!r.used()),
         display_wrap_columns: r.display_wrap_columns,
     }
 }

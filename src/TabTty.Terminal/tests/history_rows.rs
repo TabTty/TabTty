@@ -488,7 +488,7 @@ fn styled_trailing_cells_do_not_increase_retained_snapshot_positions() {
         let view = h.snapshot();
         assert_eq!(view.row_count, rows as u32);
         for row in unsafe { slice::from_raw_parts(view.rows, view.row_count as usize) } {
-            assert_eq!(row.cell_count, columns as u32);
+            assert_eq!(usize::from(row.cell_count), columns as usize);
             let cells = unsafe { slice::from_raw_parts(row.cells, row.cell_count as usize) };
             assert_ne!(cells[0].background, 0);
             assert_eq!(cells.last().unwrap().background, cells[0].background);

@@ -160,13 +160,15 @@ pub struct RowView {
     pub cell_text: *const u16,
     pub positions: *const TextPosition,
     pub position_count: u32,
-    pub cell_count: u32,
     pub text_length: u32,
     pub cell_text_length: u32,
-    pub soft_wrap: u16,
+    pub cell_count: u16,
+    pub soft_wrap: u8,
+    pub display_only: u8,
     pub split_cut: u16,
-    pub display_only: u16,
     pub display_wrap_columns: u16,
+    pub clip_columns: u16,
+    pub clip_text_end: u16,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]

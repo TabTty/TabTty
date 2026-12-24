@@ -263,12 +263,22 @@ when the intermediate snapshots were never displayed.
 
 Bit 1 of `Effects.reserved0` reports that the alternate screen was clipped
 to a narrower width during the operation. Keep it set even if the same
-input returns to the normal screen.
-
-The 16-bit `RowView.soft_wrap` flag is followed
-by the 16-bit `split_cut`. For each alternate row, report the narrowest
+input returns to the normal screen. A restored tab suffix receives new column IDs.
+Cells that survived the cut keep their IDs even if an edit later moves
+them past the former margin. In the 88-byte `RowView`, the 32-bit counts
+`position_count`, `text_length` and `cell_text_length` precede the 16-bit
+`cell_count` and the byte flags `soft_wrap` and `display_only`. The next two
+16-bit fields are `split_cut` and `display_wrap_columns`. For each alternate
+row, `split_cut` reports the narrowest
 width that bisected a glyph since the row was last exported, or zero if
-none did.
+none did. A zero-width mark at the cut can still survive.
+
+The final two 16-bit fields in `RowView` are `clip_columns` and
+`clip_text_end`. Report the narrowest alternate-screen cut since the row
+was exported and the exclusive display column of the visible text at that
+cut. Use the latest cut at equal widths. Both fields are zero without a cut.
+An intact trailing tab can stop contributing spaces when
+the following glyph is clipped. Received spaces remain visible.
 
 `tc_reflow_joins` returns the same entries as `tc_reflow_origins` restricted
 to surviving rows that became continuations when a hard break was replaced

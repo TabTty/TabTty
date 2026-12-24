@@ -1089,8 +1089,10 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         public char* Text;
         public char* CellText;
         public TerminalTextPosition* Positions;
-        public uint PositionCount, CellCount, TextLength, CellTextLength;
-        public ushort SoftWrap, SplitCut, DisplayOnly, DisplayWrapColumns;
+        public uint PositionCount, TextLength, CellTextLength;
+        public ushort CellCount;
+        public byte SoftWrap, DisplayOnly;
+        public ushort SplitCut, DisplayWrapColumns, ClipColumns, ClipTextEnd;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct SnapshotView

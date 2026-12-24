@@ -2252,6 +2252,21 @@ fn alternate_tab_restores_spacing_but_not_clipped_element_ids() {
 }
 
 #[test]
+fn alternate_clip_tracks_the_display_end_before_a_trailing_tab_is_restored() {
+    let display = Handle::create(12, 6, 100, 0, false);
+    display.feed(0, b"\x1b[?47hA\tZ\r\nA       Z", 0, b"");
+    display.prepare_resize(4, 6).apply(0);
+    display.prepare_resize(12, 6).apply(0);
+    display.feed(0, b"\x1b[1;9HZ\x1b[H\x1b[4P", 0, b"");
+    let view = display.snapshot();
+    assert!(view.row_count >= 2);
+    let rows = unsafe { std::slice::from_raw_parts(view.rows, 2) };
+    assert_eq!((rows[0].clip_columns, rows[0].clip_text_end), (4, 1));
+    assert_eq!((rows[1].clip_columns, rows[1].clip_text_end), (4, 4));
+    assert_eq!(unsafe { (*display.snapshot().rows).clip_columns }, 0);
+}
+
+#[test]
 fn alternate_clip_reports_the_split_glyph_even_after_rewriting_the_row() {
     let display = Handle::create(6, 6, 100, 0, false);
     display.feed(0, b"\x1b[?47hABCDE\r\nABCDE", 0, b"");
