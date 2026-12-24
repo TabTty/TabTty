@@ -141,6 +141,10 @@ fn run_sequence(columns: i32, rows: i32, retained: i32, steps: &[Step<'_>]) {
 
 // Each grid has its own ordered path through the case's numbered steps.
 fn run(steps: &[Step<'_>], variants: &[(i32, i32, i32, &[usize])]) {
+    // Count variants before the two passes for docs/drafts/recording-test-index.csv.
+    if option_env!("TABTTY_RECORDING_INDEX").is_some() {
+        println!("input_paths {} {}", std::thread::current().name().unwrap(), variants.len());
+    }
     for (variant, &(columns, rows, retained, path)) in variants.iter().enumerate() {
         assert!(matches!(steps[*path.last().unwrap()], Stop(..)));
         for split_and_view in [false, true] {

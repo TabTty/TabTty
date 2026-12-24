@@ -84,6 +84,8 @@ edits::undo_keeps_edits_made_between_successive_splits,6,insert/delete/erase | c
 edits::undo_keeps_the_range_owned_by_each_surviving_edit,12,insert/delete/erase | cutoff preflight,,normal_edits_preserve_the_unwritten_cells_and_received_line_endings
 edits::undo_restores_only_the_revision_that_the_edit_changed,8,insert/delete/erase | cutoff preflight,,normal_edits_preserve_the_unwritten_cells_and_received_line_endings
 edits::undoing_a_column_shift_preserves_already_captured_text_when_appending,6,alternate screen | insert/delete/erase | scroll,,margin_displacement_checks_scope_before_the_rows_move
+interleaved_receives_keep_each_parts_borrowed_effects,1,receive sources | pause/resume | cutoff preflight | reflow,interleaved receives across recording parts,changing_screens_and_intervals_captures_only_at_the_specified_boundary
+only_applied_reflow_retires_the_marked_tab_before_the_next_line,1,BOM/format mark | TAB | Unicode | cutoff preflight | reflow,cancelled and applied resize,resize_retires_the_whole_tab_whether_or_not_the_threshold_selects_cd
 receiving::a_complete_replacement_receipt_preserves_sibling_comparisons,20,cutoff preflight | scroll,,margin_displacement_checks_scope_before_the_rows_move
 receiving::a_joint_rewrite_replaces_the_old_submission_boundary,2,alternate screen | insert/delete/erase,,normal_edits_preserve_the_unwritten_cells_and_received_line_endings
 receiving::a_newline_on_an_empty_middle_fragment_submits_the_preceding_body_once,6,insert/delete/erase | cutoff preflight,,normal_edits_preserve_the_unwritten_cells_and_received_line_endings
@@ -145,13 +147,19 @@ receiving::undoing_an_unsubmitted_extension_restores_only_the_old_body,96,insert
 reflow::a_finalized_gap_does_not_emit_another_lf_after_reflow,2,cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::a_followup_edit_uses_the_spacing_preserved_at_the_restored_width,12,Unicode | insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::a_format_inserted_after_an_early_wrap_stays_with_the_first_row,2,BOM/format mark | Unicode | alternate screen | insert/delete/erase | reflow,,s17_outside_zero_width_mark_selects_only_history
+reflow::a_leading_mark_preserves_the_wrap_after_erasing_to_the_cursor,3,BOM/format mark | Unicode | insert/delete/erase | reflow,,s17_outside_zero_width_mark_selects_only_history
 reflow::a_leading_received_space_keeps_its_own_anchor_across_reflow,48,BOM/format mark | Unicode | insert/delete/erase | cutoff preflight | reflow,,s17_outside_zero_width_mark_selects_only_history
+reflow::a_mark_at_the_next_row_keeps_the_gap_in_a_partly_erased_wrap,5,BOM/format mark | Unicode | insert/delete/erase | reflow,,s17_outside_zero_width_mark_selects_only_history
+reflow::a_new_item_in_an_erased_wrap_keeps_its_gap_after_the_old_mark_is_removed,60,BOM/format mark | TAB | Unicode | insert/delete/erase | reflow,,wrapped_tab_keeps_its_interior_marks_when_complete_or_partially_erased
 reflow::a_new_wrap_rejoins_rows_after_a_recording_boundary_was_detached,2,alternate screen | insert/delete/erase,,normal_edits_preserve_the_unwritten_cells_and_received_line_endings
+reflow::a_positioned_mark_after_ed_keeps_only_its_own_gap_across_reflow,24,BOM/format mark | TAB | Unicode | insert/delete/erase | reflow | scroll,,wrapped_tab_keeps_its_interior_marks_when_complete_or_partially_erased
 reflow::a_reflowed_format_only_neighbor_keeps_its_own_newline,2,BOM/format mark | Unicode | insert/delete/erase | cutoff preflight | reflow,,s17_outside_zero_width_mark_selects_only_history
 reflow::a_reflowed_gap_tracks_the_live_suffix_and_its_receipt,800,BOM/format mark | TAB | Unicode | insert/delete/erase | cutoff preflight | reflow,,reflow_preserves_the_spelling_of_a_tab_split_across_rows
 reflow::a_reflowed_prefix_does_not_own_its_unpositioned_suffix_gap,256,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::a_restored_recording_split_survives_an_edit_on_either_side_or_a_reflow,4,insert/delete/erase | cutoff preflight | reflow | scroll,,reflow_retires_unwritten_prefix_and_drains_surviving_history
 reflow::a_surviving_addressed_suffix_keeps_its_gap_and_receipt_across_resize,64,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
+reflow::a_tab_addressed_after_reflow_keeps_the_gap_through_narrow_fragments,22,BOM/format mark | TAB | Unicode | insert/delete/erase | reflow,,reflow_preserves_the_spelling_of_a_tab_split_across_rows
+reflow::an_intact_tab_after_ed_keeps_its_leading_gap_across_reflow,3,TAB | insert/delete/erase | reflow,,reflow_preserves_the_spelling_of_a_tab_split_across_rows
 reflow::cutoff_preflight_preserves_a_finalized_row_and_pending_wrap_spaces,4,Unicode | alternate screen | insert/delete/erase,,normal_edits_preserve_the_unwritten_cells_and_received_line_endings
 reflow::adding_text_to_a_blank_reflow_fragment_revises_the_whole_finalized_line,3,alternate screen | insert/delete/erase | reflow | scroll,,reflow_retires_unwritten_prefix_and_drains_surviving_history
 reflow::appending_to_a_finalized_line_before_reflow_records_the_complete_revision,15,alternate screen | reflow | scroll,,reflow_retires_unwritten_prefix_and_drains_surviving_history
@@ -162,11 +170,13 @@ reflow::column_edits_preserve_the_boundary_and_its_zero_width_text,3,BOM/format 
 reflow::column_insertion_keeps_clipped_baselines_with_their_records_during_reflow,2,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::compound_width_changes_preserve_received_position_anchors,6,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::crlf_after_reflow_submits_pending_text_before_its_ending,4,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
+reflow::deleting_a_glyph_after_reflow_keeps_the_shifted_marks_original_gap,8,BOM/format mark | Unicode | insert/delete/erase | reflow,,s17_outside_zero_width_mark_selects_only_history
 reflow::deleting_a_joined_row_preserves_the_previous_submission_after_capture_or_reflow,4,alternate screen | insert/delete/erase | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::deleting_a_recorded_suffix_after_reflow_keeps_the_captured_prefix,2,alternate screen | insert/delete/erase | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::deleting_a_recorded_wrap_head_keeps_the_surviving_revision_pending,2,alternate screen | insert/delete/erase,,normal_edits_preserve_the_unwritten_cells_and_received_line_endings
 reflow::deleting_a_recorded_wrap_tail_keeps_the_surviving_revision_pending,8,alternate screen | insert/delete/erase,,normal_edits_preserve_the_unwritten_cells_and_received_line_endings
 reflow::deleting_a_style_only_wrap_preserves_its_recorded_boundary,2,insert/delete/erase | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
+reflow::deleting_the_glyph_before_a_mark_keeps_the_restored_wraps,8,BOM/format mark | Unicode | insert/delete/erase | reflow,,s17_outside_zero_width_mark_selects_only_history
 reflow::editing_a_reflowed_row_distinguishes_recorded_and_pending_columns,4,alternate screen | reflow | scroll,,reflow_retires_unwritten_prefix_and_drains_surviving_history
 reflow::editing_a_reflowed_trimmed_wrap_preserves_each_recording_ending,72,TAB | insert/delete/erase | cutoff preflight | reflow,,reflow_preserves_the_spelling_of_a_tab_split_across_rows
 reflow::editing_at_an_intermediate_width_preserves_trimmed_recording_wrap,30,TAB | Unicode | insert/delete/erase | cutoff preflight | reflow,,reflow_preserves_the_spelling_of_a_tab_split_across_rows
@@ -176,6 +186,8 @@ reflow::erasing_after_reflow_drops_unused_tail_but_keeps_received_spaces,6,BOM/f
 reflow::erasing_after_rewrap_preserves_anchored_spaces_and_submission_state,24,BOM/format mark | TAB | Unicode | insert/delete/erase | cutoff preflight | reflow,,reflow_preserves_the_spelling_of_a_tab_split_across_rows
 reflow::erasing_before_a_natural_wrap_preserves_interior_columns,2,insert/delete/erase | scroll,,margin_displacement_checks_scope_before_the_rows_move
 reflow::erasing_the_end_of_a_wrapped_line_removes_recording_padding,2,insert/delete/erase | reflow | scroll,,reflow_retires_unwritten_prefix_and_drains_surviving_history
+reflow::erasing_the_glyph_after_a_tab_keeps_the_tabs_leading_gap,10,TAB | insert/delete/erase | reflow,,reflow_preserves_the_spelling_of_a_tab_split_across_rows
+reflow::erasing_the_last_column_before_a_mark_on_an_ed_row_keeps_its_gap,2,BOM/format mark | Unicode | insert/delete/erase | reflow,,s17_outside_zero_width_mark_selects_only_history
 reflow::erasing_unused_margin_preserves_submitted_text_across_another_resize,9,BOM/format mark | Unicode | insert/delete/erase | cutoff preflight | reflow,,s17_outside_zero_width_mark_selects_only_history
 reflow::erasing_wrap_gaps_keeps_the_surviving_logical_columns,72,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::finalizing_a_wrapped_record_with_an_internal_gap_records_it_once,2,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
@@ -235,6 +247,7 @@ reflow::reflow_retains_original_positions_but_releases_temporary_projections,128
 reflow::reflow_round_trip_keeps_a_pending_survivor_separate,3,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::reflowed_edge_edits_keep_the_next_record_and_its_ending,30,TAB | Unicode | insert/delete/erase | cutoff preflight | reflow,,reflow_preserves_the_spelling_of_a_tab_split_across_rows
 reflow::repeated_reflow_during_an_edit_keeps_its_omitted_intervals,24,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
+reflow::replacing_a_mark_after_reflow_preserves_its_gap_when_the_prefix_is_deleted,2,BOM/format mark | Unicode | insert/delete/erase | reflow,,s17_outside_zero_width_mark_selects_only_history
 reflow::resize_after_editing_a_shortened_row_keeps_its_pending_prefix,12,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::resize_after_revisiting_a_submitted_edge_keeps_the_pending_middle,8,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
 reflow::resize_preserves_a_submitted_inserted_row_and_pending_lower_body,10,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment
@@ -245,6 +258,7 @@ reflow::restoring_an_erased_suffix_through_a_new_wrap_keeps_the_recorded_version
 reflow::restoring_recorded_text_after_reflow_keeps_the_original_submission,3,alternate screen | reflow | scroll,,reflow_retires_unwritten_prefix_and_drains_surviving_history
 reflow::resuming_text_does_not_exclude_an_erased_wrapped_line,4,alternate screen | insert/delete/erase | pause/resume,,changing_screens_and_intervals_captures_only_at_the_specified_boundary
 reflow::returning_to_original_width_keeps_the_revision_after_ind_and_an_inserted_blank,24,insert/delete/erase | cutoff preflight | reflow | scroll,,reflow_retires_unwritten_prefix_and_drains_surviving_history
+reflow::shifting_a_mark_to_column_zero_after_ed_keeps_the_same_gap_as_direct_placement,12,BOM/format mark | Unicode | insert/delete/erase | reflow,direct placement and deletion produce the same gap,s17_outside_zero_width_mark_selects_only_history
 reflow::splitting_a_style_only_wrap_keeps_the_boundary_with_the_recorded_text,4,insert/delete/erase | reflow | scroll,,reflow_retires_unwritten_prefix_and_drains_surviving_history
 reflow::splitting_surviving_wrap_rows_retains_the_shortened_text_revision,4,alternate screen | insert/delete/erase | scroll,,margin_displacement_checks_scope_before_the_rows_move
 reflow::surviving_columns_keep_received_spaces_when_an_erase_crosses_reflow,216,insert/delete/erase | cutoff preflight | reflow,,splitting_a_saved_wrap_moves_the_written_state_with_each_fragment

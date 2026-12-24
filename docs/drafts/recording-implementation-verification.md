@@ -160,16 +160,47 @@ Run the ABI tests with `cargo test --manifest-path src/TabTty.Terminal/Cargo.tom
 | Terminal retirement, threshold or alternate screen | Check UTF-16 LE bytes at the operation that publishes them and at stop. Preserve cases with distinct combinations of operations, including S20. |
 | History limits, admission or bounded work | Construct the pending content in the model that owns it. Check the setup and retain the original admission or traversal bound. |
 
-The [scenario index](recording-test-index.csv) covers the 527 named
+The [scenario index](recording-test-index.csv) covers 541 named
 [ABI scenarios](../../src/TabTty.Terminal/tests/recording_edit_scenarios.rs).
-Each `input_paths` count includes all grid sizes, choices of source,
-ordered operations and cutoffs in the test. The suite runs each of the
-14,005 paths twice, once as written and once with snapshots and split
-receives. Each run verifies that cutoff preflight reports an inactive part after stop. Use `abi_test`
-to select a case.
+Each `input_paths` count includes every grid, source and sequence of edits
+and cutoffs exercised by the scenario, including variants generated in loops.
+The suite runs each of the 14,166 paths twice, once as written and once
+with snapshots and split receives. Each pass checks that cutoff preflight
+reports an inactive part after stop. Use `abi_test` to select a case.
 
 ```powershell
 cargo test --manifest-path src/TabTty.Terminal/Cargo.toml --test recording_edit_scenarios -- scroll::text_records_scroll_displacement_and_discards_explicit_line_edits --exact
+```
+
+To check the index from the repository root, enable path counts at build
+time. Sum the counts for each test before comparing names and counts with
+the CSV. Expect `Count` 541 and `Sum` 14166. In a mismatch, `=>` identifies
+the test output and `<=` identifies the index entry.
+
+```powershell
+$index = Import-Csv docs/drafts/recording-test-index.csv
+$paths = @{}
+$previous = $env:TABTTY_RECORDING_INDEX
+try {
+    $env:TABTTY_RECORDING_INDEX = '1'
+    cargo test --manifest-path src/TabTty.Terminal/Cargo.toml --test recording_edit_scenarios -- --show-output |
+        ForEach-Object {
+            if ($_ -cmatch '^input_paths (\S+) (\d+)$') {
+                $paths[$Matches[1]] += [int]$Matches[2]
+            }
+        }
+    if ($LASTEXITCODE) { throw 'Scenario tests failed' }
+} finally {
+    $env:TABTTY_RECORDING_INDEX = $previous
+}
+$expected = $index | ForEach-Object { "$($_.abi_test) $($_.input_paths)" }
+$actual = $paths.Keys | ForEach-Object { "$_ $($paths[$_])" }
+$diff = Compare-Object $expected $actual -CaseSensitive
+if ($diff) {
+    $diff
+    throw 'Scenario index mismatch'
+}
+$paths.Values | Measure-Object -Sum
 ```
 
 Check Text and Terminal independently at every step, including admission
@@ -190,19 +221,17 @@ combining at the right margin and cursor restoration across resize.
 
 ## Column shifts after wrapped text
 
-On an 80×512 normal screen, fill 508 rows with `W` before recording. With a
+In [`empty_column_shifts_at_wrapped_tail`](../../src/TabTty.Terminal/src/recording_work.rs),
+fill 508 rows of an 80×512 normal screen with `W` before recording. With a
 threshold of three, submit a mark in history and leave `ABCD` pending across
-the final two rows. Send 300 DCH or ICH operations at the empty column after D.
-Limit each batch to 600 row visits. Expect no allocation or output from the
-batch and `
+the final two rows. Send 300 DCH and then 300 ICH operations at the empty
+column after D. Limit each batch to 600 row visits. Expect no allocation
+or output from either batch and `\r\nABCD` at cutoff.
 
-ABCD` at cutoff. When the edit instead changes the gap in
-wrapped `ABC D`, expect `
-
-ABCD` for DCH or `
-
-ABC  D` for ICH immediately,
-then zero bytes at cutoff. Vary the edit before, at and after a trailing
+In [`column_shifts_recheck_deferred_text_when_its_placement_changes`](../../src/TabTty.Terminal/tests/terminal_recording.rs),
+use the 8×3 case to edit the gap in wrapped `ABC D`. Expect `\r\nABCD` for
+DCH or `\r\nABC  D` for ICH immediately, then zero bytes at cutoff.
+Vary the edit before, at and after a trailing
 U+FEFF to distinguish movement or removal of the mark from an unchanged tail.
 
 ## Measured model work
