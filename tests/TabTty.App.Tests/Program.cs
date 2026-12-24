@@ -2855,6 +2855,7 @@ internal static partial class Program
         Run(SelectionFollowsShortenedWrap);
         Run(LaterResizesDoNotChangeQueuedSelections);
         Run(AlternateResizeKeepsOnlySurvivingCells);
+        Run(AlternateClipKeepsOnlyMarksOnSurvivingBoundaries);
         Run(AlternateResizeCollapsesAtTheLastSurvivingRow);
         Run(DeletedLineCollapsesAtThePrecedingBreak);
         Run(DeletedContinuationDoesNotSelectItsReplacement);
@@ -3361,6 +3362,26 @@ internal static partial class Program
             if (width < 4 && query.Contains('D'))
                 selection.CheckRetired(width == 3 && query == "D" ? "ABC" : "AB");
             else selection.CheckMatch(query);
+        });
+    }
+
+    private static void AlternateClipKeepsOnlyMarksOnSurvivingBoundaries()
+    {
+        foreach (int limit in new[] { 3, 2, 4 })
+        foreach (bool intermediate in new[] { false, true })
+        foreach (string marks in new[] { "\uFEFF", "\uFEFF\uFEFF" })
+        WithTerminal(6, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data,
+                Encoding.UTF8.GetBytes("\x1b[?47hAB界X\x1b[1;4H" + marks));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, marks);
+            terminal.Resize(limit, 6);
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            terminal.Resize(6, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (limit >= 3) selection.CheckMatch(marks);
+            else selection.CheckRetired("AB");
         });
     }
 
