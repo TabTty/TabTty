@@ -579,6 +579,12 @@ nonblank value explicitly selects a field even if its text matches the
 profile. The profile selects the formats and shared [log file encoding](../specification/session-and-recording.md#log-file-encoding).
 `Connect` has no encoding override.
 
+An invalid `logging.encoding` raises `ConnectionFailed` even with recording
+off. If the error goes uncaught, the macro status shows the location of
+`Connect` and identifies the invalid field. It omits the value and profile
+path. A catch handler receives the generic localized connection failure
+message in `MacroError.Message`.
+
 | Effective naming choice | `logCollision` omitted | `logCollision` supplied |
 | --- | --- | --- |
 | Both directory and template inherited | Use the profile's collision policy, which defaults to `error` | Use the supplied value |

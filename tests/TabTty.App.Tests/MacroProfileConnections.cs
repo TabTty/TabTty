@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using TabTty.App;
 using TabTty.Core;
 
@@ -52,6 +53,7 @@ internal static partial class Program
             CheckMacroLaunch(englishEncoding, "English macro review omitted the shared log file encoding or BOM policy.");
             CheckMacroLaunch(tab.Macro.Status.Result == "UserCancelled" && !listener.Pending() && !Directory.Exists(logs),
                 "Cancelling profile review started a connection or recording, or lost the cancellation result.");
+            await CheckInvalidEncodingAsync("logging.encoding is invalid.");
 
             Directory.CreateDirectory(logs);
             string dailyLog = Path.Combine(logs, "daily.raw.tttylog");
@@ -67,6 +69,7 @@ internal static partial class Program
             await File.WriteAllBytesAsync(path, reviewed, token);
 
             await SetLanguage("ja");
+            await CheckInvalidEncodingAsync("logging.encoding が不正です。");
             tab = await Launch(first);
             review = await Review(first);
             CheckMacroLaunch(FindControls<Button>(review).Any(button => Equals(button.Content, "今回だけ接続")),
@@ -123,6 +126,38 @@ internal static partial class Program
                 await DecideMacroRequest(app, owner, macroPath, App.Text("MacroNoArguments"), "MacroAlwaysAllow");
             await request.WaitAsync(token);
             return owner.TerminalTabs.Single(tab => !prior.Contains(tab));
+        }
+
+        async Task CheckInvalidEncodingAsync(string expected)
+        {
+            var invalid = JsonNode.Parse(original.ToEditorJson())!;
+            invalid["logging"]!["raw"] = false;
+            invalid["logging"]!["text"] = false;
+            invalid["logging"]!["terminal"] = false;
+            invalid["logging"]!["encoding"] = "private-invalid-value";
+            await File.WriteAllTextAsync(path, invalid.ToJsonString(), token);
+            string generic = App.Text("MacroErrorConnectionFailed");
+            string caller = Path.Combine(directory, "invalid-encoding.tttym");
+            await File.WriteAllTextAsync(caller, $$"""
+                #tttym 1
+                try {
+                    Connect("profiles/reviewed.ttty");
+                } catch (MacroError error) {
+                    if (error.Code == ErrorCode.ConnectionFailed && error.Message == "{{generic}}") { throw; }
+                }
+                """, token);
+            var failed = await Launch(caller, approveLaunch: true);
+            await failed.Completion.WaitAsync(token);
+            await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+            CheckMacroLaunch(failed.Macro!.Status is { State: MacroRunState.Failed, Result: "ConnectionFailed",
+                    Position: { Line: 3, Column: 5 } } && !listener.Pending(),
+                "Invalid logging.encoding changed the caught or rethrown Connect error or started transport.");
+            string label = App.Text("MacroStateFailed") + " " + string.Format(App.Text("MacroLocation"), 3, 5, expected);
+            CheckMacroLaunch(failed.ConnectionStatus.Contains(generic) &&
+                !failed.ConnectionStatus.Contains("logging.encoding") &&
+                FindControls<TextBlock>(TerminalStatusBar(failed)).Any(block => block.IsVisible && block.Text == label),
+                "The macro status must identify only the invalid profile field and the failing call.");
+            await File.WriteAllBytesAsync(path, reviewed, token);
         }
 
         async Task CheckManualRecordingAsync()
