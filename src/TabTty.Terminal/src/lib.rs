@@ -1064,6 +1064,11 @@ pub unsafe extern "C" fn tc_snapshot(handle: *mut c_void, out: *mut SnapshotView
     })
 }
 #[no_mangle]
+pub unsafe extern "C" fn tc_snapshot_clip_glyphs(handle: *mut c_void, out: *mut u64, count: u32) -> i32 {
+    if !valid(out) { return 1; }
+    run(|| model(handle)?.snapshot_clip_glyphs(count as usize, |i, id| out.add(i).write(id)))
+}
+#[no_mangle]
 pub unsafe extern "C" fn tc_snapshot_element_ids(handle: *mut c_void, row: u32, out: *mut u64, count: u32) -> i32 {
     if !valid(out) { return 1; }
     run(|| model(handle)?.snapshot_element_ids(row as usize, count as usize, |i, id| out.add(i).write(id)))

@@ -280,6 +280,14 @@ cut. Use the latest cut at equal widths. Both fields are zero without a cut.
 An intact trailing tab can stop contributing spaces when
 the following glyph is clipped. Received spaces remain visible.
 
+For an alternate snapshot, call `tc_snapshot_clip_glyphs` with the handle,
+a caller-owned array of 64-bit IDs and the exact exported row count. Each
+entry identifies the last surviving glyph at the cut, or zero if there
+was no cut or no glyph. Copy it before the next mutation or snapshot.
+An invalid count or a normal screen returns status 1.
+Charge clip entries only for exported alternate rows requiring
+them. A parked screen adds no clip entries to a normal snapshot.
+
 `tc_reflow_joins` returns the same entries as `tc_reflow_origins` restricted
 to surviving rows that became continuations when a hard break was replaced
 by a wrap since the last normal reflow. The physical row ID identifies the

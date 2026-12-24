@@ -291,6 +291,7 @@ struct Row {
     split_cut: u16,
     clip_columns: u16,
     clip_text_end: u16,
+    clip_last_glyph: u64,
     // A later write made the full erased wrap part of the recorded gap.
     restored_wrap: bool,
     recorded_wrap_padding: Range<u16>,
@@ -625,6 +626,7 @@ impl Row {
             split_cut: 0,
             clip_columns: 0,
             clip_text_end: 0,
+            clip_last_glyph: 0,
             restored_wrap: false,
             recorded_wrap_padding: 0..0,
             promoted_padding: false,
@@ -3566,6 +3568,10 @@ impl Model {
             if columns < old_columns && (row.clip_columns == 0 || columns <= usize::from(row.clip_columns)) {
                 row.clip_columns = columns as u16;
                 row.clip_text_end = row.text_end().max(row.displayed_tab_extent()).min(columns) as u16;
+                // A surviving successor proves that an earlier glyph was
+                // overwritten, even if that successor is later overwritten too.
+                row.clip_last_glyph = row.cells[..row.graphic_end()].iter().rev()
+                    .find(|cell| cell.glyph_id != 0).map_or(0, |cell| cell.glyph_id);
             }
             row.invalidate();
         }
@@ -5102,7 +5108,10 @@ impl Model {
                 } else {
                     row.positions.len() as u64
                 };
-                424 + columns * 166
+                // Charge only exported alternate rows with a clip edge.
+                let clip = self.parked.is_some() && row.clip_columns != 0 &&
+                    (row.clip_last_glyph != 0 || row.split_cut != 0 || row.clip_text_end < row.clip_columns);
+                424 + u64::from(clip) * 96 + columns * 166
                     + row.arena.len() as u64 * 6
                     + format_units * 14
                     + if positions != 0 {
@@ -5110,6 +5119,21 @@ impl Model {
                     } else { 0 }
             })
             .sum::<u64>()
+    }
+
+    // The snapshot consumes the pending cut. Its row view identifies
+    // which saved glyphs belong to this export.
+    pub fn snapshot_clip_glyphs(&self, count: usize, mut emit: impl FnMut(usize, u64)) -> Result<(), i32> {
+        if self.parked.is_none() || count != self.view_rows.len() || count > self.screen.len() {
+            return Err(1);
+        }
+        for (i, (view, row)) in self.view_rows.iter().zip(&self.screen).enumerate() {
+            if row.id != view.id || row.revision != view.display_revision || row.dirty() {
+                return Err(1);
+            }
+            emit(i, if view.clip_columns == 0 { 0 } else { row.clip_last_glyph });
+        }
+        Ok(())
     }
 
     // Enumerate the same entries as the exported text positions. Plain

@@ -17,6 +17,7 @@ internal static class NativeTerminalContracts
         RejectedOperationPublishesNothingAndOwnedSnapshotSurvives();
         RefusedCreationDoesNotStartAManagedTerminal();
         RefusedSnapshotKeepsTheNativeTerminal();
+        EmptySnapshotAfterAlternateClipHasNoRowCost();
         // At 300 lines, reclaiming the snapshot alone is insufficient without its row data.
         ReleasedSnapshotMakesRoomForTheAlternateScreen(300);
         ReleasedSnapshotMakesRoomForTheAlternateScreen(301);
@@ -333,6 +334,27 @@ internal static class NativeTerminalContracts
         catch (ResourceLimitException) { }
         if (quota.Used != 0)
             throw new InvalidOperationException("Native creation failure started a managed terminal or retained memory.");
+    }
+
+    private static void EmptySnapshotAfterAlternateClipHasNoRowCost()
+    {
+        const int limit = 64 * 1024 * 1024;
+        foreach (bool alternate in new[] { false, true })
+        {
+            var quota = new ResourceQuota(limit, collectOnPressure: false);
+            var terminal = new TerminalOutput(12, 512, 512, "utf-8", false, 1, quota);
+            try
+            {
+                Feed(terminal, "\x1b[?47h");
+                terminal.Resize(8, 512);
+                if (!alternate) Feed(terminal, "\x1b[?47l");
+                using var held = quota.Reserve(limit - quota.Used - 140_000);
+                var snapshot = terminal.GetRows();
+                if (snapshot.Count != 0 || snapshot.IsAlternateScreen != alternate)
+                    throw new InvalidOperationException("Clipping changed the empty snapshot.");
+            }
+            finally { terminal.ReleaseNativeState(); }
+        }
     }
 
     private static void RefusedSnapshotKeepsTheNativeTerminal()

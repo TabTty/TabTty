@@ -2252,6 +2252,28 @@ fn alternate_tab_restores_spacing_but_not_clipped_element_ids() {
 }
 
 #[test]
+fn alternate_clip_keeps_the_last_glyph_before_later_overwrites() {
+    let display = Handle::create(8, 6, 100, 0, false);
+    let mut ids = [0; 4];
+    let mut edge = 0;
+    assert_eq!(unsafe { tc_snapshot_clip_glyphs(display.0, &mut edge, 1) }, 1);
+    display.feed(0, b"\x1b[?47hABCD", 0, b"");
+    display.snapshot();
+    assert_eq!(unsafe { tc_snapshot_element_ids(display.0, 0, ids.as_mut_ptr(), 4) }, 0);
+    display.feed(0, b"\x1b[2GX", 0, b"");
+    display.prepare_resize(3, 6).apply(0);
+    display.prepare_resize(8, 6).apply(0);
+    display.feed(0, b"\x1b[3GZ", 0, b"");
+    assert_eq!(display.snapshot().row_count, 1);
+    assert_eq!(unsafe { tc_snapshot_clip_glyphs(display.0, &mut edge, 0) }, 1);
+    assert_eq!(unsafe { tc_snapshot_clip_glyphs(display.0, &mut edge, 1) }, 0);
+    assert_eq!(edge, ids[2]);
+    display.snapshot();
+    assert_eq!(unsafe { tc_snapshot_clip_glyphs(display.0, &mut edge, 1) }, 0);
+    assert_eq!(edge, 0);
+}
+
+#[test]
 fn alternate_clip_tracks_the_display_end_before_a_trailing_tab_is_restored() {
     let display = Handle::create(12, 6, 100, 0, false);
     display.feed(0, b"\x1b[?47hA\tZ\r\nA       Z", 0, b"");
@@ -2386,12 +2408,23 @@ fn shifting_a_wrapped_row_publishes_the_new_head_before_resize() {
     }
 }
 
+fn snapshot_line(display: &Handle, row: usize) -> i64 {
+    let view = display.snapshot();
+    assert!(row < view.row_count as usize);
+    unsafe { (*view.rows.add(row)).logical_id }
+}
+
+fn reflow_to_four_columns(width: i32, input: &[u8], row: usize) -> (Handle, i64) {
+    let display = Handle::create(width, 6, 100, 0, false);
+    effects::assert_empty(&display.feed(0, input, 0, b""));
+    let source = snapshot_line(&display, row);
+    effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+    (display, source)
+}
+
 #[test]
 fn deleting_the_last_continuation_leaves_a_removed_boundary_after_replacement() {
-    let display = Handle::create(12, 6, 100, 0, false);
-    effects::assert_empty(&display.feed(0, b"ABCDZ123", 0, b""));
-    let source = unsafe { (*display.snapshot().rows).logical_id };
-    effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+    let (display, source) = reflow_to_four_columns(12, b"ABCDZ123", 0);
     effects::assert_empty(&display.feed(0, b"\x1b[2;1H\x1b[M\x1b[1;4HDZ123", 0, b""));
     for _ in 0..2 {
         let change = single_reflow_change(&display);
@@ -2406,27 +2439,21 @@ fn deleting_the_last_continuation_leaves_a_removed_boundary_after_replacement() 
 
 #[test]
 fn inserted_line_can_absorb_a_continuation_at_the_same_column() {
-    let display = Handle::create(8, 6, 100, 0, false);
-    effects::assert_empty(&display.feed(0, b"ABCDEFG", 0, b""));
-    let source = unsafe { (*display.snapshot().rows).logical_id };
-    effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+    let (display, source) = reflow_to_four_columns(8, b"ABCDEFG", 0);
     effects::assert_empty(&display.feed(0, b"\x1b[2;1H\x1b[L12345", 0, b""));
     let change = single_reflow_change(&display);
-    let destination = unsafe { (*display.snapshot().rows.add(1)).logical_id };
+    let destination = snapshot_line(&display, 1);
     assert_ne!(source, destination);
     assert_eq!((change.line, change.destination, change.start, change.delta), (source, destination, 4, 0));
 }
 
 #[test]
 fn splitting_a_wrap_moves_the_remaining_cells_to_the_new_line() {
-    let display = Handle::create(8, 6, 100, 0, false);
-    effects::assert_empty(&display.feed(0, b"ABCDEFG", 0, b""));
-    let source = unsafe { (*display.snapshot().rows).logical_id };
-    effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+    let (display, source) = reflow_to_four_columns(8, b"ABCDEFG", 0);
     effects::assert_empty(&display.feed(0, b"\x1b[H\r\n", 0, b""));
     let change = single_reflow_change(&display);
     assert_eq!((change.line, change.start, change.delta), (source, 4, -4));
-    let destination = unsafe { (*display.snapshot().rows.add(1)).logical_id };
+    let destination = snapshot_line(&display, 1);
     assert_ne!(destination, source);
     assert_eq!(change.destination, destination);
 }
@@ -2437,10 +2464,7 @@ fn joined_lines_report_wrap_edits_relative_to_the_original_head() {
         ("AB\r\nAB界界ZX", "\x1b[1;3HCDABY界", 4, -1),
         ("AB\r\nABC界DDZ", "\x1b[2;4HX\x1b[1;3HCD1", 3, 1),
     ] {
-        let display = Handle::create(8, 6, 100, 0, false);
-        effects::assert_empty(&display.feed(0, input.as_bytes(), 0, b""));
-        let source = unsafe { (*display.snapshot().rows.add(1)).logical_id };
-        effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+        let (display, source) = reflow_to_four_columns(8, input.as_bytes(), 1);
         effects::assert_empty(&display.feed(0, edit.as_bytes(), 0, b""));
         let change = single_reflow_change(&display);
         assert_eq!((change.line, change.start, change.delta), (source, start, delta));
@@ -2454,10 +2478,7 @@ fn edits_between_resizes_report_only_changed_continuation_boundaries() {
         ("ABC界DD", "\x1b[1;4HX", 3, 1, 0),
         ("ABCDCDEF", "\x1b[1;4HD\u{feff}", 4, 0, 1),
     ] {
-        let display = Handle::create(8, 6, 100, 0, false);
-        effects::assert_empty(&display.feed(0, before.as_bytes(), 0, b""));
-        let line = unsafe { (*display.snapshot().rows).logical_id };
-        effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+        let (display, line) = reflow_to_four_columns(8, before.as_bytes(), 0);
         let mut count = 0;
         assert_eq!(unsafe { tc_reflow_changes(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
         assert_eq!(count, 0);
