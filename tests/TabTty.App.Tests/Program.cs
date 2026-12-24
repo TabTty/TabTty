@@ -2888,6 +2888,18 @@ internal static partial class Program
         Console.WriteLine("PASS AlternateResizeCollapsesAtTheLastSurvivingRow");
         DeletedLineCollapsesAtThePrecedingBreak();
         Console.WriteLine("PASS DeletedLineCollapsesAtThePrecedingBreak");
+        DeletedContinuationDoesNotSelectItsReplacement();
+        Console.WriteLine("PASS DeletedContinuationDoesNotSelectItsReplacement");
+        DeletedTailCannotBeReselectedByNewInput();
+        Console.WriteLine("PASS DeletedTailCannotBeReselectedByNewInput");
+        SelectionCannotSpanAReplacedContinuation();
+        Console.WriteLine("PASS SelectionCannotSpanAReplacedContinuation");
+        SelectionCannotSpanAReplacedHardLine();
+        Console.WriteLine("PASS SelectionCannotSpanAReplacedHardLine");
+        SelectionCannotSpanADeletedFragmentAfterSplit();
+        Console.WriteLine("PASS SelectionCannotSpanADeletedFragmentAfterSplit");
+        ShiftedContinuationsKeepTheirOwnCells();
+        Console.WriteLine("PASS ShiftedContinuationsKeepTheirOwnCells");
         SelectionTracksEditsBetweenResizes();
         Console.WriteLine("PASS SelectionTracksEditsBetweenResizes");
         SelectionTracksOneReflowOnReturnFromAlternate();
@@ -3443,6 +3455,133 @@ internal static partial class Program
         });
     }
 
+    private static void DeletedContinuationDoesNotSelectItsReplacement()
+    {
+        foreach (int initial in new[] { 4, 12 })
+        foreach (var (width, height) in new[] { (12, 6), (4, 5), (4, 7) })
+        foreach (bool intermediate in new[] { false, true })
+        foreach (var (query, survivor) in new[] { ("Z", false), ("Z1", false), ("Z", true), ("Z4", true) })
+        WithTerminal(initial, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCDZ123Z456"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query, backward: survivor);
+            terminal.Resize(4, 6);
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[2;1H\x1b[M"u8);
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            terminal.Resize(width, height);
+            surface.SetSnapshot(terminal.GetRows());
+            if (survivor) selection.CheckMatch(query);
+            else selection.CheckRetired("ABCD");
+        });
+    }
+
+    private static void SelectionCannotSpanAReplacedContinuation()
+    {
+        foreach (int initial in new[] { 4, 12 })
+        foreach (string replacement in new[] { "EFGH", "wxyz" })
+        foreach (bool intermediate in new[] { false, true })
+        foreach (string query in new[] { "CD", "IJK", "CDEFGHIJ", "CDEFGHIJK" })
+        WithTerminal(initial, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCDEFGHIJKL"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            terminal.Resize(12, 6);
+            terminal.Resize(4, 6);
+            if (intermediate && initial == 12) surface.SetSnapshot(terminal.GetRows());
+            terminal.Receive(TerminalReceiveSource.Data,
+                Encoding.UTF8.GetBytes("\x1b[2;1H\x1b[M\x1b[2;1H\x1b[L\x1b[1;4HD" + replacement + "I"));
+            if (intermediate && initial == 4) surface.SetSnapshot(terminal.GetRows());
+            terminal.Resize(12, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (query is "CD" or "IJK") selection.CheckMatch(query);
+            else selection.CheckRetired();
+        });
+    }
+
+    private static void SelectionCannotSpanAReplacedHardLine()
+    {
+        foreach (string page in new[] { "", "\x1b[?47h" })
+        foreach (bool intermediate in new[] { false, true })
+        foreach (string query in new[] { "A\nBB\nC", "AA\nBB\nCC", "AA", "CC" })
+        foreach (bool replace in new[] { false, true })
+        WithTerminal(8, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(page + "AA\r\nBB\r\nCC"));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            terminal.Resize(4, 6);
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            if (replace) terminal.Receive(TerminalReceiveSource.Data, "\x1b[2;1H\x1b[M\x1b[LBB"u8);
+            terminal.Resize(8, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (replace && query.Contains('\n')) selection.CheckRetired();
+            else selection.CheckMatch(query);
+        });
+    }
+
+    private static void SelectionCannotSpanADeletedFragmentAfterSplit()
+    {
+        foreach (int via in new[] { 5, 8 })
+        foreach (string query in new[] { "CDEFGHIJ", "FG", "J", "CD" })
+        WithTerminal(10, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCDEFGHIJ"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            terminal.Resize(4, 6);
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[2;1H\r\n"u8);
+            terminal.Resize(via, 6);
+            terminal.Resize(4, 6);
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[2;1H\x1b[M\x1b[L\x1b[1;4HDEFGHI"u8);
+            terminal.Resize(10, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (query.Contains('G')) selection.CheckRetired();
+            else selection.CheckMatch(query);
+        });
+    }
+
+    private static void DeletedTailCannotBeReselectedByNewInput()
+    {
+        foreach (bool intermediate in new[] { false, true })
+        foreach (string replacement in new[] { "Z123", "XY" })
+        foreach (string query in new[] { "Z1", "23" })
+        WithTerminal(12, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCDZ123"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            terminal.Resize(4, 6);
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            terminal.Receive(TerminalReceiveSource.Data,
+                Encoding.UTF8.GetBytes("\x1b[2;1H\x1b[M\x1b[1;4HD" + replacement));
+            terminal.Resize(12, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            selection.CheckRetired("ABCD");
+        });
+    }
+
+    private static void ShiftedContinuationsKeepTheirOwnCells()
+    {
+        foreach (string shift in new[] { "\x1b[2;1H\x1b[L", "\x1b[2;6r\x1b[T", "\x1b[2;6r\x1b[2;1H\x1bM" })
+        foreach (int initial in new[] { 4, 8 })
+        foreach (bool intermediate in new[] { false, true })
+        WithTerminal(initial, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCDZXY"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, "Z", backward: true);
+            terminal.Resize(4, 6);
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(shift + "\x1b[1;4HDZ"));
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            terminal.Resize(12, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(selection.Document, "ABCDZ\nZXY\n\n\n");
+            selection.CheckMatch("Z");
+        });
+    }
+
     private static void SelectionTracksEditsBetweenResizes()
     {
         foreach (var (columns, middle, input, edit, expected, query, backward) in new[]
@@ -3453,10 +3592,23 @@ internal static partial class Program
             (8, 2, "界\ufeffB", "\x1b[1;2H\ufeff", "界\ufeff\ufeffB", "\ufeff", true),
             (8, 4, "AB\r\nXY", "\x1b[1;3HCDX", "ABCDXY", "AB", false),
             (8, 4, "AB\r\nXY", "\x1b[1;3HCDAB", "ABCDAB", "AB", false),
+            (8, 4, "AB\r\nXY", "\x1b[1;3HCDX", "ABCDXY", "Y", false),
+            (8, 4, "AB\r\nXYZ123", "\x1b[1;3HCD12", "ABCD12Z123", "Z", false),
+            (8, 4, "AB\r\nXYZ123", "\x1b[1;3HCD12", "ABCD12Z123", "23", true),
+            (8, 4, "AB\r\nAB界界ZX", "\x1b[1;3HCDABY界", "ABCDABY界ZX", "Z", false),
+            (8, 4, "AB\r\nAB界界ZZ", "\x1b[1;3HCDABY界", "ABCDABY界ZZ", "Z", false),
+            (8, 4, "AB\r\nABC界DDZ", "\x1b[2;4HX\x1b[1;3HCD1", "ABCD1BCX界DDZ", "Z", false),
+            (8, 4, "AB\r\nABC界DZZ", "\x1b[2;4HX\x1b[1;3HCD1", "ABCD1BCX界DZZ", "Z", true),
             (8, 4, "AB界界ZZ", "\x1b[1;3HY界", "ABY界ZZ", "Z", false),
             (8, 4, "ABCD\ufeffCD", "\x1b[1;4HD\ufeff", "ABCD\ufeff\ufeffCD", "\ufeffC", false),
             (8, 4, "AB界界Z", "\x1b[1;3HY界", "ABY界Z", "Z", false),
+            (4, 4, "ABCDEFG", "\x1b[H\r\n", "ABCD\nEFG", "FG", false),
+            (8, 4, "ABCDEFG", "\x1b[H\r\n", "ABCD\nEFG", "E", false),
+            (8, 4, "ABCDEFG", "\x1b[2;1H\x1b[L12345", "ABCD\n12345FG\n\n\n", "FG", false),
             (8, 4, "ABCDEFG", "\x1b[H\r\n", "ABCD\nEFG", "ABCD", false),
+            (8, 4, "ABCDXYZTUV", "\x1b[H\r\n", "ABCD\nXYZTUV", "UV", false),
+            (8, 4, "ABCDAB界界ZX", "\x1b[H\r\n\x1b[2;3HY界", "ABCD\nABY界ZX", "Z", false),
+            (8, 4, "ABCDEFGHZZ", "\x1b[H\r\n\x1b[2;1H\r\n", "ABCD\nEFGH\nZZ", "Z", true),
             (5, 4, "ABC界DDZ", "\x1b[1;4HX", "ABCX界DDZ", "Z", false),
             (5, 4, "ABC界DDZ", "\x1b[1;4HX", "ABCX界DDZ", "D", true)
         })

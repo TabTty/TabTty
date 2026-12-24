@@ -33,6 +33,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         : IComparable<ReflowOrigin>
     {
         public int CompareTo(ReflowOrigin other) => RowId.CompareTo(other.RowId);
+        public long PrecedingMarks(bool atCell) => atCell ? CellMarks : TrailingMarks;
     }
 
     // Keep only edits between layouts. Unchanged resizes share a single
@@ -50,30 +51,106 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
 
     [StructLayout(LayoutKind.Sequential)]
     internal readonly record struct ReflowChange(long Line, long Start, long Marks, long Delta,
-        long MarkDelta, long CellMarks, long CellMarkDelta);
+        long MarkDelta, long CellMarks, long CellMarkDelta, long Destination)
+    {
+        internal long PrecedingMarks(bool atCell) => atCell ? CellMarks : Marks;
+    }
+
+    internal readonly record struct DisplayPosition(long Line, long Column, long Ordinal, bool AtCell, bool End);
+
+    internal readonly record struct DisplayInterval(DisplayPosition First, DisplayPosition Last);
 
     internal sealed record BoundaryChanges(ReflowChange[] Rows, ResourceReservation Memory)
     {
         internal long Epoch;
+        internal ReflowOrigins? Joins;
         internal readonly ReflowPath Next = new();
+        internal readonly bool HasRemovals = Array.Exists(Rows, change => change.Destination == 0);
 
-        internal void Apply(ref long line, bool end, bool atCell, ref long column, ref long ordinal)
+        // A split puts the two ends on different lines. Carry each piece
+        // separately so a later deletion in either one remains visible.
+        internal DisplayInterval? MapInterval(DisplayInterval interval, ref List<DisplayInterval>? pieces)
         {
-            long delta = 0, marks = 0;
+            var (first, last) = interval;
+            if (Apply(first, false) is not { } left || Apply(last, false) is not { } right) return null;
+            long destination = first.Line;
+            foreach (var change in Rows)
+            {
+                if (change.Line != first.Line) continue;
+                if (change.Start < first.Column || change.Start == first.Column &&
+                    first.Ordinal >= change.PrecedingMarks(first.AtCell))
+                {
+                    destination = change.Destination;
+                    continue;
+                }
+                if (change.Start > last.Column || change.Start == last.Column &&
+                    last.Ordinal <= change.PrecedingMarks(last.AtCell)) break;
+                if (change.Destination == 0) return null;
+                if (change.Destination == destination) continue;
+                var cut = new DisplayPosition(first.Line, change.Start, change.Marks, false, true);
+                if (Apply(cut, false) is not { } end) return null;
+                (pieces ??= []).Add(new(left, end));
+                if (Apply(cut with { End = false }, false) is not { } start) return null;
+                left = start;
+                destination = change.Destination;
+            }
+            return new(left, right);
+        }
+
+        internal DisplayPosition? Apply(DisplayPosition point, bool collapseRemoved)
+        {
+            var (line, column, ordinal, atCell, end) = point;
+            long delta = 0, marks = 0, destination = line;
+            DisplayPosition? removed = null;
             foreach (var change in Rows)
             {
                 if (change.Line != line) continue;
-                if (change.Start > column) break;
-                if (change.Start == column)
+                long preceding = change.PrecedingMarks(atCell);
+                if (change.Start > column || change.Start == column &&
+                    (ordinal < preceding || end && ordinal == preceding))
                 {
-                    long preceding = atCell ? change.CellMarks : change.Marks;
-                    if (ordinal < preceding || end && ordinal == preceding) break;
-                    marks = atCell ? change.CellMarkDelta : change.MarkDelta;
+                    // During an undisplayed layout a later fragment may
+                    // shift left over removed cells. Its new start bounds
+                    // the preceding fragment, including its exclusive end.
+                    if (removed.HasValue) break;
+                    long limit = change.Start + change.Delta;
+                    if (change.Destination == destination && change.Delta < delta &&
+                        (column + delta > limit || column + delta == limit && !end))
+                        return null;
+                    break;
                 }
+                if (change.Destination == 0)
+                {
+                    // The preceding fragment owns the exclusive end at the
+                    // beginning of a run of removed continuations.
+                    removed ??= new(destination, change.Start + delta, change.Marks, false, true);
+                    continue;
+                }
+                removed = null;
+                if (change.Start == column) marks = atCell ? change.CellMarkDelta : change.MarkDelta;
                 delta = change.Delta;
+                destination = change.Destination;
             }
-            column += delta;
-            ordinal += marks;
+            // Wrap edits are relative to the former head. Only then can
+            // the endpoint be placed in the line that absorbed that head.
+            if (removed is { } boundary)
+            {
+                if (!collapseRemoved) return null;
+                (line, column, ordinal, atCell, end) = boundary;
+            }
+            else
+            {
+                column += delta;
+                ordinal += marks;
+                line = destination;
+            }
+            if (Joins?.Find(line) is { } join)
+            {
+                line = join.Line;
+                if (column == 0) ordinal += join.PrecedingMarks(atCell);
+                column += join.Columns;
+            }
+            return new(line, column, ordinal, atCell, end);
         }
     }
 
@@ -449,12 +526,14 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         long anchor = previous.rows[match.StartRow].Id;
         // Height changes retain physical rows, including empty continuations.
         // Width changes can reuse the first row ID after the caret wraps.
-        // The first row may keep its ID after a width round trip exposes
-        // hidden tab columns. A collapsed range alone cannot detect that.
+        // After a width round trip the same ID and text may refer to a
+        // different cell. Follow the recorded edits even for repeated text.
         bool projectsGap = reflowed && (startAffinity.EmptyColumns > 0 || endAffinity.EmptyColumns > 0);
         // Alternate rows are clipped in place. A width change can remove
         // their soft wraps without moving any surviving cell.
-        if ((IsAlternateScreen || !projectsGap && Columns == previous.Columns) &&
+        bool physicalRows = IsAlternateScreen ||
+            !projectsGap && Columns == previous.Columns && previous.Layout == Layout;
+        if (physicalRows &&
             TryGetIndex(anchor, out int start) && start + length <= TextRowCount)
         {
             bool sameRows = true;
@@ -472,7 +551,8 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                 {
                     if (previous.rows[before].DisplayRevision == rows[after].DisplayRevision ||
                         previous.rows[before].Positions == null && rows[after].Positions == null) return offset;
-                    return (int)MapDisplayOffset(new(previous, before, before), new(after, after), offset, ref affinity, end);
+                    var local = LocateDisplayAnchor(new(previous, before, before), offset, affinity, end);
+                    return (int)MapDisplayOffset(local, new(after, after), ref affinity);
                 }
                 candidate = candidate with
                 {
@@ -577,59 +657,130 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         return count;
     }
 
-    // A replacement can occupy the same terminal cells with a different
-    // number of UTF-16 units. Carry the displayed cell distance across the
-    // edit, then recover a text offset in the destination fragments.
-    private long MapDisplayOffset(SourceRows from, DestinationRows to, int offset,
-        ref WrapAffinity affinity, bool end, RetiredPrefix retired = default)
+    private readonly record struct DisplayAnchor(DisplayPosition Position, long OriginalMarks,
+        int WithinSpan, bool StartsGlyph);
+
+    // Capture the stored cell and the offset within its glyph separately.
+    // Marks inside a wide glyph participate in the trailing run of text,
+    // but only marks at the same cell contribute to an individual mark's ordinal.
+    private static DisplayAnchor LocateDisplayAnchor(SourceRows from, int offset, WrapAffinity affinity, bool end)
     {
-        var (previous, first, source, origin) = from;
-        var (target, last) = to;
-        var span = previous.StoredSpanAt(source, offset);
-        var selectedMark = affinity.IsCaret ? null : previous.MarkAt(source, offset, end);
-        int column = selectedMark?.Column ?? previous.ColumnRange(source, 0, span.Start).End;
+        var (view, first, row, origin) = from;
+        var span = view.StoredSpanAt(row, offset);
+        var mark = affinity.IsCaret ? null : view.MarkAt(row, offset, end);
+        int column = mark?.Column ?? view.ColumnRange(row, 0, span.Start).End;
+        var boundary = view.TextBoundary(row, column);
         long columns = column + (origin?.Columns ?? 0);
-        if (origin == null)
-            for (int prior = first; prior < source; prior++)
-                columns += previous.ColumnRange(prior, 0, previous[prior].Length).End;
-        long cellOrdinal = selectedMark?.Ordinal ?? 0;
-        if (selectedMark is { Column: 0 })
+        long preceding = column == 0 && origin is { } incoming
+            ? incoming.PrecedingMarks(mark.HasValue) : 0;
+        for (int prior = row - 1; origin == null && prior >= first; prior--)
         {
-            if (origin is { } incoming) cellOrdinal += incoming.CellMarks;
-            else
+            int width = view.ColumnRange(prior, 0, view[prior].Length).End;
+            if (columns == 0)
             {
-                for (int prior = source - 1; prior >= first; prior--)
+                if (!mark.HasValue) preceding += view[prior].Length - view.TextBoundary(prior, width).Trailing;
+                else if (view.MarkAt(prior, view[prior].Length, end: true) is { } last && last.Column == width)
+                    preceding += last.Ordinal + 1;
+            }
+            columns += width;
+        }
+        long ordinal = preceding + (mark is { } cell ? cell.Ordinal + (end ? 1 : 0) : span.Start - boundary.Trailing);
+        var point = new DisplayPosition(origin?.Line ?? view.rows[row].LogicalId, columns, ordinal, mark.HasValue, end);
+        return new(point, preceding + boundary.Leading - boundary.Trailing, offset - span.Start,
+            !end && span.Start == boundary.Leading && span.End > span.Start);
+    }
+
+    // The two endpoints can both survive while a continuation between
+    // them is removed and replaced with identical text. Check each original
+    // fragment in the coordinate system of the edit that removed it.
+    private bool SelectedFragmentsSurvive(TerminalSnapshot previous, TerminalMatch match)
+    {
+        if (previous.Layout == Layout)
+        {
+            // Neither height changes nor alternate-page resizes reflow rows.
+            // MapPoint checks the two outer rows, but not those between them.
+            for (int row = match.StartRow + 1; row < match.EndRow; row++)
+                if (!TryGetIndex(previous.rows[row].Id, out _)) return false;
+            return true;
+        }
+        if (previous.Layout?.Following is not { } path) return true;
+        bool checkIntervals = CurrentChanges?.HasRemovals == true;
+        for (var step = path; !checkIntervals && step.Changes is { } edits && edits.Epoch <= LayoutEpoch;)
+        {
+            checkIntervals = edits.HasRemovals;
+            step = edits.Next;
+        }
+        if (!checkIntervals && match.StartRow == match.EndRow) return true;
+
+        for (int row = match.StartRow; row <= match.EndRow; row++)
+        {
+            int start = row == match.StartRow ? match.StartOffset : 0;
+            int end = row == match.EndRow ? match.EndOffset : previous[row].Length;
+            bool interior = row > match.StartRow && row < match.EndRow;
+            if (start == end && !interior) continue;
+            var origin = previous.Layout.Origins?.Find(previous.rows[row].Id);
+            if (origin == null && row > 0 && previous.IsSoftWrapped(row - 1)) return false;
+            // A hard line head has no explicit origin. Follow it through
+            // joins and splits before checking that its line still exists.
+            if (!checkIntervals && !interior) continue;
+            var from = new SourceRows(previous, row, row, origin);
+            var first = LocateDisplayAnchor(from, start, default, end: false);
+            var last = LocateDisplayAnchor(from, end, default, end: true);
+            if (FollowReflows(from, first, collapseRemoved: false, last.Position) is not { } mapped ||
+                !LogicalIndices.ContainsKey(mapped.Position.Line)) return false;
+        }
+        return true;
+    }
+
+    private DisplayAnchor? FollowReflows(SourceRows from, DisplayAnchor anchor, bool collapseRemoved,
+        DisplayPosition? end = null)
+    {
+        if (from.View.Layout == Layout || from.View.Layout?.Following is not { } path) return anchor;
+        long prefix = from.Origin == null && from.First == 0 ? from.View.RetiredDisplayColumns : 0;
+        var point = anchor.Position with { Column = anchor.Position.Column + prefix };
+        if (end is { } limit) end = limit with { Column = limit.Column + prefix };
+
+        List<DisplayInterval>? pieces = null;
+        bool Advance(BoundaryChanges edits)
+        {
+            if (end is { } last)
+            {
+                // New pieces are already in the destination layout.
+                int count = pieces?.Count ?? 0;
+                for (int i = 0; i < count; i++)
                 {
-                    int width = previous.ColumnRange(prior, 0, previous[prior].Length).End;
-                    if (previous.MarkAt(prior, previous[prior].Length, end: true) is { } lastMark &&
-                        lastMark.Column == width) cellOrdinal += lastMark.Ordinal + 1;
-                    if (width != 0) break;
+                    if (edits.MapInterval(pieces![i], ref pieces) is not { } part) return false;
+                    pieces![i] = part;
                 }
+                if (edits.MapInterval(new(point, last), ref pieces) is not { } mappedInterval) return false;
+                point = mappedInterval.First;
+                end = mappedInterval.Last;
+                return true;
             }
+            if (edits.Apply(point, collapseRemoved) is not { } mapped) return false;
+            point = mapped;
+            return true;
         }
-        long markShift = 0;
-        if (previous.Layout != Layout && previous.Layout?.Following is { } path)
+
+        while (path.Changes is { } edits && edits.Epoch <= LayoutEpoch)
         {
-            long line = origin?.Line ?? previous.rows[source].LogicalId;
-            long baseColumn = origin == null && first == 0 ? previous.RetiredDisplayColumns : 0;
-            columns += baseColumn;
-            // FindMark counts marks at one stored cell. The text boundary
-            // also includes marks inside the preceding wide glyph.
-            bool atCell = selectedMark.HasValue;
-            long originalMark = atCell ? cellOrdinal + (end ? 1 : 0)
-                : span.Start - previous.TextBoundary(source, column).Trailing
-                    + (column == 0 ? origin?.TrailingMarks ?? 0 : 0);
-            long mark = originalMark;
-            while (path.Changes is { } edits && edits.Epoch <= LayoutEpoch)
-            {
-                edits.Apply(ref line, end, atCell, ref columns, ref mark);
-                path = edits.Next;
-            }
-            CurrentChanges?.Apply(ref line, end, atCell, ref columns, ref mark);
-            markShift = mark - originalMark;
-            columns -= baseColumn;
+            if (!Advance(edits)) return null;
+            path = edits.Next;
         }
-        columns -= retired.Columns;
+        if (CurrentChanges != null && !Advance(CurrentChanges)) return null;
+        if (pieces != null)
+            foreach (var part in pieces)
+                if (!LogicalIndices.ContainsKey(part.First.Line)) return null;
+        if (point.Line == anchor.Position.Line) point = point with { Column = point.Column - prefix };
+        return anchor with { Position = point };
+    }
+
+    private long MapDisplayOffset(DisplayAnchor anchor, DestinationRows to,
+        ref WrapAffinity affinity, RetiredPrefix retired = default)
+    {
+        var (target, last) = to;
+        var point = anchor.Position;
+        long columns = point.Column - retired.Columns;
         if (columns < 0) return -1;
         long prefix = 0;
         for (int i = target; i <= last && rows[i].LogicalId == rows[target].LogicalId; i++)
@@ -637,11 +788,11 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
             int width = ColumnRange(i, 0, this[i].Length).End;
             if (columns <= width)
             {
-                if (selectedMark.HasValue)
+                if (point.AtCell)
                 {
-                    long ordinalAtCell = cellOrdinal + markShift;
+                    long ordinalAtCell = point.Ordinal - (point.End ? 1 : 0);
                     if (i == target && columns == 0) ordinalAtCell -= retired.CellMarks;
-                    return FindMark(i, last, columns, ordinalAtCell, prefix, end);
+                    return FindMark(i, last, columns, ordinalAtCell, prefix, point.End);
                 }
                 // Resolve the actual cell when a pair of narrow glyphs
                 // replaces a wide glyph, or the reverse.
@@ -665,48 +816,19 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                 if (columns == width) leading += LeadingMarksAfterWrap(i, last);
                 // Keep a character's start after any marks newly inserted
                 // before it. A range within the marks keeps its local offset.
-                var original = previous.TextBoundary(source, column);
-                long ordinal = span.Start - original.Trailing + markShift;
-                long oldMarks = original.Leading - original.Trailing;
-                if (column == 0 && origin is { } incoming)
-                {
-                    ordinal += incoming.TrailingMarks;
-                    oldMarks += incoming.TrailingMarks;
-                }
-                for (int prior = source - 1; origin == null && column == 0 && prior >= first; prior--)
-                {
-                    column = previous.ColumnRange(prior, 0, previous[prior].Length).End;
-                    int count = previous[prior].Length - previous.TextBoundary(prior, column).Trailing;
-                    ordinal += count;
-                    oldMarks += count;
-                }
+                long ordinal = point.Ordinal;
                 if (i == target && columns == 0 && retired.TrailingMarks > 0)
                 {
-                    // A newly received mark can replace a retired one at
-                    // the same column without changing the run length.
-                    ordinal -= Math.Min(oldMarks, retired.TrailingMarks);
+                    ordinal -= Math.Min(anchor.OriginalMarks, retired.TrailingMarks);
                     if (ordinal < 0) return -1;
                 }
-                long mapped = !end && span.Start == original.Leading && span.End > span.Start
-                    ? leading : Math.Min(leading, boundary.Trailing + ordinal);
-                return prefix + mapped + offset - span.Start;
+                long mapped = anchor.StartsGlyph ? leading : Math.Min(leading, boundary.Trailing + ordinal);
+                return prefix + mapped + anchor.WithinSpan;
             }
             columns -= width;
             prefix += this[i].Length;
         }
-        return prefix + columns + offset - span.Start;
-    }
-
-    private bool SelectedFragmentsSurvive(TerminalSnapshot previous, TerminalMatch match)
-    {
-        if (previous.Layout == Layout)
-        {
-            // Neither height changes nor alternate-page resizes reflow rows.
-            // MapPoint checks the two outer rows, but not those between them.
-            for (int row = match.StartRow + 1; row < match.EndRow; row++)
-                if (!TryGetIndex(previous.rows[row].Id, out _)) return false;
-        }
-        return true;
+        return prefix + columns + anchor.WithinSpan;
     }
 
     internal (int Row, int Offset)? NearestBoundary(TerminalSnapshot previous, TerminalMatch lost)
@@ -714,7 +836,16 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         if (IsAlternateScreen != previous.IsAlternateScreen || !previous.ContainsRange(lost)) return null;
         for (int row = lost.StartRow; row >= 0; row--)
         {
-            if (TryGetIndex(previous.rows[row].Id, out int retained) && retained < TextRowCount)
+            // A wider row can contain both the preceding text and a
+            // replacement. Map its old exclusive end, not its new length.
+            if (!IsAlternateScreen && previous.Layout != Layout)
+            {
+                var affinity = new WrapAffinity(true, null);
+                int offset = row == lost.StartRow ? lost.StartOffset : previous[row].Length;
+                if (MapPoint(previous, row, offset, ref affinity, end: true, collapseRemoved: true)
+                    is { } boundary && boundary.Row < TextRowCount) return boundary;
+            }
+            else if (TryGetIndex(previous.rows[row].Id, out int retained) && retained < TextRowCount)
             {
                 // Appended text cannot move a former neighbour's end.
                 int limit = previous.ColumnRange(row, 0, previous[row].Length).End;
@@ -724,28 +855,50 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         return null;
     }
 
+    private Dictionary<long, int> LogicalIndices =>
+        LazyInitializer.EnsureInitialized(ref logicalIndices, () =>
+        {
+            var result = new Dictionary<long, int>();
+            for (int index = 0; index < rows.Length; index++) result.TryAdd(rows[index].LogicalId, index);
+            return result;
+        });
+
     private (int Row, int Offset)? MapPoint(TerminalSnapshot previous, int row, int offset,
-        ref WrapAffinity affinity, bool beforeBreak = false, bool end = false)
+        ref WrapAffinity affinity, bool beforeBreak = false, bool end = false, bool collapseRemoved = false)
     {
         if ((uint)offset > (uint)previous[row].Length) return null;
         // Height-only resizes and alternate-page clipping preserve row IDs.
         // A removed row cannot be replaced by another at the same column.
         if (Layout == previous.Layout && (Layout != null || IsAlternateScreen) &&
             !TryGetIndex(previous.rows[row].Id, out _)) return null;
-        var lookup = LazyInitializer.EnsureInitialized(ref logicalIndices, () =>
-        {
-            var result = new Dictionary<long, int>();
-            for (int index = 0; index < rows.Length; index++) result.TryAdd(rows[index].LogicalId, index);
-            return result;
-        });
+        var lookup = LogicalIndices;
         int source = row;
         long oldLine = previous.rows[source].LogicalId;
         while (row > 0 && previous.rows[row - 1].LogicalId == oldLine) row--;
         // Published origins include the whole prefix as edited immediately
         // before reflow. Blank rows instead carry a physical gap.
-        var origin = previous.Layout != Layout && previous[source].Length != 0
+        var origin = previous.Layout != Layout
             ? previous.Layout?.Origins?.Find(previous.rows[source].Id) : null;
-        long line = origin?.Line ?? oldLine;
+        // A line head has an implicit origin. Every surviving continuation
+        // has a published origin, including one detached by a hard break.
+        if (previous.Layout != null && previous.Layout != Layout && source > row && origin == null)
+            return null;
+        if (previous[source].Length == 0) origin = null;
+        // When an old fragment survives at the head, measure from it directly.
+        // The retired UTF-16 length may include edits absent from the old view.
+        int survivor = 0;
+        bool sameHead = origin == null && RetiredDisplayUnits > 0 && TextRowCount > 0 &&
+            rows[0].LogicalId == oldLine && previous.TryGetIndex(rows[0].Id, out survivor) &&
+            survivor > row && previous.rows[survivor].LogicalId == oldLine;
+        if (sameHead)
+        {
+            if (source < survivor) return null;
+            row = survivor;
+        }
+        var from = new SourceRows(previous, row, source, origin);
+        var original = LocateDisplayAnchor(from, offset, affinity, end);
+        if (FollowReflows(from, original, collapseRemoved) is not { } anchor) return null;
+        long line = anchor.Position.Line;
         if (!lookup.TryGetValue(line, out int target)) return null;
         // An exposed trailing tab can lengthen the line before a selected
         // newline. Bind that newline to the two lines it separates.
@@ -756,35 +909,17 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                 rows[next - 1].SoftWrapToNext) return null;
             return (next - 1, this[next - 1].Length);
         }
-        // The retired prefix may have been edited between snapshots.
-        // Its new UTF-16 length cannot index the old text.
         RetiredPrefix retired = default;
-        if (origin != null || line != oldLine)
+        if (target == 0 && !sameHead && RetiredDisplayUnits > 0)
         {
-            if (target == 0) retired = new(RetiredDisplayColumns, RetiredTrailingMarks, RetiredCellMarks);
+            bool relativeToOldHead = origin == null && line == oldLine && row == 0;
+            long removed = RetiredDisplayColumns - (relativeToOldHead ? previous.RetiredDisplayColumns : 0);
+            bool sameBoundary = relativeToOldHead && removed == 0;
+            retired = new(removed,
+                RetiredTrailingMarks - (sameBoundary ? previous.RetiredTrailingMarks : 0),
+                RetiredCellMarks - (sameBoundary ? previous.RetiredCellMarks : 0));
         }
-        else if (target == 0 && RetiredDisplayUnits > 0)
-        {
-            // If eviction preceded reflow, the first surviving fragment
-            // still identifies its old row. Edits in earlier rows can no
-            // longer affect the position relative to that boundary.
-            if (previous.TryGetIndex(rows[target].Id, out int survivor) && survivor > row &&
-                previous.rows[survivor].LogicalId == line)
-            {
-                if (source < survivor) return null;
-                row = survivor;
-            }
-            else
-            {
-                long removed = RetiredDisplayColumns - (row == 0 ? previous.RetiredDisplayColumns : 0);
-                bool sameBoundary = row == 0 && removed == 0;
-                retired = new(removed,
-                    RetiredTrailingMarks - (sameBoundary ? previous.RetiredTrailingMarks : 0),
-                    RetiredCellMarks - (sameBoundary ? previous.RetiredCellMarks : 0));
-            }
-        }
-        long relative = MapDisplayOffset(new(previous, row, source, origin), new(target, TextRowCount - 1),
-            offset, ref affinity, end, retired);
+        long relative = MapDisplayOffset(anchor, new(target, TextRowCount - 1), ref affinity, retired);
         // An erase and a resize can arrive together. The erased suffix no
         // longer contributes text units, but still positions the blank row.
         if (affinity.EmptyColumns is long columns && previous[source].Length == 0)

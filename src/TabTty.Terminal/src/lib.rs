@@ -160,7 +160,8 @@ pub struct RowView {
     pub cell_count: u32,
     pub text_length: u32,
     pub cell_text_length: u32,
-    pub soft_wrap: u32,
+    pub soft_wrap: u16,
+    pub split_cut: u16,
     pub display_only: u16,
     pub display_wrap_columns: u16,
 }
@@ -183,6 +184,7 @@ pub struct ReflowChange {
     pub mark_delta: i64,
     pub cell_marks: i64,
     pub cell_mark_delta: i64,
+    pub destination: i64,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -826,26 +828,33 @@ pub unsafe extern "C" fn tc_resize_required(
 pub unsafe extern "C" fn tc_reflow_origins(
     handle: *mut c_void, buffer: *mut ReflowOrigin, capacity: u32, count: *mut u32,
 ) -> i32 {
-    copy_boundaries(handle, buffer, capacity, count, |origin, _| Some(origin))
+    copy_boundaries(handle, buffer, capacity, count, |origin, _, _| origin)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tc_reflow_joins(
+    handle: *mut c_void, buffer: *mut ReflowOrigin, capacity: u32, count: *mut u32,
+) -> i32 {
+    copy_boundaries(handle, buffer, capacity, count, |origin, _, joined| origin.filter(|_| joined))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tc_reflow_changes(
     handle: *mut c_void, buffer: *mut ReflowChange, capacity: u32, count: *mut u32,
 ) -> i32 {
-    copy_boundaries(handle, buffer, capacity, count, |_, change| change)
+    copy_boundaries(handle, buffer, capacity, count, |_, change, _| change)
 }
 
 unsafe fn copy_boundaries<T>(
     handle: *mut c_void, buffer: *mut T, capacity: u32, count: *mut u32,
-    select: impl Fn(ReflowOrigin, Option<ReflowChange>) -> Option<T>,
+    select: impl Fn(Option<ReflowOrigin>, Option<ReflowChange>, bool) -> Option<T>,
 ) -> i32 {
     if !valid(count) || capacity != 0 && !valid(buffer) { return 1; }
     run(|| {
         let display = model(handle)?;
         let mut length = 0;
-        display.visit_reflow_origins(|origin, change| {
-            let Some(entry) = select(origin, change) else { return; };
+        display.visit_reflow_origins(|origin, change, joined| {
+            let Some(entry) = select(origin, change, joined) else { return; };
             if length < capacity { buffer.add(length as usize).write(entry); }
             length += 1;
         });
@@ -2479,7 +2488,7 @@ mod tests {
         assert_eq!(size_of::<CellView>(), 32);
         assert_eq!(size_of::<RowView>(), 88);
         assert_eq!(size_of::<SnapshotView>(), 80);
-        assert_eq!(size_of::<ReflowChange>(), 56);
+        assert_eq!(size_of::<ReflowChange>(), 64);
         assert_eq!(size_of::<ReflowOrigin>(), 40);
         assert_eq!(std::mem::offset_of!(CellView, origin), 28);
         assert_eq!(size_of::<Effects>(), 72);

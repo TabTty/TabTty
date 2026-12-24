@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct Reflow {
     pub rows: VecDeque<Row>,
+    pub starts: Vec<ReflowStart>,
     pub cursor: CursorAnchor,
     pub cursor_retained: bool,
     pub saved_cursor: Option<CursorAnchor>,
@@ -129,6 +130,7 @@ impl<'a> Builder<'a> {
             retired_prefix: RetiredPrefix::default(),
             result: Reflow {
                 rows: VecDeque::new(),
+                starts: Vec::new(),
                 cursor: CursorAnchor::default(),
                 cursor_retained: true,
                 saved_cursor: None,
@@ -783,12 +785,16 @@ pub(super) fn normal(
     // same final wrap lengths, including the prefix lost to retention.
     Row::mark_history_tails(&mut build.result.rows);
     let mut prior = build.result.rows.front().and_then(|row| build.retired_prefix.before(row));
+    let starts = &mut build.result.starts;
+    starts.reserve_exact(build.result.rows.iter().filter(|row| row.soft).count()
+        + usize::from(matches!(prior, Some(RowContinuation::SoftWrap(_)))));
     for row in &mut build.result.rows {
         let continuation = matches!(prior, Some(RowContinuation::SoftWrap(_)));
         row.prepare_position(&mut prior);
-        row.reflow_start = continuation.then(|| Box::new(ReflowStart {
-            line: row.logical.id, boundary: row.logical.display,
-        }));
+        if continuation {
+            starts.push(ReflowStart { line: row.logical.id, boundary: row.logical.display, removed: false });
+            row.reflow_start = NonZeroUsize::new(starts.len());
+        }
     }
     // Cursor operations can address a row that has yet to be materialized.
     let materialized = model.history.len() + Row::used_rows(screen);

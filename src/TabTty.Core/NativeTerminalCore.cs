@@ -299,7 +299,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     {
         if (sizeof(EffectsView) != 72 || sizeof(ReceivePlan) != 16 || sizeof(CellView) != 32 || sizeof(RowView) != 88 ||
             sizeof(SnapshotView) != 80 || sizeof(TerminalSnapshot.ReflowOrigin) != 40 ||
-            sizeof(TerminalSnapshot.ReflowChange) != 56 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
+            sizeof(TerminalSnapshot.ReflowChange) != 64 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
             sizeof(NativeSftp.Session) != 208 || sizeof(NativeSftp.Step) != 20 || sizeof(NativeSftpReply.View) != 40 ||
             sizeof(NativeSftpRequest.Parameters) != 40 || sizeof(NativeSftpRequest.Plan) != 12 ||
@@ -512,17 +512,33 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         }
     }
 
-    private TerminalSnapshot.ReflowOrigins? CaptureOrigins() =>
+    private TerminalSnapshot.ReflowOrigins? CaptureOrigins(bool joinsOnly = false) =>
         CaptureBoundaries<TerminalSnapshot.ReflowOrigin, TerminalSnapshot.ReflowOrigins>(
-            Native.ReflowOrigins, static (entries, charge) =>
+            joinsOnly ? Native.ReflowJoins : Native.ReflowOrigins, static (entries, charge) =>
             {
                 Array.Sort(entries);
                 return new(entries, charge);
             });
 
-    private TerminalSnapshot.BoundaryChanges? CaptureChanges() =>
-        CaptureBoundaries<TerminalSnapshot.ReflowChange, TerminalSnapshot.BoundaryChanges>(
+    private TerminalSnapshot.BoundaryChanges? CaptureChanges()
+    {
+        var edits = CaptureBoundaries<TerminalSnapshot.ReflowChange, TerminalSnapshot.BoundaryChanges>(
             Native.ReflowChanges, static (entries, charge) => new(entries, charge));
+        try
+        {
+            var joins = CaptureOrigins(joinsOnly: true);
+            if (joins == null) return edits;
+            if (edits == null) edits = new([], joins.Memory);
+            else edits.Memory.Absorb(joins.Memory);
+            edits.Joins = joins;
+            return edits;
+        }
+        catch
+        {
+            edits?.Memory.Dispose();
+            throw;
+        }
+    }
 
     // Alternate resizes leave the normal page untouched until it is restored.
     // Keep one reservation for that page, even across several alternate widths.
@@ -1052,8 +1068,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         public char* Text;
         public char* CellText;
         public TerminalTextPosition* Positions;
-        public uint PositionCount, CellCount, TextLength, CellTextLength, SoftWrap;
-        public ushort DisplayOnly, DisplayWrapColumns;
+        public uint PositionCount, CellCount, TextLength, CellTextLength;
+        public ushort SoftWrap, SplitCut, DisplayOnly, DisplayWrapColumns;
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct SnapshotView
@@ -1175,6 +1191,9 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             byte* data, uint length, uint flags, byte* raw, uint workspace, out ReceivePlan plan);
         [DllImport(Library, EntryPoint = "tc_reflow_changes", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ReflowChanges(CoreHandle handle, TerminalSnapshot.ReflowChange* buffer,
+            uint capacity, out uint count);
+        [DllImport(Library, EntryPoint = "tc_reflow_joins", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int ReflowJoins(CoreHandle handle, TerminalSnapshot.ReflowOrigin* buffer,
             uint capacity, out uint count);
         [DllImport(Library, EntryPoint = "tc_reflow_origins", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ReflowOrigins(CoreHandle handle, TerminalSnapshot.ReflowOrigin* buffer,

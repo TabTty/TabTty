@@ -10,6 +10,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
@@ -186,10 +187,41 @@ struct DisplayBoundary {
     cell_marks: i64,
 }
 
+#[derive(Default)]
+struct BoundaryDelta {
+    columns: i64,
+    trailing_marks: i64,
+    cell_marks: i64,
+}
+
 #[derive(Clone, Copy)]
 struct ReflowStart {
     line: i64,
     boundary: DisplayBoundary,
+    removed: bool,
+}
+
+impl ReflowStart {
+    fn delta_to(&self, current: DisplayBoundary) -> BoundaryDelta {
+        BoundaryDelta {
+            columns: current.columns - self.boundary.columns,
+            trailing_marks: current.trailing_marks - self.boundary.trailing_marks,
+            cell_marks: current.cell_marks - self.boundary.cell_marks,
+        }
+    }
+
+    fn change(&self, destination: i64, delta: BoundaryDelta) -> crate::ReflowChange {
+        crate::ReflowChange {
+            line: self.line, start: self.boundary.columns, marks: self.boundary.trailing_marks,
+            delta: delta.columns, mark_delta: delta.trailing_marks, cell_marks: self.boundary.cell_marks,
+            cell_mark_delta: delta.cell_marks, destination,
+        }
+    }
+
+    fn removed_change(&self) -> crate::ReflowChange {
+        // Destination zero invalidates this fragment up to the next reported boundary.
+        self.change(0, BoundaryDelta::default())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -236,7 +268,8 @@ struct Row {
     logical: LogicalPosition,
     // The incoming boundary when this row was created by reflow. Unlike
     // logical, this does not move when a later edit is observed.
-    reflow_start: Option<Box<ReflowStart>>,
+    reflow_start: Option<NonZeroUsize>,
+    boundary_edited: bool,
     // Included only by ranges crossing into this logical line.
     entry_revision: i64,
     break_revision: i64,
@@ -254,6 +287,7 @@ struct Row {
     wrapped_columns: u16,
     // Physical extent of a reflowed fragment, including unrecorded margin cells.
     display_wrap_columns: u16,
+    split_cut: u16,
     // A later write made the full erased wrap part of the recorded gap.
     restored_wrap: bool,
     recorded_wrap_padding: Range<u16>,
@@ -552,6 +586,7 @@ impl Row {
             id,
             logical: LogicalPosition::start(id),
             reflow_start: None,
+            boundary_edited: false,
             entry_revision: 0,
             break_revision: 0,
             revision: 1,
@@ -566,6 +601,7 @@ impl Row {
             formats: None,
             wrapped_columns: 0,
             display_wrap_columns: 0,
+            split_cut: 0,
             restored_wrap: false,
             recorded_wrap_padding: 0..0,
             promoted_padding: false,
@@ -602,7 +638,6 @@ impl Row {
     fn dirty(&self) -> bool { self.state & ROW_DIRTY != 0 }
     fn bytes(&self) -> usize {
         self.cells.capacity() * size_of::<CellView>()
-            + self.reflow_start.as_ref().map_or(0, |_| size_of::<ReflowStart>())
             + self.sparse.as_ref().map_or(0, |_| size_of::<RowColumns>())
             + self.arena.capacity() * 2
             + self.plain.capacity() * 2
@@ -2736,6 +2771,9 @@ pub struct Model {
     ambiguous: usize,
     decoder_workspace: u64,
     history: history::Scrollback,
+    // A row deletion must not erase the origin of the removed cells.
+    // Allocate once per reflow, in original continuation order.
+    reflow_starts: Vec<ReflowStart>,
     archived_during_operation: usize,
     screen: VecDeque<Row>,
     spares: Vec<Row>,
@@ -2824,6 +2862,7 @@ impl Model {
             ambiguous,
             decoder_workspace: 0,
             history: history::Scrollback::new(retained),
+            reflow_starts: Vec::new(),
             archived_during_operation: 0,
             screen,
             spares: Vec::with_capacity(2),
@@ -2914,6 +2953,7 @@ impl Model {
             cells += row.cells.capacity() as u64;
         }
         let owned = (size_of::<Self>()
+            + self.reflow_starts.capacity() * size_of::<ReflowStart>()
             + row_ring_bytes(&self.screen)
             + self.spares.capacity() * size_of::<Row>()
             + buffers
@@ -3412,6 +3452,7 @@ impl Model {
 
     fn apply_reflow(&mut self, mut planned: reflow::Reflow, columns: usize, rows: usize) {
         self.normal_reflowed = true;
+        self.reflow_starts = planned.starts;
         let first = planned.rows.len().saturating_sub(rows);
         self.history.reflow_joins(&self.screen, &planned.rows);
         let mut screen = planned.rows.split_off(first);
@@ -3438,7 +3479,13 @@ impl Model {
         self.screen.truncate(rows);
         for (index, row) in self.screen.iter_mut().enumerate() {
             if old_columns == columns && !(truncated && index + 1 == rows && row.soft) { continue; }
-            row.clip_cells(columns, Style::default());
+            // The glyph may have appeared and disappeared between snapshots.
+            // Only the narrowest cut can bound cells in the older snapshot.
+            if row.clip_cells(columns, Style::default())
+                && (row.split_cut == 0 || columns < usize::from(row.split_cut))
+            {
+                row.split_cut = columns as u16;
+            }
             row.tabs.retain_mut(|tab| tab.resize_alternate(columns as u16));
             row.retain_formats(|mark| mark.column as usize <= columns);
             row.soft = false;
@@ -4296,6 +4343,7 @@ impl Model {
             row.id = id;
             row.logical = LogicalPosition::start(id);
             row.reflow_start = None;
+            row.boundary_edited = false;
             row
         } else {
             Row::new(id, self.columns)
@@ -4351,11 +4399,16 @@ impl Model {
         let empty_fragment = !self.screen[self.cursor_row].has_history_content();
         let joining = soft && !scroll && !self.screen[self.cursor_row].soft && self.parked.is_none();
         let cut = !soft && self.screen[self.cursor_row].soft;
-        let row = &mut self.screen[self.cursor_row];
-        let transition = if soft { row.wrap(self.column, self.content_stamp, !self.wrap_pending) }
-            else { row.hard_break(self.content_stamp) };
+        let transition = if soft {
+            self.screen[self.cursor_row].wrap(self.column, self.content_stamp, !self.wrap_pending)
+        } else {
+            self.hard_break_before(self.cursor_row + 1)
+        };
         if joining {
-            if let Some(next) = self.screen.get(self.cursor_row + 1) { self.history.record_join(next.id); }
+            if let Some(next) = self.screen.get_mut(self.cursor_row + 1) {
+                next.boundary_edited = true;
+                self.history.record_join(next.id);
+            }
         }
         if soft && empty_fragment { self.mark_preceding_gap_interior(); }
         else if cut {
@@ -4379,6 +4432,20 @@ impl Model {
     fn apply_row_advance(&mut self, index: usize, transition: RowAdvance) {
         self.edit_retained_row(index, |row| transition.apply(row));
     }
+
+    // Keep the incoming boundary on the row that survives the cut, even
+    // when a scroll moves that row before the next snapshot.
+    fn hard_break_before(&mut self, next: usize) -> RowAdvance {
+        let stamp = self.content_stamp;
+        let (cut, transition) = self.edit_retained_row(self.history.len() + next - 1, |row| {
+            (row.soft, row.hard_break(stamp))
+        });
+        if cut && self.parked.is_none() {
+            if let Some(row) = self.screen.get_mut(next) { row.boundary_edited = true; }
+        }
+        transition
+    }
+
     fn scroll_region(&mut self, top: usize, bottom: usize, count: usize, down: bool, shift: RowShift) {
         let normal = self.parked.is_none();
         let archives_rows = normal && shift.archives(top, bottom, self.screen_rows, down);
@@ -4397,24 +4464,30 @@ impl Model {
             };
             self.before_terminal_displacement(displaced, archives_rows, None);
         }
+        // A removed block may end in a wrap. Check the surviving fragment
+        // against its new predecessor after the shift.
+        let incoming_wrap = normal && !archives_rows && self.screen[removed.end - 1].soft;
         if !archives_rows {
             let edges = RowShiftEdges::before_shift(top, bottom, removed, down, shift, |row| self.screen[row].soft);
-            let stamp = self.content_stamp;
             if edges.cut_above && (top != 0 || normal && !self.history.is_empty()) {
-                let preceding = self.history.len() + top - 1;
-                self.edit_retained_row(preceding, |row| row.hard_break(stamp));
-                if top == 0 && !self.history[preceding].has_history_content() {
-                    let follows = self.history[preceding].history_start();
-                    self.history.update_tail(preceding, follows, self.content_stamp);
+                self.hard_break_before(top);
+                if top == 0 {
+                    let preceding = self.history.len() - 1;
+                    if !self.history[preceding].has_history_content() {
+                        let follows = self.history[preceding].history_start();
+                        self.history.update_tail(preceding, follows, self.content_stamp);
+                    }
                 }
             }
-            if let Some(row) = edges.cut_inside { self.screen[row].hard_break(stamp); }
+            if let Some(row) = edges.cut_inside { self.hard_break_before(row + 1); }
         }
         for _ in 0..count {
             let old = self.screen.remove(if down { bottom } else { top }).unwrap();
             if archives_rows {
                 self.history.push(old);
                 self.archived_during_operation += 1;
+            } else if let Some(index) = old.reflow_start {
+                self.reflow_starts[index.get() - 1].removed = true;
             }
             let mut row = self.new_row();
             // A scroll exposes fresh space without an explicit page erase.
@@ -4423,6 +4496,13 @@ impl Model {
             self.retire();
         }
         if !archives_rows {
+            if incoming_wrap {
+                let next = if down { bottom + 1 } else { top };
+                let preceding = self.history.len() + next;
+                if next < self.screen.len() && preceding > 0 && !self.normal_row(preceding - 1).soft {
+                    self.screen[next].boundary_edited = true;
+                }
+            }
             // A shifted block keeps its own text. Only the joins at either
             // end change, including a join to a newly inserted empty line.
             let split = if down { top + count } else { bottom + 1 - count };
@@ -4846,12 +4926,16 @@ impl Model {
 
     // A coalesced edit can move a wrap in either direction. Read the live
     // rows before reflow replaces them, without materializing a snapshot.
-    pub fn visit_reflow_origins(&self, mut visit: impl FnMut(crate::ReflowOrigin, Option<crate::ReflowChange>)) {
+    pub fn visit_reflow_origins(&self,
+        mut visit: impl FnMut(Option<crate::ReflowOrigin>, Option<crate::ReflowChange>, bool),
+    ) {
         // Resizing on the alternate page defers normal reflow until return.
         let screen = self.parked.as_ref().map_or(&self.screen, |page| &page.screen);
         let normal = self.history.iter().chain(screen.iter().take(Row::displayed_rows(screen)));
         let mut prior = None;
         let mut shift = 0;
+        let mut joined = None;
+        let mut removed = self.reflow_starts.iter().enumerate().filter(|(_, start)| start.removed).peekable();
         let mut line = 0;
         for (index, row) in normal.enumerate() {
             if index == 0 { line = row.logical.id; }
@@ -4859,29 +4943,56 @@ impl Model {
             if index == 0 && row.logical.display_utf16 != 0 {
                 prior = Some(row.logical.display);
             }
-            if let Some(current) = prior {
-                // Joining hard lines creates a new boundary. Neither that
-                // row nor continuations of the former line moved within this line.
-                let change = row.reflow_start.as_ref().filter(|start| start.line == line).and_then(|start| {
-                    let old = start.boundary;
-                    let delta = current.columns - old.columns;
-                    let mark_delta = current.trailing_marks - old.trailing_marks;
-                    let cell_mark_delta = current.cell_marks - old.cell_marks;
-                    let changed = delta != shift || mark_delta != 0 || cell_mark_delta != 0;
-                    shift = delta;
-                    changed.then_some(crate::ReflowChange {
-                        line, start: old.columns, marks: old.trailing_marks, delta, mark_delta,
-                        cell_marks: old.cell_marks, cell_mark_delta,
-                    })
+            if prior.is_none() {
+                shift = 0;
+                joined = None;
+            }
+            // A former continuation can now be the head of a separate line.
+            // Publish its zero origin even before the first reflow.
+            if prior.is_some() || row.boundary_edited || row.reflow_start.is_some() {
+                let current = prior.unwrap_or_default();
+                let joins = prior.is_some() && row.boundary_edited && row.id != line;
+                if joins {
+                    joined = Some((row.id, current));
+                    shift = 0;
+                }
+                let change = row.reflow_start.and_then(|index| {
+                    let index = index.get() - 1;
+                    let start = self.reflow_starts[index];
+                    // Row shifts preserve the order of surviving fragments.
+                    // A removed interval ends at the next original boundary.
+                    while let Some((_, lost)) = removed.next_if(|(i, _)| *i < index) {
+                        visit(None, Some(lost.removed_change()), false);
+                    }
+                    let follows_removal = index > 0 && self.reflow_starts[index - 1].removed
+                        && self.reflow_starts[index - 1].line == start.line;
+                    // Apply edits within the former line before adding its
+                    // new origin. Only marks at that origin share its prefix.
+                    let mut local = current;
+                    let mut destination = line;
+                    if let Some((_, base)) = joined.filter(|(source, _)| *source == start.line) {
+                        destination = start.line;
+                        local.columns -= base.columns;
+                        if local.columns == 0 {
+                            local.trailing_marks -= base.trailing_marks;
+                            local.cell_marks -= base.cell_marks;
+                        }
+                    }
+                    let delta = start.delta_to(local);
+                    let changed = delta.columns != shift || delta.trailing_marks != 0 || delta.cell_marks != 0
+                        || destination != start.line || follows_removal;
+                    shift = delta.columns;
+                    changed.then(|| start.change(destination, delta))
                 });
-                visit(crate::ReflowOrigin {
+                visit(Some(crate::ReflowOrigin {
                     row_id: row.id, columns: current.columns, trailing_marks: current.trailing_marks,
                     cell_marks: current.cell_marks, line,
-                }, change);
-            } else {
-                shift = 0;
+                }), change, joins);
             }
             prior = row.soft.then(|| row.display_continuation(prior.unwrap_or_default()));
+        }
+        for (_, lost) in removed {
+            visit(None, Some(lost.removed_change()), false);
         }
     }
 
@@ -4931,6 +5042,7 @@ impl Model {
             owned -= row.bytes() as u64;
             row.prepare_position(&mut previous);
             self.view_rows.push(view(row));
+            row.split_cut = 0;
             owned += row.bytes() as u64;
         }
         owned += (self.view_rows.capacity() * size_of::<RowView>()) as u64;
@@ -5398,7 +5510,8 @@ fn view(r: &Row) -> RowView {
         cell_count: r.cells.len() as u32,
         text_length: r.plain.len() as u32,
         cell_text_length: r.arena.len() as u32,
-        soft_wrap: r.soft as u32,
+        soft_wrap: u16::from(r.soft),
+        split_cut: r.split_cut,
         display_only: u16::from(!r.used()),
         display_wrap_columns: r.display_wrap_columns,
     }

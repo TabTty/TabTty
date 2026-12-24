@@ -195,11 +195,17 @@ selection of a retired mark.
 
 Before changing the width, `tc_reflow_origins` reports where each retained
 continuation starts in its normal-screen logical line, including when that
-screen is parked. Each 40-byte entry contains five signed 64-bit integers
-in order — the physical row ID, the preceding display column count, the
-preceding run length of format marks, the count from that run belonging
-to the boundary cell and the current logical line ID. Include any retired
-prefix. Use the cell count when mapping a mark at the start of a continuation.
+screen is parked. When a hard break replaces a wrap, include the former
+continuation at column zero of its new line. This includes breaks caused
+by line insertion, deletion and partial scrolling. A surviving continuation
+has an entry even if intervening rows disappeared. A removed continuation
+has no entry and cannot transfer its selection to a replacement row.
+Each 40-byte entry contains
+five signed 64-bit integers in order — the physical row ID, the preceding
+display column count, the preceding run length of format marks, the count
+from that run belonging to the boundary cell and the current logical line ID.
+Include any retired prefix. Use the cell count when mapping a mark at the
+start of a continuation.
 Query the entry count with zero capacity, then copy into caller-owned storage.
 Neither call exports a display snapshot or invalidates a prepared resize.
 Publish the mapping to holders of the old layout when the normal page
@@ -209,15 +215,30 @@ hold one pending mapping across width changes. Discard it if the width
 returns to the parked page's width without a normal reflow.
 
 `tc_reflow_changes` uses the same count and copy convention. It reports edits
-since the last normal-screen reflow in row order. Report only continuations
-that already belonged to the same logical line at that reflow. Joining
-two lines creates a new boundary and leaves earlier positions unchanged.
-Each 56-byte entry holds seven signed 64-bit values — the logical line ID,
+since the last normal-screen reflow in row order. Track boundaries that
+were continuations at that reflow, including those now separated by a
+hard break. A new wrap leaves earlier positions unchanged.
+Each 64-byte entry holds eight signed 64-bit values — the original logical line ID,
 the original continuation column and preceding mark count, the changes in
-those two counts, the original mark count at the boundary cell alone and
-the change in that cell's count. Use the cell counts for endpoints anchored
+those two counts, the original mark count at the boundary cell alone,
+the change in that cell's count and the destination logical line ID before
+applying joins. Use the cell counts for endpoints anchored
 to individual marks and the full run counts for text boundaries.
-The column adjustment applies until the next reported boundary on the line.
+The destination and column adjustment apply until the next reported boundary
+on the original line, or its end. Report a change of logical line even when
+the column stays the same. A destination of zero marks a removed continuation
+in `tc_reflow_changes`. Report the next surviving continuation of that line
+even if its position is unchanged. Do not join the surviving endpoints around replacement
+text in a retained UI Automation range. Collapse an evicted range at the nearest
+surviving boundary, using the preceding fragment's end when available.
+
+Track each part of a split selection through subsequent edits separately.
+
+At a split, map the surviving suffix relative to
+the new line head. An exclusive end just before the split stays on the prefix.
+If a later fragment moves left across deleted cells in the same line,
+its new start limits the surviving prefix. Keep an exclusive end at that
+limit and invalidate ranges that selected the removed cells.
 The mark adjustment applies only at the boundary. Reading a snapshot does
 not reset these changes. Apply successive adjustments in layout order even
 when the intermediate snapshots were never displayed.
@@ -225,6 +246,20 @@ when the intermediate snapshots were never displayed.
 Bit 1 of `Effects.reserved0` reports that the alternate screen was clipped
 to a narrower width during the operation. Keep it set even if the same
 input returns to the normal screen.
+
+The 16-bit `RowView.soft_wrap` flag is followed
+by the 16-bit `split_cut`. For each alternate row, report the narrowest
+width that bisected a glyph since the row was last exported, or zero if
+none did.
+
+`tc_reflow_joins` returns the same entries as `tc_reflow_origins` restricted
+to surviving rows that became continuations when a hard break was replaced
+by a wrap since the last normal reflow. The physical row ID identifies the
+former line head. Map its surviving cells into the reported logical line
+at the reported position. First apply wrap adjustments within the former
+line, then add its new origin. The origin already includes edits to the prefix.
+Apply each join once, including when the intermediate layout was never shown.
+The join leaves the preceding line's selected cells in place.
 
 When a wide glyph wraps before the margin and is later replaced by narrow
 cells, reflow identifies the start of that continuation with

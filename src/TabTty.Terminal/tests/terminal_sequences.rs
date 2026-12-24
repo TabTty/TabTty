@@ -662,7 +662,7 @@ fn check_display_rows(display: &Handle, history: i32, expected: &[(&str, i64, u3
             assert_eq!(row.display_only, 0);
             let actual = slice::from_raw_parts(row.text, row.text_length as usize);
             assert_eq!(String::from_utf16(actual).unwrap(), text);
-            assert_eq!((row.logical_offset, row.soft_wrap), (offset, soft));
+            assert_eq!((row.logical_offset, u32::from(row.soft_wrap)), (offset, soft));
         }
         for pair in rows.windows(2) {
             assert_eq!(pair[0].logical_id == pair[1].logical_id, pair[0].soft_wrap != 0,
@@ -2180,6 +2180,22 @@ fn tabs_expanded_by_received_or_reflowed_wraps_stay_visible_when_rejoined() {
 }
 
 #[test]
+fn alternate_clip_reports_the_split_glyph_even_after_rewriting_the_row() {
+    let display = Handle::create(6, 6, 100, 0, false);
+    display.feed(0, b"\x1b[?47hABCDE\r\nABCDE", 0, b"");
+    display.snapshot();
+    display.feed(0, "\x1b[1;3H界".as_bytes(), 0, b"");
+    display.prepare_resize(3, 6).apply(0);
+    display.prepare_resize(6, 6).apply(0);
+    display.feed(0, b"\x1b[1;3HCDE", 0, b"");
+    let view = display.snapshot();
+    assert!(view.row_count >= 2);
+    assert_eq!(unsafe { (*view.rows).split_cut }, 3);
+    assert_eq!(unsafe { (*view.rows.add(1)).split_cut }, 0);
+    assert_eq!(unsafe { (*display.snapshot().rows).split_cut }, 0);
+}
+
+#[test]
 fn alternate_clip_is_reported_even_when_the_same_input_restores_the_normal_screen() {
     let display = Handle::create(4, 6, 100, 0, false);
     let clipped = |effects: Effects| effects.reserved0 & 2 != 0;
@@ -2242,14 +2258,105 @@ fn joining_hard_lines_does_not_displace_existing_wraps() {
     for before in ["AB\r\nXY", "AB\r\nXYZ123"] {
         let display = Handle::create(8, 6, 100, 0, false);
         effects::assert_empty(&display.feed(0, before.as_bytes(), 0, b""));
+        let original = display.snapshot();
+        let head = unsafe { (*original.rows).logical_id };
+        let joined = unsafe { (*original.rows.add(1)).logical_id };
         effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
         effects::assert_empty(&display.feed(0, b"\x1b[1;3HCDAB", 0, b""));
         for _ in 0..2 {
             let mut count = 0;
             assert_eq!(unsafe { tc_reflow_changes(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
             assert_eq!(count, 0, "{before:?}");
+            let mut entry = MaybeUninit::uninit();
+            assert_eq!(unsafe { tc_reflow_joins(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
+            assert_eq!(count, 1);
+            let join = unsafe { entry.assume_init() };
+            assert_eq!((join.row_id, join.line, join.columns), (joined, head, 4));
             display.snapshot();
         }
+        effects::assert_empty(&display.prepare_resize(8, 6).apply(0));
+        let mut count = 0;
+        assert_eq!(unsafe { tc_reflow_joins(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
+        assert_eq!(count, 0);
+    }
+}
+
+#[test]
+fn shifting_a_wrapped_row_publishes_the_new_head_before_resize() {
+    for (text, row, edit) in [
+        ("ABCDEFG", 1, "\x1b[2;1H\x1b[L"),
+        ("ABCDEFG", 1, "\x1b[2;6r\x1b[T"),
+        ("ABCDEFG", 1, "\x1b[2;6r\x1b[2;1H\x1bM"),
+        ("AB\r\nCDEFGHI", 2, "\x1b[2;1H\x1b[M"),
+        ("AB\r\nCDEFGHI", 2, "\x1b[2;6r\x1b[S"),
+    ] {
+        let display = Handle::create(4, 6, 100, 0, false);
+        effects::assert_empty(&display.feed(0, text.as_bytes(), 0, b""));
+        let id = unsafe { (*display.snapshot().rows.add(row)).id };
+        effects::assert_empty(&display.feed(0, edit.as_bytes(), 0, b""));
+        let origin = single_reflow_origin(&display);
+        assert_eq!((origin.row_id, origin.line, origin.columns), (id, id, 0), "{edit:?}");
+    }
+}
+
+#[test]
+fn deleting_the_last_continuation_leaves_a_removed_boundary_after_replacement() {
+    let display = Handle::create(12, 6, 100, 0, false);
+    effects::assert_empty(&display.feed(0, b"ABCDZ123", 0, b""));
+    let source = unsafe { (*display.snapshot().rows).logical_id };
+    effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+    effects::assert_empty(&display.feed(0, b"\x1b[2;1H\x1b[M\x1b[1;4HDZ123", 0, b""));
+    for _ in 0..2 {
+        let change = single_reflow_change(&display);
+        assert_eq!((change.line, change.start, change.destination), (source, 4, 0));
+        display.snapshot();
+    }
+    effects::assert_empty(&display.prepare_resize(12, 6).apply(0));
+    let mut count = 0;
+    assert_eq!(unsafe { tc_reflow_changes(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn inserted_line_can_absorb_a_continuation_at_the_same_column() {
+    let display = Handle::create(8, 6, 100, 0, false);
+    effects::assert_empty(&display.feed(0, b"ABCDEFG", 0, b""));
+    let source = unsafe { (*display.snapshot().rows).logical_id };
+    effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+    effects::assert_empty(&display.feed(0, b"\x1b[2;1H\x1b[L12345", 0, b""));
+    let change = single_reflow_change(&display);
+    let destination = unsafe { (*display.snapshot().rows.add(1)).logical_id };
+    assert_ne!(source, destination);
+    assert_eq!((change.line, change.destination, change.start, change.delta), (source, destination, 4, 0));
+}
+
+#[test]
+fn splitting_a_wrap_moves_the_remaining_cells_to_the_new_line() {
+    let display = Handle::create(8, 6, 100, 0, false);
+    effects::assert_empty(&display.feed(0, b"ABCDEFG", 0, b""));
+    let source = unsafe { (*display.snapshot().rows).logical_id };
+    effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+    effects::assert_empty(&display.feed(0, b"\x1b[H\r\n", 0, b""));
+    let change = single_reflow_change(&display);
+    assert_eq!((change.line, change.start, change.delta), (source, 4, -4));
+    let destination = unsafe { (*display.snapshot().rows.add(1)).logical_id };
+    assert_ne!(destination, source);
+    assert_eq!(change.destination, destination);
+}
+
+#[test]
+fn joined_lines_report_wrap_edits_relative_to_the_original_head() {
+    for (input, edit, start, delta) in [
+        ("AB\r\nAB界界ZX", "\x1b[1;3HCDABY界", 4, -1),
+        ("AB\r\nABC界DDZ", "\x1b[2;4HX\x1b[1;3HCD1", 3, 1),
+    ] {
+        let display = Handle::create(8, 6, 100, 0, false);
+        effects::assert_empty(&display.feed(0, input.as_bytes(), 0, b""));
+        let source = unsafe { (*display.snapshot().rows.add(1)).logical_id };
+        effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+        effects::assert_empty(&display.feed(0, edit.as_bytes(), 0, b""));
+        let change = single_reflow_change(&display);
+        assert_eq!((change.line, change.start, change.delta), (source, start, delta));
     }
 }
 
