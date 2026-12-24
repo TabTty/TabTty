@@ -92,12 +92,18 @@ internal static partial class Program
             using (var peer = await listener.AcceptTcpClientAsync(token))
             {
                 var run = tab.Macro!;
+                // TCP acceptance can precede terminal readiness. Stop during startup cancels the reconnect.
+                while (tab.IsRunning && run.IsActive && run.Status.Operation != "Wait")
+                    await Task.Delay(10, token);
+                CheckMacroLaunch(run.Status is { State: MacroRunState.Waiting, Operation: "Wait" } && tab.InputSession is null,
+                    "The reconnected macro did not own input at its first prompt wait: " + run.Status);
                 run.Stop();
                 await run.Completion.WaitAsync(token);
-                while (tab.InputSession is null) await Task.Delay(15, token);
-                CheckMacroLaunch(run.Status.State == MacroRunState.Stopped, "Stop did not release input.");
+                CheckMacroLaunch(run.Status is { State: MacroRunState.Stopped, Result: "Stopped" } && tab.InputSession is not null,
+                    "Stopping the post-connection macro did not restore manual input: " + run.Status);
             }
             await tab.Completion.WaitAsync(token);
+            Console.WriteLine("PASS PostConnectionMacroStopRestoresManualInput");
 
             draft["postConnectionMacro"]!["source"] = "WaitPrompt(Literal(\"absent\"), 20);\nWriteLine(\"unexpected\");";
             await File.WriteAllTextAsync(path, draft.ToJsonString(), token);
