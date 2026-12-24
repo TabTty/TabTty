@@ -521,6 +521,10 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         return gap;
     }
 
+    private (int Start, int End) RowOffsets(TerminalMatch range, int row) =>
+        (row == range.StartRow ? range.StartOffset : 0,
+         row == range.EndRow ? range.EndOffset : this[row].Length);
+
     // A line range can end at the start of the following physical row.
     // Preserve that boundary until the range is used as a text selection.
     internal AnchoredRange? MapNavigationRangeFrom(TerminalSnapshot previous, AnchoredRange range)
@@ -722,8 +726,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
 
         for (int row = match.StartRow; row <= match.EndRow; row++)
         {
-            int start = row == match.StartRow ? match.StartOffset : 0;
-            int end = row == match.EndRow ? match.EndOffset : previous[row].Length;
+            var (start, end) = previous.RowOffsets(match, row);
             bool interior = row > match.StartRow && row < match.EndRow;
             if (start == end && !interior) continue;
             var origin = previous.Layout.Origins?.Find(previous.rows[row].Id);
@@ -1032,8 +1035,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         for (int row = range.StartRow; row <= range.EndRow; row++)
         {
             var content = rows[row];
-            int first = row == range.StartRow ? range.StartOffset : 0;
-            int end = row == range.EndRow ? range.EndOffset : content.Text.Length;
+            var (first, end) = RowOffsets(range, row);
             if (first >= end) continue;
             if (content.Positions is { } spans)
             {
@@ -1052,8 +1054,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     {
         for (int row = range.StartRow; row <= range.EndRow; row++)
         {
-            int first = row == range.StartRow ? range.StartOffset : 0;
-            int end = row == range.EndRow ? range.EndOffset : this[row].Length;
+            var (first, end) = RowOffsets(range, row);
             if (end > first) yield return this[row].AsMemory(first, end - first);
             if (row < range.EndRow && !rows[row].SoftWrapToNext) yield return "\n".AsMemory();
         }

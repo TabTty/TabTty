@@ -3288,9 +3288,7 @@ internal static partial class Program
         foreach (string query in new[] { "XYZ", "界", marks, "界" + marks, marks + "X" })
         WithTerminal(8, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("界XYZ\x1b[1;2H" + marks));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, "界XYZ\x1b[1;2H" + marks, query);
             ResizeRoundTrip(terminal, surface, 2, true, _ => selection.CheckMatch(query));
         });
     }
@@ -3355,9 +3353,7 @@ internal static partial class Program
         foreach (string query in new[] { "XY", "D", "CD" })
         WithTerminal(4, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, "\x1b[?47hABCDXY"u8);
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, "\x1b[?47hABCDXY", query);
             terminal.Resize(width, 6);
             surface.SetSnapshot(terminal.GetRows());
             if (width < 4 && query.Contains('D'))
@@ -3393,9 +3389,7 @@ internal static partial class Program
         foreach (bool extendPrevious in new[] { false, true })
         WithTerminal(4, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, "\x1b[?47hAA\r\nBB\r\nCC\r\nDD"u8);
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, "\x1b[?47hAA\r\nBB\r\nCC\r\nDD", query);
             terminal.Resize(4, 2);
             if (intermediate) surface.SetSnapshot(terminal.GetRows());
             terminal.Resize(4, 6);
@@ -3452,9 +3446,7 @@ internal static partial class Program
         foreach (string query in new[] { "CD", "IJK", "CDEFGHIJ", "CDEFGHIJK" })
         WithTerminal(initial, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, "ABCDEFGHIJKL"u8);
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, "ABCDEFGHIJKL", query);
             terminal.Resize(12, 6);
             terminal.Resize(4, 6);
             if (intermediate && initial == 12) surface.SetSnapshot(terminal.GetRows());
@@ -3476,9 +3468,7 @@ internal static partial class Program
         foreach (bool replace in new[] { false, true })
         WithTerminal(8, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(page + "AA\r\nBB\r\nCC"));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, page + "AA\r\nBB\r\nCC", query);
             terminal.Resize(4, 6);
             if (intermediate) surface.SetSnapshot(terminal.GetRows());
             if (replace) terminal.Receive(TerminalReceiveSource.Data, "\x1b[2;1H\x1b[M\x1b[LBB"u8);
@@ -3545,9 +3535,7 @@ internal static partial class Program
         foreach (string query in new[] { "CDEFGHIJ", "G", "EF", "HIJ" })
         WithTerminal(initial, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, "ABCDEFGHIJKL"u8);
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, "ABCDEFGHIJKL", query);
             terminal.Resize(4, 6);
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("\x1b[2;3H" + edit));
             if (intermediate) surface.SetSnapshot(terminal.GetRows());
@@ -3564,9 +3552,7 @@ internal static partial class Program
         foreach (string query in new[] { "CDEFGHIJ", "FG", "J", "CD" })
         WithTerminal(10, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, "ABCDEFGHIJ"u8);
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, "ABCDEFGHIJ", query);
             terminal.Resize(4, 6);
             terminal.Receive(TerminalReceiveSource.Data, "\x1b[2;1H\r\n"u8);
             terminal.Resize(via, 6);
@@ -3586,9 +3572,7 @@ internal static partial class Program
         foreach (string query in new[] { "Z1", "23" })
         WithTerminal(12, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, "ABCDZ123"u8);
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, "ABCDZ123", query);
             terminal.Resize(4, 6);
             if (intermediate) surface.SetSnapshot(terminal.GetRows());
             terminal.Receive(TerminalReceiveSource.Data,
@@ -3899,9 +3883,7 @@ internal static partial class Program
         })
         WithTerminal(6, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(text));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, text, query);
             ResizeRoundTrip(terminal, surface, 3, true, _ => selection.CheckMatch(query));
         });
     }
@@ -3913,9 +3895,7 @@ internal static partial class Program
         foreach (bool intermediate in new[] { false, true })
         WithTerminal(6, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, "ABCDEF"u8);
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, "ABCDEF", query);
             terminal.Receive(TerminalReceiveSource.Data, "\x1b[1;4H\ufeff"u8);
             if (intermediate)
             {
