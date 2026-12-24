@@ -1212,7 +1212,7 @@ impl Row {
             self.revision += 1;
         }
     }
-    fn erase_recording_range(&mut self, erase: &RowErase, columns: usize, style: Style, stamp: i64) -> WrapAfterErase {
+    fn erase_line_columns(&mut self, erase: &RowErase, columns: usize, style: Style, stamp: i64) -> WrapAfterErase {
         let RowErase {
             requested: Range { start, end }, ref glyph, content_revision, tab_revision,
             extent, starts_line, next,
@@ -4847,7 +4847,7 @@ impl Model {
                 self.clear_cluster_and_projected_cursor();
                 self.ensure_page_rows(self.cursor_row + 1);
                 let (start, end) = range.bounds(self.column, self.columns);
-                self.erase_recording_cells(start, end);
+                self.erase_cursor_row(start, end);
                 return;
             }
             Edit::EraseScreen(range) => {
@@ -4876,7 +4876,7 @@ impl Model {
             Edit::EraseCells(count) => {
                 self.ensure_page_rows(self.cursor_row + 1);
                 let end = self.column + count.min(self.columns - self.column);
-                self.erase_recording_cells(self.column, end);
+                self.erase_cursor_row(self.column, end);
             }
             Edit::ShiftCells { count, insert } => {
                 self.ensure_page_rows(self.cursor_row + 1);
@@ -5327,7 +5327,9 @@ impl Model {
         true
     }
 
-    fn erase_recording_cells(&mut self, requested_start: usize, requested_end: usize) {
+    // EL and ECH edit the active row and preserve wrap positions even when
+    // Terminal recording is disabled.
+    fn erase_cursor_row(&mut self, requested_start: usize, requested_end: usize) {
         let row = &self.screen[self.cursor_row];
         let starts_line = self.cursor_row.checked_sub(1).and_then(|i| self.screen.get(i))
             .or_else(|| self.history.back()).map_or(true, |previous| !previous.soft);
@@ -5353,7 +5355,7 @@ impl Model {
             && row.cells.iter().take(glyph.start.min(row.graphic_end()))
                 .skip(usize::from(row.recorded_wrap_padding.start)).rev().any(|cell| cell.width > 0);
         self.screen[self.cursor_row].positioned_wrap_anchors.set_retains_following(inherited_position);
-        self.apply_recording_erase(&erase);
+        self.apply_row_erase(&erase);
         self.update_positioned_space_after_edit(erase.content_revision, erase.glyph);
         if retained_following_position && self.screen[self.cursor_row].soft {
             let row = &mut self.screen[self.cursor_row];
@@ -5412,8 +5414,8 @@ impl Model {
         }
     }
 
-    fn apply_recording_erase(&mut self, erase: &RowErase) {
-        let action = self.screen[self.cursor_row].erase_recording_range(
+    fn apply_row_erase(&mut self, erase: &RowErase) {
+        let action = self.screen[self.cursor_row].erase_line_columns(
             erase, self.columns, self.style.erase(), self.content_stamp,
         );
         match action {

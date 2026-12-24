@@ -754,6 +754,26 @@ fn erased_blanks_keep_only_the_background_before_inverse() {
 }
 
 #[test]
+fn line_and_character_erases_clear_and_paint_wide_glyphs_without_recording() {
+    for screen in ["", "\x1b[?47h"] {
+        for edit in ["K", "X"] {
+            let display = Handle::create(3, 2, 100, 0, false);
+            let input = format!("{screen}A界\x1b[3G\x1b[44m\x1b[{edit}");
+            effects::assert_empty(&display.feed(0, input.as_bytes(), 0, b""));
+            let view = display.snapshot();
+            assert_eq!(view.row_count, 1);
+            let row = unsafe { &*view.rows };
+            assert_eq!((row.text_length, row.cell_count), (1, 3));
+            assert_eq!(unsafe { *row.text }, b'A' as u16);
+            let cells = unsafe { slice::from_raw_parts(row.cells, row.cell_count as usize) };
+            for cell in &cells[1..] {
+                assert_eq!((cell.width, cell.background), (0, BLUE));
+            }
+        }
+    }
+}
+
+#[test]
 fn insertion_at_the_margin_paints_the_clipped_wide_glyph_with_the_erase_background() {
     for alternate in [false, true] {
         let mut session = erase_session(4, alternate);
