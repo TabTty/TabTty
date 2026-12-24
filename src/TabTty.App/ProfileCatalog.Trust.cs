@@ -323,6 +323,8 @@ internal sealed partial class ProfileCatalog
             var formats = new[] { (profile.RecordRaw, "RecordRaw"), (profile.RecordText, "RecordText"), (profile.RecordTerminal, "RecordTerminal") };
             var selected = formats.Where(format => format.Item1).Select(format => Text(format.Item2));
             window.AddField("RecordedLogs", new DialogText(string.Join(", ", selected)));
+            if (profile.RecordText || profile.RecordTerminal)
+                window.AddField("LogEncoding", new DialogText(Text("LogEncoding" + profile.LogEncoding)));
         }
         if (profile.HasPostConnectionMacro)
         {

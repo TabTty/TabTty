@@ -1023,7 +1023,7 @@ internal sealed partial class MainWindow : Window
 
     internal static void ShowError(Window owner, Exception exception)
     {
-        string message = exception.Message;
+        string message = FileErrorMessage(exception);
         StackPanel? context = null;
         if (exception is FilePublicationException publication)
         {

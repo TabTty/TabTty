@@ -1143,7 +1143,7 @@ internal sealed partial class TerminalTab : UserControl
         bool typedFailure = IsExternalMacro
             ? IsReceiveLoss(exception)
             : serialFailure || exception is TerminalEngineException || InputFailureKey(exception) is not null ||
-                SessionProtocolErrors.Code(exception) is not null;
+                SessionProtocolErrors.Code(exception) is not null || ConnectionProfile.InvalidFieldName(exception) is not null;
         if (session?.RecordingStartFailure is { } failure)
             ShowRecordingStartFailure(failure, exception);
         else SetStatus("Failed", exception switch
@@ -1295,6 +1295,8 @@ internal sealed partial class TerminalTab : UserControl
 
     internal static string FailureDetail(Exception failure)
     {
+        if (ConnectionProfile.InvalidFieldName(failure) is not null)
+            return FileErrorMessage(failure);
         if (SessionProtocolErrors.Code(failure) is { } code)
             return Text(code.ToString());
         if (InputFailureKey(failure) is { } key)

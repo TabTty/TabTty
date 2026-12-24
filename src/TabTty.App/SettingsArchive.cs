@@ -127,7 +127,7 @@ internal static class SettingsArchive
                     !OrdinaryWindowsPath.IsValid(Path.Combine(@"C:\TabTty", name)) || !profiles.Add(name)) throw Invalid();
                 try { _ = ConnectionProfile.ParseProfile(name, entry.Bytes); }
                 catch (Exception error) when (ProfileCatalog.IsFileProblem(error))
-                { throw new InvalidDataException(Label(entry.Item) + "\n" + name + "\n" + error.Message, error); }
+                { throw new InvalidDataException(Label(entry.Item) + "\n" + name + "\n" + FileErrorMessage(error), error); }
             }
             else if (entry.Name is not null || !stores.Add(entry.Item)) throw Invalid();
             else if (entry.Item == Item.Settings) _ = ValidateSettings(JsonStoreRecovery.ParseObject(entry.Bytes));

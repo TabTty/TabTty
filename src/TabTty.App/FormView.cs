@@ -918,7 +918,11 @@ internal sealed class FormView : Grid
             var fields = JsonStoreRecovery.FailureFields(publication.Result);
             report(publication.Result.OperationId, ReportField.Describe(fields), fields);
         }
-        else report(exception, exception.Message, [new(Text("DialogDetails"), exception.Message, Framed: true)]);
+        else
+        {
+            string message = FileErrorMessage(exception);
+            report(exception, message, [new(Text("DialogDetails"), message, Framed: true)]);
+        }
     }
 
     private void SetText(string key, Action<string> apply) => AddLocalizedUpdate(() => apply(Text(key)));

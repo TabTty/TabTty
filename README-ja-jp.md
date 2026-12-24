@@ -185,9 +185,9 @@ SFTP でダウンロードしたファイルには、Windows のインターネ�
 | [Text](https://github.com/TabTty/TabTty/blob/main/docs/specification/text-log-format-ja-jp.md) | `.log` | 受信した文字と制御操作を受信順に保存します。TAB、CR、LF はそのまま、その他の制御は赤字を指定する `!![[SGR:31]]!!` などの記号で表します。 |
 | [Terminal](https://github.com/TabTty/TabTty/blob/main/docs/specification/terminal-log-format-ja-jp.md) | `.term.tttylog` | 画面での編集結果を保存します。通常画面では残っている未書き出し部分を、代替画面では退出時または正常な記録停止時の画面全体を記録します。 |
 
-Text は UTF-8 で記録し、BOM を追加しません。Terminal は UTF-16 LE で記録し、ファイルが空の場合に BOM を書き込みます。Raw は受信バイト列のままです。現在は既存ファイルの文字コードを検査せずに追記します。文字コードが不明な場合は、新しいファイル名を指定してください。
+［セッションログ］の［ログの文字コード］で、Text と Terminal に共通の文字コードを選びます。既定は［UTF-16 LE（BOM あり）］です。UTF-8 を使うツールで開く場合は［UTF-8（BOM なし）］を選びます。両形式をオフにすると選択欄は無効になり、値は保持されます。Raw や端末の送受信の文字コードには影響しません。手動でもマクロでも接続時に確認したプロファイルの設定を使います。記録の再開・再試行ではその設定を引き継ぎ、再接続ではプロファイルを読み直します。
 
-**実装予定**の機能には、Text と Terminal に共通の［ログの文字コード］設定（既定は UTF-16 LE［BOM あり］、ほかに UTF-8［BOM なし］を選択可能）と、[追記前に既存ファイルの先頭と末尾を検査する機能](https://github.com/TabTty/TabTty/blob/main/docs/specification/session-and-recording-ja-jp.md#既存ログへの追記)があります。
+［追記］では、新規・空のファイルを含め、Text と Terminal の各ファイルに読み取りと書き込みの両方の権限が必要です。空でないファイルだけ[先頭と末尾を検査します](https://github.com/TabTty/TabTty/blob/main/docs/specification/session-and-recording-ja-jp.md#既存ログへの追記)。Raw は読み取り権限が不要で、文字コードの検査もしません。ファイルを読み取れない場合や、文字コードの不一致や末尾の文字が途中で切れていることを検出した場合は、記録を開始できません。ファイルとアクセス権を確認するか、新しいファイル名を指定してください。
 
 ローカルエコーを有効にすると、Terminal だけにその表示結果が残ります。接続先が送り返した文字は、パスワードを含めどの形式にも残ることがあります。
 

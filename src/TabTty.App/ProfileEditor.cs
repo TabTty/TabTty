@@ -175,6 +175,20 @@ internal sealed class ProfileEditor
                 Boolean(logging, "text", "RecordText");
                 Boolean(logging, "terminal", "RecordTerminal");
             });
+            var text = (CheckBox)form.FindName("RecordText");
+            var terminalLog = (CheckBox)form.FindName("RecordTerminal");
+            var encodings = LogFileEncodings.All;
+            var encoding = Selection("LogEncoding", encodings.Select(LogFileEncodings.Format).ToArray(),
+                () => encodings.Select(value => Text("LogEncoding" + value)).ToArray(),
+                LogFileEncodings.Format(profile.LogEncoding));
+            foreach (var format in new[] { text, terminalLog })
+            {
+                format.Checked += (_, _) => UpdateEncoding();
+                format.Unchecked += (_, _) => UpdateEncoding();
+            }
+            UpdateEncoding();
+            SaveChoice(encoding, "encoding", LogFileEncodings.Format(LogFileEncoding.Utf16LE));
+
             String(logging, "directory", "LogDirectory", "NetworkLogDestinationNotice", optional: true);
             String(logging, "filenameTemplate", "LogFilenameTemplate", "LogFilenameTemplateDescription", optional: true)
                 .MaxLength = RecordingNameTemplate.MaximumLength;
@@ -182,13 +196,21 @@ internal sealed class ProfileEditor
             var collision = Selection("LogCollision", policies.Select(LogCollisionPolicies.Format).ToArray(),
                 () => policies.Select(policy => Text("LogCollision" + policy)).ToArray(),
                 LogCollisionPolicies.Format(profile.LogCollision));
-            bool hasCollision = logging.ContainsKey("collision");
-            apply.Add(() =>
+            SaveChoice(collision, "collision", LogCollisionPolicies.Format(LogCollisionPolicy.Error));
+
+            void UpdateEncoding() =>
+                encoding.IsEnabled = text.IsChecked == true || terminalLog.IsChecked == true;
+
+            void SaveChoice(FixedChoiceBox box, string property, string defaultValue)
             {
-                string selected = (string)collision.SelectedValue;
-                if (hasCollision || selected != "error") logging["collision"] = selected;
-                else logging.Remove("collision");
-            });
+                bool present = logging.ContainsKey(property);
+                apply.Add(() =>
+                {
+                    string selected = (string)box.SelectedValue;
+                    if (present || selected != defaultValue) logging[property] = selected;
+                    else logging.Remove(property);
+                });
+            }
         }
         var validation = new TextBox { IsReadOnly = true, TextWrapping = System.Windows.TextWrapping.Wrap,
             Visibility = System.Windows.Visibility.Collapsed, MaxHeight = 120,
@@ -220,7 +242,7 @@ internal sealed class ProfileEditor
             updating = true;
             try { _ = GetDraft(); validation.Clear(); }
             catch (Exception exception) when (ProfileCatalog.IsFileProblem(exception))
-            { validation.Text = Text("InvalidProfileSettings") + "\n" + exception.Message; }
+            { validation.Text = Text("InvalidProfileSettings") + "\n" + FileErrorMessage(exception); }
             finally
             {
                 validation.Visibility = validation.Text.Length == 0 ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;

@@ -23,9 +23,11 @@ internal static partial class Program
         string profiles = Directory.CreateDirectory(Path.Combine(directory, "profiles")).FullName;
         string path = Path.Combine(profiles, "reviewed.ttty");
         string logs = Path.Combine(profiles, "received");
-        var original = ConnectionProfile.CreateTelnet("Reviewed", "127.0.0.1", port, recordRaw: true);
+        var original = ConnectionProfile.CreateTelnet("Reviewed", "127.0.0.1", port,
+            recordRaw: true, recordText: true, recordTerminal: true);
         var draft = JsonNode.Parse(original.ToEditorJson())!;
         draft["logging"]!["directory"] = logs;
+        draft["logging"]!["encoding"] = "utf-8";
         await original.Edit(draft.ToJsonString()).SaveNewAsync(path, token);
         byte[] reviewed = await File.ReadAllBytesAsync(path, token);
         var changed = ConnectionProfile.CreateTelnet("Changed", "127.0.0.1", ((IPEndPoint)replacement.LocalEndpoint).Port);
@@ -44,8 +46,10 @@ internal static partial class Program
             await SetLanguage("en");
             var tab = await Launch(first, approveLaunch: true);
             var review = await Review(first);
+            bool englishEncoding = FindControls<DialogText>(review).Any(field => field.Text == "UTF-8 (without BOM)");
             Select(review, "Cancel");
             await tab.Macro!.Completion.WaitAsync(token);
+            CheckMacroLaunch(englishEncoding, "English macro review omitted the shared log file encoding or BOM policy.");
             CheckMacroLaunch(tab.Macro.Status.Result == "UserCancelled" && !listener.Pending() && !Directory.Exists(logs),
                 "Cancelling profile review started a connection or recording, or lost the cancellation result.");
 
@@ -67,18 +71,25 @@ internal static partial class Program
             review = await Review(first);
             CheckMacroLaunch(FindControls<Button>(review).Any(button => Equals(button.Content, "今回だけ接続")),
                 "Japanese macro profile review was missing Connect once.");
+            bool japaneseEncoding = FindControls<DialogText>(review).Any(field => field.Text == "UTF-8（BOM なし）");
             Select(review, "この版を信頼して接続");
             await FinishConnection(tab);
+            CheckMacroLaunch(japaneseEncoding, "Japanese macro review omitted the shared log file encoding or BOM policy.");
             tab = await Launch(second, approveLaunch: true);
             await FinishConnection(tab);
             byte[] payload = "reviewed-payload\r\n"u8.ToArray();
             byte[] expected = [.. existing, .. payload, .. payload, .. payload];
             CheckMacroLaunch((await File.ReadAllBytesAsync(dailyLog, token)).SequenceEqual(expected),
                 "The append policy failed to retain all three macro connections in the reviewed Raw log.");
+            byte[] utf8 = [.. payload, .. payload, .. payload];
+            foreach (string name in new[] { "daily.log", "daily.term.tttylog" })
+                CheckMacroLaunch((await File.ReadAllBytesAsync(Path.Combine(logs, name), token)).SequenceEqual(utf8),
+                    $"The macro did not use the approved UTF-8 selection for {name}.");
             CheckMacroLaunch(app.Profiles.ReadRegistrations().Count == 0,
                 "A macro connection registered the reviewed profile.");
 
             await CheckEmbeddedHandoffAsync();
+            await CheckManualRecordingAsync();
 
             var ssh = ConnectionProfile.CreateSsh("Saved password", "127.0.0.1", "operator",
                 password: new("Macro default", "password"), methods: ["publicKey"], privateKey: new("Login key", "privateKey"));
@@ -112,6 +123,41 @@ internal static partial class Program
                 await DecideMacroRequest(app, owner, macroPath, App.Text("MacroNoArguments"), "MacroAlwaysAllow");
             await request.WaitAsync(token);
             return owner.TerminalTabs.Single(tab => !prior.Contains(tab));
+        }
+
+        async Task CheckManualRecordingAsync()
+        {
+            string manual = Path.Combine(profiles, "manual.ttty");
+            var settings = JsonNode.Parse(original.ToEditorJson())!;
+            var logging = settings["logging"]!;
+            logging["directory"] = logs;
+            logging["filenameTemplate"] = "manual";
+            logging["text"] = false;
+            await original.Edit(settings.ToJsonString()).SaveNewAsync(manual, token);
+            var admission = app.Profiles.AdmitAsync(owner, manual, null, token, reconnect: false, previousOnce: null);
+            var review = await FindReview("ProfileTrustReview");
+            bool defaultEncoding = FindControls<DialogText>(review).Any(field => field.Text == "UTF-16 LE (with BOM)");
+            logging["encoding"] = "utf-8";
+            await File.WriteAllTextAsync(manual, settings.ToJsonString(), token);
+            Select(review, App.Text("ProfileConnectOnce"));
+            using var approved = await admission;
+            CheckMacroLaunch(defaultEncoding, "A Terminal recording review omitted the default encoding.");
+            await using (var session = await TerminalSession.ConnectReviewedAsync(manual, approved.Profile, null, token))
+            using (var peer = await listener.AcceptTcpClientAsync(token))
+                await session.ProcessPayloadAsync(TerminalReceiveSource.Data, "A"u8.ToArray(), token);
+            CheckMacroLaunch((await File.ReadAllBytesAsync(Path.Combine(logs, "manual.term.tttylog"), token))
+                .SequenceEqual(new byte[] { 0xff, 0xfe, 0x41, 0x00 }), "Manual recording reopened the edited profile.");
+
+            logging["terminal"] = false;
+            await File.WriteAllTextAsync(manual, settings.ToJsonString(), token);
+            var reconnect = app.Profiles.AdmitAsync(owner, manual, null, token, reconnect: true, approved.Once);
+            review = await FindReview("ProfileTrustReview");
+            bool rawEncoding = FindControls<DialogText>(review).Any(field => field.Text is "UTF-8 (without BOM)" or "UTF-16 LE (with BOM)");
+            Select(review, App.Text("ProfileConnectOnce"));
+            using var current = await reconnect;
+            CheckMacroLaunch(!rawEncoding, "Raw-only review displayed an inapplicable encoding.");
+            CheckMacroLaunch(current.Profile.LogEncoding == LogFileEncoding.Utf8 && !current.Profile.RecordTerminal,
+                "Reconnect did not read the edited profile.");
         }
 
         async Task CheckEmbeddedHandoffAsync()

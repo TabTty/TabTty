@@ -107,6 +107,9 @@
   <data name="RecordRaw" xml:space="preserve"><value>Received bytes (Raw)</value></data>
   <data name="RecordText" xml:space="preserve"><value>Received text and control markers (Text)</value></data>
   <data name="RecordTerminal" xml:space="preserve"><value>Displayed output (Terminal)</value></data>
+  <data name="LogEncoding" xml:space="preserve"><value>Log file encoding</value></data>
+  <data name="LogEncodingUtf16LE" xml:space="preserve"><value>UTF-16 LE (with BOM)</value></data>
+  <data name="LogEncodingUtf8" xml:space="preserve"><value>UTF-8 (without BOM)</value></data>
   <data name="PauseRecording" xml:space="preserve"><value>Pause recording</value></data>
   <data name="ResumeRecording" xml:space="preserve"><value>Resume recording</value></data>
   <data name="RecordingPaused" xml:space="preserve"><value>Recording paused.</value></data>
@@ -506,6 +509,7 @@
   <data name="CloseWindow" xml:space="preserve"><value>Close window</value></data>
   <data name="ProfileValidation" xml:space="preserve"><value>Profile validation</value></data>
   <data name="InvalidProfileSettings" xml:space="preserve"><value>Review the profile settings.</value></data>
+  <data name="InvalidProfileField" xml:space="preserve"><value>{0} is invalid.</value></data>
   <data name="FileTransfer" xml:space="preserve"><value>File transfer</value></data>
   <data name="TransferLocal" xml:space="preserve"><value>Local PC</value></data>
   <data name="TransferPath" xml:space="preserve"><value>Folder path</value></data>

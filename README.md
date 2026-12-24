@@ -366,14 +366,19 @@ profile directory for logs starts at the folder containing the opened profile.
 | [Text](https://github.com/TabTty/TabTty/blob/main/docs/specification/text-log-format.md) | `.log` | Characters and controls in receive order. TAB, CR and LF pass through. Other controls use markers such as `!![[SGR:31]]!!` for red text. |
 | [Terminal](https://github.com/TabTty/TabTty/blob/main/docs/specification/terminal-log-format.md) | `.term.tttylog` | Display results. The normal screen contributes surviving unwritten content. The alternate screen contributes its full contents on exit or orderly recording stop. |
 
-Text uses UTF-8 without an added BOM. Terminal uses UTF-16 LE and writes
-a BOM when the file is empty. Raw preserves the received bytes. TabTty
-currently appends without checking the existing file's encoding. Use a new
-filename if you are unsure of the encoding.
+In **Session logs**, choose one **Log file encoding** for Text and Terminal.
+The default is **UTF-16 LE (with BOM)**. Choose **UTF-8 (without BOM)** for
+tools that expect UTF-8. Turning off both formats disables the selector and
+keeps your choice. Raw and the terminal's receive and transmit encodings are
+independent of this setting. Manual and macro connections use the reviewed
+profile. Resume and retry keep that choice. Reconnect reads the profile again.
 
-**Planned features** include a shared **Log file encoding** setting for Text
-and Terminal (UTF-16 LE with BOM by default, or UTF-8 without BOM) and
-[checks at both ends of existing files before appending](https://github.com/TabTty/TabTty/blob/main/docs/specification/session-and-recording.md#appending-to-an-existing-log).
+**Append** requires read and write access to each Text and Terminal file,
+including new and empty files. TabTty [checks the start and end](https://github.com/TabTty/TabTty/blob/main/docs/specification/session-and-recording.md#appending-to-an-existing-log)
+of each nonempty file in these formats. Raw needs no read access or encoding
+check. If a required read fails or TabTty detects an incompatible encoding
+or a partial final character, recording cannot start. Check the file and its
+permissions or choose a new filename.
 
 Raw and Text exclude local echo. Terminal includes it when enabled. Text
 returned by the peer can appear in every format, including echoed passwords.

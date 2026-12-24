@@ -107,6 +107,9 @@
   <data name="RecordRaw" xml:space="preserve"><value>受信バイト（Raw）</value></data>
   <data name="RecordText" xml:space="preserve"><value>受信文字と制御記号（Text）</value></data>
   <data name="RecordTerminal" xml:space="preserve"><value>端末の表示結果（Terminal）</value></data>
+  <data name="LogEncoding" xml:space="preserve"><value>ログの文字コード</value></data>
+  <data name="LogEncodingUtf16LE" xml:space="preserve"><value>UTF-16 LE（BOM あり）</value></data>
+  <data name="LogEncodingUtf8" xml:space="preserve"><value>UTF-8（BOM なし）</value></data>
   <data name="PauseRecording" xml:space="preserve"><value>ログを一時停止</value></data>
   <data name="ResumeRecording" xml:space="preserve"><value>ログを再開</value></data>
   <data name="RecordingPaused" xml:space="preserve"><value>ログを一時停止しました。</value></data>
@@ -506,6 +509,7 @@
   <data name="CloseWindow" xml:space="preserve"><value>ウィンドウを閉じる</value></data>
   <data name="ProfileValidation" xml:space="preserve"><value>プロファイルの検証</value></data>
   <data name="InvalidProfileSettings" xml:space="preserve"><value>プロファイル設定を確認してください。</value></data>
+  <data name="InvalidProfileField" xml:space="preserve"><value>{0} が不正です。</value></data>
   <data name="FileTransfer" xml:space="preserve"><value>ファイル転送</value></data>
   <data name="TransferLocal" xml:space="preserve"><value>手元の PC</value></data>
   <data name="TransferPath" xml:space="preserve"><value>フォルダーのパス</value></data>

@@ -128,7 +128,7 @@ internal sealed partial class ProfileCatalog(App app, Action<string, string, str
             }
             catch (Exception exception) when (IsFileProblem(exception))
             {
-                problems.Add($"{path}\n{exception.Message}");
+                problems.Add($"{path}\n{FileErrorMessage(exception)}");
             }
             finally
             {
@@ -628,7 +628,7 @@ internal sealed partial class ProfileCatalog(App app, Action<string, string, str
         try { await EditAsync(null, path, duplicate: false); }
         catch (Exception exception) when (IsFileProblem(exception) || exception is OperationCanceledException)
         {
-            app.Modal(() => ThemedMessageBox.Show(null, exception.Message, Text("EditProfile"), icon: MessageBoxImage.Error,
+            app.Modal(() => ThemedMessageBox.Show(null, FileErrorMessage(exception), Text("EditProfile"), icon: MessageBoxImage.Error,
                 context: new DialogField(Text("ProfileListFilePath"), new DialogText(path))));
         }
     }
@@ -779,7 +779,7 @@ internal sealed partial class ProfileCatalog(App app, Action<string, string, str
                 try { await CompleteSaveAsync(pending); }
                 catch (Exception error) when (IsFileProblem(error))
                 {
-                    throw new IOException(Text(RecoveryLabels(pending).Message) + "\n\n" + error.Message, error);
+                    throw new IOException(Text(RecoveryLabels(pending).Message) + "\n\n" + FileErrorMessage(error), error);
                 }
                 progress.Dispose();
                 ShowCleanupWarning(profile, pending.Attempted);
