@@ -56,6 +56,7 @@ internal static class TextRecordingAllocationContracts
     {
         TextRecordingContinuesBeyondRetention();
         ReceivedEditsRetainEveryOperation();
+        OversizedTextStopsRecordingButPreservesTerminalEffects();
         CutoffReservesTheCompleteFragmentBeforeDelivery();
         await TextChargesAreIndependentOfRetentionAsync();
     }
@@ -84,6 +85,33 @@ internal static class TextRecordingAllocationContracts
             try { display.EndPart(1, 2, abort: false); }
             finally { display.ReleaseNativeState(); }
         }
+    }
+
+    private static void OversizedTextStopsRecordingButPreservesTerminalEffects()
+    {
+        var display = new TerminalOutput(80, 100, 5);
+        try
+        {
+            var failures = new List<RecordingFailure>();
+            int bells = 0;
+            display.Bell += () => bells++;
+            display.BeginPart(1, null, new() { Text = UnexpectedChunk, Terminal = UnexpectedChunk }, failures.Add);
+            // Interrupting the OSC produces a Text fragment four bytes over the 512 KiB limit.
+            display.Receive(TerminalReceiveSource.Data, "\u001b]"u8);
+            foreach (byte[] chunk in Encoding.ASCII.GetBytes(new string('a', 131_063)).Chunk(1024))
+                display.Receive(TerminalReceiveSource.Data, chunk);
+            display.Receive(TerminalReceiveSource.Data, "\u001b[31mA\a\u001b[6n\r\n"u8);
+            if (failures is not [{ Kind: RecordingFailureKind.ResourceLimit }])
+                throw new InvalidOperationException("Expected one recording refusal for the oversized Text fragment.");
+            display.EndPart(1, 2, abort: true);
+            if (display.GetRows()[0] != "A" || bells != 1 ||
+                display.TakeReplies() is not [var reply] || !reply.AsSpan().SequenceEqual("\u001b[1;2R"u8))
+                throw new InvalidOperationException("Recording refusal changed the display, bell or cursor reply.");
+        }
+        finally { display.ReleaseNativeState(); }
+
+        static void UnexpectedChunk(byte[] _) =>
+            throw new InvalidOperationException("A refused recording group delivered Text or Terminal data.");
     }
 
     private static void CutoffReservesTheCompleteFragmentBeforeDelivery()
