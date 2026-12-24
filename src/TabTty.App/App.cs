@@ -189,9 +189,11 @@ public sealed class App : Application
     internal static string Text(string key) => LocalizedText(key)
         ?? throw new InvalidOperationException($"Missing localized string: {key}.");
 
-    internal static string FileErrorMessage(Exception error) =>
+    internal static string? InvalidProfileFieldMessage(Exception error) =>
         ConnectionProfile.InvalidFieldName(error) is { } field
-            ? string.Format(Text("InvalidProfileField"), field) : error.Message;
+            ? string.Format(Text("InvalidProfileField"), field) : null;
+
+    internal static string FileErrorMessage(Exception error) => InvalidProfileFieldMessage(error) ?? error.Message;
 
     internal void ReadSavedSettings()
     {

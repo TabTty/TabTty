@@ -172,9 +172,9 @@ internal sealed partial class TerminalTab
                 tab.connectionCompletion = tab.ConnectAsync(null, ready, token, recording);
             }, DispatcherPriority.Normal, token);
             try { return await ready.Task.ConfigureAwait(false); }
-            catch (InvalidDataException error) when (ConnectionProfile.InvalidFieldName(error) is { } field)
+            catch (InvalidDataException error) when (InvalidProfileFieldMessage(error) is { } message)
             {
-                throw new MacroError(MacroErrorCode.ConnectionFailed, string.Format(Text("InvalidProfileField"), field));
+                throw new MacroError(MacroErrorCode.ConnectionFailed, message);
             }
             catch (InvalidDataException error) when (error.InnerException is MacroSourceException)
             {

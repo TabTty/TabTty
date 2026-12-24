@@ -1296,8 +1296,8 @@ internal sealed partial class TerminalTab : UserControl
 
     internal static string FailureDetail(Exception failure)
     {
-        if (ConnectionProfile.InvalidFieldName(failure) is not null)
-            return FileErrorMessage(failure);
+        if (InvalidProfileFieldMessage(failure) is { } fieldMessage)
+            return fieldMessage;
         if (SessionProtocolErrors.Code(failure) is { } code)
             return Text(code.ToString());
         if (InputFailureKey(failure) is { } key)
