@@ -2180,6 +2180,19 @@ fn tabs_expanded_by_received_or_reflowed_wraps_stay_visible_when_rejoined() {
 }
 
 #[test]
+fn tab_in_an_existing_gap_refreshes_snapshot_element_ids() {
+    let display = Handle::create(10, 6, 100, 0, false);
+    display.feed(0, b"A\x1b[9GB", 0, b"");
+    let revision = unsafe { (*display.snapshot().rows).display_revision };
+    display.feed(0, b"\x1b[2G\t", 0, b"");
+    let updated = display.snapshot();
+    assert_ne!(unsafe { (*updated.rows).display_revision }, revision);
+    let mut ids = [0; 9];
+    assert_eq!(unsafe { tc_snapshot_element_ids(display.0, 0, ids.as_mut_ptr(), 9) }, 0);
+    assert!(ids.iter().all(|id| *id != 0));
+}
+
+#[test]
 fn snapshot_element_ids_follow_tabs_and_marks_until_they_are_erased() {
     let display = Handle::create(12, 6, 100, 0, false);
     let ids = || {
@@ -2210,6 +2223,32 @@ fn snapshot_element_ids_follow_tabs_and_marks_until_they_are_erased() {
     assert_eq!(replaced.len(), initial.len());
     assert_eq!(replaced[0], initial[0]);
     assert!(replaced[1..].iter().all(|id| *id != 0 && !initial.contains(id)));
+}
+
+#[test]
+fn alternate_tab_restores_spacing_but_not_clipped_element_ids() {
+    let display = Handle::create(12, 6, 100, 0, false);
+    let ids = || {
+        let row = unsafe { &*display.snapshot().rows };
+        let mut ids = vec![0; row.text_length as usize];
+        assert_eq!(unsafe { tc_snapshot_element_ids(display.0, 0, ids.as_mut_ptr(), row.text_length) }, 0);
+        ids
+    };
+    display.feed(0, b"\x1b[?47hA\tZ", 0, b"");
+    let mut before = ids();
+    for width in [4, 6, 3] {
+        display.prepare_resize(width, 6).apply(0);
+        display.prepare_resize(12, 6).apply(0);
+        display.feed(0, b"\x1b[9GZ", 0, b"");
+        let after = ids();
+        let cut = width as usize;
+        assert_eq!(after.len(), 9);
+        assert_eq!(after[..cut], before[..cut]);
+        assert!(after[cut..8].iter().all(|id| *id != 0 && !before.contains(id)));
+        before = after;
+    }
+    display.feed(0, b"\x1b[H\x1b[4P", 0, b"");
+    assert_eq!(ids(), before[4..]);
 }
 
 #[test]

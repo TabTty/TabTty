@@ -467,7 +467,7 @@ impl Row {
             while self.format_views().get(mark_index).is_some_and(|mark| mark.column as usize <= at) {
                 let flags = self.format_flags(mark_index);
                 if alternate || flags & UNWRITTEN_FORMAT != 0 {
-                    if let Some(flags) = self.formats.as_mut().and_then(|marks| marks.flags.get_mut(mark_index)) {
+                    if let Some(flags) = self.annotations.as_mut().and_then(|marks| marks.flags.get_mut(mark_index)) {
                         *flags &= !UNWRITTEN_FORMAT;
                         if retiring { *flags |= RETIRING_FORMAT; }
                     }

@@ -284,7 +284,7 @@ struct Row {
     display_padding: u16,
     positions: Vec<TextPosition>,
     tabs: Vec<TabSpan>,
-    formats: Option<Box<RowFormats>>,
+    annotations: Option<Box<RowAnnotations>>,
     wrapped_columns: u16,
     // Physical extent of a reflowed fragment, including unrecorded margin cells.
     display_wrap_columns: u16,
@@ -352,13 +352,31 @@ const RETIRING_FORMAT: u8 = 2;
 const ANCHORS_EXPOSED_PADDING: u8 = 64;
 
 #[derive(Default)]
-struct RowFormats {
+struct RowAnnotations {
+    // Alternate tabs can grow back for recording. Their restored columns
+    // need fresh selection IDs without changing the original TAB span.
+    alternate_tab_ids: Vec<u64>,
     views: Vec<FormatView>,
     flags: Vec<u8>,
     positioned: usize,
 }
 
-impl RowFormats {
+impl RowAnnotations {
+    fn shift_tab_ids(&mut self, shift: CellShift) {
+        let CellShift { start, count, columns, insert } = shift;
+        let ids = &mut self.alternate_tab_ids;
+        let end = ids.len().min(columns);
+        if start >= end { return; }
+        if insert {
+            let moved_end = end.min(columns - count);
+            if moved_end <= start { return; }
+            if ids.len() < moved_end + count { ids.resize(moved_end + count, 0); }
+            ids.copy_within(start..moved_end, start + count);
+        } else if start + count < end {
+            ids.copy_within(start + count..end, start);
+        }
+    }
+
     fn insert(&mut self, index: usize, view: FormatView, flags: u8) {
         if flags != 0 || !self.flags.is_empty() {
             self.flags.resize(self.views.len(), 0);
@@ -406,6 +424,7 @@ impl RowFormats {
 
     fn bytes(&self) -> usize {
         size_of::<Self>() + self.views.capacity() * size_of::<FormatView>() + self.flags.capacity()
+            + self.alternate_tab_ids.capacity() * size_of::<u64>()
     }
 
     fn attach_wrap_boundary(&mut self, column: usize) {
@@ -598,7 +617,7 @@ impl Row {
             display_padding: 0,
             positions: Vec::new(),
             tabs: Vec::new(),
-            formats: None,
+            annotations: None,
             wrapped_columns: 0,
             display_wrap_columns: 0,
             split_cut: 0,
@@ -620,7 +639,8 @@ impl Row {
         self.arena.clear();
         self.plain.clear();
         self.tabs.clear();
-        if let Some(formats) = &mut self.formats {
+        if let Some(formats) = &mut self.annotations {
+            formats.alternate_tab_ids.clear();
             formats.views.clear();
             formats.flags.clear();
             formats.positioned = 0;
@@ -631,7 +651,7 @@ impl Row {
             arena: self.arena,
             plain: self.plain,
             tabs: self.tabs,
-            formats: self.formats,
+            annotations: self.annotations,
             ..Self::new(0, 0)
         }
     }
@@ -643,7 +663,7 @@ impl Row {
             + self.plain.capacity() * 2
             + self.positions.capacity() * size_of::<TextPosition>()
             + self.tabs.capacity() * size_of::<TabSpan>()
-            + self.formats.as_ref().map_or(0, |formats| formats.bytes())
+            + self.annotations.as_ref().map_or(0, |data| data.bytes())
     }
     fn change_tab_revision(&mut self) { self.tab_revision = self.tab_revision.wrapping_add(1); }
     fn potential_units(&self) -> u64 {
@@ -668,7 +688,7 @@ impl Row {
         !self.tabs.is_empty() || self.has_live_graphic()
     }
     fn has_recording_column_anchor(&self) -> bool {
-        self.has_recording_cells() || self.formats.as_ref().is_some_and(|formats| {
+        self.has_recording_cells() || self.annotations.as_ref().is_some_and(|formats| {
             // A mark on column zero can still consume padding exposed on
             // the preceding fragment. Reflow must retain that distance.
             formats.positioned != 0 || formats.views.last().is_some_and(|mark| mark.column != 0)
@@ -705,7 +725,7 @@ impl Row {
         self.format_views().len() + self.last_format_column()
     }
     fn format_views(&self) -> &[FormatView] {
-        self.formats.as_ref().map_or(&[], |formats| formats.views.as_slice())
+        self.annotations.as_ref().map_or(&[], |formats| formats.views.as_slice())
     }
 
     fn max_formats_per_column(&self, columns: usize) -> usize {
@@ -721,7 +741,7 @@ impl Row {
     }
 
     fn format_flags(&self, index: usize) -> u8 {
-        self.formats.as_ref().and_then(|formats| formats.flags.get(index)).copied().unwrap_or(0)
+        self.annotations.as_ref().and_then(|formats| formats.flags.get(index)).copied().unwrap_or(0)
     }
 
     fn add_format(&mut self, column: usize, revision: i64, flags: u8, element_id: u64) -> Result<usize, i32> {
@@ -732,7 +752,7 @@ impl Row {
             return Err(RESOURCE);
         }
         let index = end;
-        self.formats.get_or_insert_with(Box::default).insert(
+        self.annotations.get_or_insert_with(Box::default).insert(
             index,
             FormatView {
                 revision,
@@ -762,7 +782,7 @@ impl Row {
         let flags = placement as u8 | if anchors_padding { ANCHORS_EXPOSED_PADDING } else { 0 };
         let index = self.add_format(column, revision, flags, element_id)?;
         if recording {
-            let formats = self.formats.as_mut().unwrap();
+            let formats = self.annotations.as_mut().unwrap();
             formats.flags.resize(formats.views.len(), 0);
             formats.flags[index] |= UNWRITTEN_FORMAT;
         }
@@ -772,7 +792,7 @@ impl Row {
     }
 
     fn retain_formats(&mut self, mut keep: impl FnMut(&FormatView) -> bool) {
-        let formats = match &mut self.formats { Some(formats) => formats, None => return };
+        let formats = match &mut self.annotations { Some(formats) => formats, None => return };
         let flags = &mut formats.flags;
         let positioned = &mut formats.positioned;
         let mut index = 0;
@@ -818,7 +838,7 @@ impl Row {
         for tab in &self.tabs {
             if tab.terminal_flags & mask != 0 { cells += u64::from(tab.end - tab.start); items += 1; }
         }
-        if let Some(formats) = &self.formats {
+        if let Some(formats) = &self.annotations {
             items += formats.flags.iter().filter(|f| **f & (UNWRITTEN_FORMAT | RETIRING_FORMAT) != 0).count();
         }
         (cells, items)
@@ -1447,7 +1467,7 @@ impl Row {
                     else { extent.saturating_sub(count).max(start) } as u16;
             }
         }
-        if let Some(formats) = self.formats.as_mut().filter(|_| shifts_text) {
+        if let Some(formats) = self.annotations.as_mut().filter(|_| shifts_text) {
             let first = formats.views.partition_point(|mark| (mark.column as usize) < start);
             let delete_end = formats.views.partition_point(|mark| (mark.column as usize) < start + count);
             let retain_end = if insert {
@@ -1475,6 +1495,7 @@ impl Row {
     }
     fn shift_tabs(&mut self, shift: CellShift) {
         let CellShift { start, count, columns, insert } = shift;
+        if let Some(data) = &mut self.annotations { data.shift_tab_ids(shift); }
         let (start, count, columns) = (start as u16, count as u16, columns as u16);
         let first = self.tabs.partition_point(|tab| tab.start < start);
         let mut moving = first;
@@ -1508,7 +1529,7 @@ impl Row {
             }
         });
     }
-    fn add_tab(&mut self, start: usize, end: usize, terminal_recording: bool, origin: u64) -> bool {
+    fn add_tab(&mut self, start: usize, end: usize, terminal_recording: bool, origin: u64, alternate: bool) -> bool {
         if end <= start {
             return false;
         }
@@ -1541,6 +1562,13 @@ impl Row {
         if self.tabs.len() == span_count {
             return erased;
         }
+        if alternate {
+            let ids = &mut self.annotations.get_or_insert_with(Box::default).alternate_tab_ids;
+            if ids.len() < end { ids.resize(end, 0); }
+            for (offset, id) in ids[start..end].iter_mut().enumerate() {
+                *id = origin + offset as u64;
+            }
+        }
         self.anchor_erased_gap(start);
         let added = self.tabs.len() - span_count;
         self.keep_interior_wrap_padding(usize::from(self.tabs[index].start), 0, false);
@@ -1550,6 +1578,10 @@ impl Row {
         if old_extent != self.wrap_display_extent()
             || self.tabs[index..].first().map_or(false, |span| span.origin == tab.origin && !span.intact()) {
             self.invalidate_display_text();
+        } else if !erased {
+            // Filling an existing gap changes its element IDs even when
+            // the displayed spaces and their positions stay the same.
+            self.revision += 1;
         }
         self.change_tab_revision();
         true
@@ -1723,7 +1755,7 @@ impl Row {
     }
 
     fn stamp_first_history_item(&mut self, stamp: i64) {
-        if let Some(mark) = self.formats.as_mut().and_then(|f| f.views.first_mut()).filter(|m| m.column == 0) {
+        if let Some(mark) = self.annotations.as_mut().and_then(|f| f.views.first_mut()).filter(|m| m.column == 0) {
             mark.revision = stamp;
         } else if self.has_history_content() || self.history_gap_end() != 0 {
             self.stamp_history_cells(0, 1, stamp);
@@ -2123,7 +2155,7 @@ impl Row {
             let column = usize::from(self.display_wrap_columns);
             let keep_formats = self.format_views().last().map_or(false, |mark| mark.column as usize == column);
             if keep_formats {
-                self.formats.as_mut().unwrap().attach_wrap_boundary(column);
+                self.annotations.as_mut().unwrap().attach_wrap_boundary(column);
             }
         }
         self.update_wrap_display(previous);
@@ -2808,6 +2840,7 @@ pub struct Model {
     cluster_location: ClusterLocation,
     cluster_column: usize,
     cluster_width: usize,
+    cluster_glyph_id: u64,
     cluster_style: Style,
     sources: [Source; 3],
     charsets: [Charset; 2],
@@ -2897,6 +2930,7 @@ impl Model {
             cluster_location: ClusterLocation::None,
             cluster_column: 0,
             cluster_width: 0,
+            cluster_glyph_id: 0,
             cluster_style: Style::default(),
             charsets: [Charset::default(); 2],
             sources: [
@@ -3267,7 +3301,7 @@ impl Model {
         };
         match plan.page {
             ResizePage::Unchanged => return Ok(()),
-            ResizePage::Alternate => { self.clip_alternate(self.columns, plan.columns, plan.rows); }
+            ResizePage::Alternate => self.clip_alternate(self.columns, plan.columns, plan.rows)?,
             ResizePage::HeightOnly(placement) => self.resize_normal_height(plan.rows, placement),
             ResizePage::Reflow(reflow) => { self.apply_reflow(reflow, plan.columns, plan.rows); }
         }
@@ -3493,7 +3527,11 @@ impl Model {
         self.saved.normal.position.remap(planned.saved_cursor, &self.history);
     }
 
-    fn clip_alternate(&mut self, old_columns: usize, columns: usize, rows: usize) {
+    fn clip_alternate(&mut self, old_columns: usize, columns: usize, rows: usize) -> Result<(), i32> {
+        // An intact tab can regain at most the newly exposed columns.
+        // Its ID slots were reserved on input, before resizing.
+        let exposed = columns.saturating_sub(old_columns) * self.screen.len().min(rows);
+        self.element_serial.checked_add(exposed as u64).ok_or(RESOURCE)?;
         // One receive may switch pages several times at the same width.
         self.alternate_clipped |= columns < old_columns;
         let truncated = self.screen.len() > rows;
@@ -3507,7 +3545,15 @@ impl Model {
             {
                 row.split_cut = columns as u16;
             }
-            row.tabs.retain_mut(|tab| tab.resize_alternate(columns as u16));
+            row.tabs.retain_mut(|tab| {
+                let old_end = tab.end;
+                if !tab.resize_alternate(columns as u16) { return false; }
+                for column in old_end..tab.end {
+                    self.element_serial += 1;
+                    row.annotations.as_mut().unwrap().alternate_tab_ids[usize::from(column)] = self.element_serial;
+                }
+                true
+            });
             row.retain_formats(|mark| mark.column as usize <= columns);
             row.soft = false;
             row.wrapped_columns = 0;
@@ -3530,6 +3576,7 @@ impl Model {
         self.column = self.column.min(columns - 1);
         self.columns = columns;
         self.screen_rows = rows;
+        Ok(())
     }
     fn decode(&mut self, source: &mut Source, payload: &[u8], flush: bool) -> Result<(), i32> {
         let recording = self.active_source < 2 && self.recording_text();
@@ -3791,7 +3838,7 @@ impl Model {
     fn before_terminal_displacement(&mut self, displaced: Range<usize>, archives_rows: bool, wrapping_margin: Option<usize>) {
         let has_unwritten = |row: &Row| row.cells.iter().any(|cell| cell.glyph_flags & CellView::UNWRITTEN != 0)
             || row.tabs.iter().any(|tab| tab.terminal_flags & CellView::UNWRITTEN != 0)
-            || row.formats.as_ref().map_or(false, |marks| marks.flags.iter().any(|flags| flags & UNWRITTEN_FORMAT != 0));
+            || row.annotations.as_ref().map_or(false, |marks| marks.flags.iter().any(|flags| flags & UNWRITTEN_FORMAT != 0));
         if !displaced.clone().any(|i| has_unwritten(self.normal_row(i))) { return; }
         let archived = self.history.len();
         let has_outside = self.history.terminal_pending().1 != 0;
@@ -3863,7 +3910,7 @@ impl Model {
             let clear = |row: &mut Row| {
                 for cell in &mut row.cells { cell.glyph_flags &= !CellView::RETIREMENT_CAPTURE; }
                 for tab in &mut row.tabs { tab.terminal_flags &= !CellView::RETIREMENT_CAPTURE; }
-                if let Some(marks) = &mut row.formats {
+                if let Some(marks) = &mut row.annotations {
                     for flags in &mut marks.flags { *flags &= !RETIRING_FORMAT; }
                 }
             };
@@ -4065,7 +4112,7 @@ impl Model {
                 self.ensure_cursor();
                 let recording = self.recording_terminal() && self.parked.is_none();
                 let origin = self.allocate_elements(next - self.column)?;
-                let wrote_tab = self.screen[self.cursor_row].add_tab(self.column, next, recording, origin);
+                let wrote_tab = self.screen[self.cursor_row].add_tab(self.column, next, recording, origin, self.parked.is_some());
                 if wrote_tab {
                     self.restore_projected_prefix();
                     self.mark_preceding_gap_interior();
@@ -4188,6 +4235,7 @@ impl Model {
         let Range {start: first_changed, end: last_changed} = row.glyph_columns(self.column, tail);
         let first_item = !self.screen[self.cursor_row].has_history_content();
         let glyph_id = self.allocate_elements(1)?;
+        self.cluster_glyph_id = glyph_id;
         self.screen[self.cursor_row].write_received(
             self.column,
             value,
@@ -4347,7 +4395,7 @@ impl Model {
         let style = self.cluster_style;
         let stamp = self.content_stamp;
         let record_terminal = self.recording_terminal() && self.parked.is_none();
-        let glyph_id = self.element_serial;
+        let glyph_id = self.cluster_glyph_id;
         self.edit_retained_row(anchor.row, |row| -> Result<(), i32> {
             // Extending a grapheme preserves the slot consumed by its base.
             // A later independent write obtains ownership from the current tabs.
@@ -5079,7 +5127,8 @@ impl Model {
             let glyph = row.cells.get(column).map_or(0, |cell| cell.glyph_id);
             let id = if glyph != 0 { glyph }
                 else if let Some(tab) = tabs.peek().filter(|tab| usize::from(tab.start) <= column) {
-                    tab.origin + u64::from(tab.offset) + (column - usize::from(tab.start)) as u64
+                    row.annotations.as_ref().and_then(|data| data.alternate_tab_ids.get(column)).copied()
+                        .unwrap_or_else(|| tab.origin + u64::from(tab.offset) + (column - usize::from(tab.start)) as u64)
                 } else { 0 };
             emit(i, id);
         }
@@ -5295,7 +5344,7 @@ impl Model {
                 // A pending-wrap mark belongs to the preceding cell even
                 // after that cell is erased or the mark shifts left.
                 positioned |= next.has_recording_cells()
-                    || next.formats.as_ref().is_some_and(|formats| formats.positioned != 0
+                    || next.annotations.as_ref().is_some_and(|formats| formats.positioned != 0
                         || formats.flags.iter().any(|flags| flags & PRECEDING_FORMAT != 0));
                 if positioned { break; }
             }
@@ -6143,7 +6192,7 @@ impl CursorCommands for Model {
                     alternate.columns != self.columns || alternate.rows != self.screen_rows;
                 self.use_page(alternate);
                 if changed {
-                    self.clip_alternate(old_columns, self.columns, self.screen_rows);
+                    self.clip_alternate(old_columns, self.columns, self.screen_rows)?;
                 }
             } else {
                 let row = self.new_row();

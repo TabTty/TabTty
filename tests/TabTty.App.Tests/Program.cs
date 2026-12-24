@@ -2863,6 +2863,7 @@ internal static partial class Program
         Run(SelectionCannotSpanAReplacedContinuation);
         Run(SelectionCannotSpanAReplacedHardLine);
         Run(SelectionCannotFollowRetypedTabsOrMarks);
+        Run(TabInExistingGapRefreshesSelection);
         Run(SelectionCannotSpanARetypedCell);
         Run(SelectionCannotSpanADeletedFragmentAfterSplit);
         Run(ShiftedContinuationsKeepTheirOwnCells);
@@ -3501,9 +3502,7 @@ internal static partial class Program
         foreach (bool resize in new[] { false, true })
         WithTerminal(12, 6, terminal =>
         {
-            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var selection = new SelectionCheck(surface, provider, query);
+            var (surface, selection) = SelectInput(terminal, input, query);
             string document = selection.Document;
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(erase));
             if (intermediate) surface.SetSnapshot(terminal.GetRows());
@@ -3513,6 +3512,29 @@ internal static partial class Program
             Equal(selection.Document, document);
             selection.CheckRetired();
         });
+    }
+
+    private static void TabInExistingGapRefreshesSelection()
+    {
+        foreach (bool cached in new[] { false, true })
+        WithTerminal(10, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "A\x1b[9GB"u8);
+            var previous = cached ? terminal.GetRows() : null;
+            var (surface, selection) = SelectInput(terminal, "\x1b[2G\t", "       ");
+            terminal.Resize(12, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            selection.CheckMatch("       ");
+            GC.KeepAlive(previous);
+        });
+    }
+
+    private static (TerminalSurface Surface, SelectionCheck Selection) SelectInput(
+        TerminalOutput terminal, string input, string query, bool backward = false)
+    {
+        terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+        var (surface, provider) = LayoutTextProvider(terminal);
+        return (surface, new SelectionCheck(surface, provider, query, backward));
     }
 
     private static void SelectionCannotSpanARetypedCell()
