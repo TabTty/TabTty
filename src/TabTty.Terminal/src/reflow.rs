@@ -221,7 +221,7 @@ impl<'a> Builder<'a> {
         let flags = if column == 0 && flags & POSITIONED_FORMAT != 0 { flags | PROJECTED_FORMAT_ANCHOR }
             else if flags & SHIFTED_FORMAT_ANCHOR != 0 { flags }
             else { flags & !PROJECTED_FORMAT_ANCHOR };
-        self.current.add_format(column, mark.revision, flags)?;
+        self.current.add_format(column, mark.revision, flags, mark.element_id)?;
         Ok(())
     }
 
@@ -465,6 +465,7 @@ impl<'a> Builder<'a> {
                     width,
                     cell.style(),
                     cell.revision,
+                    cell.glyph_id,
                 )?;
                 if width == 2 {
                     let source = row.cells[column + 1];

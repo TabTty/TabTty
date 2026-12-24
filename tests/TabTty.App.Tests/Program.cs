@@ -2815,148 +2815,94 @@ internal static partial class Program
 
     private static void CheckTerminalText()
     {
-        CopyAndAutomationExcludePaintOnlyRows();
-        Console.WriteLine("PASS CopyAndAutomationExcludePaintOnlyRows");
-        TextProviderNavigatesEmptyWrapContinuations();
-        Console.WriteLine("PASS TextProviderNavigatesEmptyWrapContinuations");
-        CaretStaysCollapsedAcrossReflow();
-        Console.WriteLine("PASS CaretStaysCollapsedAcrossReflow");
-        SearchEndsInsideTheRequestedRow();
-        Console.WriteLine("PASS SearchEndsInsideTheRequestedRow");
-        RepeatedSnapshotsKeepLineEndpoints();
-        Console.WriteLine("PASS RepeatedSnapshotsKeepLineEndpoints");
-        WrapBoundariesRemainOrdered();
-        Console.WriteLine("PASS WrapBoundariesRemainOrdered");
-        CaretInErasedSuffixKeepsItsColumn();
-        Console.WriteLine("PASS CaretInErasedSuffixKeepsItsColumn");
-        LineEndpointsSurviveWidthRoundTrips();
-        Console.WriteLine("PASS LineEndpointsSurviveWidthRoundTrips");
-        UnsuccessfulMovesPreserveTheRange();
-        Console.WriteLine("PASS UnsuccessfulMovesPreserveTheRange");
-        HeightChangesKeepTheCaretOnItsEmptyRow();
-        Console.WriteLine("PASS HeightChangesKeepTheCaretOnItsEmptyRow");
-        CaretUsesTheActualWrapWidthBeforeAnEmptyRow();
-        Console.WriteLine("PASS CaretUsesTheActualWrapWidthBeforeAnEmptyRow");
-        CaretKeepsItsSideOfAnEarlyWrap();
-        Console.WriteLine("PASS CaretKeepsItsSideOfAnEarlyWrap");
-        RetainedUnitsExcludeAppendedText();
-        Console.WriteLine("PASS RetainedUnitsExcludeAppendedText");
-        EmptyWrapCaretsSurviveWidthRoundTrips();
-        Console.WriteLine("PASS EmptyWrapCaretsSurviveWidthRoundTrips");
-        DocumentEndpointsIncludeEmptyContinuations();
-        Console.WriteLine("PASS DocumentEndpointsIncludeEmptyContinuations");
-        CopiedLineEndpointsSurviveReflow();
-        Console.WriteLine("PASS CopiedLineEndpointsSurviveReflow");
-        LineEndpointFollowsARepopulatedContinuation();
-        Console.WriteLine("PASS LineEndpointFollowsARepopulatedContinuation");
-        SelectedEmptyRowsSurviveReflow();
-        Console.WriteLine("PASS SelectedEmptyRowsSurviveReflow");
-        EmptyRowSelectionTracksEditsBeforeTheWrap();
-        Console.WriteLine("PASS EmptyRowSelectionTracksEditsBeforeTheWrap");
-        FillingAnEmptyContinuationKeepsTheSelectionBeforeItsFirstSpace();
-        Console.WriteLine("PASS FillingAnEmptyContinuationKeepsTheSelectionBeforeItsFirstSpace");
-        SelectedBreakFollowsAnExpandedTab();
-        Console.WriteLine("PASS SelectedBreakFollowsAnExpandedTab");
-        SelectedBreakTracksEditsToThePrecedingLine();
-        Console.WriteLine("PASS SelectedBreakTracksEditsToThePrecedingLine");
-        SelectionTracksCellsAfterPrefixEdits();
-        Console.WriteLine("PASS SelectionTracksCellsAfterPrefixEdits");
-        ShorteningRowsInvalidatesStaleSelectionEndpoints();
-        Console.WriteLine("PASS ShorteningRowsInvalidatesStaleSelectionEndpoints");
-        SelectionSurvivesMarksInsideWideCells();
-        Console.WriteLine("PASS SelectionSurvivesMarksInsideWideCells");
-        CaretStaysOnTheSecondCellOfWideGlyphs();
-        Console.WriteLine("PASS CaretStaysOnTheSecondCellOfWideGlyphs");
+        static void Run(Action test)
+        {
+            test();
+            Console.WriteLine($"PASS {test.Method.Name}");
+        }
+
+        Run(CopyAndAutomationExcludePaintOnlyRows);
+        Run(TextProviderNavigatesEmptyWrapContinuations);
+        Run(CaretStaysCollapsedAcrossReflow);
+        Run(SearchEndsInsideTheRequestedRow);
+        Run(RepeatedSnapshotsKeepLineEndpoints);
+        Run(WrapBoundariesRemainOrdered);
+        Run(CaretInErasedSuffixKeepsItsColumn);
+        Run(LineEndpointsSurviveWidthRoundTrips);
+        Run(UnsuccessfulMovesPreserveTheRange);
+        Run(HeightChangesKeepTheCaretOnItsEmptyRow);
+        Run(CaretUsesTheActualWrapWidthBeforeAnEmptyRow);
+        Run(CaretKeepsItsSideOfAnEarlyWrap);
+        Run(RetainedUnitsExcludeAppendedText);
+        Run(EmptyWrapCaretsSurviveWidthRoundTrips);
+        Run(DocumentEndpointsIncludeEmptyContinuations);
+        Run(CopiedLineEndpointsSurviveReflow);
+        Run(LineEndpointFollowsARepopulatedContinuation);
+        Run(SelectedEmptyRowsSurviveReflow);
+        Run(EmptyRowSelectionTracksEditsBeforeTheWrap);
+        Run(FillingAnEmptyContinuationKeepsTheSelectionBeforeItsFirstSpace);
+        Run(SelectedBreakFollowsAnExpandedTab);
+        Run(SelectedBreakTracksEditsToThePrecedingLine);
+        Run(SelectionTracksCellsAfterPrefixEdits);
+        Run(ShorteningRowsInvalidatesStaleSelectionEndpoints);
+        Run(SelectionSurvivesMarksInsideWideCells);
+        Run(CaretStaysOnTheSecondCellOfWideGlyphs);
+        Run(CaretInErasedEarlyWrapGap);
+        Run(CaretFollowsMarksWhenAWrapDisappears);
+        Run(CaretKeepsTheOutgoingSideOfAnEmptyWrap);
+        Run(SelectionTracksFilledEarlyWrapMargins);
+        Run(SelectionTracksEditedWideWraps);
+        Run(SelectionFollowsShortenedWrap);
+        Run(LaterResizesDoNotChangeQueuedSelections);
+        Run(AlternateResizeKeepsOnlySurvivingCells);
+        Run(AlternateResizeCollapsesAtTheLastSurvivingRow);
+        Run(DeletedLineCollapsesAtThePrecedingBreak);
+        Run(DeletedContinuationDoesNotSelectItsReplacement);
+        Run(DeletedTailCannotBeReselectedByNewInput);
+        Run(SelectionCannotSpanAReplacedContinuation);
+        Run(SelectionCannotSpanAReplacedHardLine);
+        Run(SelectionCannotFollowRetypedTabsOrMarks);
+        Run(SelectionCannotSpanARetypedCell);
+        Run(SelectionCannotSpanADeletedFragmentAfterSplit);
+        Run(ShiftedContinuationsKeepTheirOwnCells);
+        Run(SelectionTracksEditsBetweenResizes);
+        Run(SelectionTracksOneReflowOnReturnFromAlternate);
+        Run(SelectionDistinguishesMarksInsideAndAfterWideGlyphs);
+        Run(SelectionKeepsMarksOnTheIncomingRow);
+        Run(SelectionAfterRetiringEditedWraps);
+        Run(SelectionDistinguishesRetiredFormatMarks);
+        Run(NewlyReceivedMarksCannotInheritARetiredSelection);
+        Run(ReplacingWideGlyphUpdatesCaretAffinity);
+        Run(SelectionSurvivesEditedPrefixRetirement);
+        Run(SelectionKeepsMarksAtWrapBoundaries);
+        Run(SelectionExcludesNewMarksAtEitherEdge);
+        Run(CaretFollowsAnExpandedTab);
+        Run(CaretBeyondTheMarginStaysAfterTheText);
+        Run(DocumentExpansionIncludesEmptyWraps);
+        Run(ReceivedBlankLinesReplaceDisplayOnlyRows);
+        Run(SelectionEndsAtTheOriginalTextBoundary);
+        Run(SelectionEndsBeforeEmptyWrapContinuations);
+        Run(SelectionSurvivesSkippedReflowSnapshots);
+        Run(SelectionOmitsErasedWrapPadding);
+        Run(SelectionOmitsGapsBeforeErasedContinuations);
+        Run(ReusingAnErasedWrapRestoresTheCopiedGap);
+        Run(WideMarginEraseLeavesNoCopyText);
+        Run(SelectionKeepsExpandedTabAcrossReflow);
+        Run(SelectionKeepsSplitTabWhenItRejoins);
+        Run(SelectionKeepsTabSuffixAfterPrefixRetires);
+        Run(ReflowPaintDoesNotChangeCopiedInput);
+        Run(TextProviderKeepsLogicalTextAndSurvivingRanges);
+        Run(TextProviderMovesByPinnedUnicodeCharacters);
+    }
+
+    private static void CaretInErasedEarlyWrapGap()
+    {
         CheckCaretAcrossReflow(4, "ABC界\x1b[1;2H\x1b[J\x1b[1;4H");
         CheckCaretAcrossReflow(3, "AB界界\x1b[1;2H\x1b[J\x1b[1;3H");
-        CaretFollowsMarksWhenAWrapDisappears();
-        Console.WriteLine("PASS CaretFollowsMarksWhenAWrapDisappears");
-        CaretKeepsTheOutgoingSideOfAnEmptyWrap();
-        Console.WriteLine("PASS CaretKeepsTheOutgoingSideOfAnEmptyWrap");
-        Console.WriteLine("PASS CaretInErasedEarlyWrapGap");
-        SelectionTracksFilledEarlyWrapMargins();
-        Console.WriteLine("PASS SelectionTracksFilledEarlyWrapMargins");
-        SelectionTracksEditedWideWraps();
-        Console.WriteLine("PASS SelectionTracksEditedWideWraps");
-        SelectionFollowsShortenedWrap();
-        Console.WriteLine("PASS SelectionFollowsShortenedWrap");
-        LaterResizesDoNotChangeQueuedSelections();
-        Console.WriteLine("PASS LaterResizesDoNotChangeQueuedSelections");
-        AlternateResizeKeepsOnlySurvivingCells();
-        Console.WriteLine("PASS AlternateResizeKeepsOnlySurvivingCells");
-        AlternateResizeCollapsesAtTheLastSurvivingRow();
-        Console.WriteLine("PASS AlternateResizeCollapsesAtTheLastSurvivingRow");
-        DeletedLineCollapsesAtThePrecedingBreak();
-        Console.WriteLine("PASS DeletedLineCollapsesAtThePrecedingBreak");
-        DeletedContinuationDoesNotSelectItsReplacement();
-        Console.WriteLine("PASS DeletedContinuationDoesNotSelectItsReplacement");
-        DeletedTailCannotBeReselectedByNewInput();
-        Console.WriteLine("PASS DeletedTailCannotBeReselectedByNewInput");
-        SelectionCannotSpanAReplacedContinuation();
-        Console.WriteLine("PASS SelectionCannotSpanAReplacedContinuation");
-        SelectionCannotSpanAReplacedHardLine();
-        Console.WriteLine("PASS SelectionCannotSpanAReplacedHardLine");
-        SelectionCannotSpanADeletedFragmentAfterSplit();
-        Console.WriteLine("PASS SelectionCannotSpanADeletedFragmentAfterSplit");
-        ShiftedContinuationsKeepTheirOwnCells();
-        Console.WriteLine("PASS ShiftedContinuationsKeepTheirOwnCells");
-        SelectionTracksEditsBetweenResizes();
-        Console.WriteLine("PASS SelectionTracksEditsBetweenResizes");
-        SelectionTracksOneReflowOnReturnFromAlternate();
-        Console.WriteLine("PASS SelectionTracksOneReflowOnReturnFromAlternate");
-        SelectionDistinguishesMarksInsideAndAfterWideGlyphs();
-        Console.WriteLine("PASS SelectionDistinguishesMarksInsideAndAfterWideGlyphs");
-        SelectionKeepsMarksOnTheIncomingRow();
-        Console.WriteLine("PASS SelectionKeepsMarksOnTheIncomingRow");
-        SelectionAfterRetiringEditedWraps();
-        Console.WriteLine("PASS SelectionAfterRetiringEditedWraps");
-        SelectionDistinguishesRetiredFormatMarks();
-        Console.WriteLine("PASS SelectionDistinguishesRetiredFormatMarks");
-        NewlyReceivedMarksCannotInheritARetiredSelection();
-        Console.WriteLine("PASS NewlyReceivedMarksCannotInheritARetiredSelection");
-        ReplacingWideGlyphUpdatesCaretAffinity();
-        Console.WriteLine("PASS ReplacingWideGlyphUpdatesCaretAffinity");
-        SelectionSurvivesEditedPrefixRetirement();
-        Console.WriteLine("PASS SelectionSurvivesEditedPrefixRetirement");
-        SelectionKeepsMarksAtWrapBoundaries();
-        Console.WriteLine("PASS SelectionKeepsMarksAtWrapBoundaries");
-        SelectionExcludesNewMarksAtEitherEdge();
-        Console.WriteLine("PASS SelectionExcludesNewMarksAtEitherEdge");
-        CaretFollowsAnExpandedTab();
-        Console.WriteLine("PASS CaretFollowsAnExpandedTab");
-        CaretBeyondTheMarginStaysAfterTheText();
-        Console.WriteLine("PASS CaretBeyondTheMarginStaysAfterTheText");
-        DocumentExpansionIncludesEmptyWraps();
-        Console.WriteLine("PASS DocumentExpansionIncludesEmptyWraps");
-        ReceivedBlankLinesReplaceDisplayOnlyRows();
-        Console.WriteLine("PASS ReceivedBlankLinesReplaceDisplayOnlyRows");
-        SelectionEndsAtTheOriginalTextBoundary();
-        Console.WriteLine("PASS SelectionEndsAtTheOriginalTextBoundary");
-        SelectionEndsBeforeEmptyWrapContinuations();
-        Console.WriteLine("PASS SelectionEndsBeforeEmptyWrapContinuations");
-        SelectionSurvivesSkippedReflowSnapshots();
-        Console.WriteLine("PASS SelectionSurvivesSkippedReflowSnapshots");
-        SelectionOmitsErasedWrapPadding();
-        Console.WriteLine("PASS SelectionOmitsErasedWrapPadding");
-        SelectionOmitsGapsBeforeErasedContinuations();
-        Console.WriteLine("PASS SelectionOmitsGapsBeforeErasedContinuations");
-        ReusingAnErasedWrapRestoresTheCopiedGap();
-        Console.WriteLine("PASS ReusingAnErasedWrapRestoresTheCopiedGap");
-        WideMarginEraseLeavesNoCopyText();
-        Console.WriteLine("PASS WideMarginEraseLeavesNoCopyText");
-        SelectionKeepsExpandedTabAcrossReflow();
-        Console.WriteLine("PASS SelectionKeepsExpandedTabAcrossReflow");
-        SelectionKeepsSplitTabWhenItRejoins();
-        Console.WriteLine("PASS SelectionKeepsSplitTabWhenItRejoins");
-        SelectionKeepsTabSuffixAfterPrefixRetires();
-        Console.WriteLine("PASS SelectionKeepsTabSuffixAfterPrefixRetires");
-        ReflowPaintDoesNotChangeCopiedInput();
-        Console.WriteLine("PASS ReflowPaintDoesNotChangeCopiedInput");
-        WithTerminal(6, 3, TextProviderKeepsLogicalTextAndSurvivingRanges);
-        Console.WriteLine("PASS TextProviderKeepsLogicalTextAndSurvivingRanges");
-        TextProviderMovesByPinnedUnicodeCharacters();
-        Console.WriteLine("PASS TextProviderMovesByPinnedUnicodeCharacters");
     }
+
+    private static void TextProviderKeepsLogicalTextAndSurvivingRanges() =>
+        WithTerminal(6, 3, TextProviderKeepsLogicalTextAndSurvivingRanges);
 
     private static void WithTerminal(int columns, int rows, Action<TerminalOutput> check)
     {
@@ -3517,6 +3463,54 @@ internal static partial class Program
             terminal.Resize(8, 6);
             surface.SetSnapshot(terminal.GetRows());
             if (replace && query.Contains('\n')) selection.CheckRetired();
+            else selection.CheckMatch(query);
+        });
+    }
+
+    private static void SelectionCannotFollowRetypedTabsOrMarks()
+    {
+        foreach (var (input, query, erase, restore) in new[]
+        {
+            ("A\tB", "A       B", "\x1b[2G\x1b[7P", "\x1b[7@\t"),
+            ("A\tB", "   ", "\x1b[2G\x1b[K", "\tB"),
+            ("AB\ufeffCD", "\ufeff", "\x1b[3G\x1b[X", "\ufeffC"),
+            ("A\ufeff\x1b[4GZ", "A\ufeff  Z", "\x1b[2G\x1b[X", "\ufeff"),
+        })
+        foreach (bool intermediate in new[] { false, true })
+        foreach (bool resize in new[] { false, true })
+        WithTerminal(12, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(input));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            string document = selection.Document;
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(erase));
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(restore));
+            if (resize) terminal.Resize(20, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(selection.Document, document);
+            selection.CheckRetired();
+        });
+    }
+
+    private static void SelectionCannotSpanARetypedCell()
+    {
+        foreach (int initial in new[] { 4, 12 })
+        foreach (bool intermediate in new[] { false, true })
+        foreach (string edit in new[] { "\x1b[XG", "\x1b[P\x1b[@G", "\x1b[Xx" })
+        foreach (string query in new[] { "CDEFGHIJ", "G", "EF", "HIJ" })
+        WithTerminal(initial, 6, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "ABCDEFGHIJKL"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var selection = new SelectionCheck(surface, provider, query);
+            terminal.Resize(4, 6);
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes("\x1b[2;3H" + edit));
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            terminal.Resize(initial, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            if (query.Contains('G')) selection.CheckRetired();
             else selection.CheckMatch(query);
         });
     }

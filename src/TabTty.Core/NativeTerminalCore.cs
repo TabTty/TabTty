@@ -297,7 +297,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
 
     internal static void VerifyLayout()
     {
-        if (sizeof(EffectsView) != 72 || sizeof(ReceivePlan) != 16 || sizeof(CellView) != 32 || sizeof(RowView) != 88 ||
+        if (sizeof(EffectsView) != 72 || sizeof(ReceivePlan) != 16 || sizeof(CellView) != 40 || sizeof(RowView) != 88 ||
+            sizeof(FormatView) != 24 ||
             sizeof(SnapshotView) != 80 || sizeof(TerminalSnapshot.ReflowOrigin) != 40 ||
             sizeof(TerminalSnapshot.ReflowChange) != 64 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
@@ -790,7 +791,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                     cached.DisplayRevision != row.DisplayRevision || cached.LogicalId != row.LogicalId ||
                     cached.LogicalOffset != row.LogicalOffset || cached.SoftWrapToNext != (row.SoftWrap != 0) ||
                     cached.DisplayWrapColumns != row.DisplayWrapColumns)
-                    cached = MaterializeRow(row, copies);
+                    cached = MaterializeRow(index, row, copies);
                 result[index] = cached;
             }
             TerminalSnapshot.DisplayLayout? current = null;
@@ -829,16 +830,34 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         }
     }
 
-    private static TerminalSnapshot.Row MaterializeRow(RowView row, ResourceReservation admittedCopies)
+    private TerminalSnapshot.Row MaterializeRow(int index, RowView row, ResourceReservation admittedCopies)
     {
         int textLength = checked((int)row.TextLength);
         var nativeCells = new ReadOnlySpan<CellView>(row.Cells, checked((int)row.CellCount));
         var nativePositions = new ReadOnlySpan<TerminalTextPosition>(row.Positions, checked((int)row.PositionCount));
         long textBytes = textLength == 0 ? 0 : 24L + textLength * 2L;
         long positionBytes = nativePositions.IsEmpty ? 0 : 24L + nativePositions.Length * sizeof(TerminalTextPosition);
-        ResourceReservation textMemory = admittedCopies.Separate(textBytes + positionBytes);
+        // Dense text usually comes from one consecutive run of glyphs.
+        // Other rows use one ID per stored display span.
+        ulong firstGlyph = nativeCells.IsEmpty ? 0 : nativeCells[0].GlyphId;
+        int ids = nativePositions.Length;
+        for (int i = 0; ids == 0 && i < textLength; i++)
+        {
+            if (firstGlyph != 0 && i < nativeCells.Length && nativeCells[i].GlyphId == firstGlyph + (uint)i) continue;
+            ids = textLength;
+            break;
+        }
+        ResourceReservation textMemory = admittedCopies.Separate(textBytes + positionBytes +
+            (ids == 0 ? 0 : 24L + sizeof(ulong) * ids));
         try
         {
+            ulong[]? elementIds = null;
+            if (ids != 0)
+            {
+                elementIds = new ulong[ids];
+                fixed (ulong* target = elementIds)
+                    Check(Native.SnapshotElementIds(handle, (uint)index, target, (uint)ids), "snapshot element IDs");
+            }
             string displayText = new(row.Text, 0, textLength);
             TerminalTextPosition[]? positions = nativePositions.IsEmpty ? null : nativePositions.ToArray();
             CompactTerminalCells? cells = null;
@@ -850,7 +869,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 cells ??= new CompactTerminalCells(nativeCells, cellText, textLength, positions, admittedCopies);
             }
             return new TerminalSnapshot.Row(row.Id, row.LogicalId, row.LogicalOffset, displayText,
-                row.SoftWrap != 0, default, textMemory, null, row.DisplayRevision, cells, positions, row.DisplayWrapColumns);
+                row.SoftWrap != 0, default, textMemory, null, row.DisplayRevision, cells, positions, row.DisplayWrapColumns,
+                firstGlyph, elementIds);
         }
         catch { textMemory.Dispose(); throw; }
     }
@@ -1058,6 +1078,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         public uint Foreground, Background, Flags;
         private const byte WideWrapStart = 4; // CellOrigin::WideWrapStart
         private byte origin;
+        public ulong GlyphId;
         public readonly bool StartsWideWrap => origin == WideWrapStart;
     }
     [StructLayout(LayoutKind.Sequential)]
@@ -1118,6 +1139,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     {
         public long Revision;
         public uint Column, Scalar;
+        public ulong ElementId;
     }
 
     private const string Library = "tabtty_terminal";
@@ -1208,6 +1230,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         internal static extern int ResizeRequired(CoreHandle handle, int columns, int rows, out ulong required);
         [DllImport(Library, EntryPoint = "tc_snapshot", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int Snapshot(CoreHandle handle, out SnapshotView snapshot);
+        [DllImport(Library, EntryPoint = "tc_snapshot_element_ids", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int SnapshotElementIds(CoreHandle handle, uint row, ulong* ids, uint count);
         [DllImport(Library, EntryPoint = "tc_screen_state", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ScreenState(CoreHandle handle, out ScreenStateView state);
         [DllImport(Library, EntryPoint = "tc_screen_row", CallingConvention = CallingConvention.Cdecl)]

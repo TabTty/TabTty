@@ -74,6 +74,9 @@ pub struct CellView {
     anchors_wrap_padding: bool,
     // An unprinted blank retained solely to address the following display cells.
     blank: BlankProvenance,
+    // The input glyph survives shifts and reflow, even when history
+    // revisions change. Zero denotes a cell with no independent glyph.
+    pub glyph_id: u64,
 }
 
 // The tail of a live wide glyph can cover a received space. Preserve
@@ -273,6 +276,7 @@ pub struct FormatView {
     pub revision: i64,
     pub column: u32,
     pub scalar: u32,
+    pub element_id: u64,
 }
 fn valid<T>(p: *const T) -> bool {
     !p.is_null() && (p as usize) % align_of::<T>() == 0
@@ -1056,6 +1060,11 @@ pub unsafe extern "C" fn tc_snapshot(handle: *mut c_void, out: *mut SnapshotView
         out.write(model(handle)?.export_snapshot()?);
         Ok(())
     })
+}
+#[no_mangle]
+pub unsafe extern "C" fn tc_snapshot_element_ids(handle: *mut c_void, row: u32, out: *mut u64, count: u32) -> i32 {
+    if !valid(out) { return 1; }
+    run(|| model(handle)?.snapshot_element_ids(row as usize, count as usize, |i, id| out.add(i).write(id)))
 }
 #[no_mangle]
 pub unsafe extern "C" fn tc_stats(handle: *mut c_void, out: *mut Stats) -> i32 {
@@ -2485,7 +2494,8 @@ mod tests {
     }
     #[test]
     fn abi() {
-        assert_eq!(size_of::<CellView>(), 32);
+        assert_eq!(size_of::<CellView>(), 40);
+        assert_eq!(size_of::<FormatView>(), 24);
         assert_eq!(size_of::<RowView>(), 88);
         assert_eq!(size_of::<SnapshotView>(), 80);
         assert_eq!(size_of::<ReflowChange>(), 64);

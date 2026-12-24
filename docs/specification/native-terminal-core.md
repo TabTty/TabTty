@@ -228,11 +228,29 @@ The destination and column adjustment apply until the next reported boundary
 on the original line, or its end. Report a change of logical line even when
 the column stays the same. A destination of zero marks a removed continuation
 in `tc_reflow_changes`. Report the next surviving continuation of that line
-even if its position is unchanged. Do not join the surviving endpoints around replacement
+even if its position is unchanged. Invalidate the entire selection if any
+selected cell was removed, even when both endpoints survive and the same
+text is retyped. Do not join the surviving endpoints around replacement
 text in a retained UI Automation range. Collapse an evicted range at the nearest
 surviving boundary, using the preceding fragment's end when available.
 
+Each received glyph, zero-width format mark and individual tab column has
+a nonzero 64-bit identity within its terminal. Keep these identities when
+shifting cells or reflowing text. Tab fragments retain the identities of
+their original columns. Replacing erased or deleted input allocates new
+identities even if the text is identical. Match the displayed text and
+the ordered identities of the selected elements.
+
 Track each part of a split selection through subsequent edits separately.
+
+`CellView.glyph_id` at byte offset 32 identifies a received glyph. It is
+zero on cells without an independent glyph. `FormatView.element_id` identifies
+the individual mark. During snapshot copying, `tc_snapshot_element_ids`
+takes the handle, zero-based row index, caller-owned array of 64-bit IDs
+and exact entry count. The array follows the row's stored positions, or
+its UTF-16 units for rows without positions. An unoccupied layout gap has
+ID zero. An invalid row or count returns status 1. Copy before mutating
+the terminal or releasing the snapshot view.
 
 At a split, map the surviving suffix relative to
 the new line head. An exclusive end just before the split stays on the prefix.

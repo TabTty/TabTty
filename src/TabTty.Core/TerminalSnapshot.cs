@@ -14,9 +14,12 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         bool SoftWrapToNext, ReadOnlyMemory<TerminalCell> EagerCells,
         ResourceReservation? TextMemory, ResourceReservation? CellMemory, long DisplayRevision,
         CompactTerminalCells? DeferredCells = null, TerminalTextPosition[]? Positions = null,
-        ushort DisplayWrapColumns = 0)
+        ushort DisplayWrapColumns = 0, ulong FirstGlyphId = 0, ulong[]? ElementIds = null)
     {
         public ReadOnlyMemory<TerminalCell> Cells => DeferredCells is null ? EagerCells : DeferredCells.GetCells();
+
+        public ulong ElementId(int index) => ElementIds != null ? ElementIds[index]
+            : FirstGlyphId == 0 ? 0 : FirstGlyphId + (uint)index;
     }
     private readonly Row[] rows;
     private readonly ResourceReservation? memory;
@@ -996,11 +999,37 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         {
             while (left.IsEmpty && old.MoveNext()) left = old.Current;
             while (right.IsEmpty && current.MoveNext()) right = current.Current;
-            if (left.IsEmpty || right.IsEmpty) return left.IsEmpty && right.IsEmpty;
+            if (left.IsEmpty || right.IsEmpty)
+                return left.IsEmpty && right.IsEmpty &&
+                    previous.SelectedElements(before).SequenceEqual(SelectedElements(after));
             int count = Math.Min(left.Length, right.Length);
             if (!left.Span[..count].SequenceEqual(right.Span[..count])) return false;
             left = left[count..];
             right = right[count..];
+        }
+    }
+
+    // The same UTF-16 text can contain newly typed replacements. Follow
+    // selected glyphs, marks and tab columns across breaks independently
+    // of the endpoint mapping. Only layout gaps lack an input identity.
+    private IEnumerable<ulong> SelectedElements(TerminalMatch range)
+    {
+        for (int row = range.StartRow; row <= range.EndRow; row++)
+        {
+            var content = rows[row];
+            int first = row == range.StartRow ? range.StartOffset : 0;
+            int end = row == range.EndRow ? range.EndOffset : content.Text.Length;
+            if (first >= end) continue;
+            if (content.Positions is { } spans)
+            {
+                first = SpanIndex(spans, first);
+                end = SpanIndex(spans, end - 1) + 1;
+            }
+            for (int i = first; i < end; i++)
+            {
+                ulong id = content.ElementId(i);
+                if (id != 0) yield return id;
+            }
         }
     }
 

@@ -2180,6 +2180,39 @@ fn tabs_expanded_by_received_or_reflowed_wraps_stay_visible_when_rejoined() {
 }
 
 #[test]
+fn snapshot_element_ids_follow_tabs_and_marks_until_they_are_erased() {
+    let display = Handle::create(12, 6, 100, 0, false);
+    let ids = || {
+        let view = display.snapshot();
+        let mut result = Vec::new();
+        for index in 0..view.row_count {
+            let row = unsafe { &*view.rows.add(index as usize) };
+            let count = if row.position_count == 0 { row.text_length } else { row.position_count };
+            let mut entries = vec![0; count as usize];
+            assert_eq!(unsafe { tc_snapshot_element_ids(display.0, index, entries.as_mut_ptr(), count) }, 0);
+            result.extend(entries);
+        }
+        result
+    };
+    display.feed(0, "A\t\u{feff}Z".as_bytes(), 0, b"");
+    let initial = ids();
+    assert_eq!(initial.len(), 10);
+    assert!(initial.iter().enumerate().all(|(i, id)| *id != 0 && !initial[..i].contains(id)));
+    let mut short = [0; 9];
+    assert_eq!(unsafe { tc_snapshot_element_ids(display.0, 0, short.as_mut_ptr(), 9) }, 1);
+    assert_eq!(short, [0; 9]);
+    display.prepare_resize(4, 6).apply(0);
+    assert_eq!(ids(), initial);
+    display.prepare_resize(12, 6).apply(0);
+    assert_eq!(ids(), initial);
+    display.feed(0, "\x1b[2G\x1b[K\t\u{feff}Z".as_bytes(), 0, b"");
+    let replaced = ids();
+    assert_eq!(replaced.len(), initial.len());
+    assert_eq!(replaced[0], initial[0]);
+    assert!(replaced[1..].iter().all(|id| *id != 0 && !initial.contains(id)));
+}
+
+#[test]
 fn alternate_clip_reports_the_split_glyph_even_after_rewriting_the_row() {
     let display = Handle::create(6, 6, 100, 0, false);
     display.feed(0, b"\x1b[?47hABCDE\r\nABCDE", 0, b"");

@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 #[cfg(test)]
 std::thread_local! {
@@ -128,6 +128,7 @@ impl CellView {
 
     fn blank(s: Style) -> Self {
         Self {
+            glyph_id: 0,
             revision: 0,
             offset: 0,
             length: NULL,
@@ -440,10 +441,9 @@ struct TabSpan {
 }
 
 impl TabSpan {
-    fn new(start: usize, end: usize) -> Self {
-        static NEXT_TAB_ORIGIN: AtomicU64 = AtomicU64::new(0);
+    fn new(start: usize, end: usize, origin: u64) -> Self {
         Self {
-            origin: NEXT_TAB_ORIGIN.fetch_add(1, Ordering::Relaxed),
+            origin,
             terminal_flags: 0,
             expanded_at_wrap: false,
             start: start as u16,
@@ -724,7 +724,7 @@ impl Row {
         self.formats.as_ref().and_then(|formats| formats.flags.get(index)).copied().unwrap_or(0)
     }
 
-    fn add_format(&mut self, column: usize, revision: i64, flags: u8) -> Result<usize, i32> {
+    fn add_format(&mut self, column: usize, revision: i64, flags: u8, element_id: u64) -> Result<usize, i32> {
         let column = column as u32;
         let start = self.format_views().partition_point(|mark| mark.column < column);
         let end = self.format_views().partition_point(|mark| mark.column <= column);
@@ -738,6 +738,7 @@ impl Row {
                 revision,
                 column,
                 scalar: 0xfeff,
+                element_id,
             },
             flags,
         );
@@ -746,7 +747,7 @@ impl Row {
     }
 
     fn receive_format(
-        &mut self, column: usize, revision: i64, placement: FormatPlacement, recording: bool,
+        &mut self, column: usize, revision: i64, placement: FormatPlacement, recording: bool, element_id: u64,
     ) -> Result<(), i32> {
         // A received mark anchors the gap from the last graphic up to its
         // display address, including slots retained across earlier reflows.
@@ -759,7 +760,7 @@ impl Row {
             || self.cells[..column.min(self.cells.len())].last()
                 .is_some_and(|cell| cell.blank.exposed_padding());
         let flags = placement as u8 | if anchors_padding { ANCHORS_EXPOSED_PADDING } else { 0 };
-        let index = self.add_format(column, revision, flags)?;
+        let index = self.add_format(column, revision, flags, element_id)?;
         if recording {
             let formats = self.formats.as_mut().unwrap();
             formats.flags.resize(formats.views.len(), 0);
@@ -928,6 +929,7 @@ impl Row {
         width: usize,
         style: Style,
         revision: i64,
+        glyph_id: u64,
     ) -> Result<bool, i32> {
         if column < self.cells.len() {
             let old = self.cells[column];
@@ -963,6 +965,7 @@ impl Row {
         let offset = self.arena.len() as u32;
         self.arena.extend_from_slice(value);
         self.cells[column] = CellView {
+            glyph_id,
             revision,
             offset,
             length: value.len() as u16,
@@ -1033,6 +1036,7 @@ impl Row {
         width: usize,
         style: Style,
         revision: i64,
+        glyph_id: u64,
     ) -> Result<(), i32> {
         self.anchor_erased_gap(column);
         let fills_tab_tail = self.cells.get(column).map_or(false, |cell| cell.blank.after_tab());
@@ -1056,7 +1060,7 @@ impl Row {
             self.anchor_display_gap(column);
         }
         self.stamp_addressed_gap(column, revision);
-        if self.write(column, value, width, style, revision)? {
+        if self.write(column, value, width, style, revision, glyph_id)? {
             // Replacing the trailing cell leaves a position at the former
             // base, even if the replacement itself is subsequently erased.
             if base < column {
@@ -1504,7 +1508,7 @@ impl Row {
             }
         });
     }
-    fn add_tab(&mut self, start: usize, end: usize, terminal_recording: bool) -> bool {
+    fn add_tab(&mut self, start: usize, end: usize, terminal_recording: bool, origin: u64) -> bool {
         if end <= start {
             return false;
         }
@@ -1522,7 +1526,7 @@ impl Row {
         }
         let index = self.tabs.partition_point(|tab| usize::from(tab.start) < start);
         let span_count = self.tabs.len();
-        let mut tab = TabSpan::new(start, end);
+        let mut tab = TabSpan::new(start, end, origin);
         tab.expanded_at_wrap = self.soft;
         if terminal_recording { tab.terminal_flags = CellView::UNWRITTEN; }
         let mut next_blank = start;
@@ -1905,6 +1909,21 @@ impl Row {
         }
         *cache = Some(PositionedSpace { row: self.id, revision: self.content_revision, witness, checked: checked.max(end) });
         witness < end
+    }
+
+    fn retained_padding_end(&self) -> Option<usize> {
+        let padding = &self.recorded_wrap_padding;
+        let interior = self.cells.iter().take(usize::from(padding.end))
+            .enumerate().skip(usize::from(padding.start)).rev()
+            .find(|(_, cell)| cell.width > 0)
+            .map(|(column, cell)| column + cell.width as usize);
+        // Only a positioned survivor beyond the interval owns its gap.
+        // An unchanged continuation glyph can share the same display row
+        // without acquiring the temporary input's logical columns.
+        let positioned = self.cells.iter().take(self.graphic_end()).enumerate().skip(usize::from(padding.end)).rev()
+            .find(|(_, cell)| cell.width > 0 && cell.anchors_wrap_padding)
+            .map(|(column, cell)| column + cell.width as usize);
+        interior.max(positioned)
     }
 
     fn promoted_wrap_padding(&self) -> bool { self.promoted_padding }
@@ -2840,6 +2859,7 @@ pub struct Model {
     quota: u64,
     generation: u64,
     content_stamp: i64,
+    element_serial: u64,
     positioned_space: Option<PositionedSpace>,
     prepared: PreparedOperation,
 
@@ -2934,6 +2954,7 @@ impl Model {
             quota: 0,
             generation: 0,
             content_stamp: 0,
+            element_serial: 0,
             positioned_space: None,
             prepared: PreparedOperation::default(),
         };
@@ -4043,7 +4064,8 @@ impl Model {
                 if next == self.column { return Ok(()); }
                 self.ensure_cursor();
                 let recording = self.recording_terminal() && self.parked.is_none();
-                let wrote_tab = self.screen[self.cursor_row].add_tab(self.column, next, recording);
+                let origin = self.allocate_elements(next - self.column)?;
+                let wrote_tab = self.screen[self.cursor_row].add_tab(self.column, next, recording, origin);
                 if wrote_tab {
                     self.restore_projected_prefix();
                     self.mark_preceding_gap_interior();
@@ -4090,6 +4112,14 @@ impl Model {
         }
     }
 
+    // IDs are local to a terminal. A tab reserves one per original column
+    // so its fragments keep their identities when split or shifted.
+    fn allocate_elements(&mut self, count: usize) -> Result<u64, i32> {
+        let previous = self.element_serial;
+        self.element_serial = previous.checked_add(count as u64).ok_or(RESOURCE)?;
+        Ok(previous + 1)
+    }
+
     fn print(&mut self, source: &mut Stream, c: u32) -> Result<(), i32> {
         source.previous.push(&self.unicode, c);
         if c == 0xfeff {
@@ -4098,9 +4128,10 @@ impl Model {
             let recording = self.recording_terminal() && self.parked.is_none();
             let column = self.column + self.wrap_pending as usize;
             let placement = self.format_placement(column);
+            let element_id = self.allocate_elements(1)?;
             let row = &mut self.screen[self.cursor_row];
             let first_item = !row.has_history_content();
-            row.receive_format(column, self.content_stamp, placement, recording)?;
+            row.receive_format(column, self.content_stamp, placement, recording, element_id)?;
             if first_item { self.mark_preceding_gap_interior(); }
             self.restore_projected_prefix();
             if recording { self.check_terminal_threshold(0); }
@@ -4156,12 +4187,14 @@ impl Model {
         let tail = self.column + width;
         let Range {start: first_changed, end: last_changed} = row.glyph_columns(self.column, tail);
         let first_item = !self.screen[self.cursor_row].has_history_content();
+        let glyph_id = self.allocate_elements(1)?;
         self.screen[self.cursor_row].write_received(
             self.column,
             value,
             width,
             self.style,
             self.content_stamp,
+            glyph_id,
         )?;
         if self.recording_terminal() && self.parked.is_none() {
             self.screen[self.cursor_row].cells[self.column].glyph_flags |= CellView::UNWRITTEN;
@@ -4314,11 +4347,12 @@ impl Model {
         let style = self.cluster_style;
         let stamp = self.content_stamp;
         let record_terminal = self.recording_terminal() && self.parked.is_none();
+        let glyph_id = self.element_serial;
         self.edit_retained_row(anchor.row, |row| -> Result<(), i32> {
             // Extending a grapheme preserves the slot consumed by its base.
             // A later independent write obtains ownership from the current tabs.
             let replaced_tab_slot = row.cells.get(anchor.column).map_or(false, |cell| cell.blank.replaced_tab_slot());
-            row.write_received(anchor.column, value, width, style, stamp)?;
+            row.write_received(anchor.column, value, width, style, stamp, glyph_id)?;
             if record_terminal { row.cells[anchor.column].glyph_flags |= CellView::UNWRITTEN; }
             if replaced_tab_slot { row.cells[anchor.column].blank.remember_replaced_tab_slot(); }
             if width == 2 && covered_input_space {
@@ -5010,14 +5044,46 @@ impl Model {
                 } else {
                     row.positions.len() as u64
                 };
-                384 + columns * 158
+                424 + columns * 166
                     + row.arena.len() as u64 * 6
-                    + format_units * 6
+                    + format_units * 14
                     + if positions != 0 {
                         24 + positions * size_of::<TextPosition>() as u64
                     } else { 0 }
             })
             .sum::<u64>()
+    }
+
+    // Enumerate the same entries as the exported text positions. Plain
+    // single-unit text omits positions and has one entry per column.
+    pub fn snapshot_element_ids(&self, index: usize, count: usize, mut emit: impl FnMut(usize, u64)) -> Result<(), i32> {
+        let view = self.view_rows.get(index).ok_or(1)?;
+        let history = if self.parked.is_none() { self.history.len() } else { 0 };
+        let row = if index < history { &self.history[index] } else { self.screen.get(index - history).ok_or(1)? };
+        let length = if row.positions.is_empty() { row.plain.len() } else { row.positions.len() };
+        if row.id != view.id || row.revision != view.display_revision || row.dirty() || count != length {
+            return Err(1);
+        }
+        let mut marks = row.format_views().iter();
+        let mut tabs = row.tabs.iter().peekable();
+        for i in 0..count {
+            let column = match row.positions.get(i) {
+                Some(span) if span.width == 0 => {
+                    emit(i, marks.next().ok_or(1)?.element_id);
+                    continue;
+                }
+                Some(span) => usize::from(span.column),
+                None => i,
+            };
+            while tabs.next_if(|tab| usize::from(tab.end) <= column).is_some() {}
+            let glyph = row.cells.get(column).map_or(0, |cell| cell.glyph_id);
+            let id = if glyph != 0 { glyph }
+                else if let Some(tab) = tabs.peek().filter(|tab| usize::from(tab.start) <= column) {
+                    tab.origin + u64::from(tab.offset) + (column - usize::from(tab.start)) as u64
+                } else { 0 };
+            emit(i, id);
+        }
+        Ok(())
     }
 
     pub fn snapshot(&mut self) -> Result<SnapshotView, i32> {
@@ -5132,21 +5198,7 @@ impl Model {
             prior.preserves_preceding_columns()
                 && prior.last_graphic().is_some_and(|cell| prior.text(*cell) != [32])
         };
-        let interval_end = if preceding {
-            let prior = self.normal_row(index - 1);
-            let padding = &prior.recorded_wrap_padding;
-            let interior = prior.cells.iter().take(usize::from(padding.end))
-                .enumerate().skip(usize::from(padding.start)).rev()
-                .find(|(_, cell)| cell.width > 0)
-                .map(|(column, cell)| column + cell.width as usize);
-            // Only a positioned survivor beyond the interval owns its gap.
-            // An unchanged continuation glyph can share the same display row
-            // without acquiring the temporary input's logical columns.
-            let positioned = prior.cells.iter().take(prior.graphic_end()).enumerate().skip(usize::from(padding.end)).rev()
-                .find(|(_, cell)| cell.width > 0 && cell.anchors_wrap_padding)
-                .map(|(column, cell)| column + cell.width as usize);
-            interior.max(positioned)
-        } else { None };
+        let interval_end = if preceding { self.normal_row(index - 1).retained_padding_end() } else { None };
         let row = &mut self.screen[self.cursor_row];
         let promoted = row.promoted_wrap_padding();
         if !(preceding || promoted) { return false; }
