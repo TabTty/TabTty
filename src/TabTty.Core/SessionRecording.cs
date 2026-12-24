@@ -131,6 +131,7 @@ internal sealed class SessionRecording
     };
 
     public int PartNumber { get; }
+    internal int PeakPendingItems { get; private set; }
     public Task Incomplete => incomplete.Task;
     public Task ActualRelease => writer;
 
@@ -361,6 +362,7 @@ internal sealed class SessionRecording
                 flushRequestedForTail = false;
                 pendingBytes += payload.Length;
                 pendingItems++;
+                PeakPendingItems = Math.Max(PeakPendingItems, pendingItems);
             }
             finally
             {

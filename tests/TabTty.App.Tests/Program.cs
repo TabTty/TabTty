@@ -238,6 +238,12 @@ internal static partial class Program
                     BackgroundReceiveMemory(settingsDirectory, receivers, memoryReport));
                 return 0;
             }
+            if (args is ["--recording-comparison", "off" or "utf-16le" or "utf-8", var cycle, var comparison])
+            {
+                RunScenario(application.Dispatcher, () =>
+                    RecordingComparison(settingsDirectory, args[1], cycle, comparison));
+                return 0;
+            }
             if (args is ["--architecture-workload", var port, var seconds, var report] &&
                 int.TryParse(port, out int fixturePort) && int.TryParse(seconds, out int duration) &&
                 duration is >= 3 and <= 1800)

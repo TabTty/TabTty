@@ -1,0 +1,413 @@
+{
+  "sessions": 20,
+  "windows": 2,
+  "duration": 12,
+  "completed": true,
+  "sessionBackend": "rust",
+  "savedRecordings": 20,
+  "failurePhase": null,
+  "measurementStartUtc": "2026-12-24T20:28:35.3691994+00:00",
+  "remoteDesktop": false,
+  "pressureVerified": true,
+  "pressureSent": [
+    683624,
+    800264,
+    921200,
+    1054576,
+    1225464,
+    1417192,
+    66688,
+    70928,
+    87600,
+    100104,
+    108440,
+    133448,
+    158456,
+    191800,
+    237648,
+    287664,
+    350184,
+    408536,
+    466888,
+    550248
+  ],
+  "pressureReceived": [
+    573360,
+    573353,
+    573424,
+    573352,
+    573352,
+    456688,
+    165064,
+    70928,
+    87600,
+    100104,
+    108440,
+    133448,
+    158456,
+    191800,
+    237648,
+    287664,
+    350184,
+    408536,
+    466888,
+    550248
+  ],
+  "heldTransferBytes": 32768,
+  "pressureStopSamples": 20,
+  "pressureStopP95Ms": 10.1425,
+  "pressureStopMaxMs": 19.0217,
+  "pressureStopTargetPassed": true,
+  "transferStorageBefore": 0,
+  "transferStoragePeak": 2162688,
+  "transferStorageAfter": 0,
+  "transferStorageReleased": true,
+  "disconnectSamples": 20,
+  "disconnectP95Ms": 0.4193,
+  "disconnectMaxMs": 12.5745,
+  "disconnectTargetPassed": true,
+  "distribution": "equal",
+  "actualSeconds": 12.0131543,
+  "throughputBytesPerSecond": 1047798.0791439597,
+  "interactions": 4,
+  "localP95Ms": 129.9693,
+  "localMaxMs": 129.9693,
+  "gcPauseMs": 423.143,
+  "stopP95Ms": 2.0466,
+  "stopMaxMs": 2.0466,
+  "tabSwitchP95Ms": 129.9693,
+  "tabSwitchMaxMs": 129.9693,
+  "tabSwitchOver100Ms": 1,
+  "tabSwitchTiming": [
+    {
+      "Sample": 0,
+      "DelayBeforeSubmissionMs": 4.9123,
+      "DispatchWaitMs": 53.6204,
+      "SelectionMs": 3.191900000000004,
+      "LayoutMs": 2.023299999999999,
+      "TotalMs": 129.9693,
+      "GcPauseMs": 24.083,
+      "SubmittedUtc": "2026-12-24T20:28:35.3741239+00:00",
+      "CallbackUtc": "2026-12-24T20:28:35.4277404+00:00",
+      "ForegroundAvailable": true
+    },
+    {
+      "Sample": 3,
+      "DelayBeforeSubmissionMs": 5.160599999999249,
+      "DispatchWaitMs": 0.7385000000012951,
+      "SelectionMs": 1.4727999999995518,
+      "LayoutMs": 4.531800000000658,
+      "TotalMs": 67.57560000000012,
+      "GcPauseMs": 13.825,
+      "SubmittedUtc": "2026-12-24T20:28:44.374501+00:00",
+      "CallbackUtc": "2026-12-24T20:28:44.3752356+00:00",
+      "ForegroundAvailable": true
+    }
+  ],
+  "interactionTiming": [
+    {
+      "Sample": 0,
+      "Operation": "switch",
+      "SubmittedUtc": "2026-12-24T20:28:35.3741239+00:00",
+      "CallbackUtc": "2026-12-24T20:28:35.4277404+00:00",
+      "TotalMs": 129.9693
+    },
+    {
+      "Sample": 1,
+      "Operation": "menu",
+      "SubmittedUtc": "2026-12-24T20:28:38.3793063+00:00",
+      "CallbackUtc": "2026-12-24T20:28:38.3794533+00:00",
+      "TotalMs": 69.67700000000013
+    },
+    {
+      "Sample": 2,
+      "Operation": "input",
+      "SubmittedUtc": "2026-12-24T20:28:41.3738131+00:00",
+      "CallbackUtc": "2026-12-24T20:28:41.3741204+00:00",
+      "TotalMs": 4.923999999999978
+    },
+    {
+      "Sample": 3,
+      "Operation": "switch",
+      "SubmittedUtc": "2026-12-24T20:28:44.374501+00:00",
+      "CallbackUtc": "2026-12-24T20:28:44.3752356+00:00",
+      "TotalMs": 67.57560000000012
+    }
+  ],
+  "stopLatencies": [
+    0.1771,
+    2.0466
+  ],
+  "pressureStops": [
+    0.1317,
+    0.1626,
+    0.165,
+    0.1658,
+    0.1743,
+    0.1749,
+    0.1784,
+    0.1877,
+    0.1899,
+    0.1918,
+    0.1934,
+    0.2045,
+    0.219,
+    0.2592,
+    0.3205,
+    0.5268,
+    0.8282,
+    2.1553,
+    10.1425,
+    19.0217
+  ],
+  "disconnectLatencies": [
+    0.1292,
+    0.1318,
+    0.1398,
+    0.1429,
+    0.1487,
+    0.1538,
+    0.1586,
+    0.1651,
+    0.1699,
+    0.1758,
+    0.1798,
+    0.1932,
+    0.2052,
+    0.215,
+    0.2258,
+    0.2667,
+    0.2733,
+    0.2817,
+    0.4193,
+    12.5745
+  ],
+  "menuCheckAvailable": true,
+  "menuP95Ms": 69.67700000000013,
+  "transferIndex": 18,
+  "inputSamples": 1,
+  "measuredBytes": [
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368,
+    629368
+  ],
+  "inputP95Ms": 4.923999999999978,
+  "localTargetPassed": false,
+  "stopTargetPassed": true,
+  "failureMessage": null,
+  "disconnects": [],
+  "transfers": 4,
+  "pastes": 5,
+  "stops": 2,
+  "acceptedReads": [
+    42,
+    43
+  ],
+  "declinedReads": [
+    5,
+    4
+  ],
+  "observationErrors": {
+    "busy": 4,
+    "range_evicted": 5
+  },
+  "peakState": 2229562878,
+  "peakAi": 16976440,
+  "peakLogs": 1536996,
+  "peakReceive": 41943040,
+  "peakPrivate": 1077055488,
+  "peakWorkingSet": 1178820608,
+  "appCpuSeconds": 23.4375,
+  "transferBytes": 2097160,
+  "finalReceived": [
+    17089264,
+    14258024,
+    12180657,
+    7563800,
+    12258160,
+    18587592,
+    10077376,
+    13380464,
+    21644568,
+    13306736,
+    16895384,
+    16689257,
+    13685880,
+    13788768,
+    20625721,
+    13948608,
+    17000440,
+    23575032,
+    20263128,
+    16952296
+  ],
+  "rawComplete": true,
+  "rawLogs": [
+    {
+      "File": "load-00_2026-12-25_0000.raw.tttylog",
+      "Bytes": 17089264,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 14513368,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-01_2026-12-25_0000.raw.tttylog",
+      "Bytes": 14258024,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 11682128,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-02_2026-12-25_0000.raw.tttylog",
+      "Bytes": 12180657,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 9604761,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-03_2026-12-25_0000.raw.tttylog",
+      "Bytes": 7563800,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 4987904,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-04_2026-12-25_0000.raw.tttylog",
+      "Bytes": 12258160,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 9682264,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-05_2026-12-25_0000.raw.tttylog",
+      "Bytes": 18587592,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 16011696,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-06_2026-12-25_0000.raw.tttylog",
+      "Bytes": 10077376,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 7501480,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-07_2026-12-25_0000.raw.tttylog",
+      "Bytes": 13380464,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 10804568,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-08_2026-12-25_0000.raw.tttylog",
+      "Bytes": 21644568,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 19068672,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-09_2026-12-25_0000.raw.tttylog",
+      "Bytes": 13306736,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 10730840,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-10_2026-12-25_0000.raw.tttylog",
+      "Bytes": 16895384,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 14319488,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-11_2026-12-25_0000.raw.tttylog",
+      "Bytes": 16689257,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 14113361,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-12_2026-12-25_0000.raw.tttylog",
+      "Bytes": 13685880,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 11109984,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-13_2026-12-25_0000.raw.tttylog",
+      "Bytes": 13788768,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 11212872,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-14_2026-12-25_0000.raw.tttylog",
+      "Bytes": 20625721,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 18049825,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-15_2026-12-25_0000.raw.tttylog",
+      "Bytes": 13948608,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 11372712,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-16_2026-12-25_0000.raw.tttylog",
+      "Bytes": 17000440,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 14424544,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-17_2026-12-25_0000.raw.tttylog",
+      "Bytes": 23575032,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 20999136,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-18_2026-12-25_0000.raw.tttylog",
+      "Bytes": 20263128,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 17687232,
+      "CycleMatches": true
+    },
+    {
+      "File": "load-19_2026-12-25_0000.raw.tttylog",
+      "Bytes": 16952296,
+      "baselineBytes": 2575896,
+      "pressureRecorded": 14376400,
+      "CycleMatches": true
+    }
+  ],
+  "textLogs": 20,
+  "terminalLogs": 20,
+  "textBytes": 321042561,
+  "terminalBytes": 581462338,
+  "os": "Microsoft Windows 10.0.26300",
+  "processors": 12,
+  "packageSha256": "D2443EC9BE131DA9C1F1AF93235AD6CE0B9630B85E1CC0ADF87A6428C706AFB6",
+  "fixtureSha256": "83479961AEA368B1F9EFDB7C74CC43227ADE290125DDF40C376C083557D8B587",
+  "cycleSha256": "60DE481A2DEC1F4446B0773E64A5C18E43311DEFD4D86CD48702779A50581EC9"
+}

@@ -1,5 +1,8 @@
 # Recording implementation verification
 
+See the [short recording comparison](../specification/evidence/recording-20261225/measurements.md)
+for the tested binaries, workloads, complete file checks and WPF measurements.
+
 ## Connection, file preparation and recovery reports
 
 | Area | Regression coverage |
@@ -84,10 +87,32 @@ At the file, use the [profile's shared encoding](../specification/session-and-re
 and account for preparation bytes separately. In either configuration,
 compare Raw with the original eligible payload.
 
-- Count ordinary scalar conversions with recording disabled, Text only,
-  Terminal only and both. Each ordinary received scalar undergoes one
-  UTF-16 conversion after character set resolution. Include `q` mapped to `─`, an emoji and
-  U+3099 extending a retained base. The base keeps its existing units.
+The [selection matrix](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.Matrix.cs)
+checks the two encodings and all eight selections at both boundaries.
+A split `界`, supplementary character, combining mark and echoed `L` precede
+stderr `B` and a received Backspace followed by `C`. The echo appears only
+in Terminal. A final incomplete `C3` appears once as a Raw byte, a Text
+`FRG` marker and a displayed U+FFFD. Reflow and repeated EOF must preserve
+the expected files. The [Rust execution counters](../../src/TabTty.Terminal/src/lib.rs)
+measure ordinary scalar encoding before the file setting takes effect.
+Run the counter cases with
+`cargo test --manifest-path src/TabTty.Terminal/Cargo.toml --lib received_graphic`.
+The first two cases below cover recording off and all seven nonempty
+selections. The file encoding is absent from this native operation.
+
+- Receive `A界😀e` and then U+0301. Expect five scalar conversions and
+  six UTF-16 units through reflow and stop. Each selected textual log
+  receives 12 native bytes in total.
+- Select DEC special graphics with `ESC ( 0` and receive `q😀は`. Expect
+  `─😀は` on screen, three conversions and four UTF-16 units. Reflow
+  from 12 to 10 columns, then receive U+3099. Expect four conversions
+  and five units through stop. The same cell holds U+306F and U+3099.
+  Only Text includes the character set designation marker.
+- The same command checks REP reuse, overwrites, generated replacements,
+  local echo, split characters across pauses and the 256-scalar display limit.
+
+Check the recording buffers separately.
+
 - For the [cutoff reservation case](../../tests/TabTty.Core.Tests/TextRecordingAllocationContracts.cs),
   stop after ESC, `]` and 90,000 ASCII `a` bytes. The FRG marker contains
   180,020 ASCII characters. Its 360,040-byte native result fits the
@@ -139,17 +164,40 @@ A clean tail can coalesce the second request and
 must add zero bytes. The tests drain each part and compare it again after
 close to catch late writes.
 
-The [managed file tests](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.cs) exercise the disabled configuration and all seven nonempty selections, append and overwrite, local echo, profile changes across a reconnect, and first and subsequent payload failures. They check each file during a split SGR sequence, after the color change, after LF submits the Terminal line, and after pause submits the remaining character. Canceling Terminal preparation must release both the earlier Text file and the unfinished Terminal file for immediate exclusive access. Windows byte-range locks exercise both a failure writing the BOM to an empty file and payload failures after successful preparation. The [session ownership tests](../../tests/TabTty.Core.Tests/ArchitectureOwnershipContracts.cs) also exercise overlapping EOF, pause and close.
+The [managed file tests](../../tests/TabTty.Core.Tests/RecordingCollisionContracts.cs)
+exercise the disabled configuration and all seven nonempty selections, append
+and overwrite, local echo, profile changes across a reconnect, and first and
+subsequent payload failures. They check each file during a split SGR sequence,
+after the color change, after LF submits the Terminal line, and after pause
+submits the remaining character. Cancel preparation of the Terminal BOM after
+Raw and Text are ready. Immediately reopen all three files exclusively.
+Expect only `FF FE` in Text and empty Raw and Terminal files. Windows byte-range
+locks exercise both a failure writing the BOM to an empty file and payload
+failures after successful preparation. The [session ownership tests](../../tests/TabTty.Core.Tests/ArchitectureOwnershipContracts.cs)
+also exercise overlapping EOF, pause and close.
 
-Check creation, overwrite and append on both Text and Terminal. Before
-any write, reject a mismatch in either selected file, an unreadable
-nonempty target, an odd UTF-16 LE length or an incomplete final character.
+Check creation, overwrite and append on both Text and Terminal. Append
+requires read and write access even for new and empty files, including
+fresh serials. Verify that a competing file at the claimed serial stays
+unchanged. Raw needs only write access. Before any write, reject a mismatch
+in either textual file, an unreadable target, an odd UTF-16 LE length or
+an incomplete final character.
 Allow a UTF-16 LE file containing just its BOM and preserve an existing
 UTF-8 signature on append. Verify that a failed append check leaves every
 existing file unchanged and prevents connection or ends the session on
 resume or retry. Raw requires no encoding check.
 
-Run the ABI tests with `cargo test --manifest-path src/TabTty.Terminal/Cargo.toml --test received_text --test terminal_recording` in the Windows build environment. Build the native bundle and run `TabTty.Core.Tests` with `--recording-formats` for the file group, or without arguments for the full managed suite.
+Run the ABI tests in the Windows build environment.
+
+```powershell
+cargo test --manifest-path src/TabTty.Terminal/Cargo.toml --test received_text --test receive_decoding --test receive_admission --test terminal_recording
+```
+
+Build the native bundle and run `TabTty.Core.Tests` separately with
+`--recording-formats` for the file and queue cases, `--terminal-contracts`
+for native recording buffers and cutoff reservations, and
+`--session-recording-order` for session ownership and ordering.
+Running without arguments exercises the full managed suite.
 
 ## Display edits and recording boundaries
 
