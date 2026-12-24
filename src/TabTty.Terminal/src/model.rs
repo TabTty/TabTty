@@ -151,6 +151,14 @@ impl CellView {
         }
     }
 }
+// Columns cover complete glyphs, even when only one cell was requested.
+struct GlyphErase {
+    columns: Range<usize>,
+    style: Style,
+    revision: i64,
+    tab_glyph: Option<usize>,
+}
+
 #[derive(Clone, Copy)]
 struct CellShift {
     start: usize,
@@ -858,20 +866,22 @@ impl Row {
 
     fn clear_cells(&mut self, start: usize, end: usize, revision: i64, erase: Style) -> bool {
         if start >= end { return false; }
-        self.clear_glyph_cells(self.glyph_columns(start, end), revision, None, erase)
+        self.clear_glyph_cells(&GlyphErase {
+            columns: self.glyph_columns(start, end), style: erase, revision, tab_glyph: None,
+        })
     }
 
-    fn clear_glyph_cells(&mut self, Range { start, end }: Range<usize>, revision: i64,
-        tab_glyph: Option<usize>, erase: Style) -> bool {
-        let changed = self.remove_glyphs(start..end, revision, tab_glyph, erase);
-        if changed { self.replace_graphics(start..end, start..start); }
+    fn clear_glyph_cells(&mut self, erase: &GlyphErase) -> bool {
+        let changed = self.remove_glyphs(erase);
+        let start = erase.columns.start;
+        if changed { self.replace_graphics(erase.columns.clone(), start..start); }
         changed
     }
 
     // The caller either installs a replacement or resolves the surviving
     // prefix once, before any subsequent history or recording query.
-    fn remove_glyphs(&mut self, Range { start, end }: Range<usize>, revision: i64,
-        tab_glyph: Option<usize>, erase: Style) -> bool {
+    fn remove_glyphs(&mut self, erase: &GlyphErase) -> bool {
+        let GlyphErase { columns: Range { start, end }, style, revision, tab_glyph } = *erase;
         self.invalidate_positioned_graphics(start..end);
         self.erase_tab_columns(start as u16, end as u16);
         if start >= self.cells.len() || end <= start {
@@ -898,7 +908,7 @@ impl Row {
             } else {
                 (cell.revision, cell.blank)
             };
-            *cell = CellView { revision, blank, ..CellView::blank(erase) };
+            *cell = CellView { revision, blank, ..CellView::blank(style) };
         }
         // Keep the relationship on the surviving glyph if its follower was
         // erased first. Later erases can use it without rescanning the tail.
@@ -976,7 +986,9 @@ impl Row {
             cell.origin == CellOrigin::CoveredSpace || cell.width == 1 && self.text(*cell) == [32]
         });
         let glyph = self.glyph_columns(column, column + width);
-        let changed = self.remove_glyphs(glyph.clone(), revision, None, Style::default());
+        let changed = self.remove_glyphs(&GlyphErase {
+            columns: glyph.clone(), style: Style::default(), revision, tab_glyph: None,
+        });
         self.invalidate();
         if self.arena.len() > self.cells.len().max(128) * 8 {
             self.compact_arena();
@@ -1168,22 +1180,21 @@ impl Row {
         let glyphs = self.glyph_columns(range.start, range.end);
         let reaches_margin = glyphs.end == columns;
         let whole_row = glyphs.start == 0 && reaches_margin;
-        self.explicit_erase(glyphs, style, revision, None, whole_row);
+        self.explicit_erase(GlyphErase { columns: glyphs, style, revision, tab_glyph: None }, whole_row);
         if reaches_margin { self.erase_wrap_suffix(erase_following); }
     }
 
-    fn explicit_erase(&mut self, glyphs: Range<usize>, style: Style, revision: i64,
-        tab_glyph: Option<usize>, whole_row: bool) {
+    fn explicit_erase(&mut self, erase: GlyphErase, whole_row: bool) {
         self.mark_displayed();
-        self.sparse_columns().erased_background.paint(glyphs.clone(), true);
-        self.erase_glyphs(glyphs, style, revision, tab_glyph, whole_row);
+        self.sparse_columns().erased_background.paint(erase.columns.clone(), true);
+        self.erase_glyphs(erase, whole_row);
     }
 
-    fn erase_glyphs(&mut self, Range { start, end }: Range<usize>, style: Style, revision: i64,
-        tab_glyph: Option<usize>, whole_row: bool) {
+    fn erase_glyphs(&mut self, erase: GlyphErase, whole_row: bool) {
+        let GlyphErase { columns: Range { start, end }, style, revision, .. } = erase;
         let tab_extent = if self.tabs.is_empty() { None } else { Some(self.recording_end(true)) };
         let old_tail = self.history_suffix_length();
-        let text_changed = self.clear_glyph_cells(start..end, revision, tab_glyph, style);
+        let text_changed = self.clear_glyph_cells(&erase);
         if style != Style::default() && self.cells.len() < end {
             // The gap before an erase beyond the stored cells stays unpainted.
             let from = self.cells.len().max(start);
@@ -1296,7 +1307,9 @@ impl Row {
         let clipped_slot = self.cells.get(glyph.start).map_or(false, |c| c.width == 1 && c.blank.replaced_tab_slot())
             && self.tabs.last().map_or(false, |tab| usize::from(tab.end) == glyph.start);
         let row_glyph_erased = self.cells.get(glyph.start).map_or(false, |cell| cell.width > 0);
-        self.explicit_erase(glyph.clone(), style, stamp, clipped_prefix, false);
+        self.explicit_erase(GlyphErase {
+            columns: glyph.clone(), style, revision: stamp, tab_glyph: clipped_prefix,
+        }, false);
         let tab_changed = tab_revision != self.tab_revision;
         let content_changed = content_revision != self.content_revision || tab_changed;
         let body_end = self.recording_end(false);
@@ -1415,7 +1428,9 @@ impl Row {
         if start < usize::from(self.recorded_wrap_padding.end) {
             self.recorded_wrap_padding.end = self.recorded_wrap_padding.end.min(start as u16);
         }
-        if !cleared.is_empty() { self.clear_glyph_cells(cleared, revision, None, style); }
+        if !cleared.is_empty() {
+            self.clear_glyph_cells(&GlyphErase { columns: cleared, style, revision, tab_glyph: None });
+        }
         let mut clipped_wide = false;
         if insert {
             self.cells.resize(
@@ -4620,7 +4635,9 @@ impl Model {
             }
             let mut row = self.new_row();
             // A scroll exposes fresh space without an explicit page erase.
-            row.erase_glyphs(0..self.columns, self.style.erase(), self.content_stamp, None, true);
+            row.erase_glyphs(GlyphErase {
+                columns: 0..self.columns, style: self.style.erase(), revision: self.content_stamp, tab_glyph: None,
+            }, true);
             self.screen.insert(if down { top } else { bottom }, row);
             self.retire();
         }
