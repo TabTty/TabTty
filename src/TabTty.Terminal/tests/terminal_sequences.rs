@@ -881,12 +881,24 @@ fn erase_display_paints_the_inclusive_page_range_without_recording_blanks() {
 
 impl Handle {
     #[track_caller]
+    fn resize_without_output(&self, columns: i32, rows: i32) {
+        effects::assert_empty(&self.prepare_resize(columns, rows).apply(0));
+    }
+
+    #[track_caller]
+    fn resize_widths_without_output(&self, widths: &[i32], rows: i32) {
+        for &width in widths {
+            self.resize_without_output(width, rows);
+        }
+    }
+
+    #[track_caller]
     fn resize_at_advertised_limit(&self, columns: i32, rows: i32) {
         let mut required = 0;
         unsafe {
             assert_eq!(tc_resize_required(self.0, columns, rows, &mut required), 0);
             assert_eq!(tc_set_limit(self.0, required), 0);
-            effects::assert_empty(&self.prepare_resize(columns, rows).apply(0));
+            self.resize_without_output(columns, rows);
             let charged = tc_quota_bytes(self.0);
             assert!(charged <= required, "{columns}x{rows} charged {charged}, reserved {required}");
             assert_eq!(tc_set_limit(self.0, required), 0);
@@ -1040,10 +1052,10 @@ fn repainting_the_inserted_margin_moves_no_cursor_or_recorded_space_on_reflow() 
             let session = Session::all(8, 3);
             session.receive_text(format!("ABCDEFGH{color}\x1b[@\x1b[m界\x1b[2K").as_bytes(),
                 &format!("ABCDEFGH{marker}!![[ICH]]!!!![[SGR]]!!界!![[EL:2]]!!"));
-            effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+            session.display.resize_without_output(3, 3);
             if erase { session.receive_text(b"\x1b[J", "!![[ED]]!!"); }
             if save { session.receive_text(b"\x1b7\x1b[H", r#"!![[ESC:"7"]]!!!![[CUP]]!!"#); }
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+            session.display.resize_without_output(width, 3);
             if save { session.receive_text(b"\x1b8", r#"!![[ESC:"8"]]!!"#); }
             let view = session.display.snapshot();
             assert_eq!((view.cursor_row - view.screen_start + 1, view.cursor_column + 1),
@@ -1082,7 +1094,7 @@ fn widening_keeps_margin_paint_before_an_erased_wide_continuation() {
             "ABC界!![[CUP:2;1]]!!!![[EL]]!!!![[CUP:1;4]]!!!![[SGR:44]]!!");
         session.receive_text(format!("\x1b[{edit}\x1b[m").as_bytes(), &format!("!![[{marker}]]!!!![[SGR]]!!"));
         for width in [4, 5] {
-            if width == 5 { effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0)); }
+            if width == 5 { session.display.resize_without_output(width, 3); }
             if width == 4 { session.check_painted_blanks(BLUE, &[&[4], &[]]); }
             else { session.check_painted_blanks(BLUE, &[&[4]]); }
             session.display.assert_history_lines(&["ABC"], format_args!("{marker} at width {width}"));
@@ -1099,7 +1111,7 @@ fn widening_keeps_the_original_margin_color_over_a_continuation_tail() {
             session.receive_text(format!("ABC界\x1b[2;1H\x1b[{tail}m\x1b[K\x1b[1;4H\x1b[{margin}m").as_bytes(),
                 &format!("ABC界!![[CUP:2;1]]!!!![[SGR:{tail}]]!!!![[EL]]!!!![[CUP:1;4]]!!!![[SGR:{margin}]]!!"));
             session.receive_text(format!("\x1b[{edit}\x1b[m").as_bytes(), &format!("!![[{marker}]]!!!![[SGR]]!!"));
-            effects::assert_empty(&session.display.prepare_resize(5, 3).apply(0));
+            session.display.resize_without_output(5, 3);
             let colors: Vec<_> = session.first_cells().iter().map(|cell| cell.background).collect();
             assert_eq!(colors, [0, 0, 0, expected, fallback], "{edit} margin {margin}");
             check_history(&session.display, 0, &[("ABC", 0, 0)]);
@@ -1164,7 +1176,7 @@ fn wrapping_text_only_replaces_the_background_under_the_moved_glyph() {
         }
         session.receive_text(format!("\x1b[2;1H\x1b[{page}m\x1b[J\x1b[m").as_bytes(),
             &format!("!![[CUP:2;1]]!!!![[SGR:{page}]]!!!![[ED]]!!!![[SGR]]!!"));
-        effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+        session.display.resize_without_output(4, 3);
         session.check_painted_blanks(expected, &[&[], &[2, 3, 4], &[1, 2, 3, 4]]);
         check_history_with_unused_rows(&session.display, 0, &[("ABCD", 0, 1), ("E", 4, 0)], 1);
         session.stop("ABCDE");
@@ -1176,7 +1188,7 @@ fn unwrapping_text_preserves_unused_background_at_its_page_coordinates() {
     let mut session = Session::all(4, 3);
     session.receive_text(b"ABCDE\x1b[44m\x1b[J\x1b[m", "ABCDE!![[SGR:44]]!!!![[ED]]!!!![[SGR]]!!");
     for width in [4, 5, 4] {
-        effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        session.display.resize_without_output(width, 3);
         session.check_painted_blanks(BLUE, &[&[], &[2, 3, 4], &[1, 2, 3, 4]]);
         assert_eq!(session.display.snapshot().screen_start, 0);
         let page = session.display.history();
@@ -1192,9 +1204,7 @@ fn an_empty_continuation_reserves_its_row_without_adding_history_text() {
     let mut session = Session::all(3, 6);
     session.receive_text(b"AAAAAAA\x1b[2;1H\x1b[44m\x1b[J\x1b[3;2H\x1b[s\x1b[H",
         r#"AAAAAAA!![[CUP:2;1]]!!!![[SGR:44]]!!!![[ED]]!!!![[CUP:3;2]]!!!![[CSI:"s"]]!!!![[CUP]]!!"#);
-    for width in [8, 2, 7, 3] {
-        effects::assert_empty(&session.display.prepare_resize(width, 6).apply(0));
-    }
+    session.display.resize_widths_without_output(&[8, 2, 7, 3], 6);
     session.check_painted_blanks(BLUE, &[&[], &[1, 2, 3], &[], &[], &[1, 2], &[1, 2]]);
     let mut retained = 0;
     assert_eq!(unsafe { tc_history_prepare(session.display.0, 31, 37, 1, &mut retained) }, 0);
@@ -1214,7 +1224,7 @@ fn only_received_spaces_extend_a_line_through_reflow() {
         let mut session = Session::all(8, 3);
         session.receive_text(format!("AB \x1b[44m\x1b[{edit}").as_bytes(),
             &format!("AB !![[SGR:44]]!!!![[{marker}]]!!"));
-        effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+        session.display.resize_without_output(2, 3);
         let painted = edit == "J";
         check_history_with_unused_rows(&session.display, 0, &[("AB", 0, 1), (" ", 2, 0)], usize::from(painted));
         if painted {
@@ -1235,9 +1245,7 @@ fn erasing_from_a_wide_trailing_cell_keeps_the_preceding_tab_and_following_colum
         session.receive_text(format!("\x1b[{edit}").as_bytes(), &format!("!![[{marker}]]!!"));
         let cells = session.first_cells();
         assert!(cells.iter().skip(8).take(2).all(|cell| cell.width == 0));
-        for columns in [7, 13] {
-            effects::assert_empty(&session.display.prepare_resize(columns, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(&[7, 13], 3);
         if edit == "K" {
             let ids = check_display_rows(&session.display, 0, &[("a       ", 0, 0)], 0);
             check_history_text(&session.display, &ids, &[("a", 0, 0)]);
@@ -1313,7 +1321,7 @@ fn erasing_either_half_of_a_wide_margin_removes_the_same_wrap_padding() {
                     &format!("!![[CUP:1;{column}]]!!{marker}!![[ED:1]]!!!![[SGR]]!!"));
                 assert_eq!(session.first_row(), "");
                 for width in [2, 5] {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                    session.display.resize_without_output(width, 3);
                     assert_eq!(session.first_row(), "");
                 }
                 session.stop("");
@@ -1361,7 +1369,7 @@ fn reflow_keeps_the_gap_before_a_positioned_format_after_repainting() {
             if colored { session.receive_text(b"\x1b[44m", "!![[SGR:44]]!!"); }
             session.receive_text("\x1b[J\x1b[m\x1b[8G\x1b[@\u{feff}\x1b[2;2H".as_bytes(),
                 "!![[ED]]!!!![[SGR]]!!!![[CHA:8]]!!!![[ICH]]!!\u{feff}!![[CUP:2;2]]!!");
-            if resize { effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0)); }
+            if resize { session.display.resize_without_output(2, 3); }
             session.stop("A      \u{feff}");
         }
     }
@@ -1377,7 +1385,7 @@ fn erasing_the_last_continuation_removes_only_the_unwritten_gap() {
             assert_eq!(session.first_row(), "A", "{marker} {color:?}");
             session.display.assert_history_lines(&["A"], format_args!("{marker} {color:?}"));
             for width in [5, 4, 2, 4] {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                session.display.resize_without_output(width, 3);
                 assert_eq!(session.first_row(), "A", "{marker} {color:?} at width {width}");
                 session.display.assert_history_lines(&["A"], format_args!("{marker} {color:?} at width {width}"));
             }
@@ -1429,7 +1437,7 @@ fn a_partially_erased_wrap_shows_only_surviving_input() {
                 &format!("{prefix}!![[CUP:1;{column}]]!!{marker}!![[ED]]!!!![[SGR]]!!"));
             assert_eq!(session.first_row(), expected);
             for width in [5, 4] {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                session.display.resize_without_output(width, 3);
                 assert_eq!(session.first_row(), expected);
             }
             session.stop(expected);
@@ -1445,9 +1453,7 @@ fn deleting_before_a_format_on_the_next_row_keeps_the_wrap_gap_with_and_without_
                 let session = Session::all(4, 3);
                 session.receive_text(format!("{prefix}\r{color}\x1b[J\u{feff}\x1b[H\x1b[P").as_bytes(),
                     &format!("{prefix}\r{sgr}!![[ED]]!!\u{feff}!![[CUP]]!!!![[DCH]]!!"));
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 session.display.assert_history_lines(&[&format!("{visible}\u{feff}")],
                     format_args!("{prefix:?} {color:?} widths={widths:?}"));
                 session.stop(&format!("{recorded}\u{feff}"));
@@ -1464,11 +1470,9 @@ fn a_positioned_mark_shifted_to_a_reflow_boundary_keeps_the_preceding_spaces() {
                 let session = Session::all(4, 3);
                 session.receive_text(format!("AAAAA\x1b[2;1H{color}\x1b[{erase}\x1b[4G\u{feff}").as_bytes(),
                     &format!("AAAAA!![[CUP:2;1]]!!{sgr}!![[{marker}]]!!!![[CHA:4]]!!\u{feff}"));
-                effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+                session.display.resize_without_output(3, 3);
                 session.receive_text(b"\x1b[3;1H\x1b[P", "!![[CUP:3;1]]!!!![[DCH]]!!");
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 session.display.assert_history_lines(&["AAAA  \u{feff}"],
                     format_args!("{marker} {color:?} widths={widths:?}"));
                 session.stop("AAAA  \u{feff}");
@@ -1486,9 +1490,7 @@ fn a_mark_received_after_deleting_the_continuation_keeps_the_erased_gap() {
                 session.receive_text(
                     format!("AAAAA\x1b[1;2H{color}\x1b[{erase}\x1b[2;1H\x1b[P\u{feff}").as_bytes(),
                     &format!("AAAAA!![[CUP:1;2]]!!{marker}!![[{text}]]!!!![[CUP:2;1]]!!!![[DCH]]!!\u{feff}"));
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 session.display.assert_history_lines(&["A   \u{feff}"],
                     format_args!("{color:?} {erase} widths={widths:?}"));
                 session.stop("A   \u{feff}");
@@ -1507,9 +1509,7 @@ fn early_wrap_keeps_the_same_gap_for_received_and_shifted_marks() {
             let session = Session::all(4, 3);
             session.receive_text(format!("AAAAA\r\x1b[J\x1b[4G界\r\x1b[P{input}").as_bytes(),
                 &format!("AAAAA\r!![[ED]]!!!![[CHA:4]]!!界\r!![[DCH]]!!{text}"));
-            for &width in widths {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-            }
+            session.display.resize_widths_without_output(widths, 3);
             session.display.assert_history_lines(&["AAAA   \u{feff}"], format_args!("{input:?} {widths:?}"));
             session.stop("AAAA   \u{feff}");
         }
@@ -1523,9 +1523,7 @@ fn wide_wrap_preserves_the_distance_between_marks_after_margin_edits() {
         session.receive_text(b"AAAAAAAAAAAAAAAAAAA\x1b[1;2H\x1b[J", "AAAAAAAAAAAAAAAAAAA!![[CUP:1;2]]!!!![[ED]]!!");
         session.receive_text("\x1b[2;6H\u{feff}\x1b[2;6H界\r\x1b[2P\x1b[3;1H\u{feff}\x1b[2;2H\x1b[P".as_bytes(),
             "!![[CUP:2;6]]!!\u{feff}!![[CUP:2;6]]!!界\r!![[DCH:2]]!!!![[CUP:3;1]]!!\u{feff}!![[CUP:2;2]]!!!![[DCH]]!!");
-        for &width in widths {
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(widths, 3);
         let expected = "AAAAAAA         \u{feff} \u{feff}";
         session.display.assert_history_lines(&[expected], format_args!("{widths:?}"));
         session.stop(expected);
@@ -1539,9 +1537,7 @@ fn wide_wrap_keeps_the_gap_after_clearing_the_outgoing_row() {
         session.receive_text(b"AAAAAAAAAAAAA\r\x1b[K", "AAAAAAAAAAAAA\r!![[EL]]!!");
         session.receive_text("\x1b[1;4H界\r\x1b[K\x1b[1;3H\x1b[2K\x1b[2;1H\u{feff}".as_bytes(),
             "!![[CUP:1;4]]!!界\r!![[EL]]!!!![[CUP:1;3]]!!!![[EL:2]]!!!![[CUP:2;1]]!!\u{feff}");
-        for &width in widths {
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(widths, 3);
         session.display.assert_history_lines(&["AAAA    \u{feff}"], format_args!("{widths:?}"));
         session.stop("AAAA    \u{feff}");
     }
@@ -1554,14 +1550,12 @@ fn new_mark_keeps_the_gap_after_a_replaced_wide_continuation() {
         let prefix = "A".repeat(25);
         session.receive_text(format!("{prefix}\x1b[2J\x1b[2;5H\u{feff}").as_bytes(),
             &format!("{prefix}!![[ED:2]]!!!![[CUP:2;5]]!!\u{feff}"));
-        effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+        session.display.resize_without_output(6, 3);
         session.receive_text("\x1b[2;6H界\r\x1b[K\x1b[3;2HX".as_bytes(),
             "!![[CUP:2;6]]!!界\r!![[EL]]!!!![[CUP:3;2]]!!X");
-        effects::assert_empty(&session.display.prepare_resize(5, 3).apply(0));
+        session.display.resize_without_output(5, 3);
         session.receive_text("\x1b[3;3H\u{feff}".as_bytes(), "!![[CUP:3;3]]!!\u{feff}");
-        for &width in widths {
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(widths, 3);
         let expected = "AAAAAAAA          X   \u{feff}";
         session.display.assert_history_lines(&[expected], format_args!("{widths:?}"));
         session.stop(expected);
@@ -1573,12 +1567,10 @@ fn editing_an_occupied_wide_margin_keeps_the_position_of_the_following_mark() {
     for widths in [&[][..], &[2], &[2, 9, 5]] {
         let session = Session::all(3, 3);
         session.receive_text(b"AAAAAAAAAA\x1b[2J", "AAAAAAAAAA!![[ED:2]]!!");
-        effects::assert_empty(&session.display.prepare_resize(5, 3).apply(0));
+        session.display.resize_without_output(5, 3);
         session.receive_text("\x1b[2;5HX\x1b[2;5H界\r\x1b[K\x1b[3;1H\u{feff}\x1b[2;5H\x1b[@".as_bytes(),
             "!![[CUP:2;5]]!!X!![[CUP:2;5]]!!界\r!![[EL]]!!!![[CUP:3;1]]!!\u{feff}!![[CUP:2;5]]!!!![[ICH]]!!");
-        for &width in widths {
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(widths, 3);
         session.display.assert_history_lines(&["AAA       \u{feff}"], format_args!("{widths:?}"));
         session.stop("AAA       \u{feff}");
     }
@@ -1591,14 +1583,12 @@ fn wide_wrap_positions_input_across_a_scrolled_fragment() {
             let session = Session::all(6, 3);
             session.receive_text("AAAAAAAAAAAAAAAAAAA\x1b[2J\x1b[2;2H\u{feff}".as_bytes(),
                 "AAAAAAAAAAAAAAAAAAA!![[ED:2]]!!!![[CUP:2;2]]!!\u{feff}");
-            effects::assert_empty(&session.display.prepare_resize(13, 3).apply(0));
+            session.display.resize_without_output(13, 3);
             session.receive_text("\x1b[1;13H界\r\x1b[K\x1b[3;2HX".as_bytes(),
                 "!![[CUP:1;13]]!!界\r!![[EL]]!!!![[CUP:3;2]]!!X");
-            effects::assert_empty(&session.display.prepare_resize(7, 3).apply(0));
+            session.display.resize_without_output(7, 3);
             session.receive_text(format!("\x1b[2;1H{suffix}").as_bytes(), &format!("!![[CUP:2;1]]!!{suffix}"));
-            for &width in widths {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-            }
+            session.display.resize_widths_without_output(widths, 3);
             session.stop(&format!("AAAAAA        {suffix}\r\nX"));
         }
     }
@@ -1610,9 +1600,9 @@ fn splitting_cursor_padding_does_not_move_a_later_tab_in_history() {
     let prefix = "A".repeat(28);
     session.receive_text(format!("{prefix}\x1b[1;2H\x1b[J\x1b[1;2H\t").as_bytes(),
         &format!("{prefix}!![[CUP:1;2]]!!!![[ED]]!!!![[CUP:1;2]]!!\t"));
-    effects::assert_empty(&session.display.prepare_resize(10, 3).apply(0));
+    session.display.resize_without_output(10, 3);
     session.receive_text("\x1b[1;10H界".as_bytes(), "!![[CUP:1;10]]!!界");
-    effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+    session.display.resize_without_output(3, 3);
     session.receive_text(b"\x1b[3;1H\x1b[J\t ", "!![[CUP:3;1]]!!!![[ED]]!!\t ");
     session.display.assert_history_lines(&["AAAAAAAAAA界            "], format_args!("split cursor padding"));
     session.stop("AAAAAAAAAA界         \t ");
@@ -1625,15 +1615,13 @@ fn an_erased_wide_continuation_keeps_the_gap_exposed_by_a_margin_mark() {
         let prefix = "A".repeat(28);
         session.receive_text(format!("{prefix}\x1b[2;1H\x1b[J\x1b[3;6H\t").as_bytes(),
             &format!("{prefix}!![[CUP:2;1]]!!!![[ED]]!!!![[CUP:3;6]]!!\t"));
-        effects::assert_empty(&session.display.prepare_resize(11, 3).apply(0));
+        session.display.resize_without_output(11, 3);
         session.receive_text("\x1b[2;11H\u{feff}\x1b[2;11H界\r\x1b[J".as_bytes(),
             "!![[CUP:2;11]]!!\u{feff}!![[CUP:2;11]]!!界\r!![[ED]]!!");
-        effects::assert_empty(&session.display.prepare_resize(8, 3).apply(0));
+        session.display.resize_without_output(8, 3);
         session.receive_text("\x1b[3;1H\x1b[J\u{feff}".as_bytes(),
             "!![[CUP:3;1]]!!!![[ED]]!!\u{feff}");
-        for &width in widths {
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(widths, 3);
         session.stop("AAAAAAAAAAAAAAAAAA     \u{feff}");
     }
 }
@@ -1645,15 +1633,13 @@ fn splitting_a_cleared_wide_glyph_keeps_recorded_and_display_only_gaps_separate(
         let prefix = "A".repeat(28);
         session.receive_text(format!("{prefix}\x1b[2J\x1b[3;8H\t").as_bytes(),
             &format!("{prefix}!![[ED:2]]!!!![[CUP:3;8]]!!\t"));
-        effects::assert_empty(&session.display.prepare_resize(7, 3).apply(0));
+        session.display.resize_without_output(7, 3);
         session.receive_text("\x1b[1;7H界\r\x1b[X".as_bytes(),
             "!![[CUP:1;7]]!!界\r!![[ECH]]!!");
-        effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+        session.display.resize_without_output(3, 3);
         session.receive_text("\x1b[3;1H\x1b[K\u{feff}".as_bytes(),
             "!![[CUP:3;1]]!!!![[EL]]!!\u{feff}");
-        for &width in widths {
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(widths, 3);
         session.stop("AAAAAAAAA      \u{feff}");
     }
 }
@@ -1668,15 +1654,13 @@ fn a_wrapped_wide_glyph_and_its_deletion_keep_the_gap_to_a_later_mark() {
                     let prefix = "A".repeat(22);
                     session.receive_text(format!("{prefix}{color}\x1b[2J\x1b[3;6H{first}").as_bytes(),
                         &format!("{prefix}{marker}!![[ED:2]]!!!![[CUP:3;6]]!!{first}"));
-                    effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+                    session.display.resize_without_output(4, 3);
                     session.receive_text(format!("\x1b[1;4HX\x1b[1;4H界{edit}").as_bytes(),
                         &format!("!![[CUP:1;4]]!!X!![[CUP:1;4]]!!界{text}"));
-                    effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+                    session.display.resize_without_output(3, 3);
                     session.receive_text("\x1b[3;1H\x1b[K\u{feff}".as_bytes(),
                         "!![[CUP:3;1]]!!!![[EL]]!!\u{feff}");
-                    for &width in widths {
-                        effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                    }
+                    session.display.resize_widths_without_output(widths, 3);
                     // Without deletion the first mark survives beyond the glyph.
                     let mark = if first == "\u{feff}" && edit.is_empty() { first } else { "" };
                     let expected = format!("AAAAAAA            X{remaining} {mark}   \u{feff}");
@@ -1694,13 +1678,13 @@ fn a_trailing_tab_restores_recording_columns_without_adding_history_spaces() {
     let prefix = "A".repeat(28);
     session.receive_text(format!("{prefix}\x1b[2J\x1b[3;2H\u{feff}").as_bytes(),
         &format!("{prefix}!![[ED:2]]!!!![[CUP:3;2]]!!\u{feff}"));
-    effects::assert_empty(&session.display.prepare_resize(14, 3).apply(0));
+    session.display.resize_without_output(14, 3);
     session.receive_text("\x1b[2;14H界\r\x1b[2KX".as_bytes(), "!![[CUP:2;14]]!!界\r!![[EL:2]]!!X");
-    effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+    session.display.resize_without_output(6, 3);
     session.receive_text(b"\x1b[3;2H\x1b[K\t", "!![[CUP:3;2]]!!!![[EL]]!!\t");
     session.display.assert_history_lines(&["AAAAAAAAA"], format_args!("before reflow"));
     for width in [2, 8, 6] {
-        effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        session.display.resize_without_output(width, 3);
         session.display.assert_history_lines(&["AAAAAAAAA"], format_args!("width={width}"));
     }
     session.stop("AAAAAAAAA                \t");
@@ -1713,11 +1697,9 @@ fn a_format_at_a_wrap_inside_an_intact_tab_preserves_the_tab() {
             let session = Session::all(3, 3);
             session.receive_text(format!("AAA{marks}\r\x1b[K").as_bytes(),
                 &format!("AAA{marks}\r!![[EL]]!!"));
-            effects::assert_empty(&session.display.prepare_resize(8, 3).apply(0));
+            session.display.resize_without_output(8, 3);
             session.receive_text(b"\x1b[H\t", "!![[CUP]]!!\t");
-            for &width in widths {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-            }
+            session.display.resize_widths_without_output(widths, 3);
             session.stop(&format!("\t{marks}"));
         }
     }
@@ -1729,15 +1711,13 @@ fn displaced_padding_does_not_shorten_an_independent_erased_gap() {
         let session = Session::all(6, 3);
         session.receive_text("AAAAAAAAAAAAA\x1b[H\x1b[2J界".as_bytes(),
             "AAAAAAAAAAAAA!![[CUP]]!!!![[ED:2]]!!界");
-        effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+        session.display.resize_without_output(4, 3);
         session.receive_text("\x1b[2;2H界\r\x1b[2@\x1b[3;1H ".as_bytes(),
             "!![[CUP:2;2]]!!界\r!![[ICH:2]]!!!![[CUP:3;1]]!! ");
-        effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+        session.display.resize_without_output(2, 3);
         session.receive_text("\x1b[2;1H\x1b[2P\u{feff}".as_bytes(),
             "!![[CUP:2;1]]!!!![[DCH:2]]!!\u{feff}");
-        for &width in widths {
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(widths, 3);
         session.display.assert_history_lines(&["界      \u{feff}"], format_args!("widths={widths:?}"));
         session.stop("界      \u{feff}");
     }
@@ -1753,9 +1733,7 @@ fn insertion_before_an_erased_row_preserves_the_gap_to_a_format_mark() {
             let session = Session::all(columns, 3);
             session.receive_text(format!("{prefix}\x1b[2;1H\x1b[K\x1b[H\x1b[@\x1b[3;1H\x1b[X\u{feff}").as_bytes(),
                 &format!("{prefix}!![[CUP:2;1]]!!!![[EL]]!!!![[CUP]]!!!![[ICH]]!!!![[CUP:3;1]]!!!![[ECH]]!!\u{feff}"));
-            for &width in widths {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-            }
+            session.display.resize_widths_without_output(widths, 3);
             session.display.assert_history_lines(&[&expected], format_args!("columns={columns} widths={widths:?}"));
             session.stop(&expected);
         }
@@ -1778,14 +1756,12 @@ fn rejoining_erased_wide_wraps_does_not_record_display_padding() {
                     session.receive_text(format!("{prefix}{color}\x1b[2J").as_bytes(),
                         &format!("{prefix}{marker}!![[ED:2]]!!"));
                     let wide = columns + 1;
-                    effects::assert_empty(&session.display.prepare_resize(wide, 3).apply(0));
+                    session.display.resize_without_output(wide, 3);
                     session.receive_text(format!("\x1b[1;{wide}H界\r\x1b[J").as_bytes(),
                         &format!("!![[CUP:1;{wide}]]!!界\r!![[ED]]!!"));
-                    effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+                    session.display.resize_without_output(2, 3);
                     session.receive_text(format!("\x1b[3;1H{input}").as_bytes(), &format!("!![[CUP:3;1]]!!{text}"));
-                    for &width in widths {
-                        effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                    }
+                    session.display.resize_widths_without_output(widths, 3);
                     session.stop(&format!("{}{expected}", "A".repeat(columns as usize)));
                 }
             }
@@ -1800,15 +1776,13 @@ fn a_mark_after_a_received_space_keeps_the_blank_continuation() {
         let prefix = "A".repeat(19);
         session.receive_text(format!("{prefix}\x1b[2J\x1b[2;2H\u{feff}").as_bytes(),
             &format!("{prefix}!![[ED:2]]!!!![[CUP:2;2]]!!\u{feff}"));
-        effects::assert_empty(&session.display.prepare_resize(10, 3).apply(0));
+        session.display.resize_without_output(10, 3);
         session.receive_text("\x1b[1;10HX\x1b[1;10H界\r\x1b[J ".as_bytes(),
             "!![[CUP:1;10]]!!X!![[CUP:1;10]]!!界\r!![[ED]]!! ");
-        effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+        session.display.resize_without_output(3, 3);
         session.receive_text("\x1b[3;1H\x1b[K\x1b[3;1H\u{feff}".as_bytes(),
             "!![[CUP:3;1]]!!!![[EL]]!!!![[CUP:3;1]]!!\u{feff}");
-        for &width in widths {
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(widths, 3);
         let expected = "AAAAAA   X     \u{feff}";
         session.display.assert_history_lines(&[expected], format_args!("{widths:?}"));
         session.stop(expected);
@@ -1821,13 +1795,11 @@ fn tab_after_a_surviving_format_keeps_only_the_addressed_gap() {
         let session = Session::all(4, 3);
         session.receive_text("AAAAAAAAAAAAA\x1b[2J\x1b[2;3H\u{feff}".as_bytes(),
             "AAAAAAAAAAAAA!![[ED:2]]!!!![[CUP:2;3]]!!\u{feff}");
-        effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+        session.display.resize_without_output(2, 3);
         session.receive_text("\x1b[1;2H界\r\x1b[2K X".as_bytes(), "!![[CUP:1;2]]!!界\r!![[EL:2]]!! X");
-        effects::assert_empty(&session.display.prepare_resize(5, 3).apply(0));
+        session.display.resize_without_output(5, 3);
         session.receive_text(b"\x1b[3;3H\t", "!![[CUP:3;3]]!!\t");
-        for &width in widths {
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(widths, 3);
         session.stop("AAAA    X\u{feff}  \t");
     }
 }
@@ -1841,14 +1813,12 @@ fn tab_after_a_cleared_wide_continuation_does_not_restore_padding() {
                 let prefix = "A".repeat(22);
                 session.receive_text(format!("{prefix}{color}\x1b[2J\x1b[3;2H\u{feff}").as_bytes(),
                     &format!("{prefix}{marker}!![[ED:2]]!!!![[CUP:3;2]]!!\u{feff}"));
-                effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+                session.display.resize_without_output(4, 3);
                 session.receive_text(format!("\x1b[2;4H界\r\x1b[{erase}").as_bytes(),
                     &format!("!![[CUP:2;4]]!!界\r!![[{operation}]]!!"));
-                effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+                session.display.resize_without_output(3, 3);
                 session.receive_text(b"\x1b[J\x1b[H\t", "!![[ED]]!!!![[CUP]]!!\t");
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 session.stop("AAAAAAA\t");
             }
         }
@@ -1863,13 +1833,11 @@ fn mark_after_a_blank_wrapped_fragment_keeps_the_recorded_margin() {
             let prefix = "A".repeat(25);
             session.receive_text(format!("{prefix}{color}\x1b[1;2H\x1b[J").as_bytes(),
                 &format!("{prefix}{marker}!![[CUP:1;2]]!!!![[ED]]!!"));
-            effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+            session.display.resize_without_output(4, 3);
             session.receive_text("\x1b[2;4H界\r".as_bytes(), "!![[CUP:2;4]]!!界\r");
-            effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+            session.display.resize_without_output(3, 3);
             session.receive_text("\x1b[J\x1b[H\u{feff}".as_bytes(), "!![[ED]]!!!![[CUP]]!!\u{feff}");
-            for &width in widths {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-            }
+            session.display.resize_widths_without_output(widths, 3);
             let expected = "AAAAAAAAA      \u{feff}";
             session.display.assert_history_lines(&[expected], format_args!("{color:?} {widths:?}"));
             session.stop(expected);
@@ -1884,13 +1852,11 @@ fn mark_at_the_start_of_a_reflowed_wide_continuation_keeps_exposed_columns() {
             let session = Session::all(4, 3);
             session.receive_text(format!("AAAAAAAAAAAAA{color}\x1b[2J\x1b[3;2H\u{feff}").as_bytes(),
                 &format!("AAAAAAAAAAAAA{marker}!![[ED:2]]!!!![[CUP:3;2]]!!\u{feff}"));
-            effects::assert_empty(&session.display.prepare_resize(3, 3).apply(0));
+            session.display.resize_without_output(3, 3);
             session.receive_text("\x1b[2;3H界".as_bytes(), "!![[CUP:2;3]]!!界");
-            effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+            session.display.resize_without_output(2, 3);
             session.receive_text("\x1b[J\x1b[H\u{feff}".as_bytes(), "!![[ED]]!!!![[CUP]]!!\u{feff}");
-            for &width in widths {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-            }
+            session.display.resize_widths_without_output(widths, 3);
             let expected = "AAAA    \u{feff}";
             session.display.assert_history_lines(&[expected], format_args!("{color:?} {widths:?}"));
             session.stop(expected);
@@ -1906,13 +1872,11 @@ fn reflowed_wide_wrap_positions_new_input_after_erasure() {
                 let session = Session::all(4, 3);
                 session.receive_text(format!("AAAAAAAAAAAAA{color}\x1b[2J\x1b[2;2H\u{feff}").as_bytes(),
                     &format!("AAAAAAAAAAAAA{marker}!![[ED:2]]!!!![[CUP:2;2]]!!\u{feff}"));
-                effects::assert_empty(&session.display.prepare_resize(8, 3).apply(0));
+                session.display.resize_without_output(8, 3);
                 session.receive_text("\x1b[1;8H界\r\x1b[K".as_bytes(), "!![[CUP:1;8]]!!界\r!![[EL]]!!");
-                effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+                session.display.resize_without_output(6, 3);
                 session.receive_text(format!("\x1b[2;1H{suffix}").as_bytes(), &format!("!![[CUP:2;1]]!!{suffix}"));
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 let expected = format!("AAAA  {suffix}");
                 if suffix != "\t" {
                     session.display.assert_history_lines(&[&expected], format_args!("{color:?} {suffix:?} {widths:?}"));
@@ -1932,12 +1896,10 @@ fn wide_wrap_reclaims_the_gap_before_replacement_input() {
                 let prefix = "A".repeat(25);
                 session.receive_text(format!("{prefix}{color}\x1b[2J\x1b[2;1H\u{feff}").as_bytes(),
                     &format!("{prefix}{marker}!![[ED:2]]!!!![[CUP:2;1]]!!\u{feff}"));
-                effects::assert_empty(&session.display.prepare_resize(16, 3).apply(0));
+                session.display.resize_without_output(16, 3);
                 session.receive_text(format!("\x1b[1;16H界\r\x1b[{edit}X").as_bytes(),
                     &format!("!![[CUP:1;16]]!!界\r!![[{command}]]!!X"));
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 session.display.assert_history_lines(&["AAAAAAAA       X"],
                     format_args!("{color:?} {edit} {widths:?}"));
                 session.stop("AAAAAAAA       X");
@@ -1953,14 +1915,12 @@ fn wide_wrap_reclaims_the_gap_across_erased_fragments() {
             let session = Session::all(4, 3);
             session.receive_text(format!("AAAAAAAAAAAAA{color}\x1b[2J\x1b[2;4H\u{feff}").as_bytes(),
                 &format!("AAAAAAAAAAAAA{marker}!![[ED:2]]!!!![[CUP:2;4]]!!\u{feff}"));
-            effects::assert_empty(&session.display.prepare_resize(5, 3).apply(0));
+            session.display.resize_without_output(5, 3);
             session.receive_text("\x1b[2;5HX\x1b[J\x1b[3;1H\u{feff}".as_bytes(),
                 "!![[CUP:2;5]]!!X!![[ED]]!!!![[CUP:3;1]]!!\u{feff}");
-            effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+            session.display.resize_without_output(4, 3);
             session.receive_text("\x1b[2;4H界".as_bytes(), "!![[CUP:2;4]]!!界");
-            for &width in widths {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-            }
+            session.display.resize_widths_without_output(widths, 3);
             session.display.assert_history_lines(&["AAAA   界\u{feff}"], format_args!("{color:?} {widths:?}"));
             session.stop("AAAA   界\u{feff}");
         }
@@ -1975,12 +1935,10 @@ fn early_wrap_keeps_the_gap_before_a_tab_after_erasing_positioned_marks() {
                 let session = Session::all(4, 3);
                 session.receive_text(format!("AAAAAAAAAAAAA\x1b[1;2H{color}\x1b[J\x1b[m\x1b[3;2H\u{feff}").as_bytes(),
                     &format!("AAAAAAAAAAAAA!![[CUP:1;2]]!!{marker}!![[ED]]!!!![[SGR]]!!!![[CUP:3;2]]!!\u{feff}"));
-                effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+                session.display.resize_without_output(6, 3);
                 session.receive_text(format!("\x1b[2;6H\u{feff}\x1b[J\x1b[3;5H\t{erase}").as_bytes(),
                     &format!("!![[CUP:2;6]]!!\u{feff}!![[ED]]!!!![[CUP:3;5]]!!\t{text}"));
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 session.stop("AAAAA     \t");
             }
         }
@@ -1995,12 +1953,10 @@ fn deleting_a_blank_at_an_early_wrap_keeps_the_gap_through_reflow() {
                 let session = Session::all(3, 3);
                 session.receive_text(format!("AAAAAAA\x1b[1;2H{color}\x1b[J\x1b[m").as_bytes(),
                     &format!("AAAAAAA!![[CUP:1;2]]!!{marker}!![[ED]]!!!![[SGR]]!!"));
-                effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+                session.display.resize_without_output(6, 3);
                 session.receive_text(format!("\x1b[1;6H界\r\x1b[X\x1b[1;5H\x1b[P\x1b[2;5H{item}").as_bytes(),
                     &format!("!![[CUP:1;6]]!!界\r!![[ECH]]!!!![[CUP:1;5]]!!!![[DCH]]!!!![[CUP:2;5]]!!{item}"));
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 if item == "\u{feff}" {
                     session.display.assert_history_lines(&["A        \u{feff}"], format_args!("{color:?} {widths:?}"));
                 }
@@ -2017,9 +1973,7 @@ fn a_pending_margin_mark_keeps_the_preceding_wrap_after_deletion() {
             let session = Session::all(4, 3);
             session.receive_text(format!("AAAAA\x1b[2;1H\x1b[J\x1b[2;4HX\u{feff}\x1b[{erase}\x1b[H\x1b[P").as_bytes(),
                 &format!("AAAAA!![[CUP:2;1]]!!!![[ED]]!!!![[CUP:2;4]]!!X\u{feff}!![[{text}]]!!!![[CUP]]!!!![[DCH]]!!"));
-            for &width in widths {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-            }
+            session.display.resize_widths_without_output(widths, 3);
             session.display.assert_history_lines(&["AAA     \u{feff}"], format_args!("{erase} {widths:?}"));
             session.stop("AAA     \u{feff}");
         }
@@ -2034,12 +1988,10 @@ fn deleting_across_a_wide_wrap_preserves_the_gap_to_later_input() {
                 let session = Session::all(6, 3);
                 session.receive_text(format!("AAAAAAAAAAAAA\x1b[2;1H{color}\x1b[J\x1b[m").as_bytes(),
                     &format!("AAAAAAAAAAAAA!![[CUP:2;1]]!!{marker}!![[ED]]!!!![[SGR]]!!"));
-                effects::assert_empty(&session.display.prepare_resize(9, 3).apply(0));
+                session.display.resize_without_output(9, 3);
                 session.receive_text(format!("\x1b[1;9H界\r\x1b[X\x1b[H\x1b[P\x1b[2;3H{item}").as_bytes(),
                     &format!("!![[CUP:1;9]]!!界\r!![[ECH]]!!!![[CUP]]!!!![[DCH]]!!!![[CUP:2;3]]!!{item}"));
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 if item == "\u{feff}" {
                     session.display.assert_history_lines(&["AAAAA     \u{feff}"],
                         format_args!("{color:?} widths={widths:?}"));
@@ -2056,9 +2008,7 @@ fn deleting_across_an_erased_wrap_preserves_the_gap_to_a_shifted_mark() {
         let session = Session::all(3, 3);
         session.receive_text("AAAA\x1b[2J\x1b[2;3HX\u{feff}\x1b[P\x1b[1;3HX\r\x1b[P".as_bytes(),
             "AAAA!![[ED:2]]!!!![[CUP:2;3]]!!X\u{feff}!![[DCH]]!!!![[CUP:1;3]]!!X\r!![[DCH]]!!");
-        for &width in widths {
-            effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-        }
+        session.display.resize_widths_without_output(widths, 3);
         session.display.assert_history_lines(&[" X   \u{feff}"], format_args!("widths={widths:?}"));
         session.stop("X   \u{feff}");
     }
@@ -2071,10 +2021,10 @@ fn page_paint_in_a_wrapped_gap_does_not_shorten_the_recorded_distance_to_a_mark(
             let session = Session::all(3, 3);
             session.receive_text(format!("AAAAAAAAAA{color}\x1b[2J\x1b[m").as_bytes(),
                 &format!("AAAAAAAAAA{marker}!![[ED:2]]!!!![[SGR]]!!"));
-            effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+            session.display.resize_without_output(6, 3);
             session.receive_text(format!("\x1b[3;3H\u{feff}\x1b[2;6H界{erase}").as_bytes(),
                 &format!("!![[CUP:3;3]]!!\u{feff}!![[CUP:2;6]]!!界{text}"));
-            effects::assert_empty(&session.display.prepare_resize(4, 3).apply(0));
+            session.display.resize_without_output(4, 3);
             check_history(&session.display, 1, &[
                 ("AAA ", 0, 1), ("    ", 4, 1), ("   ", 8, 1), ("  \u{feff}", 11, 0),
             ]);
@@ -2092,12 +2042,10 @@ fn erasing_a_wrapped_wide_glyph_keeps_the_gap_to_a_positioned_mark() {
                 let session = Session::all(3, 3);
                 session.receive_text(format!("AAAAAAAAAA{color}\x1b[2J").as_bytes(),
                     &format!("AAAAAAAAAA{marker}!![[ED:2]]!!"));
-                effects::assert_empty(&session.display.prepare_resize(6, 3).apply(0));
+                session.display.resize_without_output(6, 3);
                 session.receive_text(format!("\x1b[2;4H\u{feff}\x1b[1;6H界{erase}").as_bytes(),
                     &format!("!![[CUP:2;4]]!!\u{feff}!![[CUP:1;6]]!!界{text}"));
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 session.display.assert_history_lines(&[expected],
                     format_args!("{color:?} {erase:?} widths={widths:?}"));
                 session.stop(expected);
@@ -2117,12 +2065,10 @@ fn deleting_before_a_mark_written_after_reflow_keeps_its_history_and_recording_p
                 let session = Session::recording(display, ALL_FORMATS);
                 session.receive_text(format!("AAAAAAAAAAAAA{color}\x1b[2J").as_bytes(),
                     &format!("AAAAAAAAAAAAA{marker}!![[ED:2]]!!"));
-                effects::assert_empty(&session.display.prepare_resize(5, 3).apply(0));
+                session.display.resize_without_output(5, 3);
                 session.receive_text("\x1b[3;1HX\u{feff}\r\x1b[P".as_bytes(),
                     "!![[CUP:3;1]]!!X\u{feff}\r!![[DCH]]!!");
-                for &width in widths {
-                    effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-                }
+                session.display.resize_widths_without_output(widths, 3);
                 session.display.assert_history_lines(&[expected],
                     format_args!("{color:?} threshold={threshold} widths={widths:?}"));
                 session.stop(expected);
@@ -2139,9 +2085,7 @@ fn a_tab_left_before_an_erased_wrap_keeps_its_spaces_when_widened_directly() {
             session.receive_text(format!("A\tABC\x1b[1;9H{color}\x1b[J\x1b[m").as_bytes(),
                 &format!("A\tABC!![[CUP:1;9]]!!{marker}!![[ED]]!!!![[SGR]]!!"));
             assert_eq!(session.first_row(), "A       ");
-            for &width in widths {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
-            }
+            session.display.resize_widths_without_output(widths, 3);
             assert_eq!(session.first_row(), "A       ");
             session.stop("A\t");
         }
@@ -2155,7 +2099,7 @@ fn a_gap_before_an_exposed_tab_stays_selectable_across_rows_but_outside_history(
         "A!![[CHA:3]]!!\t界!![[CUP:2;1]]!!!![[ED]]!!");
     assert_eq!(session.first_row(), "A  ");
     for width in [2, 5, 2, 4] {
-        effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+        session.display.resize_without_output(width, 3);
         assert_eq!(session.first_row(), if width == 2 { "A " } else { "A  " });
         session.display.assert_history_lines(&["A"], format_args!("width={width}"));
     }
@@ -2169,7 +2113,7 @@ fn a_reflow_break_at_the_first_tab_stop_keeps_only_that_tabs_spaces() {
         session.receive_text(b"A\t\t\x1b[44m\x1b[J\x1b[m", "A\t\t!![[SGR:44]]!!!![[ED]]!!!![[SGR]]!!");
         assert_eq!(session.first_row(), "A");
         for columns in [8, width, 8, width] {
-            effects::assert_empty(&session.display.prepare_resize(columns, 3).apply(0));
+            session.display.resize_without_output(columns, 3);
             assert_eq!(session.first_row(), "A       ");
         }
         session.stop("A\t\t");
@@ -2187,10 +2131,10 @@ fn tabs_expanded_by_received_or_reflowed_wraps_stay_visible_when_rejoined() {
             }
             assert_eq!(session.first_row(), if wrapped { "A  " } else { "A" });
             if narrow_first {
-                effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+                session.display.resize_without_output(2, 3);
                 assert_eq!(session.first_row(), "A ");
             }
-            effects::assert_empty(&session.display.prepare_resize(5, 3).apply(0));
+            session.display.resize_without_output(5, 3);
             let display = if wrapped || narrow_first { "A  " } else { "A" };
             let ids = check_display_rows(&session.display, 0, &[(display, 0, 0)], 0);
             check_history_text(&session.display, &ids, &[("A", 0, 0)]);
@@ -2234,9 +2178,9 @@ fn snapshot_element_ids_follow_tabs_and_marks_until_they_are_erased() {
     let mut short = [0; 9];
     assert_eq!(unsafe { tc_snapshot_element_ids(display.0, 0, short.as_mut_ptr(), 9) }, 1);
     assert_eq!(short, [0; 9]);
-    display.prepare_resize(4, 6).apply(0);
+    display.resize_without_output(4, 6);
     assert_eq!(ids(), initial);
-    display.prepare_resize(12, 6).apply(0);
+    display.resize_without_output(12, 6);
     assert_eq!(ids(), initial);
     display.feed(0, "\x1b[2G\x1b[K\t\u{feff}Z".as_bytes(), 0, b"");
     let replaced = ids();
@@ -2257,8 +2201,7 @@ fn alternate_tab_restores_spacing_but_not_clipped_element_ids() {
     display.feed(0, b"\x1b[?47hA\tZ", 0, b"");
     let mut before = ids();
     for width in [4, 6, 3] {
-        display.prepare_resize(width, 6).apply(0);
-        display.prepare_resize(12, 6).apply(0);
+        display.resize_widths_without_output(&[width, 12], 6);
         display.feed(0, b"\x1b[9GZ", 0, b"");
         let after = ids();
         let cut = width as usize;
@@ -2281,8 +2224,7 @@ fn alternate_clip_keeps_the_last_glyph_before_later_overwrites() {
     display.snapshot();
     assert_eq!(unsafe { tc_snapshot_element_ids(display.0, 0, ids.as_mut_ptr(), 4) }, 0);
     display.feed(0, b"\x1b[2GX", 0, b"");
-    display.prepare_resize(3, 6).apply(0);
-    display.prepare_resize(8, 6).apply(0);
+    display.resize_widths_without_output(&[3, 8], 6);
     display.feed(0, b"\x1b[3GZ", 0, b"");
     assert_eq!(display.snapshot().row_count, 1);
     assert_eq!(unsafe { tc_snapshot_clip_glyphs(display.0, &mut edge, 0) }, 1);
@@ -2297,8 +2239,7 @@ fn alternate_clip_keeps_the_last_glyph_before_later_overwrites() {
 fn alternate_clip_tracks_the_display_end_before_a_trailing_tab_is_restored() {
     let display = Handle::create(12, 6, 100, 0, false);
     display.feed(0, b"\x1b[?47hA\tZ\r\nA       Z", 0, b"");
-    display.prepare_resize(4, 6).apply(0);
-    display.prepare_resize(12, 6).apply(0);
+    display.resize_widths_without_output(&[4, 12], 6);
     display.feed(0, b"\x1b[1;9HZ\x1b[H\x1b[4P", 0, b"");
     let view = display.snapshot();
     assert!(view.row_count >= 2);
@@ -2314,8 +2255,7 @@ fn alternate_clip_reports_the_split_glyph_even_after_rewriting_the_row() {
     display.feed(0, b"\x1b[?47hABCDE\r\nABCDE", 0, b"");
     display.snapshot();
     display.feed(0, "\x1b[1;3H界".as_bytes(), 0, b"");
-    display.prepare_resize(3, 6).apply(0);
-    display.prepare_resize(6, 6).apply(0);
+    display.resize_widths_without_output(&[3, 6], 6);
     display.feed(0, b"\x1b[1;3HCDE", 0, b"");
     let view = display.snapshot();
     assert!(view.row_count >= 2);
@@ -2375,7 +2315,7 @@ fn single_reflow_change(display: &Handle) -> ReflowChange {
 fn marks_inside_a_wide_glyph_do_not_shift_marks_in_the_next_cell() {
     let display = Handle::create(8, 6, 100, 0, false);
     effects::assert_empty(&display.feed(0, "界\u{feff}B".as_bytes(), 0, b""));
-    effects::assert_empty(&display.prepare_resize(2, 6).apply(0));
+    display.resize_without_output(2, 6);
     effects::assert_empty(&display.feed(0, "\x1b[1;2H\u{feff}".as_bytes(), 0, b""));
     let change = single_reflow_change(&display);
     assert_eq!((change.start, change.delta), (2, 0));
@@ -2390,7 +2330,7 @@ fn joining_hard_lines_does_not_displace_existing_wraps() {
         let original = display.snapshot();
         let head = unsafe { (*original.rows).logical_id };
         let joined = unsafe { (*original.rows.add(1)).logical_id };
-        effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+        display.resize_without_output(4, 6);
         effects::assert_empty(&display.feed(0, b"\x1b[1;3HCDAB", 0, b""));
         for _ in 0..2 {
             let mut count = 0;
@@ -2403,7 +2343,7 @@ fn joining_hard_lines_does_not_displace_existing_wraps() {
             assert_eq!((join.row_id, join.line, join.columns), (joined, head, 4));
             display.snapshot();
         }
-        effects::assert_empty(&display.prepare_resize(8, 6).apply(0));
+        display.resize_without_output(8, 6);
         let mut count = 0;
         assert_eq!(unsafe { tc_reflow_joins(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
         assert_eq!(count, 0);
@@ -2438,7 +2378,7 @@ fn reflow_to_four_columns(width: i32, input: &[u8], row: usize) -> (Handle, i64)
     let display = Handle::create(width, 6, 100, 0, false);
     effects::assert_empty(&display.feed(0, input, 0, b""));
     let source = snapshot_line(&display, row);
-    effects::assert_empty(&display.prepare_resize(4, 6).apply(0));
+    display.resize_without_output(4, 6);
     (display, source)
 }
 
@@ -2451,7 +2391,7 @@ fn deleting_the_last_continuation_leaves_a_removed_boundary_after_replacement() 
         assert_eq!((change.line, change.start, change.destination), (source, 4, 0));
         display.snapshot();
     }
-    effects::assert_empty(&display.prepare_resize(12, 6).apply(0));
+    display.resize_without_output(12, 6);
     let mut count = 0;
     assert_eq!(unsafe { tc_reflow_changes(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
     assert_eq!(count, 0);
@@ -2509,7 +2449,7 @@ fn edits_between_resizes_report_only_changed_continuation_boundaries() {
             assert_eq!((change.delta, change.mark_delta), (delta, mark_delta));
             display.snapshot();
         }
-        effects::assert_empty(&display.prepare_resize(8, 6).apply(0));
+        display.resize_without_output(8, 6);
         assert_eq!(unsafe { tc_reflow_changes(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
         assert_eq!(count, 0);
     }
@@ -2552,7 +2492,7 @@ fn retired_marks_are_counted_on_the_outgoing_side_of_the_wrap() {
             if snapshot { assert_eq!(display.snapshot().retired_trailing_marks, 0); }
             effects::assert_empty(&display.feed(0, "\x1b[2;1H\u{feff}".as_bytes(), 0, b""));
             effects::assert_empty(&display.feed(0, "\x1bEX".repeat(99).as_bytes(), 0, b""));
-            effects::assert_empty(&display.prepare_resize(3, 6).apply(0));
+            display.resize_without_output(3, 6);
             let view = display.snapshot();
             assert_eq!(view.retired_display_columns, 2);
             assert_eq!(view.retired_trailing_marks, expected, "{input:?}, snapshot={snapshot}");
@@ -2589,7 +2529,7 @@ fn retiring_an_edited_prefix_counts_display_columns_and_utf16_separately() {
             effects::assert_empty(&display.feed(0, format!("ABCDEF\x1b[H{edit}").as_bytes(), 0, b""));
             if snapshot_after_edit { assert_eq!(display.snapshot().retired_display_columns, 0); }
             effects::assert_empty(&display.feed(0, "\x1bEX".repeat(99).as_bytes(), 0, b""));
-            effects::assert_empty(&display.prepare_resize(3, 6).apply(0));
+            display.resize_without_output(3, 6);
             let view = display.snapshot();
             assert_eq!(view.retired_display_columns, 3);
             assert_eq!(view.retired_display_units, units);
@@ -2609,7 +2549,7 @@ fn retired_display_prefix_includes_spaces_excluded_from_the_history_offset() {
             assert_eq!(display.history().fragments[0].text, "A");
         }
         for width in [3, 8] {
-            effects::assert_empty(&display.prepare_resize(width, 3).apply(0));
+            display.resize_without_output(width, 3);
             assert_eq!(display.snapshot().retired_display_units, 3);
             assert_eq!(display.snapshot().retired_display_columns, 3);
             assert_eq!(display.history().fragments[0].at.offset, 1);
@@ -2629,7 +2569,7 @@ fn a_painted_tab_tail_does_not_extend_the_next_reflow() {
             if colored { session.receive_text(b"\x1b[44m", "!![[SGR:44]]!!"); }
             session.receive_text(b"\x1b[J\x1b[mX", "!![[ED]]!!!![[SGR]]!!X");
             for width in [5, 2] {
-                effects::assert_empty(&session.display.prepare_resize(width, 3).apply(0));
+                session.display.resize_without_output(width, 3);
                 if fill_history {
                     assert_eq!(session.display.history().fragments[0].text, "Z");
                 }
@@ -2650,7 +2590,7 @@ fn repainting_the_right_margin_does_not_retire_history_during_reflow() {
         session.fill_history_with_index(98);
         session.receive_text(b"\x1b[3;8H", "!![[CUP:3;8]]!!");
         session.repaint_right_margin(colored);
-        effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+        session.display.resize_without_output(2, 3);
         let page = session.display.history();
         assert_eq!(page.fragments.len(), 100);
         assert_eq!(page.fragments[0].text, "Z");
@@ -2665,7 +2605,7 @@ fn repainting_the_right_margin_preserves_the_saved_row_during_reflow() {
         session.receive_text(b"\x1b[1;8H", "!![[CUP:1;8]]!!");
         session.repaint_right_margin(colored);
         session.receive_text(b"\x1b[2;2H\x1b7\x1b[H", r#"!![[CUP:2;2]]!!!![[ESC:"7"]]!!!![[CUP]]!!"#);
-        effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+        session.display.resize_without_output(2, 3);
         session.receive_text(b"\x1b8", r#"!![[ESC:"8"]]!!"#);
         let view = session.display.snapshot();
         assert_eq!((view.screen_start, view.cursor_row, view.cursor_column), (0, 1, 1));
@@ -2679,7 +2619,7 @@ fn a_painted_suffix_cannot_retire_the_oldest_line_early() {
     let lines = format!("z\r\n{}", "q\r\n".repeat(97));
     session.receive_terminal(lines.as_bytes(), &lines, &lines);
     session.receive_text(b"AB \x1b[44m\x1b[J", "AB !![[SGR:44]]!!!![[ED]]!!");
-    effects::assert_empty(&session.display.prepare_resize(2, 3).apply(0));
+    session.display.resize_without_output(2, 3);
     let view = session.display.snapshot();
     assert_eq!((view.row_count, view.screen_start), (100, 97));
     let rows = session.display.history().fragments;
@@ -2744,10 +2684,7 @@ fn wide_tabs_and_erasure_keep_history_positions_and_terminal_bytes_on_round_trip
         session.receive_terminal("a\t界Z\r\n".as_bytes(), "a\t界Z\r\n", "a\t界Z\r\n");
         session.receive_text("123456789界Q\x1b[D\x1b[K".as_bytes(), "123456789界Q!![[CUB]]!!!![[EL]]!!");
         check_retained(&session.display);
-        for columns in [width, 10] {
-            let out = session.display.prepare_resize(columns, 3).apply(0);
-            effects::assert_empty(&out);
-        }
+        session.display.resize_widths_without_output(&[width, 10], 3);
         check_retained(&session.display);
         session.stop("123456789界");
     }
