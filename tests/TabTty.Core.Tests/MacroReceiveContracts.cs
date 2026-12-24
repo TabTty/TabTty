@@ -149,7 +149,7 @@ internal static class MacroReceiveContracts
             if (recording)
                 terminal.BeginPart(1, (_, bytes) => raw.AddRange(bytes),
                     new() { Text = text.AddRange, Terminal = screen.AddRange },
-                    () => throw new Exception("Recording refused during macro observation."));
+                    _ => throw new Exception("Recording refused during macro observation."));
             void Send(byte[] bytes, int at)
             {
                 if (at > 0) terminal.Receive(source, bytes.AsSpan(0, at));
@@ -166,7 +166,7 @@ internal static class MacroReceiveContracts
                 terminal.EndPart(1, 2, false);
                 byte[] expected = tail is null ? input : [.. input, 121, .. tail];
                 if (!raw.SequenceEqual(expected)) throw new Exception("Macro observation changed Raw recording.");
-                if (!text.SequenceEqual(Encoding.UTF8.GetBytes(log.Text)) ||
+                if (!text.SequenceEqual(Encoding.Unicode.GetBytes(log.Text)) ||
                     !screen.SequenceEqual(Encoding.Unicode.GetBytes(log.Terminal)))
                     throw new Exception($"Recording mismatch for {encoding}, input {Convert.ToHexString(input)}, split {split}.");
             }

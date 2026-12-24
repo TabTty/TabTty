@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json.Nodes;
 using TabTty.Core;
 
 internal static partial class RecordingCollisionContracts
@@ -48,8 +49,20 @@ internal static partial class RecordingCollisionContracts
         LogStep[] steps, (int Step, int Offset)? split, CancellationToken token,
         int columns = 80, int rows = 5, int retained = 100)
     {
+        var json = JsonNode.Parse(profile.ToEditorJson())!;
+        foreach (string name in new[] { "utf-16le", "utf-8" })
+        {
+            json["logging"]!["encoding"] = name;
+            await CheckEncodedExampleAsync(profile.Edit(json.ToJsonString()), $"{path}-{name}", steps,
+                split, token, columns, rows, retained, name == "utf-8" ? Encoding.UTF8 : Encoding.Unicode);
+        }
+    }
+
+    private static async Task CheckEncodedExampleAsync(ConnectionProfile profile, string path,
+        LogStep[] steps, (int Step, int Offset)? split, CancellationToken token,
+        int columns, int rows, int retained, Encoding encoding)
+    {
         var format = profile.RecordTerminal ? RecordingFormat.Terminal : RecordingFormat.Text;
-        var encoding = profile.RecordTerminal ? Encoding.Unicode : Encoding.UTF8;
         var terminal = new TerminalOutput(columns, retained, rows);
         var recording = new TerminalRecordings(terminal, profile,
             () => throw new InvalidOperationException($"{format} recording refused."));
@@ -89,7 +102,7 @@ internal static partial class RecordingCollisionContracts
         }
         catch (Exception error)
         {
-            throw new InvalidOperationException($"{format} step {operation}. {error.Message}", error);
+            throw new InvalidOperationException($"{format} {encoding.WebName} step {operation}. {error.Message}", error);
         }
         finally
         {
@@ -108,8 +121,8 @@ internal static partial class RecordingCollisionContracts
         {
             string file = $"{path}-{++interval}.log";
             expected.Clear();
-            if (profile.RecordTerminal) expected.AddRange([0xff, 0xfe]);
-            active = new WriterProbe([format], _ => file, token);
+            if (encoding == Encoding.Unicode) expected.AddRange([0xff, 0xfe]);
+            active = new WriterProbe([format], _ => file, token, profile.LogEncoding);
             recording.Start(active.Part, interval);
         }
 
@@ -136,17 +149,20 @@ internal static partial class RecordingCollisionContracts
     private sealed class WriterProbe
     {
         private readonly ResourceQuota payloadQuota = new(long.MaxValue, ApplicationResources.LogPayload);
+        private readonly int workspace;
         private readonly Dictionary<RecordingFormat, ObservedFile> files = [];
         public SessionRecording Part { get; }
 
-        public WriterProbe(RecordingFormat[] formats, Func<RecordingFormat, string> pathFor, CancellationToken token)
+        public WriterProbe(RecordingFormat[] formats, Func<RecordingFormat, string> pathFor, CancellationToken token,
+            LogFileEncoding encoding = LogFileEncoding.Utf16LE)
         {
+            workspace = encoding == LogFileEncoding.Utf8 ? 6144 : 0;
             Part = new SessionRecording(formats, TimeProvider.System, format =>
             {
-                var file = ObservedFile.Open(pathFor(format), format, token);
+                var file = ObservedFile.Open(pathFor(format), format, encoding, token);
                 files.Add(format, file);
                 return file;
-            }, payloadQuota);
+            }, payloadQuota, encoding);
         }
 
         public async Task FlushTwiceAsync(Dictionary<RecordingFormat, byte[]> expected, CancellationToken token)
@@ -182,7 +198,7 @@ internal static partial class RecordingCollisionContracts
         {
             // An early write is either still charged or already visible in the file.
             long pending = payloadQuota.Used;
-            if (pending != 0)
+            if (pending != (Part.ActualRelease.IsCompleted ? 0 : workspace))
                 throw new InvalidOperationException($"Unexpected {pending} pending payload bytes before checking {file.Path}.");
             CheckFile(file.Path, expected);
         }
@@ -195,7 +211,7 @@ internal static partial class RecordingCollisionContracts
             public string Path => path;
             public long FlushedLength => Interlocked.Read(ref flushedLength);
 
-            public static ObservedFile Open(string path, RecordingFormat format, CancellationToken token)
+            public static ObservedFile Open(string path, RecordingFormat format, LogFileEncoding encoding, CancellationToken token)
             {
                 var stream = new FileStream(path, FileMode.CreateNew,
                     FileAccess.Write, FileShare.Read, 1, FileOptions.Asynchronous);
@@ -203,7 +219,7 @@ internal static partial class RecordingCollisionContracts
                 try
                 {
                     file = new SessionRecording.RecordingFile(stream);
-                    if (format == RecordingFormat.Terminal) file.PrepareTerminal(token);
+                    if (format != RecordingFormat.Raw && encoding == LogFileEncoding.Utf16LE) file.PreparePreamble(token);
                     return new ObservedFile(path, file, stream.Position);
                 }
                 catch

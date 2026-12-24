@@ -25,8 +25,7 @@ internal sealed class TerminalRecordings
             Text = profile.RecordText ? value => recording.Enqueue(RecordingFormat.Text, value) : null,
             Terminal = profile.RecordTerminal ? value => recording.Enqueue(RecordingFormat.Terminal, value) : null
         };
-        terminal.BeginPart(interval, profile.RecordRaw ? PublishRaw : null, sinks,
-            () => recording.MarkIncomplete(RecordingFailure.ResourceLimit));
+        terminal.BeginPart(interval, profile.RecordRaw ? PublishRaw : null, sinks, recording.MarkIncomplete);
         fileInterval = interval;
 
         void PublishRaw(int owner, ReadOnlySpan<byte> bytes)

@@ -78,6 +78,6 @@ internal static partial class RecordingCollisionContracts
                 }
             }
         }
-        Console.WriteLine($"PASS Text writer double flush for {examples.Length} examples ({runs} runs)");
+        Console.WriteLine($"PASS Text writer double flush for {examples.Length} examples ({runs} runs per encoding, UTF-16 LE and UTF-8)");
     }
 }

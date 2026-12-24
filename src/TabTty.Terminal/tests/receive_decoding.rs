@@ -57,7 +57,7 @@ impl Output {
     #[track_caller]
     fn check_recording(&self, raw: &[u8], text: impl AsRef<[u8]>, terminal: &str) {
         assert_eq!(self.raw, raw);
-        assert_eq!(self.text, text.as_ref());
+        assert_eq!(self.text, utf16le(std::str::from_utf8(text.as_ref()).unwrap()));
         assert_eq!(self.terminal, utf16le(terminal));
     }
 
@@ -425,7 +425,7 @@ fn text_is_selected_once_on_the_live_terminal_part() {
     unsafe {
         assert_eq!(tc_part_begin(terminal.0, TEXT, 1), 0);
         let effect = terminal.feed(0, b"q", 0, b"");
-        assert_eq!(slice::from_raw_parts(effect.text, effect.text_length as usize), b"q");
+        assert_eq!(slice::from_raw_parts(effect.text, effect.text_length as usize), b"q\0");
     }
 }
 
@@ -523,13 +523,13 @@ fn overwrite_records_original_raw_received_text_and_only_surviving_display() {
         session.receive(0, &input[i..=i]);
         assert_eq!(session.row(), *line);
         assert_eq!(session.output.raw, &input[..=i]);
-        assert_eq!(session.output.text, text.as_bytes());
+        assert_eq!(session.output.text, utf16le(text));
         let expected = if input[i] == b'\n' { "AC\n" } else { "" };
         assert_eq!(session.output.terminal, expected.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
     }
     let out = session.cutoff();
     assert_eq!(out.raw, input);
-    assert_eq!(out.text, b"AB!![[BS]]!!C\n");
+    assert_eq!(out.text, utf16le("AB!![[BS]]!!C\n"));
     assert_eq!(out.terminal, b"A\0C\0\n\0");
 }
 
@@ -865,8 +865,8 @@ fn jis_terminal_controls_never_consume_the_next_kanji() {
             assert_eq!(out.raw, input);
             assert_eq!(out.controls, [u32::from(control)]);
             assert!(out.observed.ends_with("あq"), "control {control}, kana {kana}");
-            assert!(out.text.starts_with(b"!![[ESC:\"$B\"]]!!!![[BAD:hex=24]]!!"));
-            assert!(out.text.ends_with("あ!![[ESC:\"(B\"]]!!q".as_bytes()));
+            assert!(out.text.starts_with(&utf16le("!![[ESC:\"$B\"]]!!!![[BAD:hex=24]]!!")));
+            assert!(out.text.ends_with(&utf16le("あ!![[ESC:\"(B\"]]!!q")));
         }
     }
 }
@@ -947,7 +947,7 @@ fn jis_cutoff_admits_both_fragment_markers_before_releasing_the_interval() {
     };
     let (_, _, single) = pending(b"\x1b[333");
     let (mut s, required, separate) = pending(b"\x1b[3\x1b(");
-    assert!(separate >= single + b"!![[FRG:hex=]]!!".len() as u64);
+    assert!(separate >= single + utf16le("!![[FRG:hex=]]!!").len() as u64);
     unsafe {
         assert_eq!(tc_set_limit(s.display.0, required - 1), 0);
         effects::end_part(s.display.0, s.formats, s.part, s.part + 1, false, 2);

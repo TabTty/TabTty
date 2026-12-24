@@ -171,7 +171,7 @@ public sealed class TerminalOutput
             (sinks.Terminal is null ? 0 : NativeTerminalCore.TerminalRecording);
 
     internal void BeginPart(int interval, RawReceiver? publishRaw,
-        RecordingSinks sinks, Action rejected)
+        RecordingSinks sinks, Action<RecordingFailure> rejected)
     {
         native.BeginPart(Formats(publishRaw, sinks), interval);
         native.RawSink = publishRaw;

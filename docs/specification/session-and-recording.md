@@ -51,9 +51,10 @@ malformed *received* bytes belongs to the terminal and [Text](text-log-format.md
 ### Appending to an existing log
 
 On every `append`, preparation opens all selected files with other writers
-excluded. It checks each nonempty Text and Terminal file through the handle
-retained for writing, before any file receives a BOM or payload. This needs
-read access. These checks are mandatory. Inspect the length and at most
+excluded. Every Text and Terminal target requires read and write access,
+including new and empty files. Raw requires only write access. Check each
+nonempty Text and Terminal file through the handle retained for writing
+before any file receives a BOM or payload. Inspect the length and at most
 the first four and last four bytes, recognizing the longest matching
 signature first.
 
@@ -706,7 +707,8 @@ rejection, check every existing byte and verify no BOM or payload is added.
 
 | File bytes before append | UTF-16 LE | UTF-8 |
 | --- | --- | --- |
-| Empty | Prepare `FF FE` | Leave empty until first payload |
+| New or empty, write access only | Reject | Reject |
+| New or empty, read and write access | Prepare `FF FE` | Leave empty until first payload |
 | `FF FE` or `FF FE 3D D8 00 DE` | Append | Reject |
 | `41`, `EF BB BF` or `F0 9F 98 80` | Reject | Append |
 | `FF FE 42`, `FF FE 3D D8` or `FF FE 00 DE` | Reject | Reject |

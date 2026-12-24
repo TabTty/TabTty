@@ -5,7 +5,7 @@ internal enum RecordingDisposition { Inactive, Active, Saving, Saved, Incomplete
 internal enum RecordingFailureKind
 {
     Other, WriteTimeout, FlushTimeout, CloseTimeout, PreparationTimeout, DestinationChanged,
-    OperationPending, FilesInUse, InputQueueLimit, EngineFailure, QueueLimit, ApplicationLimit, ResourceLimit
+    OperationPending, FilesInUse, InputQueueLimit, EngineFailure, QueueLimit, ApplicationLimit, ResourceLimit, InvalidOutput
 }
 
 internal sealed class RecordingOperationException(RecordingFailure failure) : IOException(failure.Message)
@@ -18,6 +18,7 @@ internal sealed record RecordingFailure(string Message, SerialReceiveFault? Seri
 {
     internal static readonly RecordingFailure WriteTimeout = new(SessionRecording.WriteTimedOut, Kind: RecordingFailureKind.WriteTimeout);
     internal static readonly RecordingFailure ResourceLimit = new(ResourceLimitException.Description, Kind: RecordingFailureKind.ResourceLimit);
+    internal static readonly RecordingFailure InvalidOutput = new("The terminal returned invalid UTF-16 recording data or exceeded the output limit.", Kind: RecordingFailureKind.InvalidOutput);
     private const string FlushTimedOut = "Recording flush timed out.";
     internal static readonly RecordingFailure OperationPending = new("A recording operation is still pending.", Kind: RecordingFailureKind.OperationPending);
     internal static readonly RecordingFailure FilesInUse = new("The previous recording part still owns its files.", Kind: RecordingFailureKind.FilesInUse);
@@ -36,6 +37,7 @@ internal sealed record RecordingFailure(string Message, SerialReceiveFault? Seri
         SessionRecording.CloseTimedOut => RecordingFailureKind.CloseTimeout,
         RecordingPreparation.TimedOut => RecordingFailureKind.PreparationTimeout,
         RecordingDestinationChangedException.Description => RecordingFailureKind.DestinationChanged,
+        _ when diagnostic == InvalidOutput.Message => InvalidOutput.Kind,
         _ when diagnostic == OperationPending.Message => OperationPending.Kind,
         _ when diagnostic == FilesInUse.Message => FilesInUse.Kind,
         _ when diagnostic == QueueLimit.Message => QueueLimit.Kind,

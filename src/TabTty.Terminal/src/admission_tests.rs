@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::utf16le;
 
 #[test]
 fn recording_growth_covers_the_managed_chunk_contract() {
@@ -36,12 +37,12 @@ fn text_admission_adds_the_same_charge_for_equal_length_commands() {
 #[test]
 fn received_edits_fit_the_preflight_allowance_when_split_or_batched() {
     let insert = b"\x1b[2;1H\x1b[L\x1b[L\x1b[1;4r";
-    let insert_text = br#"!!![[CUP:2;1]]!!!![[IL]]!!!![[IL]]!!!![[CSI:"1;4r"]]!!"#;
+    let insert_text = r#"!!![[CUP:2;1]]!!!![[IL]]!!!![[IL]]!!!![[CSI:"1;4r"]]!!"#;
     for split in [true, false] {
         let mut model = Model::new(3, 24, 100, 1);
         model.begin_part(2, 1).unwrap();
         model.feed(0, b"AAABBB\r\n\x1b[H!", 0).unwrap();
-        assert_eq!(model.text_log.bytes, b"AAABBB\r\n!![[CUP]]!!");
+        assert_eq!(model.text_log.bytes, utf16le("AAABBB\r\n!![[CUP]]!!"));
         let scroll = b"\x1b[2T";
         let packets = if split { vec![insert.to_vec(), scroll.to_vec()] } else { vec![[insert.as_slice(), scroll].concat()] };
         let mut seen = Vec::new();
@@ -53,7 +54,7 @@ fn received_edits_fit_the_preflight_allowance_when_split_or_batched() {
             assert!(model.quota_bytes() <= limit);
             seen.extend_from_slice(&model.text_log.bytes);
         }
-        assert_eq!(seen, [insert_text.as_slice(), b"!![[SD:2]]!!"].concat());
+        assert_eq!(seen, utf16le(&format!("{insert_text}!![[SD:2]]!!")));
     }
 }
 
@@ -150,17 +151,17 @@ fn preparing_or_rejecting_a_resize_does_not_consume_received_data() {
     let mut model = Model::new(8, 2, 3, 1);
     model.begin_part(2, 1).unwrap();
     model.feed(0, b"abcdefgh", 0).unwrap();
-    assert_eq!(model.text_log.bytes, b"abcdefgh");
+    assert_eq!(model.text_log.bytes, utf16le("abcdefgh"));
     model.feed(0, b"ijklmnopqrstuvwx\x1b[", 0).unwrap();
-    assert_eq!(model.text_log.bytes, b"ijklmnopqrstuvwx");
+    assert_eq!(model.text_log.bytes, utf16le("ijklmnopqrstuvwx"));
     let pending = model.prepare_resize(4, 2).unwrap();
     model.snapshot().unwrap();
     assert_eq!(model.apply_resize(pending), Err(1));
-    assert_eq!(model.text_log.bytes, b"ijklmnopqrstuvwx");
+    assert_eq!(model.text_log.bytes, utf16le("ijklmnopqrstuvwx"));
     model.resize(4, 2).unwrap();
     assert!(model.text_log.bytes.is_empty());
     model.feed(0, b"3G\n", 0).unwrap();
-    assert_eq!(model.text_log.bytes, b"!![[CHA:3]]!!\n");
+    assert_eq!(model.text_log.bytes, utf16le("!![[CHA:3]]!!\n"));
 }
 
 #[test]
@@ -168,13 +169,13 @@ fn reflow_preserves_the_received_format_character_without_reemission() {
     let mut model = Model::new(4, 1, 3, 1);
     model.begin_part(2, 1).unwrap();
     model.feed(0, "abcd\u{feff}".as_bytes(), 0).unwrap();
-    assert_eq!(model.text_log.bytes, "abcd\u{feff}".as_bytes());
+    assert_eq!(model.text_log.bytes, utf16le("abcd\u{feff}"));
     model.feed(0, b"efghi", 0).unwrap();
-    assert_eq!(model.text_log.bytes, b"efghi");
+    assert_eq!(model.text_log.bytes, utf16le("efghi"));
     model.resize(8, 1).unwrap();
     assert!(model.text_log.bytes.is_empty());
     model.feed(0, b"\n", 0).unwrap();
-    assert_eq!(model.text_log.bytes, b"\n");
+    assert_eq!(model.text_log.bytes, utf16le("\n"));
 }
 
 fn assert_probe_equal(left: &Probe, right: &Probe) {
@@ -187,8 +188,8 @@ fn assert_probe_equal(left: &Probe, right: &Probe) {
         right.parameters[..right.parameter_count]
     );
     let (mut lhs, mut rhs) = (left.previous, right.previous);
-    lhs.push(&left.model.unicode, 0x301);
-    rhs.push(&right.model.unicode, 0x301);
+    lhs.preview(&left.model.unicode, 0x301);
+    rhs.preview(&right.model.unicode, 0x301);
     assert_eq!(lhs.spelling(), rhs.spelling());
     assert_eq!(
         left.previous.spelling(),

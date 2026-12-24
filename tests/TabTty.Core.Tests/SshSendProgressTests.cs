@@ -227,8 +227,8 @@ internal static partial class ArchitectureOwnershipContracts
         var interaction = new SshInteraction((_, _) => Task.FromResult(true),
             (_, _) => Task.FromResult<VaultSecret?>(new VaultSecret("local-test-password"u8.ToArray())));
         const string output = "early data early stderr";
-        byte[] expected = System.Text.Encoding.UTF8.GetBytes(output);
-        byte[] expectedTerminal = [0xff, 0xfe, .. System.Text.Encoding.Unicode.GetBytes(output)];
+        byte[] expectedRaw = System.Text.Encoding.UTF8.GetBytes(output);
+        byte[] expectedText = [0xff, 0xfe, .. System.Text.Encoding.Unicode.GetBytes(output)];
         await CheckAsync(cancel: false);
         await CheckAsync(cancel: true);
 
@@ -248,7 +248,7 @@ internal static partial class ArchitectureOwnershipContracts
             if (cancel)
             {
                 while (!Directory.Exists(logs) || !Directory.EnumerateFiles(logs, "*.raw.tttylog")
-                    .Any(file => new FileInfo(file).Length == expected.Length))
+                    .Any(file => new FileInfo(file).Length == expectedRaw.Length))
                 {
                     if (connecting.IsCompleted) throw new InvalidOperationException("The held shell did not remain pending.");
                     await Task.Delay(15, token);
@@ -273,11 +273,14 @@ internal static partial class ArchitectureOwnershipContracts
                 if (history is not null) await history.ReleaseRetainedOutputAsync();
             }
 
-            foreach (string pattern in new[] { "*.raw.tttylog", "*.log", "*.term.tttylog" })
+            foreach (var (pattern, expected) in new[]
+            {
+                ("*.raw.tttylog", expectedRaw), ("*.log", expectedText), ("*.term.tttylog", expectedText)
+            })
             {
                 string file = Directory.EnumerateFiles(logs, pattern).Single();
                 var bytes = await File.ReadAllBytesAsync(file, token);
-                if (!bytes.AsSpan().SequenceEqual(pattern == "*.term.tttylog" ? expectedTerminal : expected))
+                if (!bytes.AsSpan().SequenceEqual(expected))
                     throw new InvalidOperationException($"Startup failure changed its admitted output in {pattern}.");
                 using var closed = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None);
             }

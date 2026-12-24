@@ -396,7 +396,8 @@ internal sealed partial class TerminalTab : UserControl
                         macroName, logDefaults, recordingOverrides));
                     await app.Profiles.ApproveRecordingDestinationAsync(decisionHost, logging.Destination, preparation, this);
                     return await preparation.OpenAsync(token =>
-                        SessionRecording.Open(attemptPath, profile, macroName, settings: logging, token: token));
+                        SessionRecording.Open(attemptPath, profile, macroName, settings: logging, token: token,
+                            describeAppend: DescribeAppend));
                 }
                 session = await TerminalSession.ConnectReviewedAsync(attemptPath, profile, Macro, startupToken, interaction,
                     Opened, retention, Viewport, PrepareRecordingAsync, retainReceiveFailure: failed => failedStartup = failed);
@@ -1248,8 +1249,12 @@ internal sealed partial class TerminalTab : UserControl
         RecordingFailureKind.ApplicationLimit => Text("RecordingApplicationLimit"),
         RecordingFailureKind.EngineFailure => Text("TerminalExecutionFailed"),
         RecordingFailureKind.ResourceLimit => Text("RecordingResourceLimit"),
+        RecordingFailureKind.InvalidOutput => Text("RecordingInvalidOutput"),
         _ => message,
     };
+
+    internal static string DescribeAppend(LogAppendProblem problem) =>
+        string.Format(Text("LogAppend" + problem.Failure), PermissionDisplay.Literal(problem.Path), problem.Expected);
 
     private static string LogStartError(string message) => string.Format(Text("RecordingStartFailed"),
         ErrorDetail(message));

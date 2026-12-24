@@ -57,5 +57,7 @@ still holds UTF-16 even when UTF-8 makes the file smaller.
 Reopening a fixed name after a profile change risks mixing encodings.
 An interrupted write can also leave a partial character. Checking the
 signature, length and last character catches both cases for TabTty output
-with bounded reads even on large files. This requires read access to nonempty
-textual logs and gives no assurance about arbitrary bytes in the middle.
+with bounded reads even on large files. Append opens every textual log with
+read and write access, including new and empty files, so the same handle
+can inspect and extend the file. Boundary checks give no assurance about
+arbitrary bytes in the middle.

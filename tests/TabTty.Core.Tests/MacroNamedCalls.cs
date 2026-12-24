@@ -314,10 +314,12 @@ internal static partial class MacroContracts
             peer.Client.Shutdown(SocketShutdown.Send);
             while (await session.ReadOutputAsync(deadline.Token) is not null) { }
             string target = Path.Combine(logs, serial ? "run_0008" : "fixed");
-            byte[] payload = Encoding.UTF8.GetBytes(resume ? "RX\r\nagain\r\n" : "RX\r\n");
+            string received = resume ? "RX\r\nagain\r\n" : "RX\r\n";
+            byte[] payload = Encoding.UTF8.GetBytes(received);
+            byte[] text = [0xff, 0xfe, .. Encoding.Unicode.GetBytes(received)];
             byte[] expected = !serial && existing && effectivePolicy == "append" ? [.. original, .. payload] : payload;
             Check((await File.ReadAllBytesAsync(target + ".raw.tttylog")).SequenceEqual(expected) &&
-                (await File.ReadAllBytesAsync(target + ".log")).SequenceEqual(payload) &&
+                (await File.ReadAllBytesAsync(target + ".log")).SequenceEqual(text) &&
                 !File.Exists(target + ".term.tttylog"), "Incorrect recording bytes or formats: " + options);
             if (serial) Check((await File.ReadAllBytesAsync(prior)).SequenceEqual(original), "A serial collision changed an earlier log.");
         }

@@ -76,7 +76,8 @@ fn next_row_id() -> i64 {
 }
 const NULL: u16 = u16::MAX;
 const MAX_FORMATS_PER_COLUMN: usize = 256;
-const RECORDING_EFFECT_LIMIT: usize = 256 * 1024;
+const TEXT_EFFECT_LIMIT: usize = 512 * 1024;
+const TERMINAL_EFFECT_LIMIT: usize = 256 * 1024;
 // Admission charges reserved cells at the same rate as retained cells.
 const CELL_QUOTA_BYTES: usize = 64;
 pub const UNSUPPORTED: i32 = 2;
@@ -2322,43 +2323,69 @@ struct ControlParser {
     string_bytes: usize,
 }
 
+fn encode_graphic(c: u32, buffer: &mut [u16], #[cfg(test)] received: bool) -> &[u16] {
+    let units = char::from_u32(c).unwrap().encode_utf16(buffer);
+    #[cfg(test)]
+    if received {
+        recording_work::GRAPHIC_UTF16.with(|count| {
+            let (scalars, total) = count.get();
+            count.set((scalars + 1, total + units.len()));
+        });
+    }
+    units
+}
+
 // Each source and its admission preview have independent REP state. A control
 // ends the cluster but leaves its spelling available to the next REP.
 #[derive(Clone, Copy)]
 struct PreviousGraphic {
-    prefix: [u32; 256],
+    prefix: [u16; 512],
     len: usize,
+    scalars: usize,
     breaks: GraphemeState,
 }
 
 impl Default for PreviousGraphic {
     fn default() -> Self {
-        Self { prefix: [0; 256], len: 0, breaks: GraphemeState::default() }
+        Self { prefix: [0; 512], len: 0, scalars: 0, breaks: GraphemeState::default() }
     }
 }
 
 impl PreviousGraphic {
     fn interrupt(&mut self) { self.breaks = GraphemeState::default(); }
 
-    fn push(&mut self, unicode: &Unicode, scalar: u32) {
+    fn preview(&mut self, unicode: &Unicode, scalar: u32) {
+        self.push(unicode, scalar, char::from_u32(scalar).unwrap().encode_utf16(&mut [0; 2]));
+    }
+
+    fn push(&mut self, unicode: &Unicode, scalar: u32, units: &[u16]) {
         // Even an unstored suffix can determine the next boundary.
         if self.breaks.push(unicode, scalar) {
             self.len = 0;
+            self.scalars = 0;
         }
-        if self.len < self.prefix.len() {
-            self.prefix[self.len] = scalar;
-            self.len += 1;
+        if self.scalars < 256 {
+            self.prefix[self.len..self.len + units.len()].copy_from_slice(units);
+            self.len += units.len();
+            self.scalars += 1;
         }
     }
 
-    fn spelling(&self) -> &[u32] { &self.prefix[..self.len] }
+    fn spelling(&self) -> &[u16] { &self.prefix[..self.len] }
+
+    fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        char::decode_utf16(self.spelling().iter().copied()).map(|c| c.expect("complete REP scalar"))
+    }
 
     // Take a copy before the first write can change this source's graphic.
-    fn repeat(self, count: usize, mut write: impl FnMut(u32) -> Result<(), i32>) -> Result<(), i32> {
+    fn repeat(self, count: usize, mut write: impl FnMut(u32, &[u16]) -> Result<(), i32>) -> Result<(), i32> {
         if self.len == 0 { return Ok(()); }
         for _ in 0..count {
-            for &scalar in self.spelling() {
-                write(scalar)?;
+            let mut rest = self.spelling();
+            for scalar in self.chars() {
+                let (units, tail) = rest.split_at(scalar.len_utf16());
+                write(scalar as u32, units)?;
+                rest = tail;
             }
         }
         Ok(())
@@ -3233,7 +3260,7 @@ impl Model {
         if part.formats == Self::RECORD_RAW { return Ok(0); }
         if self.failed { return Err(UNSUPPORTED); }
         let terminal = if self.recording_terminal() {
-            self.terminal_log.peak_growth(RECORDING_EFFECT_LIMIT)
+            self.terminal_log.peak_growth(TERMINAL_EFFECT_LIMIT)
         } else { 0 };
         let text = if self.recording_text() {
             self.text_log.cutoff_growth(&self.sources[..2])
@@ -3351,7 +3378,7 @@ impl Model {
             NormalResize::Reflow => {
                 let delivery = if self.recording_terminal() && (self.history.terminal_pending().1 != 0
                     || self.screen.iter().any(|row| row.terminal_pending().1 != 0)) {
-                    self.terminal_log.peak_growth(RECORDING_EFFECT_LIMIT)
+                    self.terminal_log.peak_growth(TERMINAL_EFFECT_LIMIT)
                 } else { 0 };
                 let required = self.reflow_required(&self.screen, columns) + size_of::<crate::ResizePlan>() as u64 + delivery;
                 (required, ResizePage::Reflow(()))
@@ -3363,7 +3390,7 @@ impl Model {
     fn height_resize_terminal_growth(&self) -> u64 {
         // A height change only moves existing rows. With no pending history,
         // all output comes from the original screen, including line separators.
-        let limit = RECORDING_EFFECT_LIMIT as u64;
+        let limit = TERMINAL_EFFECT_LIMIT as u64;
         let bytes = if self.history.terminal_pending().1 == 0 {
             self.screen.iter().map(|row| 2 * (row.potential_units() + 2)).sum::<u64>().min(limit)
         } else { limit };
@@ -3937,7 +3964,7 @@ impl Model {
     }
 
     fn record_received_unit(&mut self, source: &mut Stream, unit: &Unit, decoded: &DecodedUnit,
-        prior_escape: ParserState, resolved: u32) -> Result<(), i32>
+        prior_escape: ParserState, graphic: &[u16]) -> Result<(), i32>
     {
         use ParserState::{Csi, Escape, Ground, Intermediate, String, StringEscape};
         let c = decoded.scalar();
@@ -3993,7 +4020,7 @@ impl Model {
             _ if (!in_string || interrupted) && (0x80..=0x9f).contains(&c) => {
                 self.text_log.hex_marker(b"CTL", &[decoded.bytes.eligible()]);
             }
-            Unit::InterruptedGraphic => self.text_log.ordinary_text(c),
+            Unit::InterruptedGraphic | Unit::Graphic => self.text_log.ordinary_text(graphic),
             Unit::StringEnd(family, end) => {
                 let sequence = source.decoded_sequence.as_ref().unwrap_or(&source.text_sequence);
                 self.text_log.string_marker(sequence, *family, *end);
@@ -4004,7 +4031,6 @@ impl Model {
             Unit::Ignored if sequence_byte && source.parser.escape == Ground && matches!(prior_escape, Escape | Intermediate) => {
                 self.text_log.hex_marker(b"UNK", &[&source.text_sequence]);
             }
-            Unit::Graphic => self.text_log.ordinary_text(resolved),
             _ if (!in_string || interrupted) && (c < 32 && c != 27 || c == 127) => {
                 self.text_log.single_control(c);
             }
@@ -4046,8 +4072,12 @@ impl Model {
         // Resolve graphics once, while the current source still owns the
         // pre-edit character set. Macro observations use the decoded scalar.
         let resolved = if matches!(unit, Unit::Graphic) { self.current_charset().graphic(c) } else { c };
+        let mut text = [0; 2];
+        let graphic = if matches!(unit, Unit::Graphic | Unit::InterruptedGraphic) {
+            encode_graphic(resolved, &mut text, #[cfg(test)] { self.active_source < 2 && decoded.value.is_some() })
+        } else { &[] };
         if self.active_source < 2 && self.recording_text() {
-            self.record_received_unit(source, &unit, &decoded, prior_escape, resolved)?;
+            self.record_received_unit(source, &unit, &decoded, prior_escape, graphic)?;
         }
         // Writes account for themselves. Only completed placement or erase
         // operations need a before/after comparison of deferred content.
@@ -4080,7 +4110,7 @@ impl Model {
             self.terminal_previous_cr = matches!(unit, Unit::Control) && self.recording_terminal() && self.parked.is_none();
         }
         let previous_cr = c == 10 && self.terminal_previous_cr && preceding.last().map_or(true, |&b| b == b'\r');
-        let result = self.apply_display_unit(source, unit, resolved, previous_cr);
+        let result = self.apply_display_unit(source, unit, resolved, graphic, previous_cr);
         if !self.terminal_threshold_checked && (self.terminal_retirement.is_some() || self.retirement_capture
             || local_before.map_or(false, |before| before != local_row(self)) || prior.map_or(false, |(history, rows)| {
             history != self.history.len() || rows.into_iter().ne(self.screen.iter().enumerate().filter_map(capture_row))
@@ -4091,7 +4121,7 @@ impl Model {
         result
     }
 
-    fn apply_display_unit(&mut self, source: &mut Stream, unit: Unit, c: u32, previous_cr: bool) -> Result<(), i32> {
+    fn apply_display_unit(&mut self, source: &mut Stream, unit: Unit, c: u32, graphic: &[u16], previous_cr: bool) -> Result<(), i32> {
         match unit {
             Unit::Ignored | Unit::StringEnd(..) | Unit::Cancel | Unit::InterruptedGraphic => {
                 return Ok(());
@@ -4103,8 +4133,8 @@ impl Model {
             Unit::Escape(command) => return self.escape(command),
             Unit::Modes(modes, set, _) => return self.apply_modes(modes, set),
             Unit::Csi(Csi::Repeat(count), _) => {
-                return source.previous.repeat(count, |scalar| {
-                    self.print(source, scalar)?;
+                return source.previous.repeat(count, |scalar, units| {
+                    self.print(source, scalar, units)?;
                     self.clear_terminal_retirement_flags();
                     Ok(())
                 });
@@ -4113,7 +4143,7 @@ impl Model {
                 return self.csi(command);
             }
             Unit::Control => {}
-            Unit::Graphic => return self.print(source, c),
+            Unit::Graphic => return self.print(source, c, graphic),
         }
         if matches!(c, 8 | 9 | 13) {
             self.clear_cluster_and_projected_cursor();
@@ -4183,8 +4213,8 @@ impl Model {
         Ok(previous + 1)
     }
 
-    fn print(&mut self, source: &mut Stream, c: u32) -> Result<(), i32> {
-        source.previous.push(&self.unicode, c);
+    fn print(&mut self, source: &mut Stream, c: u32, value: &[u16]) -> Result<(), i32> {
+        source.previous.push(&self.unicode, c, value);
         if c == 0xfeff {
             self.clear_cluster_and_projected_cursor();
             self.ensure_cursor();
@@ -4208,14 +4238,26 @@ impl Model {
                 return Ok(());
             }
             self.cluster.push(c);
+            // Save the retained prefix before a width change can clear or move the cell.
+            let mut text = [0; 512];
+            let extend = |row: &Row, column: usize, text: &mut [u16]| {
+                let prefix = row.text(row.cells[column]);
+                let end = prefix.len() + value.len();
+                text[..prefix.len()].copy_from_slice(prefix);
+                text[prefix.len()..end].copy_from_slice(value);
+                end
+            };
             return match self.cluster_location {
                 ClusterLocation::None => Err(RESOURCE),
                 ClusterLocation::Screen(id) => {
                     self.projected_cursor = None;
-                    self.extend_cluster(self.cluster_screen_row(id).ok_or(RESOURCE)?)
+                    let index = self.cluster_screen_row(id).ok_or(RESOURCE)?;
+                    let end = extend(&self.screen[index], self.cluster_column, &mut text);
+                    self.extend_cluster(index, &text[..end])
                 }
                 ClusterLocation::Retained(row) => {
-                    self.extend_archived_cluster(CellAnchor { row, column: self.cluster_column })
+                    let end = extend(&self.history[row], self.cluster_column, &mut text);
+                    self.extend_archived_cluster(CellAnchor { row, column: self.cluster_column }, &text[..end])
                 }
             };
         }
@@ -4235,8 +4277,6 @@ impl Model {
             self.column = self.columns - width;
         }
         self.ensure_cursor();
-        let mut text = [0u16; 2];
-        let value = char::from_u32(c).unwrap().encode_utf16(&mut text);
         self.cluster_location = ClusterLocation::Screen(self.screen[self.cursor_row].id);
         self.cluster_column = self.column;
         self.cluster_width = width;
@@ -4328,7 +4368,7 @@ impl Model {
         }
     }
 
-    fn extend_cluster(&mut self, index: usize) -> Result<(), i32> {
+    fn extend_cluster(&mut self, index: usize, value: &[u16]) -> Result<(), i32> {
         // Reflow can map the cursor after an occupied cell into the following row.
         // Resizing the open grapheme still starts at its own row and column.
         self.cursor_row = index;
@@ -4354,7 +4394,7 @@ impl Model {
         }
         let anchor = CellAnchor { row: self.history.len() + self.cursor_row, column: self.cluster_column };
         let wraps = crosses_margin && self.auto_wrap;
-        self.write_extended_cluster(anchor, width, !crosses_margin && covered_input_space)?;
+        self.write_extended_cluster(anchor, width, !crosses_margin && covered_input_space, value)?;
         if wraps {
             self.mark_preceding_gap_interior();
             self.restore_interior_wraps(true);
@@ -4363,7 +4403,7 @@ impl Model {
         Ok(())
     }
 
-    fn extend_archived_cluster(&mut self, mut anchor: CellAnchor) -> Result<(), i32> {
+    fn extend_archived_cluster(&mut self, mut anchor: CellAnchor, value: &[u16]) -> Result<(), i32> {
         let width = self.unicode.width(&self.cluster, self.ambiguous);
         let wrap = self.auto_wrap && anchor.column + width > self.columns;
         let covered_input_space = self.history[anchor.row].wide_tail_covers_input_space(anchor.column);
@@ -4381,7 +4421,7 @@ impl Model {
         } else {
             anchor.column = anchor.column.min(self.columns - width);
         }
-        self.write_extended_cluster(anchor, width, !wrap && covered_input_space)?;
+        self.write_extended_cluster(anchor, width, !wrap && covered_input_space, value)?;
         self.place_reflow_cluster(Some(anchor));
         let (column, wrap_pending) = self.cursor_after_cluster();
         self.place_reflow_cursor(CursorAnchor::at(anchor.row, column, wrap_pending), true);
@@ -4397,17 +4437,8 @@ impl Model {
         }
     }
 
-    fn write_extended_cluster(&mut self, anchor: CellAnchor, width: usize, covered_input_space: bool) -> Result<(), i32> {
+    fn write_extended_cluster(&mut self, anchor: CellAnchor, width: usize, covered_input_space: bool, value: &[u16]) -> Result<(), i32> {
         self.cluster_width = width;
-        let mut text = [0u16; 512];
-        let mut length = 0;
-        for &c in &self.cluster {
-            length += char::from_u32(c)
-                .unwrap()
-                .encode_utf16(&mut text[length..])
-                .len();
-        }
-        let value = &text[..length];
         let style = self.cluster_style;
         let stamp = self.content_stamp;
         let record_terminal = self.recording_terminal() && self.parked.is_none();
@@ -5547,14 +5578,19 @@ impl Model {
             } else {
                 0
             };
-            // A received control can expand to a printable marker. Include a
-            // partial control from the preceding call, independently of rows.
+            // One byte can settle a large pending control string. Charge each
+            // input byte up to 32 UTF-16 units for marker syntax and hex, with
+            // one parameter buffer of headroom for carried parser state.
+            // REP contributes one marker regardless of its display expansion.
             let text_effect = if self.recording_text() && (operation != 0 || source < 2) {
-                (bytes + 8192) * 32
+                let pending: usize = self.sources[..2].iter().map(|source| {
+                    let stream = &source.stream;
+                    stream.text_sequence.len().max(stream.decoded_sequence.as_ref().map_or(0, Vec::len))
+                }).sum();
+                ((payload.len() + pending + 4096) * 64).min(TEXT_EFFECT_LIMIT) as u64
             } else { 0 };
             let terminal_effect = if self.recording_terminal() { bytes * 3 + 8192 } else { 0 };
-            let recording = text_effect.min(RECORDING_EFFECT_LIMIT as u64)
-                + terminal_effect.min(RECORDING_EFFECT_LIMIT as u64);
+            let recording = text_effect + terminal_effect.min(TERMINAL_EFFECT_LIMIT as u64);
             let observations = if observe {
                 // A decoded scalar or a silent codec operation consumes at
                 // least one byte. Allow another event for screen changes,
@@ -5984,7 +6020,7 @@ impl<'a> Probe<'a> {
     }
 
     fn graphic(&mut self, c: u32) -> Result<(), i32> {
-        self.previous.push(&self.model.unicode, c);
+        self.previous.preview(&self.model.unicode, c);
         if c == 0xfeff {
             // Charge each page's marks to its busiest starting cell.
             let remaining = self.formats_remaining.active(self.alternate_active)
@@ -6036,7 +6072,7 @@ impl<'a> Probe<'a> {
                 self.emit(payload[first] as u32)?;
                 if offset - first > 1 {
                     let last = payload[offset - 1] as u32;
-                    self.previous.push(&self.model.unicode, last);
+                    self.previous.preview(&self.model.unicode, last);
                 }
                 continue;
             }
@@ -6088,15 +6124,12 @@ impl<'a> Probe<'a> {
                 self.row_moves = self.row_moves.saturating_add(count.min(self.model.screen_rows));
             }
             Unit::Csi(Csi::Repeat(count), _) => {
-                let bytes: usize = self.previous.spelling()
-                    .iter()
-                    .map(|&scalar| char::from_u32(scalar).unwrap().len_utf8())
-                    .sum();
+                let bytes: usize = self.previous.chars().map(char::len_utf8).sum();
                 self.repeated_bytes += bytes * count;
                 if self.repeated_bytes > 1024 * 1024 {
                     return Err(RESOURCE);
                 }
-                return self.previous.repeat(count, |scalar| self.graphic(scalar));
+                return self.previous.repeat(count, |scalar, _| self.graphic(scalar));
             }
             Unit::Graphic => return self.graphic(self.charset.graphic(c)),
             Unit::Control if c == 14 || c == 15 => self.charset.invoke(c == 14),

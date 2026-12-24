@@ -1009,7 +1009,7 @@ internal static partial class ArchitectureOwnershipContracts
                 (nextEmoji.Length != 0 && (cells[1].Text != nextEmoji || cells[1].Width != 2 || cells[2].Column != width + 2)))
                 throw new InvalidOperationException($"Stored spans changed with alternate={alternate}, fragment={fragment}.");
             await session.PauseRecordingAsync(deadline.Token);
-            byte[] text = Encoding.UTF8.GetBytes((alternate ? "!![[SM:?1049]]!!" : "") + original);
+            byte[] text = Encoding.Unicode.GetBytes((alternate ? "!![[SM:?1049]]!!" : "") + original);
             byte[] terminal = Encoding.Unicode.GetBytes(retained + nextEmoji + "X" + (alternate ? "" : "\r\n"));
             if (!files[RecordingFormat.Raw].Bytes.ToArray().AsSpan().SequenceEqual(stream) ||
                 !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual(text) ||
@@ -1325,7 +1325,7 @@ internal static partial class ArchitectureOwnershipContracts
         if (session.RecordingStatus is not { Disposition: RecordingDisposition.Incomplete, Failure.Message: "Malformed Telnet command." } ||
             !(await session.GetOutputAsync(deadline.Token)).Contains("AB") ||
             !files[RecordingFormat.Raw].Bytes.ToArray().AsSpan().SequenceEqual("AB"u8) ||
-            !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual("AB"u8) ||
+            !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual(Encoding.Unicode.GetBytes("AB")) ||
             !files[RecordingFormat.Terminal].Bytes.ToArray().AsSpan().SequenceEqual(Encoding.Unicode.GetBytes("AB")))
             throw new IOException("The read boundary changed the retained prefix or its failure.");
         await session.ReleaseRetainedOutputAsync();
@@ -1350,7 +1350,7 @@ internal static partial class ArchitectureOwnershipContracts
         if (!(await session.GetOutputAsync(deadline.Token)).Contains("A\uFFFD") ||
             !files[RecordingFormat.Terminal].Bytes.ToArray().AsSpan().SequenceEqual(new byte[] { 65, 0, 0xfd, 0xff }) ||
             !files[RecordingFormat.Raw].Bytes.ToArray().AsSpan().SequenceEqual(new byte[] { 65, 0xe3 }) ||
-            !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual("A!![[FRG:hex=E3]]!!"u8) ||
+            !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual(Encoding.Unicode.GetBytes("A!![[FRG:hex=E3]]!!")) ||
             session.RecordingStatus.Disposition != RecordingDisposition.Incomplete)
             throw new IOException("Receive failure did not finalize the screen and all recording formats together.");
         await session.ReleaseRetainedOutputAsync();
@@ -1398,7 +1398,7 @@ internal static partial class ArchitectureOwnershipContracts
             return;
         }
         string saved = paused ? "A" : "ABC";
-        if (!files[RecordingFormat.Text].Bytes.ToArray().SequenceEqual(Encoding.UTF8.GetBytes(saved)) ||
+        if (!files[RecordingFormat.Text].Bytes.ToArray().SequenceEqual(Encoding.Unicode.GetBytes(saved)) ||
             !files[RecordingFormat.Terminal].Bytes.ToArray().SequenceEqual(Encoding.Unicode.GetBytes(saved)))
             throw new IOException("A simultaneous COM fault changed a saved projection.");
         if (fault == SerialReceiveFault.OverrunAndParityOrFraming)
@@ -1565,7 +1565,7 @@ internal static partial class ArchitectureOwnershipContracts
         }
 
         if (!files[RecordingFormat.Raw].Bytes.ToArray().AsSpan().SequenceEqual(new byte[] { 65, 0xe3, 66, 0xe3 }) ||
-            !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual("A!![[FRG:hex=E3]]!!B!![[FRG:hex=E3]]!!"u8) ||
+            !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual(Encoding.Unicode.GetBytes("A!![[FRG:hex=E3]]!!B!![[FRG:hex=E3]]!!")) ||
             !files[RecordingFormat.Terminal].Bytes.ToArray().AsSpan().SequenceEqual(Encoding.Unicode.GetBytes("AB��")) ||
             files.Any(pair => !pair.Value.Closed || pair.Value.FlushCalls !=
                 (failRawFlush && pair.Key != RecordingFormat.Raw ? 0 : 1)))
@@ -2157,7 +2157,7 @@ internal static partial class ArchitectureOwnershipContracts
         string raw = Directory.GetFiles(logs, "*.raw.tttylog").Single();
         string text = Directory.GetFiles(logs, "*.log").Single();
         string terminal = Directory.GetFiles(logs, "*.term.tttylog").Single();
-        byte[] expectedText = "tail!![[FRG:hex=E3]]!!"u8.ToArray();
+        byte[] expectedText = [0xff, 0xfe, .. Encoding.Unicode.GetBytes("tail!![[FRG:hex=E3]]!!")];
         while (new FileInfo(raw).Length < 5 || new FileInfo(text).Length < expectedText.Length)
             await Task.Delay(10, token);
         using (var stream = new FileStream(terminal, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
@@ -3434,9 +3434,9 @@ internal static partial class ArchitectureOwnershipContracts
             await session.ReadOutputAsync(deadline.Token);
             await session.PauseRecordingAsync(deadline.Token);
             if (!raw.Bytes.ToArray().AsSpan().SequenceEqual("old"u8) ||
-                !text.Bytes.ToArray().AsSpan().SequenceEqual("old"u8) ||
+                !text.Bytes.ToArray().AsSpan().SequenceEqual(Encoding.Unicode.GetBytes("old")) ||
                 !nextRaw.Bytes.ToArray().AsSpan().SequenceEqual(" mixed\r\nnew"u8) ||
-                !nextText.Bytes.ToArray().AsSpan().SequenceEqual(" mixed\r\nnew"u8) ||
+                !nextText.Bytes.ToArray().AsSpan().SequenceEqual(Encoding.Unicode.GetBytes(" mixed\r\nnew")) ||
                 !wire.Written.ToArray().AsSpan().SequenceEqual("terminal remains active"u8))
                 throw new InvalidOperationException($"The recording retry mixed intervals or affected terminal input: " +
                     $"old Raw={Convert.ToHexString(raw.Bytes.ToArray())}, old Text={Convert.ToHexString(text.Bytes.ToArray())}, " +

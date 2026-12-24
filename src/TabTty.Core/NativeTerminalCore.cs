@@ -45,7 +45,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
 {
     private const uint NormalReflowed = 1, AlternateClipped = 2, AlternateActive = 128;
     internal Action<TerminalReceiveEvent>? ReceiveObserver { get; set; }
-    internal Action? RecordingRefused { get; set; }
+    internal Action<RecordingFailure>? RecordingRefused { get; set; }
     private readonly CoreHandle handle;
     private readonly ResourceQuota quota;
     private readonly ResourceReservation memory;
@@ -921,16 +921,28 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             pendingReflow.Dispose();
             pendingReflow = null;
         }
-        List<byte[]>? text;
-        List<byte[]>? terminal;
+        List<byte[]>? text = null, terminal = null;
+        RecordingFailure? refusal = effects.RecordingRefused == 0 ? null : RecordingFailure.ResourceLimit;
         List<byte[]>? replies = null;
         ReceiveObservation[] observations;
         try
         {
-            text = sinks.Text is null || effects.RecordingRefused != 0 ? null :
-                CopyChunks(new ReadOnlySpan<byte>(effects.Text, checked((int)effects.TextLength)), RecordingFormat.Text);
-            terminal = sinks.Terminal is null || effects.RecordingRefused != 0 ? null :
-                CopyChunks(new ReadOnlySpan<byte>(effects.Terminal, checked((int)effects.TerminalLength)), RecordingFormat.Terminal);
+            if (refusal is null)
+            {
+                try
+                {
+                    if (sinks.Text is not null)
+                        text = CopyEffect(effects.Text, effects.TextLength, RecordingFormat.Text);
+                    if (sinks.Terminal is not null)
+                        terminal = CopyEffect(effects.Terminal, effects.TerminalLength, RecordingFormat.Terminal);
+                }
+                catch (InvalidDataException)
+                {
+                    // Reject the recording group without losing replies, bells or observations.
+                    refusal = RecordingFailure.InvalidOutput;
+                    text = terminal = null;
+                }
+            }
             observations = effects.ObservationCount == 0 ? [] :
                 new ReadOnlySpan<ReceiveObservation>(effects.Observations, checked((int)effects.ObservationCount)).ToArray();
             if (replySink is not null && effects.ReplyLength != 0)
@@ -948,7 +960,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             }
         }
         finally { GC.KeepAlive(handle); }
-        if (effects.RecordingRefused != 0) RecordingRefused?.Invoke();
+        if (refusal is not null) RecordingRefused?.Invoke(refusal);
         if (text is not null) foreach (byte[] chunk in text) sinks.Text!(chunk);
         if (terminal is not null) foreach (byte[] chunk in terminal) sinks.Terminal!(chunk);
         if (replies is not null) foreach (byte[] reply in replies) replySink!(reply);
@@ -964,25 +976,34 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         }
     }
 
-    internal static List<byte[]>? CopyChunks(ReadOnlySpan<byte> bytes, RecordingFormat format)
+    private static List<byte[]>? CopyEffect(byte* data, uint length, RecordingFormat format)
     {
-        if (bytes.IsEmpty) return null;
-        var owned = new List<byte[]>((bytes.Length + 4092) / 4093);
+        if (length == 0) return null;
+        if (data is null || length > (format == RecordingFormat.Text ? 512 : 256) * 1024 || (length & 1) != 0)
+            throw new InvalidDataException(RecordingFailure.InvalidOutput.Message);
+        var bytes = new ReadOnlySpan<byte>(data, (int)length);
+        var units = MemoryMarshal.Cast<byte, char>(bytes);
+        while (units.IndexOfAnyInRange('\ud800', '\udfff') is int index && index >= 0)
+        {
+            if (index + 1 == units.Length || !char.IsSurrogatePair(units[index], units[index + 1]))
+                throw new InvalidDataException(RecordingFailure.InvalidOutput.Message);
+            units = units[(index + 2)..];
+        }
+        var owned = new List<byte[]>((bytes.Length + 4093) / 4094);
         while (!bytes.IsEmpty)
         {
             int count = Math.Min(bytes.Length, 4096);
-            if (count < bytes.Length)
-            {
-                // Split only at scalar boundaries in the selected file encoding.
-                if (format == RecordingFormat.Text)
-                    while ((bytes[count] & 0xC0) == 0x80) count--;
-                else if (char.IsHighSurrogate((char)BinaryPrimitives.ReadUInt16LittleEndian(bytes[(count - 2)..])))
-                    count -= 2;
-            }
+            if (count < bytes.Length && char.IsHighSurrogate((char)BinaryPrimitives.ReadUInt16LittleEndian(bytes[(count - 2)..])))
+                count -= 2;
             owned.Add(bytes[..count].ToArray());
             bytes = bytes[count..];
         }
         return owned;
+    }
+
+    internal static List<byte[]>? CopyChunks(ReadOnlySpan<byte> bytes, RecordingFormat format)
+    {
+        fixed (byte* data = bytes) return CopyEffect(data, (uint)bytes.Length, format);
     }
 
     internal static InvalidDataException Unsupported(string operation)

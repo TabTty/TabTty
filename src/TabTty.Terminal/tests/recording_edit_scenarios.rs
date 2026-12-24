@@ -1,5 +1,5 @@
-// Input variants for the recording regression ledger. Each step gives the Text
-// body as UTF-8 and the Terminal body as a string to encode as UTF-16 LE.
+// The recording regression cases give both expected bodies as Rust strings.
+// The ABI checks compare each one as UTF-16 LE without an added BOM.
 use std::slice;
 use tabtty_terminal::*;
 
@@ -46,7 +46,7 @@ fn verbatim<'a>(input: &'a str, terminal: &'a str) -> Step<'a> {
     receive(input.as_bytes(), input, terminal)
 }
 
-// Both formats emit the input at this operation (UTF-8 and UTF-16 LE).
+// Both formats emit the same characters at this operation.
 fn both_record(input: &str) -> Step<'_> {
     verbatim(input, input)
 }

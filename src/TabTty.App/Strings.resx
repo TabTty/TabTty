@@ -54,6 +54,10 @@
   <data name="LogDestinationReviewNotice" xml:space="preserve"><value>The drive now points to a different location. Confirm the new destination to start recording there.</value></data>
   <data name="ApproveLogDestination" xml:space="preserve"><value>Use this log destination</value></data>
   <data name="LogDestinationRejected" xml:space="preserve"><value>The new log destination was declined.</value></data>
+  <data name="RecordingInvalidOutput" xml:space="preserve"><value>The terminal returned invalid UTF-16 recording data or exceeded the output limit.</value></data>
+  <data name="LogAppendAccess" xml:space="preserve"><value>Could not inspect “{0}” for {1} append. Check read and write access or choose another filename.</value></data>
+  <data name="LogAppendEncoding" xml:space="preserve"><value>The signature of “{0}” does not match {1}. Choose the matching encoding or another filename.</value></data>
+  <data name="LogAppendCharacter" xml:space="preserve"><value>“{0}” contains an invalid or incomplete {1} character at the start or end. Choose another filename.</value></data>
   <data name="RecordingStartFailed" xml:space="preserve"><value>Recording could not start. {0}</value></data>
   <data name="SettingsVault" xml:space="preserve"><value>Save paths</value></data>
   <data name="SettingsMaintenance" xml:space="preserve"><value>Maintenance</value></data>

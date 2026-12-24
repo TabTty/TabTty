@@ -94,6 +94,23 @@ public sealed class ConnectionProfile
     public string LogDirectory => Logging.TryGetProperty("directory", out var value) ? value.GetString()! : "";
     public string LogFilenameTemplate => Logging.TryGetProperty("filenameTemplate", out var value) ? value.GetString()! : "";
     public LogCollisionPolicy LogCollision { get; }
+    public LogFileEncoding LogEncoding => ReadLogEncoding(Logging);
+
+    private static LogFileEncoding ReadLogEncoding(JsonElement logging)
+    {
+        if (!logging.TryGetProperty("encoding", out var field)) return LogFileEncoding.Utf16LE;
+        if (field.ValueKind == JsonValueKind.String)
+            foreach (var choice in LogFileEncodings.All)
+                if (field.ValueEquals(LogFileEncodings.Format(choice))) return choice;
+        const string fieldName = "logging.encoding";
+        var error = new InvalidDataException($"Invalid profile field: {fieldName}.");
+        error.Data[typeof(ConnectionProfile)] = fieldName;
+        throw error;
+    }
+
+    internal static string? InvalidFieldName(Exception error) =>
+        error is InvalidDataException ? error.Data[typeof(ConnectionProfile)] as string : null;
+
     public Guid? HighlightSetId => Terminal.GetProperty("highlightSetId").Deserialize<Guid?>();
     public string? FontFamily => Terminal.GetProperty("font").GetProperty("family").Deserialize<string?>();
     public double? FontSizePoints => Terminal.GetProperty("font").GetProperty("sizePoints").Deserialize<double?>();
@@ -505,6 +522,7 @@ public sealed class ConnectionProfile
         Boolean(logging, "text");
         Boolean(logging, "terminal");
         _ = ReadTerminalThreshold(logging);
+        _ = ReadLogEncoding(logging);
         OptionalLogText("directory", 32760);
         OptionalLogText("filenameTemplate", RecordingNameTemplate.MaximumLength);
         LogCollisionPolicy policy = LogCollisionPolicy.Error;

@@ -166,7 +166,7 @@ internal static class HistoryProofs
             var text = new List<byte>();
             void Begin(int id) => model.BeginPart(id, null,
                 new() { Text = recordText ? text.AddRange : null, Terminal = terminal.AddRange },
-                () => throw new InvalidOperationException("Recording was refused."));
+                _ => throw new InvalidOperationException("Recording was refused."));
             try
             {
                 Begin(1);
@@ -185,7 +185,7 @@ internal static class HistoryProofs
                     throw new InvalidOperationException("History search lost the surviving edit or returned a deleted row.");
                 Equal(Validate(model, page.Dependencies, default), null);
                 string prefix = string.Concat(Enumerable.Repeat("old\r\n", 101));
-                if (System.Text.Encoding.UTF8.GetString(text.ToArray()) != (recordText ? prefix + "AB!![[BS]]!!Cmark\r\nZ" : "") ||
+                if (System.Text.Encoding.Unicode.GetString(text.ToArray()) != (recordText ? prefix + "AB!![[BS]]!!Cmark\r\nZ" : "") ||
                     System.Text.Encoding.Unicode.GetString(terminal.ToArray()) != prefix + "ACmark\r\nZ")
                     throw new InvalidOperationException("An edit or retirement changed a recording.");
                 return (model.GetRows().ToArray(), terminal.ToArray());

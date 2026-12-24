@@ -123,7 +123,7 @@ internal static class TelnetSessionContracts
                 Path.GetFileName(file).Contains("_0001.", StringComparison.Ordinal) == secondPart);
             string tail = secondPart ? "tail\r" : "";
             ExpectBytes(await File.ReadAllBytesAsync(FindPart(rawPattern), token), Encoding.UTF8.GetBytes(lines + "\u001b[5n" + tail));
-            ExpectBytes(await File.ReadAllBytesAsync(FindPart(textPattern), token), Encoding.UTF8.GetBytes(lines + "!![[DSR:5]]!!" + tail));
+            ExpectBytes(await File.ReadAllBytesAsync(FindPart(textPattern), token), [0xff, 0xfe, .. Encoding.Unicode.GetBytes(lines + "!![[DSR:5]]!!" + tail)]);
             string expected = lines + (secondPart ? "tail" : "");
             if (await File.ReadAllTextAsync(FindPart(terminalPattern), token) != expected)
                 throw new IOException("Terminal recording differed from the surviving lines of its interval.");

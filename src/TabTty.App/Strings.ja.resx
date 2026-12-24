@@ -54,6 +54,10 @@
   <data name="LogDestinationReviewNotice" xml:space="preserve"><value>ドライブの割り当て先が変わりました。新しい保存先を確認してから記録を開始してください。</value></data>
   <data name="ApproveLogDestination" xml:space="preserve"><value>このログ保存先を使う</value></data>
   <data name="LogDestinationRejected" xml:space="preserve"><value>新しいログ保存先の使用が取り消されました。</value></data>
+  <data name="RecordingInvalidOutput" xml:space="preserve"><value>端末からの記録データに不正な UTF-16 が含まれているか、データがサイズの上限を超えています。</value></data>
+  <data name="LogAppendAccess" xml:space="preserve"><value>「{0}」に {1} で追記できるか確認できませんでした。読み書きの権限を確認するか、別のファイル名を選んでください。</value></data>
+  <data name="LogAppendEncoding" xml:space="preserve"><value>「{0}」の先頭の識別情報が {1} と一致しません。ファイルに合う文字コードを選ぶか、別のファイル名を使ってください。</value></data>
+  <data name="LogAppendCharacter" xml:space="preserve"><value>「{0}」の先頭または末尾に不正または不完全な {1} の文字があります。別のファイル名を選んでください。</value></data>
   <data name="RecordingStartFailed" xml:space="preserve"><value>ログを開始できませんでした。{0}</value></data>
   <data name="SettingsVault" xml:space="preserve"><value>保存パス</value></data>
   <data name="SettingsMaintenance" xml:space="preserve"><value>メンテナンス</value></data>

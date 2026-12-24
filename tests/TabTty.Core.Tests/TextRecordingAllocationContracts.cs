@@ -40,7 +40,7 @@ internal static class TextRecordingAllocationContracts
                 var charges = (start, quota.Used, quota.Peak);
                 await session.DisposeAsync();
                 if (quota.Used == 0 || !files[RecordingFormat.Raw].Bytes.ToArray().SequenceEqual(payload) ||
-                    text && !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual("received!![[FRG:hex=1B5B]]!!"u8))
+                    text && !files[RecordingFormat.Text].Bytes.ToArray().AsSpan().SequenceEqual(Encoding.Unicode.GetBytes("received!![[FRG:hex=1B5B]]!!")))
                     throw new InvalidOperationException("Disconnect lost retained output or changed an eligible recording tail.");
                 return charges;
             }
@@ -66,8 +66,8 @@ internal static class TextRecordingAllocationContracts
 
         public TextPart(StringBuilder recorded)
         {
-            display.BeginPart(1, null, new() { Text = value => recorded.Append(Encoding.UTF8.GetString(value)) },
-                () => throw new InvalidOperationException("Text recording was refused."));
+            display.BeginPart(1, null, new() { Text = value => recorded.Append(Encoding.Unicode.GetString(value)) },
+                _ => throw new InvalidOperationException("Text recording was refused."));
         }
 
         public void Receive(ReadOnlySpan<byte> bytes) =>
@@ -99,7 +99,7 @@ internal static class TextRecordingAllocationContracts
             bytes.AddRange(chunk);
         }
         void Begin(int part) => model.BeginPart(part, null, new() { Text = RecordText },
-            () => throw new InvalidOperationException("The Text fragment was refused."));
+            _ => throw new InvalidOperationException("The Text fragment was refused."));
         try
         {
             Begin(1);
@@ -122,12 +122,12 @@ internal static class TextRecordingAllocationContracts
             if (quota.Used != before || bytes.Count != 0)
                 throw new InvalidOperationException("A refused cutoff emitted a prefix or retained memory.");
             model.EndPart(1, 2, abort: false);
-            if (bytes.Count != 180_020 || atDelivery - quota.Used < bytes.Count)
+            if (bytes.Count != 360_040 || atDelivery - quota.Used < bytes.Count)
                 throw new InvalidOperationException("The complete fragment was not covered through writer handoff.");
             Begin(3);
             model.Receive(TerminalReceiveSource.Data, "\u0007Z"u8);
             model.EndPart(3, 4, abort: false);
-            if (!bytes.Skip(180_020).SequenceEqual("!![[FRG:hex=07]]!!Z"u8.ToArray()))
+            if (!bytes.Skip(360_040).SequenceEqual(Encoding.Unicode.GetBytes("!![[FRG:hex=07]]!!Z")))
                 throw new InvalidOperationException("Resuming duplicated the previous fragment or lost the terminator.");
         }
         finally { model.ReleaseNativeState(); }

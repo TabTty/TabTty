@@ -171,7 +171,7 @@ internal static partial class MacroContracts
             string logs = Path.Combine(folder.Path, "Logs");
             string stem = turn.Resumed ? "*_0001" : "*";
             CheckFile(stem + ".raw.tttylog", Encoding.UTF8.GetBytes(raw));
-            CheckFile(stem + ".log", Encoding.UTF8.GetBytes(text));
+            CheckFile(stem + ".log", [0xff, 0xfe, .. Encoding.Unicode.GetBytes(text)]);
             CheckFile(stem + ".term.tttylog", [0xff, 0xfe, .. Encoding.Unicode.GetBytes(screen)]);
 
             void CheckFile(string pattern, byte[] expected)

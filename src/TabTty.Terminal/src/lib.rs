@@ -1104,6 +1104,9 @@ pub unsafe extern "C" fn tc_quota_bytes(handle: *mut c_void) -> u64 {
 #[path = "../tests/support/effects.rs"]
 mod test_effects;
 #[cfg(test)]
+#[path = "../tests/support/formats.rs"]
+pub mod test_formats;
+#[cfg(test)]
 #[path = "../tests/support/resize.rs"]
 mod test_resize;
 #[cfg(test)]
@@ -1309,7 +1312,10 @@ mod tests {
             assert_eq!(result.recording_refused, 0);
             assert_eq!(result.terminal_length, 0);
             assert!(!result.text.is_null());
-            unsafe { slice::from_raw_parts(result.text, result.text_length as usize).to_vec() }
+            let bytes = unsafe { slice::from_raw_parts(result.text, result.text_length as usize) };
+            assert_eq!(bytes.len() % 2, 0);
+            let units: Vec<_> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+            String::from_utf16(&units).unwrap().into_bytes()
         }
 
         #[track_caller]
@@ -2676,6 +2682,108 @@ mod tests {
         assert_eq!(t.preflight(0, 0, &input, 1), Err(2));
         assert_eq!(row_text(&mut t, 0), "before");
     }
+    #[test]
+    fn each_received_graphic_is_encoded_once_across_recording_selections_and_reflow() {
+        use model::recording_work::GRAPHIC_UTF16;
+        for formats in test_formats::RECORDING_MASKS {
+            let mut session = RecordingSession::with_height(12, 4);
+            if formats != 0 { session.begin_part(formats, 1); }
+            GRAPHIC_UTF16.set((0, 0));
+            for text in ["A界😀e", "\u{301}"] {
+                let result = session.feed_effects(text.as_bytes(), 0, b"");
+                let expected = if formats & Model::RECORD_TEXT != 0 { text } else { "" };
+                unsafe { test_effects::assert_recording(&result, expected.as_bytes(), ""); }
+            }
+            let spelling = "A界😀e\u{301}";
+            assert_eq!(row_text(&mut session.display, 0), spelling);
+            session.resize(5, "");
+            assert_eq!(row_text(&mut session.display, 0), "A界😀");
+            assert_eq!(row_text(&mut session.display, 1), "e\u{301}");
+            if formats != 0 {
+                let terminal = if formats & Model::RECORD_TERMINAL != 0 { spelling } else { "" };
+                session.end_formats(2, b"", terminal);
+            }
+            assert_eq!(GRAPHIC_UTF16.get(), (5, 6), "formats {formats}");
+        }
+    }
+
+    #[test]
+    fn received_graphic_count_for_dec_graphics_emoji_and_u3099_after_reflow() {
+        use model::recording_work::GRAPHIC_UTF16;
+        for formats in test_formats::RECORDING_MASKS {
+            let mut session = RecordingSession::with_height(12, 4);
+            if formats != 0 { session.begin_part(formats, 1); }
+            GRAPHIC_UTF16.set((0, 0));
+
+            let first = session.feed_effects("\x1b(0q😀は".as_bytes(), 0, b"");
+            let text = formats & test_formats::TEXT != 0;
+            let expected = if text { "!![[ESC:\"(0\"]]!!─😀は" } else { "" };
+            unsafe { test_effects::assert_recording(&first, expected.as_bytes(), ""); }
+            assert_eq!(row_text(&mut session.display, 0), "─😀は");
+            assert_eq!(GRAPHIC_UTF16.get(), (3, 4), "before reflow, formats {formats}");
+
+            session.resize(10, "");
+            let mark = session.feed_effects("\u{3099}".as_bytes(), 0, b"");
+            let expected = if text { "\u{3099}" } else { "" };
+            unsafe { test_effects::assert_recording(&mark, expected.as_bytes(), ""); }
+            let spelling = "─😀は\u{3099}";
+            assert_eq!(row_text(&mut session.display, 0), spelling);
+            assert_eq!(RecordingSession::visible_cell(&mut session.display, 0, 3), [0x306f, 0x3099]);
+            if formats != 0 {
+                let terminal = if formats & test_formats::TERMINAL != 0 { spelling } else { "" };
+                session.end_formats(2, b"", terminal);
+            }
+            assert_eq!(GRAPHIC_UTF16.get(), (4, 5), "after U+3099, formats {formats}");
+        }
+    }
+
+    #[test]
+    fn rep_reuses_the_resolved_received_graphic_without_another_conversion() {
+        use model::recording_work::GRAPHIC_UTF16;
+        let mut session = RecordingSession::with_height(24, 4);
+        session.begin_formats(1);
+        GRAPHIC_UTF16.set((0, 0));
+        session.check_recordings(b"\x1b(0q\x1b[2b", "!![[ESC:\"(0\"]]!!─!![[REP:2]]!!".as_bytes(), "");
+        session.check_recordings("😀\u{301}\x1b[2b".as_bytes(), "😀\u{301}!![[REP:2]]!!".as_bytes(), "");
+        session.end_formats(2, b"", "───😀\u{301}😀\u{301}😀\u{301}");
+        assert_eq!(GRAPHIC_UTF16.get(), (3, 4));
+    }
+
+    #[test]
+    fn received_graphic_count_excludes_echo_generated_replacements_and_control_markers() {
+        use model::recording_work::GRAPHIC_UTF16;
+        let mut session = RecordingSession::with_height(24, 4);
+        GRAPHIC_UTF16.set((0, 0));
+        session.begin_formats(1);
+        session.check_recordings(b"AB\x08C\xff\xc3", b"AB!![[BS]]!!C!![[BAD:hex=FF]]!!", "");
+        session.end_formats(2, b"!![[FRG:hex=C3]]!!", "AC�");
+        assert_eq!(GRAPHIC_UTF16.get(), (3, 3));
+        session.feed(b"\xa9\xe3");
+        session.begin_formats(3);
+        session.check_recordings(b"\x81\x82", b"!![[FRG:hex=8182]]!!", "");
+        session.check_outputs(2, ExpectedReceive::new(b"X", b"", "", b""));
+        session.check_recordings("�".as_bytes(), "�".as_bytes(), "");
+        session.end_formats(4, b"", "あX�");
+        assert_eq!(GRAPHIC_UTF16.get(), (6, 6));
+    }
+
+    #[test]
+    fn received_graphic_count_and_text_include_marks_beyond_the_display_prefix() {
+        use model::recording_work::GRAPHIC_UTF16;
+        let mut session = RecordingSession::with_height(12, 4);
+        session.begin_formats(1);
+        GRAPHIC_UTF16.set((0, 0));
+        let spelling = format!("e{}", "\u{301}".repeat(256));
+        let received = session.feed_effects(spelling.as_bytes(), 0, b"");
+        assert_eq!(received.text_length, 514);
+        unsafe { test_effects::assert_recording(&received, spelling.as_bytes(), ""); }
+        let retained = format!("e{}", "\u{301}".repeat(255));
+        assert_eq!(row_text(&mut session.display, 0), retained);
+        session.end_formats(2, b"", &retained);
+        assert_eq!(session.display.effects().terminal_length, 512);
+        assert_eq!(GRAPHIC_UTF16.get(), (257, 257));
+    }
+
     #[test]
     fn preflight_and_receive_retain_only_the_first_256_scalars() {
         let mut t = Model::new(16, 4, 100, 1);

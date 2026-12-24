@@ -37,7 +37,7 @@ internal static partial class RecordingCollisionContracts
             .Concat(Enumerable.Range(1, 42).Select(i => $"S{i:00}"));
         if (!ids.SetEquals(required))
             throw new InvalidOperationException("Terminal writer cases must cover T01–T57 and S01–S42.");
-        Console.WriteLine($"PASS Terminal writer double flush for {ids.Count} examples ({runs} runs)");
+        Console.WriteLine($"PASS Terminal writer double flush for {ids.Count} examples ({runs} runs per encoding, UTF-16 LE and UTF-8)");
     }
 
     private const string Esc = "\u001b";

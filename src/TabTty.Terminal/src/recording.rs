@@ -52,16 +52,16 @@ pub(super) struct LiteralPrefix {
     len: usize,
 }
 
-pub(super) type TerminalLog = RecordingBuffer<TerminalOutput>;
-pub(super) type TextLog = RecordingBuffer<LiteralPrefix>;
+pub(super) type TerminalLog = RecordingBuffer<TerminalOutput, TERMINAL_EFFECT_LIMIT>;
+pub(super) type TextLog = RecordingBuffer<LiteralPrefix, TEXT_EFFECT_LIMIT>;
 
-pub(super) struct RecordingBuffer<T> {
+pub(super) struct RecordingBuffer<T, const LIMIT: usize> {
     state: T,
     pub(super) bytes: Vec<u8>,
     pub(super) refused: bool,
 }
 
-impl<T: Default> RecordingBuffer<T> {
+impl<T: Default, const LIMIT: usize> RecordingBuffer<T, LIMIT> {
     pub(super) fn new() -> Self {
         Self {
             state: T::default(),
@@ -85,9 +85,9 @@ impl<T: Default> RecordingBuffer<T> {
     pub(super) fn peak_growth(&self, bytes: usize) -> u64 {
         if bytes == 0 { return 0; }
         let growth = if self.bytes.capacity() < bytes { (bytes * 2).max(8) } else { 0 };
-        // At least 4093 payload bytes per non-final chunk. Include x64 array
+        // A surrogate pair can leave two bytes free in a 4 KiB chunk. Include x64 array
         // headers, alignment, list entries and the list's backing array.
-        let chunks = (bytes + 4092) / 4093;
+        let chunks = bytes.div_ceil(4094);
         (growth + bytes + chunks * 48 + 64) as u64
     }
 
@@ -95,7 +95,7 @@ impl<T: Default> RecordingBuffer<T> {
         if self.refused {
             return;
         }
-        if bytes.len() > RECORDING_EFFECT_LIMIT - self.bytes.len() {
+        if bytes.len() > LIMIT - self.bytes.len() {
             self.refuse();
         } else {
             self.bytes.extend_from_slice(bytes);
@@ -160,7 +160,7 @@ impl TerminalLog {
         let tab = match self.state.pending_tab.take() { Some(tab) => tab, None => return };
         let width = usize::from(tab.columns);
         let units = if intact { 1 } else { width };
-        if units * 2 > RECORDING_EFFECT_LIMIT - self.bytes.len() {
+        if units * 2 > TERMINAL_EFFECT_LIMIT - self.bytes.len() {
             self.refuse();
             return;
         }
@@ -192,7 +192,7 @@ impl TerminalLog {
         if let Some(pending) = &mut self.state.pending_tab {
             if span.map_or(false, |tab| tab.origin == pending.origin &&
                 usize::from(pending.columns) == usize::from(tab.offset) + column - usize::from(tab.start)) {
-                if self.bytes.len() + 2 > RECORDING_EFFECT_LIMIT {
+                if self.bytes.len() + 2 > TERMINAL_EFFECT_LIMIT {
                     self.state.pending_tab = None;
                     self.refuse();
                 } else {
@@ -252,39 +252,45 @@ pub(super) trait TextMarker {
 struct MarkerSize(usize);
 
 impl TextMarker for MarkerSize {
-    fn literal(&mut self, bytes: &[u8]) { self.0 += bytes.len(); }
-    fn hex(&mut self, bytes: &[u8]) { self.0 += bytes.len() * hex_pair(0).len(); }
+    fn literal(&mut self, bytes: &[u8]) { self.0 += bytes.len() * 2; }
+    fn hex(&mut self, bytes: &[u8]) { self.0 += bytes.len() * hex_pair(0).len() * 2; }
 }
 
 impl TextMarker for TextLog {
-    fn literal(&mut self, bytes: &[u8]) { self.append(bytes); }
+    fn literal(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.is_ascii());
+        for &byte in bytes { self.append(&[byte, 0]); }
+    }
     fn hex(&mut self, bytes: &[u8]) {
-        for &byte in bytes { self.append(&hex_pair(byte)); }
+        for &byte in bytes { self.literal(&hex_pair(byte)); }
     }
 }
 
 impl TextLog {
-    pub(super) fn ordinary_text(&mut self, c: u32) {
+    pub(super) fn ordinary_text(&mut self, units: &[u16]) {
+        let c = units[0];
         let mut pending = &TEXT_OPEN[..self.state.len];
-        while !pending.is_empty() && !(TEXT_OPEN.starts_with(pending) && c == u32::from(TEXT_OPEN[pending.len()])) {
-            self.append(&pending[..1]);
+        while !pending.is_empty() && !(TEXT_OPEN.starts_with(pending) && c == u16::from(TEXT_OPEN[pending.len()])) {
+            self.literal(&pending[..1]);
             pending = &pending[1..];
         }
-        if c == u32::from(TEXT_OPEN[pending.len()]) {
+        if c == u16::from(TEXT_OPEN[pending.len()]) {
             self.state.len = pending.len() + 1;
             if self.state.len == TEXT_OPEN.len() {
                 self.marker(TEXT_OPEN, b"");
                 self.state.len = 0;
             }
         } else {
-            self.scalar(c);
+            for unit in units {
+                self.append(&unit.to_le_bytes());
+            }
             self.state.len = 0;
         }
     }
 
     pub(super) fn release_text_prefix(&mut self) {
         if self.state.len != 0 {
-            self.append(&TEXT_OPEN[..self.state.len]);
+            self.literal(&TEXT_OPEN[..self.state.len]);
             self.state.len = 0;
         }
     }
@@ -302,17 +308,17 @@ impl TextLog {
         for source in sources {
             source.visit_text_fragments(|first, second| size.fragment(first, second));
         }
-        self.peak_growth(size.0.min(RECORDING_EFFECT_LIMIT))
+        self.peak_growth(size.0.min(TEXT_EFFECT_LIMIT))
     }
 
     fn marker(&mut self, name: &[u8], argument: &[u8]) {
-        self.append(TEXT_OPEN);
-        self.append(name);
+        self.literal(TEXT_OPEN);
+        self.literal(name);
         if !argument.is_empty() {
-            self.append(b":");
-            self.append(argument);
+            self.literal(b":");
+            self.literal(argument);
         }
-        self.append(TEXT_CLOSE);
+        self.literal(TEXT_CLOSE);
     }
 
     pub(super) fn single_control(&mut self, c: u32) {
@@ -334,79 +340,75 @@ impl TextLog {
         match marker {
             csi::Marker::Named(name) => self.marker(name, p),
             csi::Marker::Quoted => {
-                self.append(TEXT_OPEN);
-                self.append(b"CSI:\"");
-                self.append(p);
-                self.append(&[f]);
-                self.append(b"\"");
-                self.append(TEXT_CLOSE);
+                self.literal(TEXT_OPEN);
+                self.literal(b"CSI:\"");
+                self.literal(p);
+                self.literal(&[f]);
+                self.literal(b"\"");
+                self.literal(TEXT_CLOSE);
             }
             csi::Marker::Unknown => self.hex_marker(b"UNK", &[b"\x1b[", p, &[f]]),
         }
     }
 
     fn quoted(&mut self, value: &str) {
-        self.append(b"\"");
+        self.literal(b"\"");
         for c in value.chars() {
             match c {
-                '"' => self.append(br#"\""#),
-                '\\' => self.append(br"\\"),
-                '\r' => self.append(br"\r"),
-                '\n' => self.append(br"\n"),
-                '\t' => self.append(br"\t"),
+                '"' => self.literal(br#"\""#),
+                '\\' => self.literal(br"\\"),
+                '\r' => self.literal(br"\r"),
+                '\n' => self.literal(br"\n"),
+                '\t' => self.literal(br"\t"),
                 '[' | ']' | '\0'..='\x1f' | '\x7f'..='\u{9f}' => {
                     let [hi, lo] = hex_pair(c as u8);
-                    self.append(&[b'\\', b'u', b'0', b'0', hi, lo]);
+                    self.literal(&[b'\\', b'u', b'0', b'0', hi, lo]);
                 }
                 _ => self.scalar(c as u32),
             }
         }
-        self.append(b"\"");
+        self.literal(b"\"");
     }
 
     pub(super) fn escape_marker(&mut self, sequence: &[u8]) -> Result<(), i32> {
         let spelling = sequence.strip_prefix(&[27]).ok_or(RESOURCE)?;
-        self.append(TEXT_OPEN);
-        self.append(b"ESC:");
+        self.literal(TEXT_OPEN);
+        self.literal(b"ESC:");
         self.quoted(std::str::from_utf8(spelling).map_err(|_| RESOURCE)?);
-        self.append(TEXT_CLOSE);
+        self.literal(TEXT_CLOSE);
         Ok(())
     }
 
     pub(super) fn string_marker(&mut self, sequence: &[u8], family: StringFamily, end: StringEnd) {
         let bel = matches!(end, StringEnd::Bel);
         let mut body = &sequence[2..sequence.len() - if bel { 1 } else { 2 }];
-        self.append(TEXT_OPEN);
-        self.append(match family {
+        self.literal(TEXT_OPEN);
+        self.literal(match family {
             StringFamily::Osc => b"OSC",
             StringFamily::Dcs => b"DCS",
             StringFamily::Sos => b"SOS",
             StringFamily::Pm => b"PM",
             StringFamily::Apc => b"APC",
         });
-        self.append(b":");
+        self.literal(b":");
         if family == StringFamily::Osc {
             if let Some(i) = body.iter().position(|b| *b == b';') {
                 if i != 0 && body[..i].iter().all(u8::is_ascii_digit) {
-                    self.append(&body[..i]);
-                    self.append(b",");
+                    self.literal(&body[..i]);
+                    self.literal(b",");
                     body = &body[i + 1..];
                 }
             }
         }
         self.quoted(std::str::from_utf8(body).expect("decoded string scalars"));
-        self.append(if bel { b",end=BEL" } else { b",end=ST" });
-        self.append(TEXT_CLOSE);
+        self.literal(if bel { b",end=BEL" } else { b",end=ST" });
+        self.literal(TEXT_CLOSE);
     }
 
     fn scalar(&mut self, scalar: u32) {
-        let mut bytes = [0; 4];
-        self.append(
-            char::from_u32(scalar)
-                .unwrap()
-                .encode_utf8(&mut bytes)
-                .as_bytes(),
-        );
+        for unit in char::from_u32(scalar).unwrap().encode_utf16(&mut [0; 2]) {
+            self.append(&unit.to_le_bytes());
+        }
     }
 }
 

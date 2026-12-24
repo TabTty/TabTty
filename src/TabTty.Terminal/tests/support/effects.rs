@@ -81,9 +81,13 @@ pub unsafe fn assert_recording(out: &Effects, text: &[u8], terminal: &str) {
 #[track_caller]
 pub unsafe fn assert_recording_at(out: &Effects, text: &[u8], terminal: &str, context: &str) {
     assert_eq!(out.recording_refused, 0, "recording refused {context}");
-    assert_bytes("Text", out.text, out.text_length, text, context);
-    let bytes: Vec<_> = terminal.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    assert_bytes("Terminal", out.terminal, out.terminal_length, &bytes, context);
+    for (label, data, length, expected) in [
+        ("Text", out.text, out.text_length, std::str::from_utf8(text).unwrap()),
+        ("Terminal", out.terminal, out.terminal_length, terminal),
+    ] {
+        let bytes: Vec<_> = expected.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_bytes(label, data, length, &bytes, context);
+    }
 }
 
 #[track_caller]

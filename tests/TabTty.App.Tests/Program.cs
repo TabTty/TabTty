@@ -2318,7 +2318,10 @@ internal static partial class Program
             }
             peer.Client.Shutdown(SocketShutdown.Send);
             await terminal.Completion.WaitAsync(deadline.Token);
-            Equal(await File.ReadAllTextAsync(textLog, deadline.Token), expectedText);
+            byte[] textBytes = await File.ReadAllBytesAsync(textLog, deadline.Token);
+            if (!textBytes.AsSpan().StartsWith(Encoding.Unicode.Preamble) ||
+                !textBytes.AsSpan(2).SequenceEqual(Encoding.Unicode.GetBytes(expectedText)))
+                throw new InvalidOperationException("Expected one UTF-16 LE BOM and the complete Text recording.");
             string log = Directory.EnumerateFiles(directory, "*.raw.tttylog", SearchOption.AllDirectories).Single();
             byte[] recorded = await File.ReadAllBytesAsync(log, deadline.Token);
             if (!recorded.AsSpan().SequenceEqual(received.ToArray()))

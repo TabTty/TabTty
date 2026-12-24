@@ -143,6 +143,24 @@ internal static partial class Program
             string terminalLabel = language == "ja" ? "端末の表示結果（Terminal）" : "Displayed output (Terminal)";
             if (App.Text("RecordText") != textLabel || App.Text("RecordTerminal") != terminalLabel)
                 throw new IOException($"Incorrect {language} labels for the recording formats.");
+            string invalid = language == "ja"
+                ? "端末からの記録データに不正な UTF-16 が含まれているか、データがサイズの上限を超えています。"
+                : "The terminal returned invalid UTF-16 recording data or exceeded the output limit.";
+            if (TerminalTab.RecordingFailureDetail(RecordingFailure.InvalidOutput) != invalid)
+                throw new IOException("Invalid native recording data lost its localized cause.");
+            foreach (var (failure, english, japanese) in new[]
+            {
+                (LogAppendFailure.Access, "read and write access", "読み書きの権限"),
+                (LogAppendFailure.Encoding, "matching encoding", "ファイルに合う文字コード"),
+                (LogAppendFailure.Character, "invalid or incomplete", "不正または不完全")
+            })
+            {
+                var problem = new LogAppendProblem("report.log", LogFileEncoding.Utf8, failure);
+                tab.ShowConnectionFailure(new RecordingStartException(TerminalTab.DescribeAppend(problem)), false);
+                ExpectSessionFailure(tab, language, "report.log");
+                ExpectSessionFailure(tab, language, "UTF-8");
+                ExpectSessionFailure(tab, language, language == "ja" ? japanese : english);
+            }
             var engineFailure = RecordingFailure.FromReceive(new NativeTerminalExecutionException(null));
             if (TerminalTab.RecordingFailureDetail(engineFailure) != App.Text("TerminalExecutionFailed"))
                 throw new IOException("Recording lost the terminal operation failure.");

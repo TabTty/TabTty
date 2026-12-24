@@ -50,8 +50,8 @@ internal static partial class Program
         var chunks = new[] { seed, background, hidden, tail };
         foreach (byte[] bytes in chunks) expected.AppendData(bytes);
         string digest = Convert.ToHexString(expected.GetHashAndReset());
-        // These ASCII rows fit the viewport and use CRLF. Only Terminal adds
-        // a preamble and encodes the same rows as UTF-16LE.
+        // These ASCII rows fit the viewport and use CRLF. Both textual logs
+        // record the same rows in the profile default UTF-16 LE with a BOM.
         expected.AppendData(Encoding.Unicode.Preamble);
         foreach (byte[] bytes in chunks)
             for (int offset = 0; offset < bytes.Length; offset += 4096)
@@ -111,7 +111,7 @@ internal static partial class Program
                 {
                     string file = Directory.EnumerateFiles(fixture.Directory, pattern, SearchOption.AllDirectories).Single();
                     await using var stream = File.OpenRead(file);
-                    string expectedDigest = pattern == "*.term.tttylog" ? terminalDigest : digest;
+                    string expectedDigest = pattern == "*.raw.tttylog" ? digest : terminalDigest;
                     if (Convert.ToHexString(await SHA256.HashDataAsync(stream, token)) != expectedDigest)
                         throw new InvalidDataException($"The {pattern} recording differed from the expected bytes.");
                 }
@@ -129,7 +129,7 @@ internal static partial class Program
             await monitor;
             await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new
             {
-                receivers, completed, failure, digest, terminalDigest,
+                receivers, completed, failure, digest, textDigest = terminalDigest, terminalDigest,
                 bytesPerReceiver = seed.Length + background.Length + hidden.Length + tail.Length,
                 peakPrivate = peaks.Max(peak => peak.Private),
                 peakWorkingSet = peaks.Max(peak => peak.WorkingSet),

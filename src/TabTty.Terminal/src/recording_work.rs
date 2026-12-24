@@ -17,6 +17,11 @@ pub(super) static CAPTURE: AtomicUsize = AtomicUsize::new(0);
 pub(super) static REFLOW: AtomicUsize = AtomicUsize::new(0);
 pub(super) static LAYOUT: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    // Count only the live interpreter. Keep results isolated across parallel tests.
+    pub(crate) static GRAPHIC_UTF16: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 pub(super) fn visit(counter: &AtomicUsize) {
     if MEASURING.load(Relaxed) { counter.fetch_add(1, Relaxed); }
 }

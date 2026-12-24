@@ -14,6 +14,7 @@ internal static class NativeTerminalContracts
         CheckBundle();
         TransmitCapacityIsNotAnUnsupportedOperation();
         VerifyRecordingChunkContract();
+        RejectInvalidRecordingBodies();
         RejectedOperationPublishesNothingAndOwnedSnapshotSurvives();
         RefusedCreationDoesNotStartAManagedTerminal();
         RefusedSnapshotKeepsTheNativeTerminal();
@@ -610,7 +611,7 @@ internal static class NativeTerminalContracts
                 var text = new List<byte>();
                 var terminal = new List<byte>();
                 display.BeginPart(1, null, new() { Text = text.AddRange, Terminal = terminal.AddRange },
-                    () => throw new InvalidOperationException("Recording was refused."));
+                    _ => throw new InvalidOperationException("Recording was refused."));
                 display.Receive(TerminalReceiveSource.Data, "A\tB界C"u8);
                 display.EchoUtf8("x"u8);
                 if (resize) display.Resize(4, 4);
@@ -618,7 +619,7 @@ internal static class NativeTerminalContracts
                 display.EndPart(1, 2, abort: false);
                 string[] expected = resize ? ["A   ", "   B", "界Cx"] : ["A      B", "界Cx"];
                 if (!display.GetRows().SequenceEqual(expected) || display.TakeReplies().Length != 1 ||
-                    !text.SequenceEqual("A\tB界C!![[DSR:6]]!!"u8.ToArray()) ||
+                    !text.SequenceEqual(Encoding.Unicode.GetBytes("A\tB界C!![[DSR:6]]!!")) ||
                     !terminal.SequenceEqual(Encoding.Unicode.GetBytes("A\tB界Cx")))
                     throw new InvalidOperationException($"Reflow changed the display, reply count, or recordings (resize={resize}).");
             }
@@ -674,7 +675,7 @@ internal static class NativeTerminalContracts
             if (Modes() != active || !model.TryFeed(0, "Y"u8, mask & terminalFormat, sinks) ||
                 model.EndPart(mask, 3, 4, false, sinks) != RecordingEnd.Applied ||
                 !raw.SequenceEqual((mask & rawFormat) != 0 ? "Y"u8.ToArray() : Array.Empty<byte>()) ||
-                !text.SequenceEqual((mask & textFormat) != 0 ? "Y"u8.ToArray() : Array.Empty<byte>()) ||
+                !text.SequenceEqual((mask & textFormat) != 0 ? Encoding.Unicode.GetBytes("Y") : Array.Empty<byte>()) ||
                 !terminal.SequenceEqual((mask & terminalFormat) != 0 ? Encoding.Unicode.GetBytes("Y") : Array.Empty<byte>()) ||
                 Modes() != active)
                 throw new InvalidOperationException($"A rejected end disturbed the new interval for {scenario}.");
@@ -696,6 +697,22 @@ internal static class NativeTerminalContracts
         }
     }
 
+    private static void RejectInvalidRecordingBodies()
+    {
+        foreach (var format in new[] { RecordingFormat.Text, RecordingFormat.Terminal })
+        {
+            int limit = format == RecordingFormat.Text ? 512 * 1024 : 256 * 1024;
+            if (NativeTerminalCore.CopyChunks(new byte[limit], format)?.Sum(c => c.Length) != limit)
+                throw new InvalidOperationException($"The maximum {format} effect was truncated.");
+            foreach (byte[] bytes in new byte[][] { [65], [0, 0xd8], [0, 0xdc], [0, 0xd8, 65, 0], new byte[limit + 2] })
+            {
+                try { NativeTerminalCore.CopyChunks(bytes, format); }
+                catch (InvalidDataException) { continue; }
+                throw new InvalidOperationException($"An invalid {format} body of {bytes.Length} bytes was accepted.");
+            }
+        }
+    }
+
     private static void VerifyRecordingChunkContract()
     {
         foreach (var (length, expected) in TerminalContractCases.ReadPairs("recording-chunks.txt"))
@@ -704,7 +721,7 @@ internal static class NativeTerminalContracts
             TerminalContractCases.Check(length, expected, chunks?.Capacity ?? 0, "Recording capacity");
         }
         foreach (var (format, encoding, prefix) in new[] {
-            (RecordingFormat.Text, Encoding.UTF8, 4093),
+            (RecordingFormat.Text, Encoding.Unicode, 2047),
             (RecordingFormat.Terminal, Encoding.Unicode, 2047)
         })
         {
@@ -725,7 +742,7 @@ internal static class NativeTerminalContracts
             var events = new List<RecordingFormat>();
             display.BeginPart(1, (_, _) => events.Add(RecordingFormat.Raw),
                 new() { Text = _ => events.Add(RecordingFormat.Text), Terminal = _ => events.Add(RecordingFormat.Terminal) },
-                () => throw new InvalidOperationException("Combined recording was refused."));
+                _ => throw new InvalidOperationException("Combined recording was refused."));
             display.Receive(TerminalReceiveSource.Data, "one line\r\n"u8);
             if (events is not [RecordingFormat.Raw, RecordingFormat.Text, RecordingFormat.Terminal])
                 throw new InvalidOperationException("Received bytes reached the recording writers out of order.");
@@ -768,7 +785,7 @@ internal static class NativeTerminalContracts
                     if (owner != 7) throw new InvalidOperationException("Raw bytes reached another recording part.");
                     raw.AddRange(bytes);
                 }, new() { Text = recordText ? text.AddRange : null, Terminal = terminal.AddRange },
-                    () => throw new InvalidOperationException("Combined recording was refused."));
+                    _ => throw new InvalidOperationException("Combined recording was refused."));
                 foreach (byte[] chunk in graphics.Chunk(width)) display.Receive(TerminalReceiveSource.Data, chunk);
                 display.EchoUtf8("X"u8);
                 foreach (byte[] chunk in tail.Chunk(width)) display.Receive(TerminalReceiveSource.Data, chunk);
@@ -781,7 +798,7 @@ internal static class NativeTerminalContracts
                     throw new InvalidOperationException($"Raw bytes changed at fragment width {width}.");
                 if (observed.ToString() != "qqq")
                     throw new InvalidOperationException($"Expected three observed q characters, got {observed.Length}.");
-                if (!text.SequenceEqual(Encoding.UTF8.GetBytes(recordText ? expected : "")))
+                if (!text.SequenceEqual(Encoding.Unicode.GetBytes(recordText ? expected : "")))
                     throw new InvalidOperationException($"Unexpected Text at fragment width {width}.");
                 if (display.TakeReplies() is not [var reply] || !reply.AsSpan().SequenceEqual("\u001b[1;4R"u8))
                     throw new InvalidOperationException("Expected one cursor reply after the echoed and received text.");
@@ -975,7 +992,7 @@ internal static class NativeTerminalContracts
             replySink: replies.AddRange) ||
             !native.TrySnapshot(out TerminalSnapshot? before))
             throw new InvalidOperationException("The native test operation did not reach its admitted effect boundary.");
-        byte[] expectedText = "saved 界\r\n!![[DSR:?6]]!!"u8.ToArray();
+        byte[] expectedText = Encoding.Unicode.GetBytes("saved 界\r\n!![[DSR:?6]]!!");
         byte[] expectedDisplay = Encoding.Unicode.GetBytes("saved 界\r\n");
         if (!text.SequenceEqual(expectedText) || !display.SequenceEqual(expectedDisplay) || !replies.SequenceEqual("\u001b[?2;1R"u8.ToArray()))
             throw new InvalidOperationException("The admitted operation did not deliver the exact Text and Terminal bytes.");

@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading.Channels;
 using Microsoft.Win32.SafeHandles;
 
@@ -11,6 +13,9 @@ internal sealed class SessionRecording
 {
     private const int ByteLimit = 8 * 1024 * 1024;
     private const int ItemLimit = 4096;
+    private const int Utf8WorkspaceBytes = 6 * 1024;
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private readonly bool convertToUtf8;
     private const int BatchBytes = 64 * 1024;
     private const int BatchItems = 512;
     private static readonly string[] FileExtensions = Enum.GetValues<RecordingFormat>().Select(FileExtension).ToArray();
@@ -40,7 +45,7 @@ internal sealed class SessionRecording
     private readonly PartActivation? pending;
 
     // Resume opens handles during preparation. Only the ordered handoff can
-    // authorize the file writer to truncate or write a terminal preamble.
+    // authorize the file writer to truncate or write preambles.
     private sealed class PartActivation(Action<RecordingFailure> onCloseFailure, Func<bool> closeProtected)
     {
         internal bool CloseProtected => closeProtected();
@@ -57,27 +62,33 @@ internal sealed class SessionRecording
     private readonly RecordingDestination? destination;
 
     internal SessionRecording(RecordingFormat[] formats, TimeProvider clock, Func<RecordingFormat, IRecordingFile> open,
-        ResourceQuota? payloadQuota = null)
-        : this(1, formats, clock, (_, format) => open(format), payloadQuota) { }
+        ResourceQuota? payloadQuota = null, LogFileEncoding encoding = LogFileEncoding.Utf16LE)
+        : this(1, formats, clock, (_, format) => open(format), payloadQuota, encoding) { }
 
     internal SessionRecording(RecordingFormat[] formats, TimeProvider clock, Func<int, RecordingFormat, IRecordingFile> open)
         : this(1, formats, clock, open) { }
 
     private SessionRecording(int part, RecordingFormat[] formats, TimeProvider clock,
-        Func<int, RecordingFormat, IRecordingFile> open, ResourceQuota? payloadQuota = null)
+        Func<int, RecordingFormat, IRecordingFile> open, ResourceQuota? payloadQuota = null,
+        LogFileEncoding encoding = LogFileEncoding.Utf16LE)
         : this(part, clock, (owner, token) => owner.AcquireFiles(formats, format =>
         {
             token.ThrowIfCancellationRequested();
             return open(owner.PartNumber, format);
-        }), default, payloadQuota: payloadQuota) { }
+        }), default, payloadQuota: payloadQuota, convertToUtf8: Converts(encoding, formats)) { }
+
+    private static bool Converts(LogFileEncoding encoding, RecordingFormat[] formats) =>
+        encoding == LogFileEncoding.Utf8 && formats.Any(format => format != RecordingFormat.Raw);
 
     private SessionRecording(int part, TimeProvider clock,
         Func<SessionRecording, CancellationToken, Dictionary<RecordingFormat, IRecordingFile>> preparePart,
         CancellationToken activation, RecordingDestination? destination = null, PartActivation? pending = null,
-        ResourceQuota? payloadQuota = null)
+        ResourceQuota? payloadQuota = null, bool convertToUtf8 = false)
     {
         this.payloadQuota = payloadQuota ?? ApplicationResources.LogPayload;
-        payloadReservation = this.payloadQuota.Reserve(0);
+        this.convertToUtf8 = convertToUtf8;
+        pendingBytes = convertToUtf8 ? Utf8WorkspaceBytes : 0;
+        payloadReservation = this.payloadQuota.Reserve(pendingBytes);
         this.clock = clock;
         this.preparePart = preparePart;
         this.destination = destination;
@@ -135,8 +146,10 @@ internal sealed class SessionRecording
     public static SessionRecording Open(string profilePath, ConnectionProfile profile, string? macroName = null,
         int part = 1, RecordingDestination? destination = null, TimeProvider? timeProvider = null,
         RecordingSettings? settings = null, CancellationToken token = default,
-        Func<string, string, IEnumerable<string>>? enumerate = null)
+        Func<string, string, IEnumerable<string>>? enumerate = null,
+        Func<LogAppendProblem, string>? describeAppend = null)
     {
+        var encoding = profile.LogEncoding;
         var recording = settings ?? RecordingSettings.Resolve(profilePath, profile, macroName, reviewed: destination);
         destination = recording.Destination;
         string path = destination.Verify();
@@ -147,7 +160,7 @@ internal sealed class SessionRecording
         if (profile.RecordTerminal) formats.Add(RecordingFormat.Terminal);
         RecordingFormat[] selected = formats.ToArray();
         TimeProvider clock = timeProvider ?? TimeProvider.System;
-        return new SessionRecording(part, clock, PreparePartAtDestination, token, destination);
+        return new SessionRecording(part, clock, PreparePartAtDestination, token, destination, convertToUtf8: Converts(encoding, selected));
 
         Dictionary<RecordingFormat, IRecordingFile> PreparePartAtDestination(SessionRecording owner, CancellationToken activation)
         {
@@ -192,20 +205,32 @@ internal sealed class SessionRecording
                 _ => throw new InvalidDataException("Invalid log collision policy.")
             };
             List<FileStream>? toTruncate = collision == LogCollisionPolicy.Overwrite ? [] : null;
-            RecordingFile? terminalFile = null;
+            List<RecordingFile> textual = [];
             return owner.AcquireFiles(selected, format =>
             {
                 activation.ThrowIfCancellationRequested();
                 destination?.Verify();
                 activation.ThrowIfCancellationRequested();
-                var access = pending is not null && toTruncate is not null ? FileAccess.ReadWrite : FileAccess.Write;
-                var stream = new FileStream(stem + FileExtension(format), mode, access, FileShare.Read,
-                    bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                // A fresh serial must still use CreateNew, even when Append requires read access.
+                bool appendText = recording.Collision == LogCollisionPolicy.Append && format != RecordingFormat.Raw;
+                var openMode = appendText && mode == FileMode.Append ? FileMode.OpenOrCreate : mode;
+                var access = appendText || pending is not null && toTruncate is not null ? FileAccess.ReadWrite : FileAccess.Write;
+                string filePath = stem + FileExtension(format);
+                FileStream stream;
+                try
+                {
+                    stream = new FileStream(filePath, openMode, access, FileShare.Read,
+                        bufferSize: 1, FileOptions.Asynchronous);
+                }
+                catch (Exception error) when (appendText && error is IOException or UnauthorizedAccessException)
+                {
+                    throw new LogAppendProblem(filePath, encoding, LogAppendFailure.Access).Error(describeAppend, error);
+                }
                 toTruncate?.Add(stream);
                 RecordingFile file;
                 try { file = new RecordingFile(stream); }
                 catch { stream.Dispose(); throw; }
-                if (format == RecordingFormat.Terminal) terminalFile = file;
+                if (format != RecordingFormat.Raw) textual.Add(file);
                 return file;
             }, FinishPreparation);
 
@@ -214,6 +239,8 @@ internal sealed class SessionRecording
                 // Acquire all selected files before replacing any recorded content.
                 destination?.Verify();
                 activation.ThrowIfCancellationRequested();
+                if (collision == LogCollisionPolicy.Append)
+                    foreach (var file in textual) file.InspectAppend(encoding, activation, describeAppend);
                 if (pending is null) Initialize(activation);
                 else
                 {
@@ -232,7 +259,8 @@ internal sealed class SessionRecording
                         toTruncate[i].SetLength(0);
                     }
                 stop.ThrowIfCancellationRequested();
-                terminalFile?.PrepareTerminal(stop);
+                if (encoding == LogFileEncoding.Utf16LE)
+                    foreach (var file in textual) file.PreparePreamble(stop);
             }
         }
     }
@@ -289,11 +317,11 @@ internal sealed class SessionRecording
     }
 
     public SessionRecording OpenPart(int part, CancellationToken token = default) =>
-        new(part, clock, preparePart, token, destination, payloadQuota: payloadQuota);
+        new(part, clock, preparePart, token, destination, payloadQuota: payloadQuota, convertToUtf8: convertToUtf8);
 
     internal SessionRecording PrepareNextPart(int part, CancellationToken token, Action<RecordingFailure> onCloseFailure,
         Func<bool> closeProtected) =>
-        new(part, clock, preparePart, token, destination, new PartActivation(onCloseFailure, closeProtected), payloadQuota);
+        new(part, clock, preparePart, token, destination, new PartActivation(onCloseFailure, closeProtected), payloadQuota, convertToUtf8);
 
     internal Task InitializeAsync(Func<Action<CancellationToken>?, CancellationToken, Task> commit, Action rejected)
     {
@@ -411,6 +439,7 @@ internal sealed class SessionRecording
 
     private async Task WriteAsync(Dictionary<RecordingFormat, IRecordingFile> streams)
     {
+        byte[]? workspace = convertToUtf8 ? new byte[Utf8WorkspaceBytes] : null;
         var batches = streams.Keys.ToDictionary(format => format, _ => new WriteBatch());
         long lastDestinationCheck = clock.GetTimestamp();
         bool duringStart = false;
@@ -461,8 +490,14 @@ internal sealed class SessionRecording
                     if (batch.Buffers.Count == 0) continue;
                     foreach (var payload in batch.Buffers)
                     {
-                        await WritePayloadAsync(streams[format], payload, batch.WrittenBytes).ConfigureAwait(false);
-                        batch.WrittenBytes += payload.Length;
+                        ReadOnlyMemory<byte> output = payload;
+                        if (workspace is not null && format != RecordingFormat.Raw)
+                        {
+                            int written = StrictUtf8.GetBytes(MemoryMarshal.Cast<byte, char>(payload.Span), workspace);
+                            output = workspace.AsMemory(0, written);
+                        }
+                        await WritePayloadAsync(streams[format], output, batch.WrittenBytes).ConfigureAwait(false);
+                        batch.WrittenBytes += output.Length;
                     }
                     lock (gate)
                     {
@@ -488,6 +523,7 @@ internal sealed class SessionRecording
         finally
         {
             await CloseFilesAsync(streams.Values).ConfigureAwait(false);
+            workspace = null;
             payloadReservation.Dispose();
             lock (gate) settled = true;
         }
@@ -645,7 +681,10 @@ internal sealed class SessionRecording
         private readonly SafeFileHandle handle = stream.SafeFileHandle;
         private readonly WindowsRecordingIo? windows = io ?? (OperatingSystem.IsWindows() ? new() : null);
 
-        public void PrepareTerminal(CancellationToken stop)
+        public void InspectAppend(LogFileEncoding encoding, CancellationToken token, Func<LogAppendProblem, string>? describe) =>
+            partStart = LogAppend.Inspect(stream, encoding, token, describe);
+
+        public void PreparePreamble(CancellationToken stop)
         {
             if (stream.Length != 0) return;
             stop.ThrowIfCancellationRequested();
