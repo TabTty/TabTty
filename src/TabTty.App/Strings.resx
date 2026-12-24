@@ -58,6 +58,8 @@
   <data name="LogAppendAccess" xml:space="preserve"><value>Could not inspect “{0}” for {1} append. Check read and write access or choose another filename.</value></data>
   <data name="LogAppendEncoding" xml:space="preserve"><value>The signature of “{0}” does not match {1}. Choose the matching encoding or another filename.</value></data>
   <data name="LogAppendCharacter" xml:space="preserve"><value>“{0}” contains an invalid or incomplete {1} character at the start or end. Choose another filename.</value></data>
+  <data name="LogAppendUtf8" xml:space="preserve"><value>UTF-8</value></data>
+  <data name="LogAppendUtf16LE" xml:space="preserve"><value>UTF-16 LE</value></data>
   <data name="RecordingStartFailed" xml:space="preserve"><value>Recording could not start. {0}</value></data>
   <data name="SettingsVault" xml:space="preserve"><value>Save paths</value></data>
   <data name="SettingsMaintenance" xml:space="preserve"><value>Maintenance</value></data>

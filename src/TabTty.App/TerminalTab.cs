@@ -1254,7 +1254,8 @@ internal sealed partial class TerminalTab : UserControl
     };
 
     internal static string DescribeAppend(LogAppendProblem problem) =>
-        string.Format(Text("LogAppend" + problem.Failure), PermissionDisplay.Literal(problem.Path), problem.Expected);
+        string.Format(Text("LogAppend" + problem.Failure), PermissionDisplay.Literal(problem.Path),
+            Text("LogAppend" + problem.Encoding));
 
     private static string LogStartError(string message) => string.Format(Text("RecordingStartFailed"),
         ErrorDetail(message));

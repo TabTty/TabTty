@@ -8,17 +8,19 @@ internal enum LogAppendFailure { Access, Encoding, Character }
 
 internal readonly record struct LogAppendProblem(string Path, LogFileEncoding Encoding, LogAppendFailure Failure)
 {
-    internal string Expected => Encoding == LogFileEncoding.Utf8 ? "UTF-8" : "UTF-16 LE";
+    internal IOException Error(Func<LogAppendProblem, string>? describe, Exception? cause = null) =>
+        new(describe?.Invoke(this) ?? Diagnostic(), cause);
 
-    internal IOException Error(Func<LogAppendProblem, string>? describe, Exception? cause = null)
+    private string Diagnostic()
     {
+        string expected = Encoding == LogFileEncoding.Utf8 ? "UTF-8" : "UTF-16 LE";
         string reason = Failure switch
         {
             LogAppendFailure.Access => "Cannot inspect the log. Check read and write access.",
             LogAppendFailure.Encoding => "The signature is incompatible. Select the matching encoding or another filename.",
             _ => "Invalid or incomplete character at the file boundary. Use another filename."
         };
-        return new IOException(describe?.Invoke(this) ?? $"{Path} ({Expected}): {reason}", cause);
+        return $"{Path} ({expected}): {reason}";
     }
 }
 

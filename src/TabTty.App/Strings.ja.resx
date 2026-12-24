@@ -58,6 +58,8 @@
   <data name="LogAppendAccess" xml:space="preserve"><value>「{0}」に {1} で追記できるか確認できませんでした。読み書きの権限を確認するか、別のファイル名を選んでください。</value></data>
   <data name="LogAppendEncoding" xml:space="preserve"><value>「{0}」の先頭の識別情報が {1} と一致しません。ファイルに合う文字コードを選ぶか、別のファイル名を使ってください。</value></data>
   <data name="LogAppendCharacter" xml:space="preserve"><value>「{0}」の先頭または末尾に不正または不完全な {1} の文字があります。別のファイル名を選んでください。</value></data>
+  <data name="LogAppendUtf8" xml:space="preserve"><value>UTF-8</value></data>
+  <data name="LogAppendUtf16LE" xml:space="preserve"><value>UTF-16 LE</value></data>
   <data name="RecordingStartFailed" xml:space="preserve"><value>ログを開始できませんでした。{0}</value></data>
   <data name="SettingsVault" xml:space="preserve"><value>保存パス</value></data>
   <data name="SettingsMaintenance" xml:space="preserve"><value>メンテナンス</value></data>

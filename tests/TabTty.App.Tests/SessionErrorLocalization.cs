@@ -148,18 +148,27 @@ internal static partial class Program
                 : "The terminal returned invalid UTF-16 recording data or exceeded the output limit.";
             if (TerminalTab.RecordingFailureDetail(RecordingFailure.InvalidOutput) != invalid)
                 throw new IOException("Invalid native recording data lost its localized cause.");
-            foreach (var (failure, english, japanese) in new[]
+            foreach (var (encoding, label) in new[]
             {
-                (LogAppendFailure.Access, "read and write access", "読み書きの権限"),
-                (LogAppendFailure.Encoding, "matching encoding", "ファイルに合う文字コード"),
-                (LogAppendFailure.Character, "invalid or incomplete", "不正または不完全")
+                (LogFileEncoding.Utf8, "UTF-8"),
+                (LogFileEncoding.Utf16LE, "UTF-16 LE")
             })
             {
-                var problem = new LogAppendProblem("report.log", LogFileEncoding.Utf8, failure);
-                tab.ShowConnectionFailure(new RecordingStartException(TerminalTab.DescribeAppend(problem)), false);
-                ExpectSessionFailure(tab, language, "report.log");
-                ExpectSessionFailure(tab, language, "UTF-8");
-                ExpectSessionFailure(tab, language, language == "ja" ? japanese : english);
+                if (App.Text("LogAppend" + encoding) != label)
+                    throw new IOException($"Incorrect {language} append label for {encoding}.");
+                foreach (var (failure, english, japanese) in new[]
+                {
+                    (LogAppendFailure.Access, "read and write access", "読み書きの権限"),
+                    (LogAppendFailure.Encoding, "matching encoding", "ファイルに合う文字コード"),
+                    (LogAppendFailure.Character, "invalid or incomplete", "不正または不完全")
+                })
+                {
+                    var problem = new LogAppendProblem("report.log", encoding, failure);
+                    tab.ShowConnectionFailure(new RecordingStartException(TerminalTab.DescribeAppend(problem)), false);
+                    Expect("report.log");
+                    Expect(label);
+                    Expect(language == "ja" ? japanese : english);
+                }
             }
             var engineFailure = RecordingFailure.FromReceive(new NativeTerminalExecutionException(null));
             if (TerminalTab.RecordingFailureDetail(engineFailure) != App.Text("TerminalExecutionFailed"))
