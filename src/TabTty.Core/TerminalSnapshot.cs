@@ -59,7 +59,16 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         internal long PrecedingMarks(bool atCell) => atCell ? CellMarks : Marks;
     }
 
-    internal readonly record struct DisplayPosition(long Line, long Column, long Ordinal, bool AtCell, bool End);
+    internal readonly record struct DisplayPosition(long Line, long Column, long Ordinal, bool AtCell, bool End)
+    {
+        // At an exact boundary only an exclusive end belongs to the prefix.
+        internal bool Precedes(ReflowChange change)
+        {
+            if (Column != change.Start) return Column < change.Start;
+            long preceding = change.PrecedingMarks(AtCell);
+            return Ordinal < preceding || End && Ordinal == preceding;
+        }
+    }
 
     internal readonly record struct DisplayInterval(DisplayPosition First, DisplayPosition Last);
 
@@ -80,14 +89,12 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
             foreach (var change in Rows)
             {
                 if (change.Line != first.Line) continue;
-                if (change.Start < first.Column || change.Start == first.Column &&
-                    first.Ordinal >= change.PrecedingMarks(first.AtCell))
+                if (!first.Precedes(change))
                 {
                     destination = change.Destination;
                     continue;
                 }
-                if (change.Start > last.Column || change.Start == last.Column &&
-                    last.Ordinal <= change.PrecedingMarks(last.AtCell)) break;
+                if (last.Precedes(change)) break;
                 if (change.Destination == 0) return null;
                 if (change.Destination == destination) continue;
                 var cut = new DisplayPosition(first.Line, change.Start, change.Marks, false, true);
@@ -108,9 +115,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
             foreach (var change in Rows)
             {
                 if (change.Line != line) continue;
-                long preceding = change.PrecedingMarks(atCell);
-                if (change.Start > column || change.Start == column &&
-                    (ordinal < preceding || end && ordinal == preceding))
+                if (point.Precedes(change))
                 {
                     // During an undisplayed layout a later fragment may
                     // shift left over removed cells. Its new start bounds
@@ -872,8 +877,18 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         if ((uint)offset > (uint)previous[row].Length) return null;
         // Height-only resizes and alternate-page clipping preserve row IDs.
         // A removed row cannot be replaced by another at the same column.
-        if (Layout == previous.Layout && (Layout != null || IsAlternateScreen) &&
-            !TryGetIndex(previous.rows[row].Id, out _)) return null;
+        if (Layout == previous.Layout && (Layout != null || IsAlternateScreen))
+        {
+            if (!TryGetIndex(previous.rows[row].Id, out int outgoing)) return null;
+            // Clearing a soft wrap above this row can change its logical ID
+            // without changing the hard break between these physical rows.
+            if (beforeBreak)
+            {
+                if (outgoing + 1 >= TextRowCount || IsSoftWrapped(outgoing) ||
+                    rows[outgoing + 1].Id != previous.rows[row + 1].Id) return null;
+                return (outgoing, this[outgoing].Length);
+            }
+        }
         var lookup = LogicalIndices;
         int source = row;
         long oldLine = previous.rows[source].LogicalId;
