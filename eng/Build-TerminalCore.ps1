@@ -29,10 +29,16 @@ $savedRustFlags = $env:RUSTFLAGS
 try {
     # A developer shell already supplies these. Discover them for ordinary dotnet builds.
     if (-not $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER -and -not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
-        $visualStudio = Join-Path $env:ProgramFiles 'Microsoft Visual Studio'
-        $toolset = Get-ChildItem -Path "$visualStudio/*/*/VC/Tools/MSVC/*" -Directory -ErrorAction SilentlyContinue |
-            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'bin/Hostx64/x64/link.exe') } |
-            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+        # Standalone Build Tools can install under Program Files (x86).
+        $toolset = $null
+        foreach ($root in $env:ProgramFiles, ${env:ProgramFiles(x86)}) {
+            if (!$root) { continue }
+            $visualStudio = Join-Path $root 'Microsoft Visual Studio'
+            $toolset = Get-ChildItem -Path "$visualStudio/*/*/VC/Tools/MSVC/*" -Directory -ErrorAction SilentlyContinue |
+                Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'bin/Hostx64/x64/link.exe') } |
+                Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+            if ($toolset) { break }
+        }
         if (-not $toolset) { throw 'MSVC x64 linker was not found. Run from a Visual Studio x64 developer shell.' }
         $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = Join-Path $toolset.FullName 'bin/Hostx64/x64/link.exe'
         $msvcLib = Join-Path $toolset.FullName 'lib/x64'
@@ -64,8 +70,19 @@ try {
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     Copy-Item -LiteralPath $library -Destination $OutputDirectory
     Copy-Item -LiteralPath (Join-Path $crate 'Unicode-Data-LICENSE.txt') -Destination $OutputDirectory
-    foreach ($license in @('LICENSE-MIT', 'LICENSE-APACHE', 'COPYRIGHT')) {
-        Copy-Item -LiteralPath (Join-Path $sysroot "share/doc/rust/$license") -Destination (Join-Path $OutputDirectory "Rust-$license.txt")
+    # Copy the toolchain's original notices byte for byte. Some distributions
+    # split licenses into a subdirectory and ship library-specific HTML.
+    $rustDocs = Join-Path $sysroot 'share/doc/rust'
+    $notices = [ordered]@{
+        'LICENSE-MIT' = @('LICENSE-MIT', 'licenses/MIT.txt')
+        'LICENSE-APACHE' = @('LICENSE-APACHE', 'licenses/Apache-2.0.txt')
+        'COPYRIGHT' = @('COPYRIGHT-library.html', 'COPYRIGHT', 'COPYRIGHT.html')
+    }
+    foreach ($license in $notices.Keys) {
+        $source = $notices[$license] | ForEach-Object { Join-Path $rustDocs $_ } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (!$source) { throw "Missing Rust $license notice in $rustDocs." }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $OutputDirectory "Rust-$license.txt")
     }
     [ordered]@{
         target = $target
