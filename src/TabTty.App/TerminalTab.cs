@@ -1588,16 +1588,19 @@ internal sealed partial class TerminalTab : UserControl
     private void Render(IReadOnlyList<string> rows)
     {
         UpdateStatusText();
-        bool wasAlternate = snapshot?.IsAlternateScreen == true;
         TerminalSnapshot? updated = rows as TerminalSnapshot;
-        foreach (var pane in panes.Values)
-            pane.CurrentMatch = snapshot is { } old && pane.CurrentMatch is { } match ? updated?.MapMatchFrom(old, match) : null;
-        if (snapshot is { } previous && updated is not null)
+        bool changedScreen = true;
+        if (snapshot is { } previous && updated is not null && updated.IsSameScreen(previous))
+        {
+            changedScreen = false;
+            foreach (var pane in panes.Values)
+                pane.CurrentMatch = pane.CurrentMatch is { } match ? updated.MapMatchFrom(previous, match) : null;
             SetSearchMatches(searchMatches.Select(match => updated.MapMatchFrom(previous, match))
                 .OfType<TerminalMatch>().ToArray());
-        if (snapshot is { } prior && updated is not null && searchBar.Visibility == Visibility.Visible &&
-            !updated.HasSameHighlightText(prior))
-            ScheduleSearchRefresh();
+            if (searchBar.Visibility == Visibility.Visible && !updated.HasSameHighlightText(previous))
+                ScheduleSearchRefresh();
+        }
+        else ClearSearchResults();
         snapshot = updated;
         if (resizeNeedsSnapshot && ReflectsCommittedLayout(updated)) resizeNeedsSnapshot = false;
         foreach (var (surface, pane) in panes)
@@ -1610,16 +1613,7 @@ internal sealed partial class TerminalTab : UserControl
         UpdateMouseRouting();
         if (searchBar.Visibility == Visibility.Visible)
         {
-            if (snapshot?.IsAlternateScreen == true)
-            {
-                searchWork?.Cancel();
-                CancelSearchMoves();
-                SetSearchStatus("SearchNormalScreen");
-            }
-            else if (wasAlternate)
-            {
-                SetSearchStatus(null);
-            }
+            if (changedScreen) _ = UpdateSearchResultsAsync();
             UpdateSearchButtons();
         }
     }
@@ -1660,10 +1654,8 @@ internal sealed partial class TerminalTab : UserControl
     {
         searchRefreshTimer.Stop();
         searchWork?.Cancel();
-        CancelSearchMoves();
         searchBar.Visibility = Visibility.Collapsed;
-        foreach (var pane in panes.Values) pane.CurrentMatch = null;
-        SetSearchMatches([]);
+        ClearSearchResults();
         foreach (var pane in panes.Keys) pane.SetSearch(null, [], scroll: false);
         output.Focus();
     }
@@ -1759,11 +1751,16 @@ internal sealed partial class TerminalTab : UserControl
         }
     }
 
-    private async Task RefreshSearchAsync()
+    private void ClearSearchResults()
     {
         CancelSearchMoves();
         foreach (var pane in panes.Values) pane.CurrentMatch = null;
         SetSearchMatches([]);
+    }
+
+    private async Task RefreshSearchAsync()
+    {
+        ClearSearchResults();
         foreach (var pane in panes.Keys) pane.SetSearch(null, [], scroll: false);
         UpdateSearchButtons();
         if (searchBar.Visibility == Visibility.Visible) await UpdateSearchResultsAsync();

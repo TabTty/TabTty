@@ -255,6 +255,12 @@ and releases the retained results immediately. Discard late results from either
 operation. Each cancelled operation retains its worker slot and temporary
 workspace until its work finishes. Moving a tab preserves its search state.
 
+When the tab [displays a new session after reconnect](broadcast-and-split-views.md#shared-grid-and-independent-views),
+keep the query and case option. Clear each pane's current match and
+discard pending moves and late results from the previous session.
+If search is open, refresh the highlights and count on the new content
+without moving any pane to a match.
+
 Next and Previous use a bounded directional search. As soon as the nearest
 match in the requested direction is certain, reveal and outline it in the
 invoking pane, even while the count is pending. Before wrapping, rule

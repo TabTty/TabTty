@@ -416,6 +416,7 @@ internal static partial class Program
 
         internal async Task FailReconnectAsync(bool restoreEarly = false, bool failValidation = false)
         {
+            var selection = SelectReadyText();
             await BeginHiddenDisconnectAsync();
             var first = restoreEarly ? RestoreAsync() : null;
             await FinishFinalCaptureAsync(first);
@@ -428,6 +429,7 @@ internal static partial class Program
                 failValidation && !tab.ConnectionStatus.Contains("Channel closed during startup."))
                 throw new InvalidOperationException("The failed reconnect lost its warning.");
             CheckLastLine(await (first ?? RestoreAsync()));
+            selection.CheckMatch("ady");
             if (tab.AiSession is not null || ((App)Application.Current).Ai.ShareUnavailable(tab) is null)
                 throw new InvalidOperationException("The failed reconnect exposed a different session from the retained screen.");
         }
@@ -481,9 +483,19 @@ internal static partial class Program
 
         internal async Task ReconnectWhileHiddenAsync()
         {
+            var selection = SelectReadyText();
             await BeginHiddenDisconnectAsync();
             await FinishFinalCaptureAsync();
             await ConnectHiddenAndRestoreAsync();
+            selection.CheckRetired(survivingPrefix: "");
+        }
+
+        private SelectionCheck SelectReadyText()
+        {
+            pane.AutomationSelect(new(0, 2, 0, 5));
+            var selection = new SelectionCheck(pane);
+            selection.CheckMatch("ady");
+            return selection;
         }
 
         private async Task ConnectHiddenAndRestoreAsync()

@@ -126,6 +126,9 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     private readonly ResourceReservation? memory;
     private readonly Dictionary<long, int>? indices;
     private Dictionary<long, int>? logicalIndices;
+    private readonly object terminalIdentity;
+    internal bool IsSameScreen(TerminalSnapshot previous) =>
+        terminalIdentity == previous.terminalIdentity && IsAlternateScreen == previous.IsAlternateScreen;
     public bool IsAlternateScreen { get; }
     internal long LayoutEpoch { get; init; }
     internal DisplayLayout? Layout { get; init; }
@@ -487,7 +490,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     internal bool HasSameHighlightText(TerminalSnapshot previous)
     {
         if (ReferenceEquals(this, previous)) return true;
-        if (IsAlternateScreen != previous.IsAlternateScreen || Count != previous.Count) return false;
+        if (!IsSameScreen(previous) || Count != previous.Count) return false;
         // New output normally changes the tail. Shared row text makes unchanged rows cheap to compare.
         for (int index = Count - 1; index >= 0; index--)
         {
@@ -501,8 +504,9 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     internal TerminalSnapshot(Row[] rows, bool isAlternateScreen, int cursorRow, int cursorColumn, int columns,
         int screenRows, int screenStartRow, bool cursorVisible, TerminalCursorShape cursorShape, bool cursorBlink,
         TerminalMouseMode mouse, ResourceQuota? budget = null, ResourceReservation? admittedCopies = null,
-        TerminalSnapshot? previous = null)
+        TerminalSnapshot? previous = null, object? terminalIdentity = null)
     {
+        this.terminalIdentity = terminalIdentity ?? new();
         long charge = rows.LongLength * 256 + 256;
         memory = admittedCopies?.Separate(charge) ?? budget?.Reserve(charge);
         this.rows = rows;
@@ -726,7 +730,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     internal AnchoredRange? MapNavigationRangeFrom(TerminalSnapshot previous, AnchoredRange range)
     {
         var match = range.Match;
-        if (IsAlternateScreen != previous.IsAlternateScreen || !previous.ContainsRange(match) ||
+        if (!IsSameScreen(previous) || !previous.ContainsRange(match) ||
             match.EndRow >= previous.TextRowCount) return null;
         bool caret = match.StartRow == match.EndRow && match.StartOffset == match.EndOffset;
         return MapByPosition(previous, range, caret) ??
@@ -1072,7 +1076,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
 
     public int MapViewportRowFrom(TerminalSnapshot previous, int row)
     {
-        if (previous.IsAlternateScreen != IsAlternateScreen || Count == 0) return 0;
+        if (!IsSameScreen(previous) || Count == 0) return 0;
         if (row < 0 || row >= previous.Count) return 0;
         if (Columns == previous.Columns && TryGetIndex(previous.rows[row].Id, out int index)) return index;
         var affinity = previous.AffinityAt(row, 0, end: false);
@@ -1350,7 +1354,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
 
     private (int Row, int Offset)? CollapsePosition(TerminalSnapshot previous, TerminalMatch lost)
     {
-        if (IsAlternateScreen != previous.IsAlternateScreen || !previous.ContainsRange(lost)) return null;
+        if (!IsSameScreen(previous) || !previous.ContainsRange(lost)) return null;
         var first = previous.rows[lost.StartRow];
         int index = first.ElementIndex(lost.StartOffset);
         bool hasText = lost.StartRow != lost.EndRow || lost.StartOffset < lost.EndOffset;

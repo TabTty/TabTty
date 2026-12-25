@@ -232,7 +232,11 @@ even if its position is unchanged. Invalidate the entire selection if any
 selected cell was removed, even when both endpoints survive and the same
 text is retyped. Do not join the surviving endpoints around replacement
 text in a retained UI Automation range. Collapse an evicted range to a
-surviving boundary.
+surviving boundary within the same terminal model.
+
+Input IDs are local to a terminal model. When a pane switches
+to a [new terminal session](terminal-and-encodings.md#presentation-and-accessibility),
+no input from the old model survives, even if the IDs match.
 
 When an edit removes the start of a held range, prefer the current end of
 the last surviving input before that start. For example, on separate lines

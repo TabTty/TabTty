@@ -17,6 +17,8 @@ internal static partial class Program
         }
 
         Run(CopyAndAutomationExcludePaintOnlyRows);
+        Run(HeldRangesRestartAtTheNewTerminal);
+        Run(NewTerminalDropsSelectionAndDrag);
         Run(PageEndpointsFollowRetainedRows);
         Run(PagesUseWholeRowsAcrossSoftWraps);
         Run(TextProviderNavigatesEmptyWrapContinuations);
@@ -193,6 +195,57 @@ internal static partial class Program
     {
         var (surface, provider) = LayoutTextProvider(terminal);
         return (surface, provider, provider.GetSelection().Single());
+    }
+
+    private static void HeldRangesRestartAtTheNewTerminal()
+    {
+        WithTerminal(4, 3, previous =>
+        {
+            previous.Receive(TerminalReceiveSource.Data, "ABCDEFGHI"u8);
+            var (surface, provider) = LayoutTextProvider(previous);
+            var held = provider.DocumentRange.FindText("I", false, false)!;
+            var clone = held.Clone();
+            WithTerminal(4, 3, current =>
+            {
+                current.Receive(TerminalReceiveSource.Data, "XYZ"u8);
+                surface.UpdateSnapshotPosition(current.GetRows());
+                foreach (var range in new[] { held, clone })
+                {
+                    if (range.GetText(-1) != "" ||
+                        range.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, 1) != 1 ||
+                        range.GetText(-1) != "X")
+                        throw new InvalidOperationException("A held range skipped the first character of the new terminal.");
+                }
+            });
+        });
+    }
+
+    private static void NewTerminalDropsSelectionAndDrag()
+    {
+        foreach (string page in new[] { "", "\x1b[?47h" })
+        foreach (bool extended in new[] { true, false })
+        WithTerminal(4, 3, previous =>
+        {
+            var text = Encoding.UTF8.GetBytes(page + "ABCDEFGHI");
+            previous.Receive(TerminalReceiveSource.Data, text);
+            var (surface, provider) = LayoutTextProvider(previous);
+            surface.BeginSelectionDrag(PointAtTextBoundary(surface, 1, 1));
+            if (extended)
+            {
+                surface.ExtendSelectionDrag(PointAtTextBoundary(surface, 1, 2));
+                CheckDragSelection(surface, provider, "F");
+            }
+            var held = provider.DocumentRange.FindText("F", false, false)!;
+            WithTerminal(4, 3, current =>
+            {
+                current.Receive(TerminalReceiveSource.Data, text);
+                surface.UpdateSnapshotPosition(current.GetRows());
+                if (surface.ExtendSelectionDrag(PointAtTextBoundary(surface, 1, 3)))
+                    throw new InvalidOperationException("A drag continued on a new terminal with identical text.");
+                CheckDragSelection(surface, provider, null);
+                Equal(held.GetText(-1), "");
+            });
+        });
     }
 
     private static void RetainedUnitsExcludeAppendedText()

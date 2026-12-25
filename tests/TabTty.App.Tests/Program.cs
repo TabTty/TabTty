@@ -3314,6 +3314,56 @@ internal static partial class Program
             if (CurrentRow(panes[0]) is not null || CurrentRow(panes[1]) is not null)
                 throw new InvalidOperationException("A pending move survived closing the search bar.");
 
+            await CheckSearchAfterReconnectAsync();
+
+            async Task CheckSearchAfterReconnectAsync()
+            {
+                panes[0].Scroller.ScrollToTop();
+                panes[1].ScrollToEnd();
+                panes[1].Scroller.ScrollToHorizontalOffset(80);
+                host.UpdateLayout();
+                double horizontal = panes[1].Scroller.HorizontalOffset;
+                if (horizontal == 0) throw new InvalidOperationException("The following pane must be scrolled horizontally.");
+                panes[0].Focus();
+                tab.ShowSearch();
+                var controls = ((Panel)query.Parent).Children;
+                var matchCase = controls.OfType<CheckBox>().Single();
+                var count = controls.OfType<TextBlock>().Single();
+                matchCase.IsChecked = true;
+                query.Text = "match";
+                Click(next);
+                await Until(() => count.Text == "3" && CurrentRow(panes[0]) == 55 && panes[0].VisibleRows().First > 0);
+
+                // Leave a navigation request queued until the new terminal is displayed.
+                var workers = TerminalHighlightView.Workers;
+                int held = 0;
+                try
+                {
+                    for (; held < 2; held++) await workers.WaitAsync(deadline.Token);
+                    Click(next);
+                    WithTerminal(80, 24, replacement =>
+                    {
+                        var lines = Enumerable.Range(0, 100).Select(i => i is 55 or 59 ? "match" : i == 90 ? "Match" : "row");
+                        replacement.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(string.Join("\r\n", lines)));
+                        render.Invoke(tab, [replacement.GetRows()]);
+                    });
+                }
+                finally { if (held > 0) workers.Release(held); }
+
+                await Until(() => count.Text == "2");
+                await host.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+                if (query.Text != "match" || matchCase.IsChecked != true)
+                    throw new InvalidOperationException("Reconnect lost the query or case option.");
+                if (panes.Any(p => CurrentRow(p) != null))
+                    throw new InvalidOperationException("A match or pending search move survived reconnect.");
+                if (panes[0].VisibleRows().First != 0 || panes[1].VisibleRows().End != 100 ||
+                    panes[1].Scroller.HorizontalOffset != horizontal)
+                    throw new InvalidOperationException("Reconnect misplaced the browsing or following pane.");
+                Click(next);
+                await Until(() => CurrentRow(panes[0]) == 55);
+                Click(close);
+            }
+
             var terminal = new TerminalOutput(columns: 80, retainedRowLimit: 100, screenRows: 24);
             try
             {

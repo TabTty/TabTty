@@ -534,6 +534,15 @@ Expose UIA Text/TextRange selection, caret, visible ranges, and retained text
 with stable content anchors and ordinary logical boundary positions. Alternate
 mode exposes only its active content.
 
+When a pane [switches to a new session on reconnect](broadcast-and-split-views.md#shared-grid-and-independent-views),
+clear the old selection, end any selection drag and collapse previously
+held UIA ranges to the start of the new document.
+
+For example, on a four-column normal screen, write `ABCDEFGHI` and hold
+a UIA range on `I`. If the new session first displays `XYZ` in the same
+pane, the held range is empty immediately before `X`. Expanding it to
+one character returns `X`.
+
 If an edit removes the start of a held range, [collapse the range](native-terminal-core.md)
 at the current end of the preceding surviving input, skipping unwritten
 gaps. For edits within a surviving logical line, search only that line.

@@ -49,6 +49,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     private readonly CoreHandle handle;
     private readonly ResourceQuota quota;
     private readonly ResourceReservation memory;
+    // Element IDs are local to this terminal. A snapshot can outlive the core.
+    private readonly object terminalIdentity = new();
     private readonly WeakReference<TerminalSnapshot?> cachedSnapshot = new(null);
     private readonly WeakReference<TerminalSnapshot.DisplayLayout?> layout = new(null);
     private readonly WeakReference<TerminalSnapshot.ReflowPath?> path = new(null);
@@ -825,7 +827,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 snapshot.CursorColumn, snapshot.Columns, snapshot.ScreenRows, snapshot.ScreenStart,
                 (snapshot.Flags & 1) != 0, (TerminalCursorShape)snapshot.CursorShape,
                 (snapshot.Flags & 2) != 0, DecodeMouseMode(snapshot.MouseTracking, snapshot.MouseGeneration),
-                admittedCopies: copies, previous: previousSnapshot)
+                admittedCopies: copies, previous: previousSnapshot, terminalIdentity: terminalIdentity)
             {
                 LayoutEpoch = LayoutEpoch,
                 Layout = current,

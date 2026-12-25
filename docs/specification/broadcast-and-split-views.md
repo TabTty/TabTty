@@ -416,6 +416,13 @@ sessions do not move their browsing panes. Live-following panes continue
 following output; panes browsing history keep their anchors on new output.
 Search navigation moves only the pane where it is invoked.
 
+When a successful reconnect displays the new session, show its first
+retained row in each pane that was browsing history. Panes following
+live output continue to follow the end of the new session's output.
+The usual horizontal scrolling rules still apply. Moving the tab keeps
+its panes on the same session. While the main pane retains the previous
+screen, including after a failed reconnect, it still shows the old session.
+
 Bind IME composition to its originating pane/session. Moving focus to another
 terminal pane, even within the same tab, cancels uncommitted composition and
 sends nothing. Tab switching/disconnect likewise cancel; menus/dialogs retain
