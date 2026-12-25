@@ -183,11 +183,26 @@ internal static partial class Program
     private static (TerminalSurface Surface, ITextProvider Provider) LayoutTextProvider(TerminalOutput terminal)
     {
         var (surface, provider) = CreateTextProvider(terminal.GetRows());
-        var size = new Size(TextProviderWidth, TextProviderHeight);
+        ArrangeTextViewport(surface, TextProviderHeight);
+        return (surface, provider);
+    }
+
+    private static (TerminalSurface Surface, ITextProvider Provider) LayoutPagedTextProvider(
+        TerminalOutput terminal, int retainedRows, int pageRows)
+    {
+        var (surface, provider) = LayoutTextProvider(terminal);
+        double rowHeight = surface.ExtentHeight / retainedRows;
+        // Leave a partial row so the page must count only whole rows.
+        ArrangeTextViewport(surface, rowHeight * (pageRows + 0.5));
+        return (surface, provider);
+    }
+
+    private static void ArrangeTextViewport(TerminalSurface surface, double height)
+    {
+        var size = new Size(TextProviderWidth, height);
         surface.Scroller.Measure(size);
         surface.Scroller.Arrange(new Rect(size));
         surface.Scroller.UpdateLayout();
-        return (surface, provider);
     }
 
     private static (TerminalSurface Surface, ITextProvider Provider, ITextRangeProvider Held)
@@ -2635,15 +2650,9 @@ internal static partial class Program
         {
             var lines = Enumerable.Range(1, 100).Select(row => $"R{row:D3}");
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Join("\r\n", lines)));
-            var (surface, provider) = LayoutTextProvider(terminal);
-            var frame = surface.Scroller;
-            double rowHeight = surface.ExtentHeight / 100;
-            var size = new Size(TextProviderWidth, rowHeight * 20.5);
-            frame.Measure(size);
-            frame.Arrange(new Rect(size));
-            frame.UpdateLayout();
+            var (surface, provider) = LayoutPagedTextProvider(terminal, retainedRows: 100, pageRows: 20);
             surface.ScrollToEnd();
-            frame.UpdateLayout();
+            surface.Scroller.UpdateLayout();
             if (surface.VisibleRows() != (80, 100))
                 throw new InvalidOperationException($"Expected rows 81–100 in view, got {surface.VisibleRows()}.");
 
@@ -2668,12 +2677,8 @@ internal static partial class Program
         WithTerminal(2, 2, terminal =>
         {
             terminal.Receive(TerminalReceiveSource.Data, "AABBCCDDE"u8);
-            var (surface, provider) = LayoutTextProvider(terminal);
+            var (surface, provider) = LayoutPagedTextProvider(terminal, retainedRows: 5, pageRows: 2);
             var frame = surface.Scroller;
-            var size = new Size(TextProviderWidth, surface.ExtentHeight / 5 * 2.5);
-            frame.Measure(size);
-            frame.Arrange(new Rect(size));
-            frame.UpdateLayout();
             frame.ScrollToTop();
             frame.UpdateLayout();
 
