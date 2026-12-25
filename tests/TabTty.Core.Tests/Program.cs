@@ -2643,6 +2643,12 @@ static async Task RecordingResumeDoesNotBackfillSplitUnits()
     server.Client.Shutdown(SocketShutdown.Send);
     while (await session.ReadOutputAsync(deadline.Token) is not null) { }
     string directory = Path.Combine(folder.Path, "Logs");
+    ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0000.raw.tttylog").Single()),
+        [0x41, 0xe3]);
+    ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0000.log").Single()),
+        Utf16LogBytes("A!![[FRG:hex=E3]]!!"));
+    ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0000.term.tttylog").Single()),
+        Utf16LogBytes("A"));
     ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0001.raw.tttylog").Single()),
         [0x82, 13, 10, 66]);
     ExpectBytes(await File.ReadAllBytesAsync(Directory.GetFiles(directory, "*_0001.log").Single()), Utf16LogBytes("!![[FRG:hex=82]]!!\r\nB"));

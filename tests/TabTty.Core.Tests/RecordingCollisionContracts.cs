@@ -22,6 +22,7 @@ internal static partial class RecordingCollisionContracts
     internal static async Task RunAsync()
     {
         await RecordingMatrixAsync();
+        await SplitUtf8AcrossRecordingPartsAsync();
         await LogEncodingAsync();
         await CancelledUtf8WriteAsync();
         await FullUtf8QueueAsync();

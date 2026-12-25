@@ -86,4 +86,80 @@ internal static partial class RecordingCollisionContracts
         }
         Console.WriteLine("PASS native bodies and complete files for eight selections in both log encodings");
     }
+
+    private static async Task SplitUtf8AcrossRecordingPartsAsync()
+    {
+        foreach (bool utf8 in new[] { false, true })
+        foreach (var selection in Selections())
+        {
+            if (selection == default) continue;
+            using var folder = new TemporaryDirectory();
+            var profile = WithLogEncoding(ConnectionProfile.CreateSerial("split", new("COM1"),
+                recordRaw: selection.Raw, recordText: selection.Text, recordTerminal: selection.Terminal), utf8);
+            string path = Path.Combine(folder.Path, "split.ttty");
+            await profile.SaveNewAsync(path);
+            using var model = new NativeTerminalCore(80, 5, 100, 1, new ResourceQuota(32 * 1024 * 1024));
+            model.RecordingRefused = failure => throw new InvalidOperationException(failure.Message);
+            uint flags = selection.Terminal ? NativeTerminalCore.TerminalRecording : 0;
+            uint formats = flags | (selection.Text ? NativeTerminalCore.TextRecording : 0)
+                | (selection.Raw ? NativeTerminalCore.RawRecording : 0);
+            var clock = new RecordingDateClock(DateTimeOffset.UtcNow);
+            var first = SessionRecording.Open(path, profile, timeProvider: clock);
+            await CheckPartAsync(first, 1, [0x41, 0xe3], [0x41, 0xe3], "A!![[FRG:hex=E3]]!!", "A");
+            model.RawSink = (_, _) => throw new InvalidOperationException("Raw was delivered while paused.");
+            if (!model.TryFeed(0, [0x81], 0, default))
+                throw new InvalidOperationException("The paused terminal rejected a UTF-8 continuation.");
+            await CheckPartAsync(first.OpenPart(2), 3, [0x82, 0xff], [0x82, 0xff],
+                "!![[FRG:hex=82]]!!!![[BAD:hex=FF]]!!", "あ\ufffd");
+            if (!model.TrySnapshot(out var rows) || rows![0] != "Aあ\ufffd")
+                throw new InvalidOperationException("A recording cutoff interrupted the UTF-8 decoder.");
+
+            async Task CheckPartAsync(SessionRecording writer, int owner, byte[] payload, byte[] expectedRaw,
+                string expectedText, string expectedTerminal)
+            {
+                var raw = new List<byte>();
+                var text = new List<byte>();
+                var terminal = new List<byte>();
+                // Observe Raw independently of the selection.
+                model.RawSink = (interval, bytes) =>
+                {
+                    if (!selection.Raw || interval != owner)
+                        throw new InvalidOperationException($"Unexpected Raw delivery for interval {interval}.");
+                    raw.AddRange(bytes);
+                    writer.EnqueueRaw(bytes);
+                };
+                var sinks = new RecordingSinks
+                {
+                    Text = bytes => { text.AddRange(bytes); writer.Enqueue(RecordingFormat.Text, bytes); },
+                    Terminal = bytes => { terminal.AddRange(bytes); writer.Enqueue(RecordingFormat.Terminal, bytes); }
+                };
+                try
+                {
+                    model.BeginPart(formats, owner);
+                    if (!model.TryFeed(0, payload, flags, sinks) ||
+                        model.EndPart(formats, owner, owner + 1, false, sinks) != RecordingEnd.Applied)
+                        throw new InvalidOperationException($"Recording failed for interval {owner}.");
+                }
+                finally { await writer.FinishAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+                if (writer.Failure is { } failure) throw new InvalidOperationException(failure);
+                Bytes(raw.ToArray(), selection.Raw ? expectedRaw : []);
+                Bytes(text.ToArray(), selection.Text ? Encoding.Unicode.GetBytes(expectedText) : []);
+                Bytes(terminal.ToArray(), selection.Terminal ? Encoding.Unicode.GetBytes(expectedTerminal) : []);
+                CheckFiles(".raw.tttylog", selection.Raw, expectedRaw);
+                CheckFiles(".log", selection.Text, utf8 ? Encoding.UTF8.GetBytes(expectedText) :
+                    [0xff, 0xfe, .. Encoding.Unicode.GetBytes(expectedText)]);
+                CheckFiles(".term.tttylog", selection.Terminal, utf8 ? Encoding.UTF8.GetBytes(expectedTerminal) :
+                    [0xff, 0xfe, .. Encoding.Unicode.GetBytes(expectedTerminal)]);
+
+                void CheckFiles(string suffix, bool selected, byte[] expected)
+                {
+                    var files = Directory.GetFiles(folder.Path, "*" + suffix, SearchOption.AllDirectories);
+                    if (files.Length != (selected ? writer.PartNumber : 0))
+                        throw new InvalidOperationException($"Unexpected {suffix} files for {selection}, interval {owner}.");
+                    if (selected) CheckFile(files.Order(StringComparer.Ordinal).Last(), expected);
+                }
+            }
+        }
+        Console.WriteLine("PASS UTF-8 bytes across recording pauses at the adapter and in both parts for both encodings");
+    }
 }
