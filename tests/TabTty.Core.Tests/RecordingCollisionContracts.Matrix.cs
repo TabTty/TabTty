@@ -1,5 +1,4 @@
 using System.Text;
-using System.Text.Json.Nodes;
 using TabTty.Core;
 
 internal static partial class RecordingCollisionContracts
@@ -10,11 +9,9 @@ internal static partial class RecordingCollisionContracts
         foreach (var selection in Selections())
         {
             using var folder = new TemporaryDirectory();
-            var profile = ConnectionProfile.CreateSerial("matrix", new("COM1"), localEcho: true,
+            var initial = ConnectionProfile.CreateSerial("matrix", new("COM1"), localEcho: true,
                 recordRaw: selection.Raw, recordText: selection.Text, recordTerminal: selection.Terminal);
-            var json = JsonNode.Parse(profile.ToEditorJson())!;
-            json["logging"]!["encoding"] = utf8 ? "utf-8" : "utf-16le";
-            profile = profile.Edit(json.ToJsonString());
+            var profile = WithLogEncoding(initial, utf8);
             string path = Path.Combine(folder.Path, "matrix.ttty");
             await profile.SaveNewAsync(path);
             var writer = profile.RecordsOutput ? SessionRecording.Open(path, profile) : null;

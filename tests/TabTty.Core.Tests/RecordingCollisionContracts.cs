@@ -93,9 +93,7 @@ internal static partial class RecordingCollisionContracts
             string stem = $"saved-{utf8}-{policy}";
             string path = Path.Combine(directory.Path, stem);
             var initial = Profile(stem, policy);
-            var doc = JsonNode.Parse(initial.ToEditorJson())!;
-            if (utf8) doc["logging"]!["encoding"] = "utf-8";
-            var profile = initial.Edit(doc.ToJsonString());
+            var profile = utf8 ? WithLogEncoding(initial, utf8: true) : initial;
             string[] files = [path + ".log", path + ".term.tttylog"];
             if (policy == LogCollisionPolicy.Overwrite)
                 foreach (string file in files) File.WriteAllBytes(file, [42]);
@@ -131,10 +129,7 @@ internal static partial class RecordingCollisionContracts
             string file = stem + (terminal ? ".term.tttylog" : ".log");
             string sibling = stem + (terminal ? ".log" : ".term.tttylog");
             string raw = stem + ".raw.tttylog";
-            var initial = Profile("bounds", LogCollisionPolicy.Append);
-            var doc = JsonNode.Parse(initial.ToEditorJson())!;
-            doc["logging"]!["encoding"] = utf8 ? "utf-8" : "utf-16le";
-            var profile = initial.Edit(doc.ToJsonString());
+            var profile = WithLogEncoding(Profile("bounds", LogCollisionPolicy.Append), utf8);
             byte[][] invalid = [[0xff, 0xfe, 0, 0], [0, 0, 0xfe, 0xff], [0xfe, 0xff],
                 .. utf8 ? new byte[][] { [0xff, 0xfe], [0x80, 65], [65, 0xe3, 0x81], [0xc0, 0x80], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80] }
                         : new byte[][] { [65, 0], [0xef, 0xbb, 0xbf], [0xff, 0xfe, 65], [0xff, 0xfe, 0, 0xd8], [0xff, 0xfe, 0, 0xdc] }];
@@ -241,9 +236,7 @@ internal static partial class RecordingCollisionContracts
             string file = Path.Combine(directory, stem + suffix);
             string path = Path.Combine(directory, stem + ".ttty");
             var initial = Profile(serial ? prefix + "_<serial:7,4>" : prefix, LogCollisionPolicy.Append);
-            var doc = JsonNode.Parse(initial.ToEditorJson())!;
-            doc["logging"]!["encoding"] = utf8 ? "utf-8" : "utf-16le";
-            var profile = initial.Edit(doc.ToJsonString());
+            var profile = WithLogEncoding(initial, utf8);
             // A reader sharing only writes conflicts precisely with an existing read request.
             // Probe the retained handles while all three files are still newly created.
             var created = SessionRecording.Open(path, profile, token: token);
@@ -535,6 +528,16 @@ internal static partial class RecordingCollisionContracts
             [0xff, 0xfe, .. System.Text.Encoding.Unicode.GetBytes("ABCDEFGH\r\nH\r\nQ")]);
     }
 
+    private static ConnectionProfile WithLogEncoding(ConnectionProfile profile, bool utf8) =>
+        profile.Edit(ProfileJsonWithLogEncoding(profile, utf8));
+
+    private static string ProfileJsonWithLogEncoding(ConnectionProfile profile, bool utf8)
+    {
+        var json = JsonNode.Parse(profile.ToEditorJson())!;
+        json["logging"]!["encoding"] = utf8 ? "utf-8" : "utf-16le";
+        return json.ToJsonString();
+    }
+
     private static ConnectionProfile Profile(string stem, LogCollisionPolicy collision, int port = 23)
     {
         var initial = ConnectionProfile.CreateTelnet("Console", "127.0.0.1", port,
@@ -728,9 +731,7 @@ internal static partial class RecordingCollisionContracts
             await Receive("one\r\n"u8.ToArray());
             await session.PauseRecordingAsync(token);
             await Receive("paused\r\n"u8.ToArray());
-            var changed = JsonNode.Parse(append.ToEditorJson())!;
-            changed["logging"]!["encoding"] = "utf-8";
-            await File.WriteAllTextAsync(path, changed.ToJsonString(), token);
+            await File.WriteAllTextAsync(path, ProfileJsonWithLogEncoding(append, utf8: true), token);
             await session.ResumeRecordingAsync(token);
             await Receive("two\r\n"u8.ToArray());
 
@@ -832,9 +833,7 @@ internal static partial class RecordingCollisionContracts
             string text = Path.Combine(directory, stem + ".log");
             File.WriteAllBytes(text, "abc"u8.ToArray());
             var initial = Profile(stem, LogCollisionPolicy.Append);
-            var json = JsonNode.Parse(initial.ToEditorJson())!;
-            json["logging"]!["encoding"] = "utf-8";
-            await File.WriteAllTextAsync(path, json.ToJsonString(), token);
+            await File.WriteAllTextAsync(path, ProfileJsonWithLogEncoding(initial, utf8: true), token);
             var profile = await ConnectionProfile.LoadAsync(path, token);
             var wire = new RecordingFailureWire();
             var part = SessionRecording.Open(path, profile);

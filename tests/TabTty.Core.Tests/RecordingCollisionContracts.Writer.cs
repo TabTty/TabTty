@@ -1,5 +1,4 @@
 using System.Text;
-using System.Text.Json.Nodes;
 using TabTty.Core;
 
 internal static partial class RecordingCollisionContracts
@@ -49,12 +48,11 @@ internal static partial class RecordingCollisionContracts
         LogStep[] steps, (int Step, int Offset)? split, CancellationToken token,
         int columns = 80, int rows = 5, int retained = 100)
     {
-        var json = JsonNode.Parse(profile.ToEditorJson())!;
         foreach (string name in new[] { "utf-16le", "utf-8" })
         {
-            json["logging"]!["encoding"] = name;
-            await CheckEncodedExampleAsync(profile.Edit(json.ToJsonString()), $"{path}-{name}", steps,
-                split, token, columns, rows, retained, name == "utf-8" ? Encoding.UTF8 : Encoding.Unicode);
+            bool utf8 = name == "utf-8";
+            await CheckEncodedExampleAsync(WithLogEncoding(profile, utf8), $"{path}-{name}", steps,
+                split, token, columns, rows, retained, utf8 ? Encoding.UTF8 : Encoding.Unicode);
         }
     }
 
