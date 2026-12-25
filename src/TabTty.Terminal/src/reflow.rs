@@ -459,14 +459,13 @@ impl<'a> Builder<'a> {
             // otherwise survive. It cannot create a follower of a tab.
             let keeps_position = origin != CellOrigin::Ordinary || display_only || cell.anchors_reflow();
             if cell.width > 0 {
-                self.current.write(
-                    self.next,
-                    row.text(cell),
+                self.current.write(self.next, &GlyphWrite {
+                    text: row.text(cell),
                     width,
-                    cell.style(),
-                    cell.revision,
-                    cell.glyph_id,
-                )?;
+                    style: cell.style(),
+                    revision: cell.revision,
+                    glyph_id: cell.glyph_id,
+                })?;
                 if width == 2 {
                     let source = row.cells[column + 1];
                     let target = &mut self.current.cells[self.next + 1];
