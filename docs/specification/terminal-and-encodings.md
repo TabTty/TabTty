@@ -530,6 +530,19 @@ With `A` + U+FEFF + `BC`, verify that searching for B and a highlight rule
 matching B each highlight only the B cell. Its zero-based display column is 1
 and its UTF-16 start offset in the captured row text is 2.
 
+Show that row in two panes. Search for B without using Next or Previous.
+Once the count reaches one, send CR, EL 2 and the same text in a single
+update. The count stays at one and both panes still highlight only B.
+Close search and repeat the rewrite while a highlight rule matching B is
+being evaluated. Its result must highlight only B in both panes.
+
+On an 8-column, 3-row screen, repeat the rewrite with a blue background,
+ED 0 and SGR reset immediately after C in the same update. The two extra
+rows are for painting only. Rewrite the text again and reduce the height to
+one row before restoring it to three. Adding or removing these display-only
+rows preserves the search count and highlights on B. Check both completed
+and pending highlight rules.
+
 Expose UIA Text/TextRange selection, caret, visible ranges, and retained text
 with stable content anchors and ordinary logical boundary positions. Alternate
 mode exposes only its active content.

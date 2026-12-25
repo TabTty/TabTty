@@ -33,13 +33,16 @@ internal static partial class Program
         return result;
     }
 
-    private static IEnumerable<GlyphRun> Runs(Drawing drawing)
+    private static IEnumerable<T> Drawings<T>(Drawing drawing) where T : Drawing
     {
-        if (drawing is GlyphRunDrawing glyph) yield return glyph.GlyphRun;
+        if (drawing is T item) yield return item;
         if (drawing is DrawingGroup group)
             foreach (var child in group.Children)
-                foreach (var run in Runs(child)) yield return run;
+                foreach (var part in Drawings<T>(child)) yield return part;
     }
+
+    private static IEnumerable<GlyphRun> Runs(Drawing drawing) =>
+        Drawings<GlyphRunDrawing>(drawing).Select(glyph => glyph.GlyphRun);
 
     private static async Task CheckAsciiDrawing()
     {

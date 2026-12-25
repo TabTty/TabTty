@@ -1595,10 +1595,13 @@ internal sealed partial class TerminalTab : UserControl
             changedScreen = false;
             foreach (var pane in panes.Values)
                 pane.CurrentMatch = pane.CurrentMatch is { } match ? updated.MapMatchFrom(previous, match) : null;
-            SetSearchMatches(searchMatches.Select(match => updated.MapMatchFrom(previous, match))
-                .OfType<TerminalMatch>().ToArray());
+            // Shared matches use text offsets, which survive rewriting the same text with new input IDs.
             if (searchBar.Visibility == Visibility.Visible && !updated.HasSameHighlightText(previous))
+            {
+                SetSearchMatches(searchMatches.Select(match => updated.MapMatchFrom(previous, match))
+                    .OfType<TerminalMatch>().ToArray());
                 ScheduleSearchRefresh();
+            }
         }
         else ClearSearchResults();
         snapshot = updated;

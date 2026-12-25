@@ -8,7 +8,8 @@ namespace TabTty.App;
 
 internal sealed class TerminalHighlightView
 {
-    internal static SemaphoreSlim Workers { get; } = new(2);
+    internal const int WorkerLimit = 2;
+    internal static SemaphoreSlim Workers { get; } = new(WorkerLimit, WorkerLimit);
     private readonly Dictionary<TerminalSurface, (Action<bool> Viewport, Action Presentation)> surfaces = [];
     private readonly DispatcherTimer timer;
     private readonly TerminalHighlightState state;
@@ -222,7 +223,7 @@ internal sealed class TerminalHighlightView
                 finally { Workers.Release(); }
             }
             if (token.IsCancellationRequested || revision != evaluationRevision || snapshot is not { } latest) return;
-            var updated = ReferenceEquals(latest, captured) ? calculatedResults : Remap(latest, captured, calculatedResults);
+            var updated = latest.HasSameHighlightText(captured) ? calculatedResults : Remap(latest, captured, calculatedResults);
             var merged = cached.ToDictionary(line => line.Anchor.StartRow);
             foreach (LineResult line in updated)
                 if (InScope(line)) merged.TryAdd(line.Anchor.StartRow, line);

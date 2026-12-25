@@ -490,9 +490,10 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     internal bool HasSameHighlightText(TerminalSnapshot previous)
     {
         if (ReferenceEquals(this, previous)) return true;
-        if (!IsSameScreen(previous) || Count != previous.Count) return false;
+        if (!IsSameScreen(previous) || TextRowCount != previous.TextRowCount) return false;
+        // Trailing rows added only for background paint cannot change matches in the retained text.
         // New output normally changes the tail. Shared row text makes unchanged rows cheap to compare.
-        for (int index = Count - 1; index >= 0; index--)
+        for (int index = TextRowCount - 1; index >= 0; index--)
         {
             Row current = rows[index], old = previous.rows[index];
             if (current.Id != old.Id || current.SoftWrapToNext != old.SoftWrapToNext || current.Text != old.Text)

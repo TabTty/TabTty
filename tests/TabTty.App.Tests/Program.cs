@@ -3315,6 +3315,56 @@ internal static partial class Program
                 throw new InvalidOperationException("A pending move survived closing the search bar.");
 
             await CheckSearchAfterReconnectAsync();
+            await CheckSearchAfterIdenticalRewriteAsync();
+
+            async Task CheckSearchAfterIdenticalRewriteAsync()
+            {
+                var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 3);
+                try
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, "A\uFEFFBC"u8);
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    foreach (var pane in panes) pane.Scroller.ScrollToHorizontalOffset(0);
+                    tab.ShowSearch();
+                    query.Text = "B";
+                    var count = ((Panel)query.Parent).Children.OfType<TextBlock>().Single();
+                    await Until(() => count.Text == "1");
+                    CheckSharedHighlight();
+                    Action[] rewrites = [() => Rewrite(), () => Rewrite(blue: true), () => Rewrite(shrink: true)];
+                    foreach (var rewrite in rewrites)
+                    {
+                        rewrite();
+                        CheckSharedHighlight();
+                    }
+                    Click(close);
+                    await CheckRuleRewritesAsync(panes, rewrites, deadline.Token);
+
+                    void Rewrite(bool blue = false, bool shrink = false)
+                    {
+                        terminal.Receive(TerminalReceiveSource.Data, blue
+                            ? "\r\u001b[2KA\uFEFFBC\u001b[44m\u001b[J\u001b[0m"u8 : "\r\u001b[2KA\uFEFFBC"u8);
+                        if (shrink)
+                        {
+                            // Drop the two display-only rows before publishing the next snapshot.
+                            terminal.Resize(8, 1);
+                            terminal.Resize(8, 3);
+                        }
+                        var snapshot = terminal.GetRows();
+                        if (snapshot.Count != (blue ? 3 : 1) || snapshot.TextRowCount != 1 || snapshot[0] != "A\uFEFFBC")
+                            throw new InvalidOperationException($"Expected one text row and {(blue ? 2 : 0)} display-only rows, " +
+                                $"got {snapshot.TextRowCount} text rows out of {snapshot.Count}.");
+                        render.Invoke(tab, [snapshot]);
+                    }
+
+                    void CheckSharedHighlight()
+                    {
+                        if (count.Text != "1" || panes.Any(pane => CurrentRow(pane) != null))
+                            throw new InvalidOperationException("Expected one match without moving either pane to it.");
+                        CheckBBackground(panes, Color.FromRgb(255, 213, 79));
+                    }
+                }
+                finally { terminal.ReleaseNativeState(); }
+            }
 
             async Task CheckSearchAfterReconnectAsync()
             {
@@ -3335,11 +3385,8 @@ internal static partial class Program
                 await Until(() => count.Text == "3" && CurrentRow(panes[0]) == 55 && panes[0].VisibleRows().First > 0);
 
                 // Leave a navigation request queued until the new terminal is displayed.
-                var workers = TerminalHighlightView.Workers;
-                int held = 0;
-                try
+                await WithSearchWorkersHeldAsync(deadline.Token, () =>
                 {
-                    for (; held < 2; held++) await workers.WaitAsync(deadline.Token);
                     Click(next);
                     WithTerminal(80, 24, replacement =>
                     {
@@ -3347,8 +3394,7 @@ internal static partial class Program
                         replacement.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(string.Join("\r\n", lines)));
                         render.Invoke(tab, [replacement.GetRows()]);
                     });
-                }
-                finally { if (held > 0) workers.Release(held); }
+                });
 
                 await Until(() => count.Text == "2");
                 await host.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
@@ -3477,6 +3523,91 @@ internal static partial class Program
         {
             await tab.ReleaseRemovedOutputAsync();
             host.Close();
+        }
+    }
+
+    private static async Task WithSearchWorkersHeldAsync(CancellationToken token, Action whileHeld,
+        Action? beforePublication = null)
+    {
+        var workers = TerminalHighlightView.Workers;
+        int held = 0;
+        try
+        {
+            for (; held < TerminalHighlightView.WorkerLimit; held++) await workers.WaitAsync(token);
+            whileHeld();
+            if (beforePublication is null) return;
+
+            // Wait for a queued operation to take a slot, then act before yielding the dispatcher.
+            do
+            {
+                await Task.Delay(15, token);
+                workers.Release();
+            } while (workers.Wait(0));
+            held--;
+            beforePublication();
+            await workers.WaitAsync(token);
+            held++;
+        }
+        finally { if (held > 0) workers.Release(held); }
+    }
+
+    private static async Task CheckRuleRewritesAsync(TerminalSurface[] panes, Action[] rewrites, CancellationToken token)
+    {
+        long baseline = ApplicationResources.SearchCache.Used;
+        var rules = new TerminalHighlightState();
+        var view = new TerminalHighlightView(panes[0].Dispatcher, rules);
+        try
+        {
+            foreach (var pane in panes) view.Attach(pane);
+            view.SetSnapshot(panes[0].Snapshot!);
+            foreach (var rewrite in rewrites)
+            {
+                var set = new HighlightSet(Guid.NewGuid(), "Rewrite", true,
+                    [new TerminalHighlightRule(Guid.NewGuid(), "B", "B", true, false, new(null, 0x00FF00, null, null))]);
+                await WithSearchWorkersHeldAsync(token, () => rules.SetRules(set), beforePublication: () => Show(rewrite));
+                CheckHighlight();
+            }
+            // Repeat with a completed rule. An added row needs its own evaluation.
+            foreach (var rewrite in rewrites)
+            {
+                Show(rewrite);
+                CheckHighlight();
+                if (view.CaptureAiRow(3) is not null)
+                    throw new InvalidOperationException("The removed or newly painted third row retained a stale highlight.");
+                if (panes[0].Snapshot!.Count == 3)
+                    while (view.CaptureAiRow(3) is not { Spans.Length: 0 }) await Task.Delay(15, token);
+            }
+        }
+        finally { view.Detach(); }
+        if (ApplicationResources.SearchCache.Used > baseline)
+            throw new InvalidOperationException("Rewritten rows retained highlight memory after detach.");
+
+        void Show(Action rewrite)
+        {
+            rewrite();
+            view.SetSnapshot(panes[0].Snapshot!);
+        }
+
+        void CheckHighlight()
+        {
+            if (view.CaptureAiRow(1) is not { } row || (row.Id, row.Revision) != panes[0].Snapshot!.DisplayIdentity(0) ||
+                row.Spans.Span is not [{ Start: 2, End: 3 }])
+                throw new InvalidOperationException("The rule lost B at UTF-16 offset 2 after an identical rewrite.");
+            CheckBBackground(panes, Colors.Lime);
+        }
+    }
+
+    private static void CheckBBackground(TerminalSurface[] panes, Color expected)
+    {
+        foreach (var pane in panes)
+        {
+            pane.UpdateLayout();
+            double width = (pane.DesiredSize.Width - 8) / pane.Snapshot!.Columns;
+            var cells = Drawings<GeometryDrawing>(SurfaceDrawing(pane))
+                .Where(drawing => drawing.Brush is SolidColorBrush brush && brush.Color == expected)
+                .Select(drawing => drawing.Bounds).ToArray();
+            if (cells is not [var cell] || Math.Abs(cell.Left - (4 + width)) > 0.1 || Math.Abs(cell.Width - width) > 0.1)
+                throw new InvalidOperationException($"Expected only B at column 1 to have background {expected}, got {cells.Length} rectangles.");
         }
     }
 
@@ -3832,23 +3963,16 @@ internal static partial class Program
             var quota = ApplicationResources.SearchCache;
             using (quota.Reserve(64L * 1024 * 1024 - quota.Used - 64))
             {
-                await TerminalHighlightView.Workers.WaitAsync(deadline.Token);
-                try
+                await WithSearchWorkersHeldAsync(deadline.Token, () =>
                 {
-                    await TerminalHighlightView.Workers.WaitAsync(deadline.Token);
-                    try
-                    {
-                        rules.Suspend([unrelated.Id]);
-                        if (CurrentRows() != count)
-                            throw new InvalidOperationException("An unrelated suspension discarded completed highlights.");
-                        terminal.Receive(TerminalReceiveSource.Data, "\u001b[1;1HX"u8);
-                        ShowSnapshot();
-                        if (surface.VisibleRows() != visible || CurrentRows() != count)
-                            throw new InvalidOperationException("An offscreen edit discarded completed highlights.");
-                    }
-                    finally { TerminalHighlightView.Workers.Release(); }
-                }
-                finally { TerminalHighlightView.Workers.Release(); }
+                    rules.Suspend([unrelated.Id]);
+                    if (CurrentRows() != count)
+                        throw new InvalidOperationException("An unrelated suspension discarded completed highlights.");
+                    terminal.Receive(TerminalReceiveSource.Data, "\u001b[1;1HX"u8);
+                    ShowSnapshot();
+                    if (surface.VisibleRows() != visible || CurrentRows() != count)
+                        throw new InvalidOperationException("An offscreen edit discarded completed highlights.");
+                });
 
                 terminal.Receive(TerminalReceiveSource.Data, "\u001b[32;6H!"u8);
                 ShowSnapshot();
