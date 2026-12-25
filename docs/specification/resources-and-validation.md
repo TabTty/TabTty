@@ -229,6 +229,22 @@ shared match ranges and their memory reservation. Each pane keeps its own
 current match. With no current match, Next starts at the beginning of the
 invoking pane's visible area and Previous starts at its end.
 
+Each pane's current match follows the original characters. If an edit
+removes those characters, clear the current match and its white outline
+even if the same text is retyped at the same position before the next
+display update. When the retained text is unchanged, keep the shared
+highlights and count.
+
+For example, show `B1 B2` in two panes on the normal screen. Search for
+`B` and use Next to outline the first B in one pane. Erase the line and
+write `B1 B2` again in a single update. Both panes still highlight both
+occurrences in yellow. The count stays at two and the outline disappears.
+With the entire line visible, Next selects the first B again.
+
+Now select the second B in the other pane. Redrawing that B in place
+without erasing it preserves both outlines. Erasing just the second B
+and retyping it clears only the second pane's outline.
+
 Use both the visible row and column for that initial search position. If a
 match fits horizontally, scroll the invoking pane only as far as needed to
 show the whole match. A fully visible match requires no horizontal movement.

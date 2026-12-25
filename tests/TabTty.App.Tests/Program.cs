@@ -3338,6 +3338,7 @@ internal static partial class Program
                     }
                     Click(close);
                     await CheckRuleRewritesAsync(panes, rewrites, deadline.Token);
+                    await CheckCurrentMatchAfterRewriteAsync(terminal);
 
                     void Rewrite(bool blue = false, bool shrink = false)
                     {
@@ -3360,10 +3361,56 @@ internal static partial class Program
                     {
                         if (count.Text != "1" || panes.Any(pane => CurrentRow(pane) != null))
                             throw new InvalidOperationException("Expected one match without moving either pane to it.");
-                        CheckBBackground(panes, Color.FromRgb(255, 213, 79));
+                        foreach (var pane in panes) CheckHighlightedCells(pane, Color.FromRgb(255, 213, 79), [1]);
                     }
                 }
                 finally { terminal.ReleaseNativeState(); }
+            }
+
+            async Task CheckCurrentMatchAfterRewriteAsync(TerminalOutput terminal)
+            {
+                RewriteLine();
+                panes[0].Focus();
+                tab.ShowSearch();
+                query.Text = "B";
+                var count = ((Panel)query.Parent).Children.OfType<TextBlock>().Single();
+                await Until(() => count.Text == "2");
+                Click(next);
+                await Until(() => CurrentRow(panes[0]) == 0);
+                CheckMatches(0, null);
+
+                RewriteLine();
+                CheckMatches(null, null);
+                Click(next);
+                await Until(() => CurrentRow(panes[0]) == 0);
+                CheckMatches(0, null);
+
+                panes[1].Focus();
+                Click(previous);
+                await Until(() => CurrentRow(panes[1]) == 0);
+                CheckMatches(0, 3);
+                // Redrawing the existing B retains its cell. Erasing it before retyping does not.
+                terminal.Receive(TerminalReceiveSource.Data, "\u001b[4GB"u8);
+                render.Invoke(tab, [terminal.GetRows()]);
+                CheckMatches(0, 3);
+                terminal.Receive(TerminalReceiveSource.Data, "\u001b[4G\u001b[XB"u8);
+                render.Invoke(tab, [terminal.GetRows()]);
+                CheckMatches(0, null);
+                Click(close);
+
+                void RewriteLine()
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, "\r\u001b[2KB1 B2"u8);
+                    render.Invoke(tab, [terminal.GetRows()]);
+                }
+
+                void CheckMatches(int? first, int? second)
+                {
+                    if (count.Text != "2") throw new InvalidOperationException("An identical rewrite changed the match count.");
+                    var yellow = Color.FromRgb(255, 213, 79);
+                    CheckHighlightedCells(panes[0], yellow, [0, 3], first);
+                    CheckHighlightedCells(panes[1], yellow, [0, 3], second);
+                }
             }
 
             async Task CheckSearchAfterReconnectAsync()
@@ -3418,6 +3465,9 @@ internal static partial class Program
                 terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(text));
                 var real = terminal.GetRows();
                 render.Invoke(tab, [real]);
+                // Finish WPF's focus scroll before positioning the pane for the first search.
+                panes[0].Focus();
+                await host.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
                 panes[0].Scroller.ScrollToTop();
                 panes[1].Scroller.ScrollToTop();
                 host.UpdateLayout();
@@ -3437,7 +3487,6 @@ internal static partial class Program
                 if (rectangles.Length != 4 || Math.Abs(rectangles[2] - clippedWidth) > 1)
                     throw new InvalidOperationException("The accessibility rectangle was not clipped to the visible half of a wide cell.");
 
-                panes[0].Focus();
                 tab.ShowSearch();
                 query.Text = "Q";
                 Click(next);
@@ -3593,22 +3642,26 @@ internal static partial class Program
             if (view.CaptureAiRow(1) is not { } row || (row.Id, row.Revision) != panes[0].Snapshot!.DisplayIdentity(0) ||
                 row.Spans.Span is not [{ Start: 2, End: 3 }])
                 throw new InvalidOperationException("The rule lost B at UTF-16 offset 2 after an identical rewrite.");
-            CheckBBackground(panes, Colors.Lime);
+            foreach (var pane in panes) CheckHighlightedCells(pane, Colors.Lime, [1]);
         }
     }
 
-    private static void CheckBBackground(TerminalSurface[] panes, Color expected)
+    private static void CheckHighlightedCells(TerminalSurface pane, Color expected, int[] columns, int? outlined = null)
     {
-        foreach (var pane in panes)
-        {
-            pane.UpdateLayout();
-            double width = (pane.DesiredSize.Width - 8) / pane.Snapshot!.Columns;
-            var cells = Drawings<GeometryDrawing>(SurfaceDrawing(pane))
-                .Where(drawing => drawing.Brush is SolidColorBrush brush && brush.Color == expected)
-                .Select(drawing => drawing.Bounds).ToArray();
-            if (cells is not [var cell] || Math.Abs(cell.Left - (4 + width)) > 0.1 || Math.Abs(cell.Width - width) > 0.1)
-                throw new InvalidOperationException($"Expected only B at column 1 to have background {expected}, got {cells.Length} rectangles.");
-        }
+        pane.UpdateLayout();
+        double width = (pane.DesiredSize.Width - 8) / pane.Snapshot!.Columns;
+        var drawings = Drawings<GeometryDrawing>(SurfaceDrawing(pane)).ToArray();
+        var cells = drawings.Where(item => item.Brush is SolidColorBrush brush && brush.Color == expected)
+            .Select(item => item.Geometry.Bounds).OrderBy(rect => rect.Left).ToArray();
+        if (cells.Length != columns.Length || cells.Where((cell, i) => !AtColumn(cell, columns[i])).Any())
+            throw new InvalidOperationException($"Expected background {expected} at columns {string.Join(", ", columns)}, got {cells.Length} rectangles.");
+        var outlines = drawings.Where(item => item.Pen?.Brush is SolidColorBrush brush && brush.Color == Colors.White)
+            .Select(item => item.Geometry.Bounds).ToArray();
+        if (outlined is int column ? outlines is not [var rect] || !AtColumn(rect, column) : outlines.Length != 0)
+            throw new InvalidOperationException($"Expected current match at {outlined?.ToString() ?? "no column"}, got {outlines.Length} outlines.");
+
+        bool AtColumn(Rect rect, int column) =>
+            Math.Abs(rect.Left - (4 + column * width)) <= 0.1 && Math.Abs(rect.Width - width) <= 0.1;
     }
 
     private static void TerminalSearchFloatsOverThePanes()
