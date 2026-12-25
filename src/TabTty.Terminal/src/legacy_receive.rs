@@ -117,53 +117,29 @@ pub(crate) struct DecodeInput<F> {
     pub recording: bool,
 }
 
-// Only the routing of ESC N and DEL depends on G2 here. ICU retains the
-// selected repertoire and the character set to restore after a single shift.
-#[derive(Clone, Copy, PartialEq)]
-enum G2 {
-    Unassigned,
-    Designated,
-    SingleShift,
-}
-
-pub struct Receiver {
-    encoding: LegacyEncoding,
-    shift_kana: bool,
-    kana: bool,
-    jis: Option<Converter>,
-    g2: G2,
-    // A control can interrupt a designation more than once. Whether its
-    // current prefix has been emitted is independent of Text eligibility.
-    prefix_emitted: bool,
+pub(crate) enum Receiver {
+    Jis(JisReceiver),
+    Units(UnitReceiver),
 }
 
 impl Receiver {
-    pub fn new(encoding: LegacyEncoding, shift_kana: bool) -> Self {
-        Self {
-            encoding,
-            shift_kana,
-            kana: false,
-            jis: None,
-            g2: G2::Unassigned,
-            prefix_emitted: false,
+    pub(crate) fn new(encoding: LegacyEncoding, shift_kana: bool) -> Self {
+        if encoding == JIS {
+            Self::Jis(JisReceiver::new(shift_kana))
+        } else {
+            Self::Units(UnitReceiver { encoding, shift_kana, kana: false })
         }
     }
 
     pub(crate) fn clone_state(&self) -> Result<Self, i32> {
-        let jis = self.jis.as_ref().map(Converter::clone_state).transpose()
-            .map_err(|_| ICU_RECEIVE_INITIALIZATION)?;
-        Ok(Self {
-            encoding: self.encoding,
-            shift_kana: self.shift_kana,
-            kana: self.kana,
-            jis,
-            g2: self.g2,
-            prefix_emitted: self.prefix_emitted,
-        })
+        match self {
+            Self::Jis(jis) => Ok(Self::Jis(jis.clone_state()?)),
+            Self::Units(units) => Ok(Self::Units(*units)),
+        }
     }
 
     pub(crate) fn requires_apartment(&self) -> bool {
-        self.encoding == JIS
+        matches!(self, Self::Jis(_))
     }
 
     pub(crate) fn with_pending<'a>(&'a mut self, pending: &'a mut SourceBytes) -> LegacyInput<'a> {
@@ -186,7 +162,7 @@ impl LegacyInput<'_> {
         // Only a terminal has a G0 set to restore. Let its parser handle
         // the ASCII return once, keeping the codec's scalar stream clean.
         self.decode_unit(batch, input, |event| match event {
-            Event::Codec(bytes) if bytes.raw() == b"\x1b(B" => Self::emit_vt_bytes(bytes, &mut emit),
+            Event::Codec(bytes) if bytes.raw() == b"\x1b(B" => emit_vt_bytes(bytes, &mut emit),
             _ => emit(event),
         })
     }
@@ -197,28 +173,52 @@ impl LegacyInput<'_> {
         input: DecodeInput<impl Fn() -> bool>,
         mut emit: impl FnMut(Event) -> Result<(), i32>,
     ) -> Result<(), i32> {
-        if self.codec.encoding == JIS {
-            self.jis_step(input, &mut emit)?;
-            // ICU can buffer an impossible lead in a double-byte repertoire.
-            // Resolve it in this step, before a cutoff or another source runs.
-            if matches!(self.pending.raw(), [0x20 | 0x80..=0xff]) {
-                self.convert_jis(SourceBytes::default(), false, &mut emit)?;
-            }
-            return Ok(());
+        match self.codec {
+            Receiver::Jis(jis) => jis.decode_unit(self.pending, input, &mut emit),
+            Receiver::Units(units) => units.decode_unit(self.pending, batch, input, &mut emit),
         }
+    }
+}
+
+fn emit_vt_bytes(
+    mut bytes: SourceBytes,
+    emit: &mut impl FnMut(Event) -> Result<(), i32>,
+) -> Result<(), i32> {
+    while bytes.len != 0 {
+        let value = Some(u32::from(bytes.data[0]));
+        emit(Event::Character(DecodedUnit { value, bytes: bytes.take_prefix(1) }))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct UnitReceiver {
+    encoding: LegacyEncoding,
+    shift_kana: bool,
+    kana: bool,
+}
+
+impl UnitReceiver {
+    fn decode_unit(
+        &mut self,
+        pending: &mut SourceBytes,
+        batch: &mut BatchConverter,
+        input: DecodeInput<impl Fn() -> bool>,
+        emit: &mut impl FnMut(Event) -> Result<(), i32>,
+    ) -> Result<(), i32> {
         let DecodeInput { byte, in_vt, recording } = input;
-        if self.pending.len != 0 {
-            let lead = self.pending.data[0];
-            if let Some(byte) = byte.filter(|&b| self.codec.encoding.accepts_continuation(lead, b)) {
-                self.pending.push(byte, recording);
-                if lead == 0x8f && self.codec.encoding == EUC_JP && self.pending.len == 2 {
+        if pending.len != 0 {
+            let lead = pending.data[0];
+            if let Some(byte) = byte.filter(|&b| self.encoding.accepts_continuation(lead, b)) {
+                pending.push(byte, recording);
+                if lead == 0x8f && self.encoding == EUC_JP && pending.len == 2 {
                     return Ok(());
                 }
-                let bytes = std::mem::take(self.pending);
-                let value = batch.decode_unit(self.codec.encoding, bytes.raw())?;
+                let bytes = std::mem::take(pending);
+                let value = batch.decode_unit(self.encoding, bytes.raw())?;
                 return emit(Event::Character(DecodedUnit { value, bytes }));
             }
-            let bytes = std::mem::take(self.pending);
+            let bytes = std::mem::take(pending);
             emit(Event::Character(DecodedUnit { value: None, bytes }))?;
         }
         let byte = match byte { None => return Ok(()), Some(byte) => byte };
@@ -226,51 +226,86 @@ impl LegacyInput<'_> {
         bytes.push(byte, recording);
         let value = if in_vt() {
             Some(byte.into())
-        } else if self.codec.encoding == LegacyEncoding::Windows(932) && self.codec.shift_kana && matches!(byte, 0x0e | 0x0f) {
-            self.codec.kana = byte == 0x0e;
+        } else if self.encoding == LegacyEncoding::Windows(932) && self.shift_kana && matches!(byte, 0x0e | 0x0f) {
+            self.kana = byte == 0x0e;
             return emit(Event::Codec(bytes));
-        } else if self.codec.encoding.starts_unit(byte) {
-            *self.pending = bytes;
+        } else if self.encoding.starts_unit(byte) {
+            *pending = bytes;
             return Ok(());
         } else if byte < 0x20 || byte == 0x7f {
             Some(byte.into())
         } else {
-            let mapped = if self.codec.kana && (0x21..=0x5f).contains(&byte) { byte + 0x80 } else { byte };
-            batch.decode_unit(self.codec.encoding, &[mapped])?
+            let mapped = if self.kana && (0x21..=0x5f).contains(&byte) { byte + 0x80 } else { byte };
+            batch.decode_unit(self.encoding, &[mapped])?
         };
         emit(Event::Character(DecodedUnit { value, bytes }))
     }
+}
 
-    fn emit_vt_bytes(
-        mut bytes: SourceBytes,
+// Only the routing of ESC N and DEL depends on G2 here. ICU retains the
+// selected repertoire and the character set to restore after a single shift.
+#[derive(Clone, Copy, PartialEq)]
+enum G2 {
+    Unassigned,
+    Designated,
+    SingleShift,
+}
+
+pub(crate) struct JisReceiver {
+    shift_kana: bool,
+    converter: Option<Converter>,
+    g2: G2,
+    // A control can interrupt a designation more than once. Whether its
+    // current prefix has been emitted is independent of Text eligibility.
+    prefix_emitted: bool,
+}
+
+impl JisReceiver {
+    fn new(shift_kana: bool) -> Self {
+        Self { shift_kana, converter: None, g2: G2::Unassigned, prefix_emitted: false }
+    }
+
+    fn clone_state(&self) -> Result<Self, i32> {
+        let converter = self.converter.as_ref().map(Converter::clone_state).transpose()
+            .map_err(|_| ICU_RECEIVE_INITIALIZATION)?;
+        Ok(Self { converter, ..*self })
+    }
+
+    fn decode_unit(
+        &mut self,
+        pending: &mut SourceBytes,
+        input: DecodeInput<impl Fn() -> bool>,
         emit: &mut impl FnMut(Event) -> Result<(), i32>,
     ) -> Result<(), i32> {
-        while bytes.len != 0 {
-            let value = Some(u32::from(bytes.data[0]));
-            emit(Event::Character(DecodedUnit { value, bytes: bytes.take_prefix(1) }))?;
+        self.step(pending, input, emit)?;
+        // ICU can buffer an impossible lead in a double-byte repertoire.
+        // Resolve it in this step, before a cutoff or another source runs.
+        if matches!(pending.raw(), [0x20 | 0x80..=0xff]) {
+            self.convert(pending, SourceBytes::default(), false, emit)?;
         }
         Ok(())
     }
 
-    fn jis_step(
+    fn step(
         &mut self,
+        pending: &mut SourceBytes,
         input: DecodeInput<impl Fn() -> bool>,
         emit: &mut impl FnMut(Event) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let DecodeInput { byte, in_vt, recording } = input;
-        let designation = self.pending.raw().first() == Some(&27);
+        let designation = pending.raw().first() == Some(&27);
         let byte = match byte {
             Some(byte) => byte,
             None => {
                 if designation {
-                    let prefix = std::mem::take(self.pending);
-                    if !self.codec.prefix_emitted {
+                    let prefix = std::mem::take(pending);
+                    if !self.prefix_emitted {
                         emit(Event::Fragment(prefix))?;
                     }
                 }
-                if self.codec.jis.is_some() {
-                    self.convert_jis(SourceBytes::default(), true, emit)?;
-                    self.codec.g2 = G2::Unassigned;
+                if self.converter.is_some() {
+                    self.convert(pending, SourceBytes::default(), true, emit)?;
+                    self.g2 = G2::Unassigned;
                 }
                 return Ok(());
             }
@@ -280,92 +315,90 @@ impl LegacyInput<'_> {
         if designation && !byte.is_ascii() {
             // A VT spelling is seven-bit. Hand the prefix back to the parser
             // and decode the offending byte with the current JIS repertoire.
-            Self::emit_vt_bytes(std::mem::take(self.pending), emit)?;
-            return self.convert_jis(current, false, emit);
+            emit_vt_bytes(std::mem::take(pending), emit)?;
+            return self.convert(pending, current, false, emit);
         }
         if designation && (0x20..=0x7e).contains(&byte) {
-            self.pending.push(byte, recording);
-            let raw = self.pending.raw();
+            pending.push(byte, recording);
+            let raw = pending.raw();
             if matches!(raw, [27, b'$' | b'(' | b'&' | b'.'] | [27, b'$', b'(']) {
-                self.codec.prefix_emitted = false;
+                self.prefix_emitted = false;
                 return Ok(());
             }
-            let bytes = std::mem::take(self.pending);
+            let bytes = std::mem::take(pending);
             // Only the designations accepted by the two Japanese converters
             // belong to ICU. The VT parser must see every other ESC intact.
             // SS2 without a G2 set remains an unsupported VT escape.
             let g2 = matches!(bytes.raw(), [27, b'.', b'A' | b'F']);
-            let ss2 = bytes.raw() == b"\x1bN" && self.codec.g2 != G2::Unassigned;
+            let ss2 = bytes.raw() == b"\x1bN" && self.g2 != G2::Unassigned;
             if g2 || ss2 || matches!(bytes.raw(),
                 [27, b'(', b'B' | b'H' | b'I' | b'J']
                 | [27, b'$', b'@' | b'A' | b'B']
                 | [27, b'$', b'(', b'C' | b'D']
                 | [27, b'&', b'@'])
             {
-                self.convert_jis(bytes, false, emit)?;
-                if g2 && self.codec.g2 == G2::Unassigned { self.codec.g2 = G2::Designated; }
-                if ss2 { self.codec.g2 = G2::SingleShift; }
+                self.convert(pending, bytes, false, emit)?;
+                if g2 && self.g2 == G2::Unassigned { self.g2 = G2::Designated; }
+                if ss2 { self.g2 = G2::SingleShift; }
                 return Ok(());
             }
-            return Self::emit_vt_bytes(bytes, emit);
+            return emit_vt_bytes(bytes, emit);
         }
         if designation {
             // C0 and DEL act immediately. Retain an interrupted designation for
             // interpretation, but never submit those prefix bytes a second time.
-            if !self.codec.prefix_emitted {
-                emit(Event::Fragment(*self.pending))?;
-                self.pending.skip_recorded();
-                self.codec.prefix_emitted = true;
+            if !self.prefix_emitted {
+                emit(Event::Fragment(*pending))?;
+                pending.skip_recorded();
+                self.prefix_emitted = true;
             }
-            if matches!(byte, 27 | 24 | 26) { *self.pending = SourceBytes::default(); }
-            if self.codec.shift_kana && matches!(byte, 14 | 15) {
-                let prefix = std::mem::take(self.pending);
-                let result = self.convert_jis(current, false, emit);
-                *self.pending = prefix;
-                return result;
+            if matches!(byte, 27 | 24 | 26) { *pending = SourceBytes::default(); }
+            if self.shift_kana && matches!(byte, 14 | 15) {
+                // The shift has its own bytes. Keep the unfinished ESC intact.
+                return self.convert(&mut SourceBytes::default(), current, false, emit);
             }
         }
-        if !designation && self.pending.len != 0 && (in_vt() || !(0x21..=0x7e).contains(&byte)) {
+        if !designation && pending.len != 0 && (in_vt() || !(0x21..=0x7e).contains(&byte)) {
             // Only a JIS graphic byte can complete a double-byte character.
             // Finish the lead alone before ICU can absorb an invalid trail.
-            self.convert_jis(SourceBytes::default(), false, emit)?;
+            self.convert(pending, SourceBytes::default(), false, emit)?;
         }
         // ESC may start a fresh designation even when it interrupts a CSI.
         if byte == 27 {
-            *self.pending = current;
-            self.codec.prefix_emitted = false;
+            *pending = current;
+            self.prefix_emitted = false;
             return Ok(());
         }
         // G2 has 96 positions. After SS2, 0x7f is its final graphic (Latin
         // small y with diaeresis in Latin-1), not a terminal DEL.
-        let g2_graphic = self.codec.g2 == G2::SingleShift && byte == 0x7f;
-        let kana_shift = self.codec.shift_kana && matches!(byte, 14 | 15);
+        let g2_graphic = self.g2 == G2::SingleShift && byte == 0x7f;
+        let kana_shift = self.shift_kana && matches!(byte, 14 | 15);
         if in_vt() || designation || byte.is_ascii_control() && !kana_shift && !g2_graphic {
             return emit(Event::Character(DecodedUnit { value: Some(byte.into()), bytes: current }));
         }
-        self.convert_jis(current, false, emit)
+        self.convert(pending, current, false, emit)
     }
 
-    fn convert_jis(
+    fn convert(
         &mut self,
+        pending: &mut SourceBytes,
         input: SourceBytes,
         flush: bool,
         emit: &mut impl FnMut(Event) -> Result<(), i32>,
     ) -> Result<(), i32> {
-        if self.codec.jis.is_none() {
-            let name = IcuEncoding::Jis.name(self.codec.shift_kana);
-            self.codec.jis = Some(open_receive_converter(name, false)?);
-        }
+        let converter = match &mut self.converter {
+            Some(converter) => converter,
+            slot @ None => slot.insert(open_receive_converter(IcuEncoding::Jis.name(self.shift_kana), false)?),
+        };
         let mut output = [0; 16];
         let mut offsets = [0; 16];
         let interrupt = !flush && input.len == 0;
         let raw = if interrupt { &[0][..] } else { input.raw() };
-        let (written, pending) = self.codec.jis.as_mut().unwrap()
-            .receive(raw, &mut output, &mut offsets, flush)?;
-        if input.len == 1 && self.codec.g2 == G2::SingleShift {
-            self.codec.g2 = G2::Designated;
+        let (written, buffered) = converter.receive(raw, &mut output, &mut offsets, flush)?;
+        if input.len == 1 && self.g2 == G2::SingleShift {
+            self.g2 = G2::Designated;
         }
-        let mut bytes = std::mem::take(self.pending);
+        let mut bytes = std::mem::take(pending);
         let prior = bytes.len;
         if prior == 0 {
             bytes = input;
@@ -377,7 +410,7 @@ impl LegacyInput<'_> {
         }
         // ICU offsets refer to the new slice. A buffered character can precede
         // a rejected continuation that ICU reprocesses as its own character.
-        let consumed = bytes.len.checked_sub(pending).ok_or(3)?;
+        let consumed = bytes.len.checked_sub(buffered).ok_or(3)?;
         let mut start = 0;
         let mut i = 0;
         for character in char::decode_utf16(output[..written].iter().copied()) {
@@ -395,8 +428,8 @@ impl LegacyInput<'_> {
         if consumed > start {
             emit(Event::Codec(bytes.take_prefix(consumed - start)))?;
         }
-        if pending != 0 {
-            *self.pending = bytes;
+        if buffered != 0 {
+            *pending = bytes;
         }
         Ok(())
     }
