@@ -47,6 +47,8 @@ internal static partial class Program
         Run(ShorteningRowsInvalidatesStaleSelectionEndpoints);
         Run(DraggingStopsWhenEitherBoundaryIsLost);
         Run(DragFromFormatOnlyRowSurvivesRefresh);
+        Run(DragFromAnEmptyRowTracksItsHardBreak);
+        Run(ReturningToTheDragStartDoesNotRestoreTheOriginalBreak);
         Run(DragFromPaintOnlyRowTracksTheOriginalTextEnd);
         Run(DragToPaintOnlyRowsExcludesTrailingMarks);
         Run(DragAcrossSoftWrapExcludesBoundaryMarks);
@@ -1370,6 +1372,82 @@ internal static partial class Program
             surface.SetSnapshot(terminal.GetRows());
             if (erase) Equal(provider.DocumentRange.GetText(-1), row == 0 ? "\nB" : "A\n\nBC");
             surface.ExtendSelectionDrag(PointAtTextBoundary(surface, targetRow, offset));
+            CheckDragSelection(surface, provider, expected);
+        });
+    }
+
+    private static void DragFromAnEmptyRowTracksItsHardBreak()
+    {
+        const string replace = "\x1b[2;1H\x1b[2K";
+        foreach (string page in new[] { "", "\x1b[?47h" })
+        foreach (string mark in new[] { "\ufeff", "" })
+        foreach (var (intermediate, edit, keepsBreak) in new[]
+        {
+            ("", replace + "WXYZQ", false),
+            (replace + "WXYZ", "Q", false),
+            ("", replace + "WXYZ", true),
+            (replace + "T", replace + "WXYZ", true),
+        })
+        WithTerminal(4, 3, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(page + "A\r\n" + mark + "\r\nBC"));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            surface.BeginSelectionDrag(PointAtRowStart(surface, 1));
+            if (intermediate.Length != 0)
+            {
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(intermediate));
+                surface.SetSnapshot(terminal.GetRows());
+            }
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(edit));
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(provider.DocumentRange.GetText(-1), keepsBreak ? "A\nWXYZ\nBC" : "A\nWXYZQC");
+            if (surface.ExtendSelectionDrag(PointAtTextBoundary(surface, 1, 4)) != keepsBreak)
+                throw new InvalidOperationException($"Unexpected drag state for alternate={page.Length != 0}, " +
+                    $"marks={mark.Length}, intermediate={intermediate.Length != 0}, keepsBreak={keepsBreak}.");
+            CheckDragSelection(surface, provider, keepsBreak ? "WXYZ" : null);
+        });
+    }
+
+    private static void ReturningToTheDragStartDoesNotRestoreTheOriginalBreak()
+    {
+        foreach (string page in new[] { "", "\x1b[?47h" })
+        foreach (string mark in new[] { "", "\ufeff" })
+        foreach (bool refresh in new[] { false, true })
+        foreach (var (initial, edit, expected) in new (string?, string, string?)[]
+        {
+            ("WX", "Q", "WXYZ"),
+            ("WX", "\x1b[2;1HU", null),
+            ("A\r\n", "Q", "WXYZ"),
+            ("A\r\n", "\x1b[2;1HU", null),
+            (null, "Q", null),
+            (null, "\x1b[2;1HU", "UXYZ"),
+        })
+        WithTerminal(4, 3, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(page + "A\r\n" + mark + "\r\nBC"));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var origin = PointAtRowStart(surface, 1);
+            surface.BeginSelectionDrag(origin);
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[2;1H\x1b[2KWXYZ"u8);
+            surface.SetSnapshot(terminal.GetRows());
+            surface.ExtendSelectionDrag(initial switch
+            {
+                "WX" => PointAtTextBoundary(surface, 1, 2),
+                null => new Point(origin.X + 1, origin.Y),
+                _ => PointAtRowStart(surface, 0)
+            });
+            CheckDragSelection(surface, provider, initial);
+            if (refresh) surface.SetSnapshot(terminal.GetRows());
+            if (!surface.ExtendSelectionDrag(origin))
+                throw new InvalidOperationException("The drag ended before returning to its start.");
+            CheckDragSelection(surface, provider, null);
+
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(edit));
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(provider.DocumentRange.GetText(-1), edit == "Q" ? "A\nWXYZQC" : "A\nUXYZ\nBC");
+            if (surface.ExtendSelectionDrag(PointAtTextBoundary(surface, 1, 4)) != (expected != null))
+                throw new InvalidOperationException($"Unexpected drag state after returning to the start, " +
+                    $"initial={initial?.Length}, refresh={refresh}, expected={expected}.");
             CheckDragSelection(surface, provider, expected);
         });
     }

@@ -38,7 +38,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
     private TerminalMatch? search;
     private IReadOnlyList<TerminalMatch> searchMatches = [];
     private IReadOnlyDictionary<int, ReadOnlyMemory<TerminalHighlightSpan>> highlights = new Dictionary<int, ReadOnlyMemory<TerminalHighlightSpan>>();
-    private PointerBoundary? dragStart;
+    private DragAnchor? dragStart;
     private bool connected;
     private bool mouseSnapshotCurrent = true;
     private bool sendMouseToHost = true;
@@ -855,15 +855,21 @@ internal sealed partial class TerminalSurface : FrameworkElement
             Row = row;
             (Leading, Trailing) = snapshot.TextBoundary(row, column);
         }
+
+        // Empty and format-only rows have just one pointer boundary.
+        public bool IsOnlyBoundary(TerminalSnapshot view) => Trailing == 0 && Leading == view[Row].Length;
     }
 
-    private static PointerBoundary? MapDragStart(
-        TerminalSnapshot previous, TerminalSnapshot current, PointerBoundary start,
+    private readonly record struct DragAnchor(PointerBoundary Start, TerminalMatch? FollowingBreak);
+
+    private static DragAnchor? MapDragStart(
+        TerminalSnapshot previous, TerminalSnapshot current, DragAnchor drag,
         TerminalMatch? before, TerminalMatch? after)
     {
-        PointerBoundary At(int row, int offset) =>
-            new(current, row, current.ColumnRange(row, 0, offset).End);
+        DragAnchor At(int row, int offset, TerminalMatch? followingBreak = null) =>
+            new(new(current, row, current.ColumnRange(row, 0, offset).End), followingBreak);
 
+        var (start, followingBreak) = drag;
         // The mapped selection verifies both ends, including a reverse drag.
         if (before is { } range)
         {
@@ -874,10 +880,24 @@ internal sealed partial class TerminalSurface : FrameworkElement
                 ? At(mapped.StartRow, mapped.StartOffset) : At(mapped.EndRow, mapped.EndOffset);
         }
 
-        // Before the first move there is no selected range. Track the
-        // boundary by its neighbouring glyphs, skipping format marks.
         int row = start.Row;
         if (row >= previous.TextRowCount) return null;
+        // A wrap can remove the original break without removing the row.
+        if (followingBreak is { } original)
+        {
+            followingBreak = current.MapMatchFrom(previous, original);
+            if (followingBreak is null) return null;
+        }
+        if (followingBreak is not null || start.IsOnlyBoundary(previous))
+        {
+            // Stay after format marks and before new text. Replacing
+            // either before a selection forms leaves the point intact.
+            return current.MapMatchFrom(previous, new(row, start.Leading, row, start.Leading)) is { } point
+                ? At(point.StartRow, point.StartOffset, followingBreak) : null;
+        }
+
+        // With no selection, track other boundaries by neighbouring
+        // glyphs, skipping format marks.
         TerminalMatch? Neighbour(int unit)
         {
             var (left, right) = previous.StoredSpanAt(row, unit);
@@ -887,11 +907,6 @@ internal sealed partial class TerminalSurface : FrameworkElement
             return At(left.EndRow, left.EndOffset);
         if (start.Leading < previous[row].Length && Neighbour(start.Leading) is { } right)
             return At(right.StartRow, right.StartOffset);
-        // Empty and format-only rows expose one pointer boundary. Anchor
-        // after any marks so erasing the first mark cannot cancel the drag.
-        if (start.Trailing == 0 && start.Leading == previous[row].Length &&
-            current.MapMatchFrom(previous, new(row, start.Leading, row, start.Leading)) is { } empty)
-            return At(empty.StartRow, empty.StartOffset);
         return null;
     }
 
@@ -907,7 +922,12 @@ internal sealed partial class TerminalSurface : FrameworkElement
 
     internal void BeginSelectionDrag(Point point)
     {
-        dragStart = SelectionBoundary(point);
+        var start = SelectionBoundary(point);
+        int row = start.Row;
+        TerminalMatch? followingBreak = row + 1 < snapshot!.TextRowCount && !snapshot.IsSoftWrapped(row) &&
+            start.IsOnlyBoundary(snapshot)
+            ? new(row, start.Leading, row + 1, 0) : null;
+        dragStart = new(start, followingBreak);
         SelectionAnchor = null;
         InvalidateVisual();
     }
@@ -930,10 +950,15 @@ internal sealed partial class TerminalSurface : FrameworkElement
 
     internal bool ExtendSelectionDrag(Point point)
     {
-        if (dragStart is not { } start || snapshot is not { Count: > 0 }) return false;
+        if (dragStart is not { } drag || snapshot is not { Count: > 0 }) return false;
+        var start = drag.Start;
         var end = SelectionBoundary(point);
         if ((end.Row, end.Leading).CompareTo((start.Row, start.Leading)) < 0) (start, end) = (end, start);
         AutomationSelect(snapshot.MouseSelection(start.Row, start.Leading, end.Row, end.Trailing));
+        // The pointer can return to the start before the next snapshot.
+        // Once a selection forms, the original break no longer anchors it.
+        if (Selection is not null && drag.FollowingBreak is not null)
+            dragStart = drag with { FollowingBreak = null };
         if (UIElementAutomationPeer.FromElement(this) is TerminalAutomationPeer automation) automation.SelectionChanged();
         return true;
     }

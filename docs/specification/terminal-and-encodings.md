@@ -491,11 +491,28 @@ scrolling, selection, and search navigation over the shared terminal model;
 query/case and temporary zoom remain tab-shared. See the
 [split-view contract](broadcast-and-split-views.md).
 
-Track a mouse drag across display updates, including the interval between
-pressing the button and moving the pointer. For example, press on a row
-containing only the zero-width format character U+FEFF. If only U+FEFF
-disappears before the first movement and the row and its line break
-remain, keep the drag active as on an empty row.
+Track a mouse drag across display updates from the moment the button is
+pressed. An empty row or a row containing only zero-width U+FEFF marks has
+a single pointer position. If the row ends in a hard break at the time of
+the press, track both the position and that break until the drag first
+selects a nonempty range. Small movements within the same boundary keep
+this tracking active. During that interval, erasing the marks or writing
+and replacing text leaves the position before the new text. Losing the
+break ends the drag.
+
+On a four-column, three-row page, write `A\r\n\uFEFF\r\nBC` and press on
+row 2. Before moving the pointer, erase that row and write `WXYZ` from
+column 1. Dragging to the right margin selects `WXYZ`. In a separate run,
+also write `Q` before moving. The wrap replaces the hard break, so the
+same movement selects nothing, with or without a display update before
+`Q`. Repeat with row 2 initially empty and on both screens.
+
+Once a selection forms, returning to the start does not resume tracking
+the original break. For example, select `WX` and move back to the start
+of row 2 with the button held. Appending `Q` now leaves the boundary before
+`W` intact. Dragging to the right margin selects `WXYZ` again. Overwriting
+`W` with `U` instead removes the boundary and ends the drag. Verify both
+outcomes with and without a display update while `WX` is selected.
 
 If either endpoint is lost, clear the selection and end the drag.
 Further motion with the button held cannot start a new selection.
