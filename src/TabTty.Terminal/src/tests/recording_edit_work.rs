@@ -108,6 +108,32 @@ fn check_margin_erases(prefixes: &[&str], check: impl Fn(&mut RecordingSession, 
 }
 
 #[test]
+fn erasing_a_margin_format_mark_does_not_rescan_surviving_marks() {
+    for width in EDIT_WIDTHS {
+        let prefix = "\u{feff}A".repeat(width - 1);
+        for (edit, marker) in MARGIN_ERASES {
+            let mut session = work_grid(width, 3, 100);
+            // Start with CUP so the first mark is content, not a UTF-8 signature.
+            session.edit("\x1b[H", "!![[CUP]]!!");
+            // Keep each receive within the per-operation mark allowance.
+            for chunk in prefix.as_bytes().chunks(128 * "\u{feff}A".len()) {
+                session.check_recordings(chunk, chunk, "");
+            }
+            for _ in 0..4 {
+                session.edit("\u{feff}", "\u{feff}");
+                model::FORMAT_COLUMN_READS.set(0);
+                session.edit(edit, marker);
+                let reads = model::FORMAT_COLUMN_READS.get();
+                // Allow binary searches for the range boundaries.
+                assert!(reads <= 2 * width.ilog2() as usize + 8, "{width}, {edit:?}: {reads} mark reads");
+            }
+            assert_eq!(row_text(&mut session.display, 0), prefix);
+            session.end_formats(2, b"", &prefix);
+        }
+    }
+}
+
+#[test]
 fn erasing_each_new_margin_glyph_reuses_the_surviving_prefix() {
     check_margin_erases(&["A", "AB", "AB界"], |session, width, prefix, (edit, marker)| {
         session.edit(&format!("\x1b[{width}G"), &format!("!![[CHA:{width}]]!!"));
