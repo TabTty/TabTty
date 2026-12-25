@@ -38,7 +38,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
     private TerminalMatch? search;
     private IReadOnlyList<TerminalMatch> searchMatches = [];
     private IReadOnlyDictionary<int, ReadOnlyMemory<TerminalHighlightSpan>> highlights = new Dictionary<int, ReadOnlyMemory<TerminalHighlightSpan>>();
-    private (int Row, int Leading, int Trailing)? dragStart;
+    private PointerBoundary? dragStart;
     private bool connected;
     private bool mouseSnapshotCurrent = true;
     private bool sendMouseToHost = true;
@@ -285,8 +285,18 @@ internal sealed partial class TerminalSurface : FrameworkElement
         if (snapshot is { } prior && (value.IsAlternateScreen != prior.IsAlternateScreen ||
             value.Columns != prior.Columns || value.ScreenRows != prior.ScreenRows)) ClearRowDrawings();
         if (remoteGesture && value.Mouse.Generation != gestureGeneration) CancelRemoteGesture(notify: true);
+        var previousSelection = Selection;
         SelectionAnchor = SelectionAnchor is { } selected && snapshot is { } old
             ? value.MapNavigationRangeFrom(old, selected) : null;
+        if (dragStart is { } start && snapshot is { } previous && !ReferenceEquals(previous, value))
+        {
+            dragStart = MapDragStart(previous, value, start, previousSelection, Selection);
+            if (dragStart == null)
+            {
+                SelectionAnchor = null;
+                if (IsMouseCaptured) ReleaseMouseCapture();
+            }
+        }
         if (!ReferenceEquals(snapshot, value)) snapshotVersion++;
         snapshot = value;
         mouseSnapshotCurrent = true;
@@ -829,11 +839,77 @@ internal sealed partial class TerminalSurface : FrameworkElement
         if (e.Handled || remoteGesture) return;
         Focus();
         if (snapshot is not { Count: > 0 }) return;
-        dragStart = Boundary(e.GetPosition(this));
-        SelectionAnchor = null;
+        BeginSelectionDrag(e.GetPosition(this));
         CaptureMouse();
-        InvalidateVisual();
         e.Handled = true;
+    }
+
+    private readonly struct PointerBoundary
+    {
+        public int Row { get; }
+        public int Leading { get; }
+        public int Trailing { get; }
+
+        public PointerBoundary(TerminalSnapshot snapshot, int row, double column)
+        {
+            Row = row;
+            (Leading, Trailing) = snapshot.TextBoundary(row, column);
+        }
+    }
+
+    private static PointerBoundary? MapDragStart(
+        TerminalSnapshot previous, TerminalSnapshot current, PointerBoundary start,
+        TerminalMatch? before, TerminalMatch? after)
+    {
+        PointerBoundary At(int row, int offset) =>
+            new(current, row, current.ColumnRange(row, 0, offset).End);
+
+        // The mapped selection verifies both ends, including a reverse drag.
+        if (before is { } range)
+        {
+            if (after is not { } mapped) return null;
+            // The first selected glyph can be on the incoming side of
+            // a wrap even if the drag started at the preceding margin.
+            return (start.Row, start.Leading).CompareTo((range.StartRow, range.StartOffset)) <= 0
+                ? At(mapped.StartRow, mapped.StartOffset) : At(mapped.EndRow, mapped.EndOffset);
+        }
+
+        // Before the first move there is no selected range. Track the
+        // boundary by its neighbouring glyphs, skipping format marks.
+        int row = start.Row;
+        if (row >= previous.TextRowCount) return null;
+        TerminalMatch? Neighbour(int unit)
+        {
+            var (left, right) = previous.StoredSpanAt(row, unit);
+            return current.MapMatchFrom(previous, new(row, left, row, right));
+        }
+        if (start.Trailing > 0 && Neighbour(start.Trailing - 1) is { } left)
+            return At(left.EndRow, left.EndOffset);
+        if (start.Leading < previous[row].Length && Neighbour(start.Leading) is { } right)
+            return At(right.StartRow, right.StartOffset);
+        // Empty and format-only rows expose one pointer boundary. Anchor
+        // after any marks so erasing the first mark cannot cancel the drag.
+        if (start.Trailing == 0 && start.Leading == previous[row].Length &&
+            current.MapMatchFrom(previous, new(row, start.Leading, row, start.Leading)) is { } empty)
+            return At(empty.StartRow, empty.StartOffset);
+        return null;
+    }
+
+    private PointerBoundary SelectionBoundary(Point point)
+    {
+        var boundary = Boundary(point);
+        // Either end can land on a paint-only row. Resolve the current
+        // text end now, excluding format marks exactly at that boundary.
+        if (snapshot is not { } view || boundary.Row < view.TextRowCount ||
+            view.TextSelection(new(0, 0, boundary.Row, 0)) is not { } text) return boundary;
+        return new(view, text.EndRow, view.Columns);
+    }
+
+    internal void BeginSelectionDrag(Point point)
+    {
+        dragStart = SelectionBoundary(point);
+        SelectionAnchor = null;
+        InvalidateVisual();
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -846,15 +922,20 @@ internal sealed partial class TerminalSurface : FrameworkElement
                 ReportMouse(point, remoteGesture ? remoteButtons[^1] : 3, release: false, motion: true);
             return;
         }
-        if (dragStart is not { } start || snapshot is not { Count: > 0 } || !IsMouseCaptured) return;
-        var end = Boundary(e.GetPosition(this));
-        if ((end.Row, end.Leading).CompareTo((start.Row, start.Leading)) < 0) (start, end) = (end, start);
-        AutomationSelect(start.Row == end.Row && start.Leading >= end.Trailing ? null
-            : new TerminalMatch(start.Row, start.Leading, end.Row, end.Trailing));
-        if (UIElementAutomationPeer.FromElement(this) is TerminalAutomationPeer automation) automation.SelectionChanged();
+        if (!IsMouseCaptured || !ExtendSelectionDrag(e.GetPosition(this))) return;
         Point view = e.GetPosition(Scroller);
         if (view.Y < 0) Scroller.LineUp();
         if (view.Y > ViewportHeight) Scroller.LineDown();
+    }
+
+    internal bool ExtendSelectionDrag(Point point)
+    {
+        if (dragStart is not { } start || snapshot is not { Count: > 0 }) return false;
+        var end = SelectionBoundary(point);
+        if ((end.Row, end.Leading).CompareTo((start.Row, start.Leading)) < 0) (start, end) = (end, start);
+        AutomationSelect(snapshot.MouseSelection(start.Row, start.Leading, end.Row, end.Trailing));
+        if (UIElementAutomationPeer.FromElement(this) is TerminalAutomationPeer automation) automation.SelectionChanged();
+        return true;
     }
 
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
@@ -912,12 +993,11 @@ internal sealed partial class TerminalSurface : FrameworkElement
         _ => -1,
     };
 
-    private (int Row, int Leading, int Trailing) Boundary(Point point)
+    private PointerBoundary Boundary(Point point)
     {
         int row = Math.Clamp((int)Math.Floor(point.Y / rowHeight), 0, snapshot!.Count - 1);
         double column = (point.X - HorizontalInset) / cellWidth;
-        var (leading, trailing) = snapshot.TextBoundary(row, column);
-        return (row, leading, trailing);
+        return new(snapshot, row, column);
     }
 
     private void UpdateMetrics()

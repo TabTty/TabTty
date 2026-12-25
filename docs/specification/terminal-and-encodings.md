@@ -491,20 +491,60 @@ scrolling, selection, and search navigation over the shared terminal model;
 query/case and temporary zoom remain tab-shared. See the
 [split-view contract](broadcast-and-split-views.md).
 
+Track a mouse drag across display updates, including the interval between
+pressing the button and moving the pointer. For example, press on a row
+containing only the zero-width format character U+FEFF. If only U+FEFF
+disappears before the first movement and the row and its line break
+remain, keep the drag active as on an empty row.
+
+If either endpoint is lost, clear the selection and end the drag.
+Further motion with the button held cannot start a new selection.
+For example, press between A and B in `ABC`
+and replace AB with 😀. Moving past C must leave nothing selected. Appending
+an unrelated X instead lets the same motion select `BC`. Check both drag
+directions and loss of either endpoint.
+
+Pressing on a display-only row anchors the drag at the current end of the
+text. On an 8 × 3 page write `ABC`, erase to the end of the page with a
+blue background and reset SGR. Press on row 3, append X and refresh before
+the first movement. Dragging back to just after A selects `BC`. If X
+replaced C instead, the original endpoint disappeared and the drag ends.
+
 When copying a mouse selection, include a zero-width U+FEFF only when its
 position falls strictly between the selection endpoints. For `A` + U+FEFF +
 `B`, selecting A alone copies `A`, selecting B alone copies `B`, and selecting
 both copies `A` + U+FEFF + `B`. Verify the same clipboard text when dragging in
 the opposite direction. Consecutive U+FEFF characters at the same position
 follow the same rule, preserving their order and count inside the selection.
+At a soft wrap, apply the rule to both sides of the boundary. On a
+four-column page write `XYZA`, U+FEFF and `B`. Dragging from the start of A
+to the start of B copies only `A`. Dragging from the end of A through B
+copies only `B`. Selecting both includes U+FEFF. Repeat in reverse and
+with marks placed at the start of the second row.
+
+For `A` followed by U+FEFF and display-only rows, dragging between the
+start of A and any of those rows copies only `A` in either direction.
+If an explicit line break follows U+FEFF, both the mark and the break
+are part of that selection.
 With `A` + U+FEFF + `BC`, verify that searching for B and a highlight rule
 matching B each highlight only the B cell. Its zero-based display column is 1
 and its UTF-16 start offset in the captured row text is 2.
 
 Expose UIA Text/TextRange selection, caret, visible ranges, and retained text
 with stable content anchors and ordinary logical boundary positions. Alternate
-mode exposes only its active content. Evicted ranges collapse at the nearest
-surviving boundary; stale ranges never read freed buffers. GetText(-1) returns
+mode exposes only its active content.
+
+If an edit removes the start of a held range, [collapse the range](native-terminal-core.md)
+at the current end of the preceding surviving input, skipping unwritten
+gaps. For edits within a surviving logical line, search only that line.
+If the starting line is deleted or the range starts on a break removed
+by line deletion, search earlier lines and skip hard breaks. If the
+search finds no input, use the nearest surviving boundary, preferring
+the earlier one in a tie. On the alternate screen, if clipping and editing
+are indistinguishable causes of the loss, prioritize the final display.
+Reading may skip or repeat text in this case.
+
+Stale ranges never read freed buffers. GetText(-1) returns
 the complete requested range; a nonnegative maximum follows UIA's contract.
 Reserve snapshot memory before copying; if unavailable, return an explicit
 provider failure, never implicit truncation or invented pagination. Coalesce
@@ -518,6 +558,44 @@ each displayed terminal row is a line, including a row ending in a soft wrap.
 A soft wrap introduces a navigation position without adding a character to the
 text returned by UIA, copied to the clipboard, or searched. See
 [Microsoft's UI Automation text units](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-uiautomationtextunits#line).
+
+For an empty, unexpanded range, `Move(TextUnit.Line, -1)` and
+`Move(TextUnit.Line, 1)` move the insertion point to the previous or next
+line boundary, respectively. The document end counts as a boundary.
+From between A and B in the single-line document `ABC`, moving back one
+line lands before A and moving forward one line lands after C. In either
+case the range stays empty.
+
+For `TextUnit.Page`, group terminal rows from the start of the UIA document,
+including scrollback. A page holds as many whole rows as fit in the pane,
+with a minimum of one. Count soft-wrapped rows separately and exclude
+display-only rows. The last page ends at the document end. Scrolling leaves
+the page boundaries unchanged. Expansion and range movement use the page
+containing the start of the range.
+
+With 100 rows and room for 20 whole rows, display rows 81–100. From the
+start of row 45, two successive calls to
+[`MoveEndpointByUnit(Start, Page, -1)`](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-itextrangeprovider-moveendpointbyunit)
+reach rows 41 and 21. Each returns `-1`. A request for two more pages back
+reaches row 1 and returns `-1`. A further backward request returns `0`.
+
+After an expanded line loses its text and the range collapses,
+[`Move`](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-itextrangeprovider-move)
+moves the insertion point and leaves the range empty. For example, expand
+the first line of `A` followed by CRLF and `B`. Overwrite A with X and
+move forward one line. The range is empty at the start of B. Expanding
+it to a line now returns `B`.
+
+`FindText` can match part of a stored grapheme. For `e` followed by U+0301,
+select a match for `e` and append X. The held range, selection and copied
+text must still contain exactly `e`. Extending the original grapheme with
+another combining mark instead invalidates the selection.
+
+When a match disappears, [collapse the held range](native-terminal-core.md)
+at a stored grapheme boundary. For example, hold a match on U+0301 alone
+in an initial `e` followed by U+0301. Replace the text with 😀 using CR
+and the emoji. Both boundaries are one UTF-16 unit from the former start.
+Collapse before 😀 on either screen.
 
 `FindText` searches within the requested range without copying that whole
 range into a string. Preserve forward and backward searches, the caller's

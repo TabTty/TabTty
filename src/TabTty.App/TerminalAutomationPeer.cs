@@ -75,15 +75,22 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
     {
         Document previous = document;
         var next = DocumentFor(updated);
+        // Clones share a collapse position for this pair of snapshots.
+        Dictionary<TerminalSnapshot.AnchoredRange, Location>? collapsed = null;
         foreach (var reference in ranges)
         {
             if (!reference.TryGetTarget(out TextRange? range)) continue;
             if (previous.View is not { TextRowCount: > 0 } old)
             {
-                range.First = range.Last = default;
+                range.Collapse(next.Bounds.Start);
                 continue;
             }
             var anchored = previous.Anchor(range.First, range.Last);
+            if (collapsed != null && collapsed.TryGetValue(anchored, out var position))
+            {
+                range.Collapse(position);
+                continue;
+            }
             TerminalMatch before = anchored.Match;
             var mapped = updated.MapNavigationRangeFrom(old, anchored);
             // A line can end at the next row's start. If appending text
@@ -100,17 +107,12 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
             }
             else
             {
-                var start = updated.MapMatchFrom(old, before with { EndRow = before.StartRow, EndOffset = before.StartOffset });
-                var end = updated.MapMatchFrom(old, before with { StartRow = before.EndRow, StartOffset = before.EndOffset });
-                // If one endpoint disappeared, collapse at the survivor.
-                // A missing start must not select the whole document prefix.
-                var survivor = start ?? end;
-                var boundary = survivor is { } a ? next.At(a.StartRow, a.StartOffset)
-                    : updated.NearestBoundary(old, before) is { } nearest
-                        ? next.At(nearest.Row, nearest.Offset) : next.Bounds.Start;
+                var boundary = updated.NearestBoundary(old, before) is { } nearest
+                    ? next.At(nearest.Row, nearest.Offset) : next.Bounds.Start;
                 // A replacement can leave both endpoints intact. Joining
                 // them again would expose the replacement as selected text.
-                range.First = range.Last = new Endpoint(boundary);
+                (collapsed ??= []).Add(anchored, boundary);
+                range.Collapse(boundary);
             }
         }
         ranges.RemoveAll(reference => !reference.TryGetTarget(out _));
@@ -324,7 +326,7 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
         {
             if (RowsPerUnit(unit) is int rows)
             {
-                SetRowRange(unit, Start.Row / rows, rows, expand: true);
+                SetRowRange(unit, Start.Row / rows, rows);
                 return;
             }
             var bounds = Enclosing(Start.Offset, unit);
@@ -367,8 +369,7 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
             if (count == 0) return 0;
             if (RowsPerUnit(unit) is int rows)
             {
-                bool expand = expandedRowUnit == unit || Start != End;
-                if (!expand && unit == TextUnit.Page)
+                if (Start == End && expandedRowUnit != unit)
                 {
                     var insertion = Start;
                     int moved = MoveRowBoundary(ref insertion, rows, count);
@@ -379,7 +380,7 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
                 int last = Math.Max(0, peer.document.RowCount - 1) / rows;
                 int target = (int)Math.Clamp((long)from + count, 0, last);
                 if (target == from) return 0;
-                SetRowRange(unit, target, rows, expand);
+                SetRowRange(unit, target, rows);
                 return target - from;
             }
             bool empty = Start == End;
@@ -417,13 +418,13 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
             peer.surface.ScrollTextRange(peer.document.Match(Start, End), alignToTop));
         public IRawElementProviderSimple[] GetChildren() => [];
 
-        private void SetRowRange(TextUnit unit, int index, int rows, bool expand)
+        private void SetRowRange(TextUnit unit, int index, int rows)
         {
             int row = index * rows;
             First = new(peer.document.At(row, 0));
-            Last = expand ? new(peer.document.At(row + rows, 0)) : First;
+            Last = new(peer.document.At(row + rows, 0));
             // A final empty line or page has coincident endpoints even when expanded.
-            expandedRowUnit = expand ? unit : null;
+            expandedRowUnit = unit;
         }
 
         private int? RowsPerUnit(TextUnit unit) => unit switch
