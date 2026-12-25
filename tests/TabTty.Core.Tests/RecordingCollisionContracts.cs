@@ -63,7 +63,12 @@ internal static partial class RecordingCollisionContracts
         var original = ConnectionProfile.CreateTelnet("Encoding", "localhost", 23);
         var json = JsonNode.Parse(original.ToEditorJson())!;
         var logging = json["logging"]!.AsObject();
-        foreach (JsonNode? invalid in new JsonNode?[] { null, true, 1, new JsonObject(), new JsonArray(), "UTF-8", "utf-16", " utf-8", "", " " })
+        JsonNode?[] invalidEncodings =
+        [
+            null, true, 1, new JsonObject(), new JsonArray(),
+            "UTF-8", "utf-16", "shift_jis", " utf-8", "", " "
+        ];
+        foreach (var invalid in invalidEncodings)
         {
             logging["encoding"] = invalid;
             try { _ = original.Edit(json.ToJsonString()); }
