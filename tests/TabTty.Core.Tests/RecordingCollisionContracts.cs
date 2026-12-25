@@ -43,7 +43,8 @@ internal static partial class RecordingCollisionContracts
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await FormatSelectionsAsync(folder.Path, deadline.Token);
         await FilePoliciesAsync(folder.Path, deadline.Token);
-        await ConnectAndResumeAsync(folder.Path, deadline.Token);
+        await ConnectAndResumeAsync(folder.Path, changeEncoding: false, deadline.Token);
+        await ConnectAndResumeAsync(folder.Path, changeEncoding: true, deadline.Token);
         if (OperatingSystem.IsWindows())
         {
             await AppendAccessRequirementsAsync(folder.Path, deadline.Token);
@@ -718,13 +719,15 @@ internal static partial class RecordingCollisionContracts
         }
     }
 
-    private static async Task ConnectAndResumeAsync(string directory, CancellationToken token)
+    private static async Task ConnectAndResumeAsync(string directory, bool changeEncoding, CancellationToken token)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        string path = Path.Combine(directory, "daily.ttty");
-        var append = Profile("daily", LogCollisionPolicy.Append, port);
+        string name = changeEncoding ? "daily-encoding" : "daily-collision";
+        string stem = Path.Combine(directory, name);
+        string path = stem + ".ttty";
+        var append = Profile(name, LogCollisionPolicy.Append, port);
         await append.SaveNewAsync(path, token);
         await using (var session = await TerminalSession.ConnectAsync(path, token))
         using (var server = await listener.AcceptTcpClientAsync(token))
@@ -732,7 +735,10 @@ internal static partial class RecordingCollisionContracts
             await Receive("one\r\n"u8.ToArray());
             await session.PauseRecordingAsync(token);
             await Receive("paused\r\n"u8.ToArray());
-            await File.WriteAllTextAsync(path, ProfileJsonWithLogEncoding(append, utf8: true), token);
+            string edited = changeEncoding
+                ? ProfileJsonWithLogEncoding(append, utf8: true)
+                : Profile(name, LogCollisionPolicy.Error, port).ToEditorJson();
+            await File.WriteAllTextAsync(path, edited, token);
             await session.ResumeRecordingAsync(token);
             await Receive("two\r\n"u8.ToArray());
 
@@ -742,17 +748,19 @@ internal static partial class RecordingCollisionContracts
                 await session.ReadOutputAsync(token);
             }
         }
-        string output = Path.Combine(directory, "daily.raw.tttylog");
-        Bytes(File.ReadAllBytes(output), "one\r\ntwo\r\n"u8.ToArray());
+        const string recorded = "one\r\ntwo\r\n";
+        CheckLogs(recorded);
         try
         {
             await using var unexpected = await TerminalSession.ConnectAsync(path, token);
-            throw new InvalidOperationException("Reconnection ignored the changed log file encoding.");
+            throw new InvalidOperationException(changeEncoding
+                ? "Reconnection ignored the changed log file encoding."
+                : "Reconnection ignored the saved Error policy.");
         }
-        catch (RecordingStartException error) when (error.Message.Contains("UTF-8")) { }
-        foreach (string suffix in new[] { ".log", ".term.tttylog" })
-            CheckFile(Path.Combine(directory, "daily" + suffix), [0xff, 0xfe, .. Encoding.Unicode.GetBytes("one\r\ntwo\r\n")]);
+        catch (RecordingStartException error) when (error.Message.Contains(stem) &&
+            (!changeEncoding || error.Message.Contains("UTF-8"))) { }
         if (listener.Pending()) throw new InvalidOperationException("Transport started before recording preparation succeeded.");
+        CheckLogs(recorded);
         await File.WriteAllTextAsync(path, append.ToEditorJson(), token);
         await using (var session = await TerminalSession.ConnectAsync(path, token))
         using (var server = await listener.AcceptTcpClientAsync(token))
@@ -760,7 +768,15 @@ internal static partial class RecordingCollisionContracts
             await server.GetStream().WriteAsync("next"u8.ToArray(), token);
             await session.ReadOutputAsync(token);
         }
-        Bytes(File.ReadAllBytes(output), "one\r\ntwo\r\nnext"u8.ToArray());
+        CheckLogs(recorded + "next");
+
+        void CheckLogs(string expected)
+        {
+            CheckFile(stem + ".raw.tttylog", Encoding.UTF8.GetBytes(expected));
+            byte[] utf16 = [0xff, 0xfe, .. Encoding.Unicode.GetBytes(expected)];
+            CheckFile(stem + ".log", utf16);
+            CheckFile(stem + ".term.tttylog", utf16);
+        }
     }
 
     [SupportedOSPlatform("windows")]
