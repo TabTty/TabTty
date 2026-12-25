@@ -287,6 +287,122 @@ fn bounded_edit_queries_do_not_rescan_survivors_or_unrelated_spaces() {
 }
 
 #[test]
+fn erasing_the_empty_margin_does_not_revisit_intact_tabs() {
+    for width in EDIT_WIDTHS {
+        let tabs = "\t".repeat(width / 8);
+        for (erase, marker) in MARGIN_ERASES {
+            for (first, second) in [(true, false), (false, true), (true, true)] {
+                let mut session = work_grid(width, 3, 100);
+                if first { session.edit(&tabs, &tabs); }
+                if second {
+                    session.edit("\x1b[2;1H", "!![[CUP:2;1]]!!");
+                    session.edit(&tabs, &tabs);
+                    session.edit(&format!("\x1b[1;{width}H"), &format!("!![[CUP:1;{width}]]!!"));
+                }
+                for _ in 0..4 {
+                    model::TAB_TAIL_VISITS.set(0);
+                    session.edit(erase, marker);
+                    assert_eq!(model::TAB_TAIL_VISITS.get(), 0, "{width}, {erase:?}, rows {first}/{second}");
+                }
+                let view = session.display.snapshot().unwrap();
+                assert_eq!((view.cursor_row - view.screen_start, view.cursor_column), (0, width as i32 - 1));
+                let expected = if first && second { format!("{tabs}\r\n{tabs}") } else { tabs.clone() };
+                session.end_formats(2, b"", &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_split_tab_before_intact_tabs_only_exposes_its_own_spaces() {
+    for width in EDIT_WIDTHS {
+        let mut session = work_grid(width, 3, 100);
+        let tabs = "\t".repeat(width / 8);
+        session.edit(&tabs, &tabs);
+        session.edit("\x1b[2G\x1b[@", "!![[CHA:2]]!!!![[ICH]]!!");
+        assert_eq!(row_text(&mut session.display, 0), " ".repeat(9));
+        session.edit("\x1b[P", "!![[DCH]]!!");
+        assert_eq!(row_text(&mut session.display, 0), "");
+        session.edit("\x1b[8G\x1b[X", "!![[CHA:8]]!!!![[ECH]]!!");
+        assert_eq!(row_text(&mut session.display, 0), " ".repeat(7));
+        session.edit(&format!("\x1b[{width}G"), &format!("!![[CHA:{width}]]!!"));
+        for (erase, marker) in MARGIN_ERASES {
+            model::TAB_TAIL_VISITS.set(0);
+            session.repeat_edit(4, erase, marker);
+            assert_eq!(model::TAB_TAIL_VISITS.get(), 0, "{width}, {erase:?}");
+        }
+        session.end_formats(2, b"", &format!("        {}", &tabs[1..]));
+    }
+}
+
+#[test]
+fn an_erase_beside_a_positioned_glyph_does_not_scan_the_preceding_gap() {
+    for width in EDIT_WIDTHS {
+        let initial = width / 2;
+        let tail = width - 10;
+        for (erase, marker, column) in MARGIN_ERASES.into_iter().flat_map(|(erase, marker)| [(erase, marker, 1), (erase, marker, 2)]) {
+            let mut session = work_grid(initial, 3, 100);
+            let line = "S".repeat(initial) + "K";
+            session.edit(&line, &line);
+            session.edit("\x1b[H\x1b[KA\t\u{feff}\x1b[X", "!![[CUP]]!!!![[EL]]!!A\t\u{feff}!![[ECH]]!!");
+            session.resize(width as i32, "");
+            session.edit(
+                &format!("\x1b[2G\x1b[7X\x1b[{tail}GXY\x1b[2;{column}HB\x1b[{width}G"),
+                &format!("!![[CHA:2]]!!!![[ECH:7]]!!!![[CHA:{tail}]]!!XY!![[CUP:2;{column}]]!!B!![[CHA:{width}]]!!"),
+            );
+            model::TEXT_CONTENT_COLUMN_VISITS.set(0);
+            session.repeat_edit(4, erase, marker);
+            let visits = model::TEXT_CONTENT_COLUMN_VISITS.get();
+            let expected = format!("A{}K{}XY", " ".repeat(initial - 1), " ".repeat(tail - initial - 2));
+            assert_eq!(row_text(&mut session.display, 0), expected);
+            assert_eq!(row_text(&mut session.display, 1), if column == 1 { "B" } else { " B" });
+            session.end_formats(2, b"", &(expected + "\r\nB"));
+            assert!(visits <= usize::from(column == 1), "{width}, {erase:?}, {column}: {visits}");
+        }
+    }
+}
+
+#[test]
+fn alternating_erases_in_a_reflowed_tab_gap_do_not_rescan_the_prefix() {
+    for (width, following) in EDIT_WIDTHS.into_iter().flat_map(|width| [(width, false), (width, true)]) {
+        let mut session = work_grid(10, 3, 100);
+        session.edit(
+            "ABCDEFGHIJK\x1b[H\x1b[KA\t\u{feff}\x1b[X",
+            "ABCDEFGHIJK!![[CUP]]!!!![[EL]]!!A\t\u{feff}!![[ECH]]!!",
+        );
+        session.resize(width as i32, "");
+        let tail = width - 10;
+        let far = width - 20;
+        session.edit(
+            &format!("\x1b[2G\x1b[7X\x1b[{tail}GXY"),
+            &format!("!![[CHA:2]]!!!![[ECH:7]]!!!![[CHA:{tail}]]!!XY"),
+        );
+        if following {
+            session.edit("\x1b[2;2HB\x1b[H", "!![[CUP:2;2]]!!B!![[CUP]]!!");
+        }
+        // With a following glyph, the first pair may inspect A and K.
+        // Neither erase can introduce a positioned space before XY.
+        for cycle in 0..4 {
+            for column in [2, far] {
+                model::TEXT_CONTENT_COLUMN_VISITS.set(0);
+                session.edit(
+                    &format!("\x1b[{column}G\x1b[X"),
+                    &format!("!![[CHA:{column}]]!!!![[ECH]]!!"),
+                );
+                let visits = model::TEXT_CONTENT_COLUMN_VISITS.get();
+                assert!(visits <= usize::from(following && cycle == 0),
+                    "{width}, following {following}, cycle {cycle}, column {column}: {visits} visits");
+            }
+        }
+        let view = session.display.snapshot().unwrap();
+        assert_eq!((view.cursor_row - view.screen_start, view.cursor_column), (0, far as i32 - 1));
+        let expected = format!("A         K{}XY", " ".repeat(tail - 12));
+        assert_eq!(row_text(&mut session.display, 0), expected);
+        session.end_formats(2, b"", &(expected + if following { "\r\nB" } else { "" }));
+    }
+}
+
+#[test]
 fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
     for width in [40, 80, 240] {
         let mut session = work_grid(width, 12, 100);

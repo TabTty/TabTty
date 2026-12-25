@@ -30,11 +30,21 @@ impl ColumnBits {
         self.0[column / 64] & (1 << (column % 64)) != 0
     }
 
-    pub(super) fn is_empty_before(&self, column: usize) -> bool {
-        Self::masks(0..column).all(|(word, mask)| self.0[word] & mask == 0)
+    fn first(&self, columns: Range<usize>) -> Option<usize> {
+        Self::masks(columns).find_map(|(word, mask)| {
+            let occupied = self.0[word] & mask;
+            (occupied != 0).then(|| word * 64 + occupied.trailing_zeros() as usize)
+        })
     }
 
-    fn masks(range: Range<usize>) -> impl Iterator<Item = (usize, u64)> {
+    fn last(&self, columns: Range<usize>) -> Option<usize> {
+        Self::masks(columns).rev().find_map(|(word, mask)| {
+            let occupied = self.0[word] & mask;
+            (occupied != 0).then(|| word * 64 + 63 - occupied.leading_zeros() as usize)
+        })
+    }
+
+    fn masks(range: Range<usize>) -> impl DoubleEndedIterator<Item = (usize, u64)> {
         debug_assert!(range.end <= COLUMN_WORDS * 64);
         (range.start / 64..range.end.div_ceil(64)).map(move |word| {
             (word, Self::prefix(range.end, word) & !Self::prefix(range.start, word))
@@ -166,9 +176,38 @@ impl PositionedWrapAnchors {
 }
 
 impl Row {
+    fn first_occupied(&self, columns: Range<usize>) -> Option<usize> {
+        if columns.is_empty() || columns.start >= self.graphic_end() { return None; }
+        match &self.sparse {
+            Some(bits) => bits.occupied.first(columns),
+            None => Some(columns.start),
+        }
+    }
+
+    // Occupancy includes both halves of wide glyphs. Visit only bases
+    // inside the requested interval, skipping gaps via the column index.
+    pub(super) fn graphic_bases(&self, mut columns: Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        if self.splits_glyph_at(columns.start) { columns.start += 1; }
+        std::iter::from_fn(move || {
+            let column = self.first_occupied(columns.clone())?;
+            columns.start = column + self.cells[column].width as usize;
+            Some(column)
+        })
+    }
+
     pub(super) fn graphics_are_empty_before(&self, column: usize) -> bool {
-        column == 0 || self.graphic_end() == 0
-            || self.sparse.as_ref().is_some_and(|columns| columns.occupied.is_empty_before(column))
+        self.first_occupied(0..column).is_none()
+    }
+
+    pub(super) fn last_graphic_base(&self, columns: Range<usize>) -> Option<usize> {
+        let end = columns.end.min(self.graphic_end());
+        if columns.start >= end { return None; }
+        let last = match &self.sparse {
+            Some(bits) => bits.occupied.last(columns.start..end)?,
+            None => end - 1,
+        };
+        let base = last - usize::from(self.splits_glyph_at(last));
+        (base >= columns.start).then_some(base)
     }
 
     pub(super) fn sparse_columns(&mut self) -> &mut RowColumns {
