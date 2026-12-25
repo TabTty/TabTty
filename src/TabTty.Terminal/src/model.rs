@@ -522,6 +522,11 @@ impl TabSpan {
 
 }
 
+struct ExtendedCluster<'a> {
+    text: &'a [u16],
+    glyph_id: u64,
+}
+
 struct RowItem<'a> {
     text: &'a [u16],
     column: usize,
@@ -839,6 +844,17 @@ impl Row {
         } else {
             &self.arena[c.offset as usize..c.offset as usize + c.length as usize]
         }
+    }
+
+    fn extended_cluster<'a>(&self, column: usize, suffix: &[u16], buffer: &'a mut [u16]) -> ExtendedCluster<'a> {
+        // An identical redraw can retain the existing cell, even across
+        // a wrap. Take both its spelling and its ID before moving it.
+        let cell = self.cells[column];
+        let prefix = self.text(cell);
+        let text = &mut buffer[..prefix.len() + suffix.len()];
+        text[..prefix.len()].copy_from_slice(prefix);
+        text[prefix.len()..].copy_from_slice(suffix);
+        ExtendedCluster { text, glyph_id: cell.glyph_id }
     }
 
     fn terminal_pending(&self) -> (u64, usize) {
@@ -2888,7 +2904,6 @@ pub struct Model {
     cluster_location: ClusterLocation,
     cluster_column: usize,
     cluster_width: usize,
-    cluster_glyph_id: u64,
     cluster_style: Style,
     sources: [Source; 3],
     charsets: [Charset; 2],
@@ -2978,7 +2993,6 @@ impl Model {
             cluster_location: ClusterLocation::None,
             cluster_column: 0,
             cluster_width: 0,
-            cluster_glyph_id: 0,
             cluster_style: Style::default(),
             charsets: [Charset::default(); 2],
             sources: [
@@ -4253,26 +4267,19 @@ impl Model {
                 return Ok(());
             }
             self.cluster.push(c);
-            // Save the retained prefix before a width change can clear or move the cell.
-            let mut text = [0; 512];
-            let extend = |row: &Row, column: usize, text: &mut [u16]| {
-                let prefix = row.text(row.cells[column]);
-                let end = prefix.len() + value.len();
-                text[..prefix.len()].copy_from_slice(prefix);
-                text[prefix.len()..end].copy_from_slice(value);
-                end
-            };
+            let mut buffer = [0; 512];
             return match self.cluster_location {
                 ClusterLocation::None => Err(RESOURCE),
                 ClusterLocation::Screen(id) => {
                     self.projected_cursor = None;
                     let index = self.cluster_screen_row(id).ok_or(RESOURCE)?;
-                    let end = extend(&self.screen[index], self.cluster_column, &mut text);
-                    self.extend_cluster(index, &text[..end])
+                    let cluster = self.screen[index].extended_cluster(self.cluster_column, value, &mut buffer);
+                    self.extend_cluster(index, cluster)
                 }
                 ClusterLocation::Retained(row) => {
-                    let end = extend(&self.history[row], self.cluster_column, &mut text);
-                    self.extend_archived_cluster(CellAnchor { row, column: self.cluster_column }, &text[..end])
+                    let anchor = CellAnchor { row, column: self.cluster_column };
+                    let cluster = self.history[row].extended_cluster(anchor.column, value, &mut buffer);
+                    self.extend_archived_cluster(anchor, cluster)
                 }
             };
         }
@@ -4306,7 +4313,6 @@ impl Model {
         let Range {start: first_changed, end: last_changed} = row.glyph_columns(self.column, tail);
         let first_item = !self.screen[self.cursor_row].has_history_content();
         let glyph_id = self.allocate_elements(1)?;
-        self.cluster_glyph_id = glyph_id;
         self.screen[self.cursor_row].write_received(
             self.column,
             value,
@@ -4383,7 +4389,7 @@ impl Model {
         }
     }
 
-    fn extend_cluster(&mut self, index: usize, value: &[u16]) -> Result<(), i32> {
+    fn extend_cluster(&mut self, index: usize, cluster: ExtendedCluster<'_>) -> Result<(), i32> {
         // Reflow can map the cursor after an occupied cell into the following row.
         // Resizing the open grapheme still starts at its own row and column.
         self.cursor_row = index;
@@ -4409,7 +4415,7 @@ impl Model {
         }
         let anchor = CellAnchor { row: self.history.len() + self.cursor_row, column: self.cluster_column };
         let wraps = crosses_margin && self.auto_wrap;
-        self.write_extended_cluster(anchor, width, !crosses_margin && covered_input_space, value)?;
+        self.write_extended_cluster(anchor, width, !crosses_margin && covered_input_space, cluster)?;
         if wraps {
             self.mark_preceding_gap_interior();
             self.restore_interior_wraps(true);
@@ -4418,7 +4424,7 @@ impl Model {
         Ok(())
     }
 
-    fn extend_archived_cluster(&mut self, mut anchor: CellAnchor, value: &[u16]) -> Result<(), i32> {
+    fn extend_archived_cluster(&mut self, mut anchor: CellAnchor, cluster: ExtendedCluster<'_>) -> Result<(), i32> {
         let width = self.unicode.width(&self.cluster, self.ambiguous);
         let wrap = self.auto_wrap && anchor.column + width > self.columns;
         let covered_input_space = self.history[anchor.row].wide_tail_covers_input_space(anchor.column);
@@ -4436,7 +4442,7 @@ impl Model {
         } else {
             anchor.column = anchor.column.min(self.columns - width);
         }
-        self.write_extended_cluster(anchor, width, !wrap && covered_input_space, value)?;
+        self.write_extended_cluster(anchor, width, !wrap && covered_input_space, cluster)?;
         self.place_reflow_cluster(Some(anchor));
         let (column, wrap_pending) = self.cursor_after_cluster();
         self.place_reflow_cursor(CursorAnchor::at(anchor.row, column, wrap_pending), true);
@@ -4452,17 +4458,18 @@ impl Model {
         }
     }
 
-    fn write_extended_cluster(&mut self, anchor: CellAnchor, width: usize, covered_input_space: bool, value: &[u16]) -> Result<(), i32> {
+    fn write_extended_cluster(
+        &mut self, anchor: CellAnchor, width: usize, covered_input_space: bool, cluster: ExtendedCluster<'_>,
+    ) -> Result<(), i32> {
         self.cluster_width = width;
         let style = self.cluster_style;
         let stamp = self.content_stamp;
         let record_terminal = self.recording_terminal() && self.parked.is_none();
-        let glyph_id = self.cluster_glyph_id;
         self.edit_retained_row(anchor.row, |row| -> Result<(), i32> {
             // Extending a grapheme preserves the slot consumed by its base.
             // A later independent write obtains ownership from the current tabs.
             let replaced_tab_slot = row.cells.get(anchor.column).map_or(false, |cell| cell.blank.replaced_tab_slot());
-            row.write_received(anchor.column, value, width, style, stamp, glyph_id)?;
+            row.write_received(anchor.column, cluster.text, width, style, stamp, cluster.glyph_id)?;
             if record_terminal { row.cells[anchor.column].glyph_flags |= CellView::UNWRITTEN; }
             if replaced_tab_slot { row.cells[anchor.column].blank.remember_replaced_tab_slot(); }
             if width == 2 && covered_input_space {

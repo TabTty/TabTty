@@ -2158,6 +2158,64 @@ fn tab_in_an_existing_gap_refreshes_snapshot_element_ids() {
     assert!(ids.iter().all(|id| *id != 0));
 }
 
+#[track_caller]
+fn snapshot_row_ids<const N: usize>(display: &Handle, row: u32) -> [u64; N] {
+    display.snapshot();
+    let mut ids = [0; N];
+    assert_eq!(unsafe { tc_snapshot_element_ids(display.0, row, ids.as_mut_ptr(), N as u32) }, 0);
+    ids
+}
+
+#[test]
+fn extending_a_redrawn_glyph_keeps_its_identity_and_records_the_new_spelling() {
+    for alternate in [false, true] {
+        let display = Handle::create(8, 3, 100, 0, false);
+        if alternate { display.feed(0, b"\x1b[?47h", 0, b""); }
+        display.feed(0, b"ZABC", 0, b"");
+        let session = Session::recording(display, ALL_FORMATS);
+        let ids = || snapshot_row_ids::<4>(&session.display, 0);
+        let original = ids();
+        session.receive_text(b"\rZA", "\rZA");
+        assert_eq!(ids(), original);
+        session.receive_text("\u{301}X".as_bytes(), "\u{301}X");
+        let [z, a, x, c] = ids();
+        assert_eq!([z, a, c], [original[0], original[1], original[3]]);
+        assert!(x != 0 && !original.contains(&x));
+        assert_eq!(session.first_row(), "ZA\u{301}XC");
+        session.stop(if alternate { "ZA\u{301}XC" } else { "ZA\u{301}X" });
+    }
+}
+
+#[test]
+fn extending_a_redrawn_glyph_in_scrollback_keeps_its_identity() {
+    let display = Handle::create(8, 3, 100, 0, false);
+    display.feed(0, b"ZABC\r\nD\r\nE\x1b[1;2HA", 0, b"");
+    let original = snapshot_row_ids::<4>(&display, 0);
+    display.resize_without_output(8, 2);
+    assert_eq!(display.snapshot().screen_start, 1);
+    display.feed(0, "\u{301}".as_bytes(), 0, b"");
+    display.resize_without_output(8, 3);
+    check_history(&display, 0, &[("ZA\u{301}BC", 0, 0), ("D", 0, 0), ("E", 0, 0)]);
+    assert_eq!(snapshot_row_ids::<4>(&display, 0), original);
+}
+
+#[test]
+fn extending_a_glyph_after_an_identical_redraw_across_a_wrap_keeps_the_visible_identity() {
+    for alternate in [false, true] {
+        let display = Handle::create(4, 3, 100, 0, false);
+        if alternate { display.feed(0, b"\x1b[?47h", 0, b""); }
+        let ids = || snapshot_row_ids::<2>(&display, 1);
+        display.feed(0, "\x1b[2;1H❤\u{fe0f}B\x1b[1;4H❤".as_bytes(), 0, b"");
+        let original = ids();
+        display.feed(0, "\u{fe0f}".as_bytes(), 0, b"");
+        assert_eq!(ids(), original);
+        display.feed(0, "\u{301}X".as_bytes(), 0, b"");
+        let [heart, x] = ids();
+        assert_eq!(heart, original[0]);
+        assert!(x != 0 && !original.contains(&x));
+    }
+}
+
 #[test]
 fn snapshot_element_ids_follow_tabs_and_marks_until_they_are_erased() {
     let display = Handle::create(12, 6, 100, 0, false);
