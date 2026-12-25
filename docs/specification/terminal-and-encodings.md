@@ -564,6 +564,15 @@ Expose UIA Text/TextRange selection, caret, visible ranges, and retained text
 with stable content anchors and ordinary logical boundary positions. Alternate
 mode exposes only its active content.
 
+When output wraps from the previous line into an empty row, keep a
+zero-length UIA range on that row immediately before the incoming text.
+On a four-column normal screen, write `A\r\n\r\nBC`. Starting just after
+`A`, write `123W` and widen to five columns. With or without a display
+update before widening, expanding the original empty row's range to one
+character returns `W`. A range on the hard break after that row still
+contains the break after `W`. A drag begun on the empty row can select
+`W` alone. A pane browsing from that row now shows `A123W` at the top.
+
 When a pane [switches to a new session on reconnect](broadcast-and-split-views.md#shared-grid-and-independent-views),
 clear the old selection, end any selection drag and collapse previously
 held UIA ranges to the start of the new document.

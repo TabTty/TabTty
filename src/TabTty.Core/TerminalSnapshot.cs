@@ -1495,8 +1495,6 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         long oldLine = previous.rows[source].LogicalId;
         if (row > 0 && previous.rows[row - 1].LogicalId == oldLine)
             row = previous.LogicalIndices[oldLine];
-        // Published origins include the whole prefix as edited immediately
-        // before reflow. Blank rows instead carry a physical gap.
         if (SourceFor(previous, source) is not { } fragment) return null;
         if (kind == PointKind.BeforeBreak)
         {
@@ -1508,7 +1506,10 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                 !DestinationLines(fragment).Contains(rows[next - 1].LogicalId)) return null;
             return (next - 1, this[next - 1].Length);
         }
-        if (previous[source].Length == 0) fragment = fragment with { Origin = null };
+        // An existing empty continuation already tracks its physical gap.
+        // An empty line head that joined the preceding line before reflow
+        // needs the new origin to locate the start of the incoming text.
+        if (source != row && previous[source].Length == 0) fragment = fragment with { Origin = null };
         // When an old fragment survives at the head, measure from it directly.
         // The retired UTF-16 length may include edits absent from the old view.
         int survivor = 0;

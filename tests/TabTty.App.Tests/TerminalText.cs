@@ -48,6 +48,8 @@ internal static partial class Program
         Run(DraggingStopsWhenEitherBoundaryIsLost);
         Run(DragFromFormatOnlyRowSurvivesRefresh);
         Run(DragFromAnEmptyRowTracksItsHardBreak);
+        Run(DragAndAutomationFollowAnEmptyRowJoinedBeforeReflow);
+        Run(BrowsingPaneFollowsAnEmptyRowJoinedBeforeReflow);
         Run(ReturningToTheDragStartDoesNotRestoreTheOriginalBreak);
         Run(DragFromPaintOnlyRowTracksTheOriginalTextEnd);
         Run(DragToPaintOnlyRowsExcludesTrailingMarks);
@@ -1404,6 +1406,78 @@ internal static partial class Program
                 throw new InvalidOperationException($"Unexpected drag state for alternate={page.Length != 0}, " +
                     $"marks={mark.Length}, intermediate={intermediate.Length != 0}, keepsBreak={keepsBreak}.");
             CheckDragSelection(surface, provider, keepsBreak ? "WXYZ" : null);
+        });
+    }
+
+    private static void BrowsingPaneFollowsAnEmptyRowJoinedBeforeReflow()
+    {
+        foreach (bool intermediate in new[] { true, false })
+        WithTerminal(4, 3, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "P\r\nR\r\nA\r\n\r\nBC"u8);
+            var (history, browsing) = LayoutPagedTextProvider(terminal, retainedRows: 5, pageRows: 1);
+            var (tail, following) = LayoutPagedTextProvider(terminal, retainedRows: 5, pageRows: 1);
+            history.ScrollToRow(3);
+            tail.ScrollToEnd();
+            history.Scroller.UpdateLayout();
+            tail.Scroller.UpdateLayout();
+            Equal(browsing.GetVisibleRanges()[0].GetText(-1), "");
+            Equal(following.GetVisibleRanges()[0].GetText(-1), "BC");
+
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[1;2H123W"u8);
+            if (intermediate)
+            {
+                RefreshPanes();
+                Equal(browsing.GetVisibleRanges()[0].GetText(-1), "W");
+            }
+            terminal.Resize(5, 3);
+            RefreshPanes();
+            Equal(browsing.DocumentRange.GetText(-1), "P\nR\nA123W\nBC");
+            Equal(following.GetVisibleRanges()[0].GetText(-1), "BC");
+            string first = browsing.GetVisibleRanges()[0].GetText(-1);
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[3;1H\r\nD"u8);
+            RefreshPanes();
+            Equal(following.GetVisibleRanges()[0].GetText(-1), "D");
+            if (first != "A123W")
+                throw new InvalidOperationException($"Expected A123W at the top, got [{first}], intermediate={intermediate}.");
+            Equal(browsing.GetVisibleRanges()[0].GetText(-1), first);
+
+            void RefreshPanes()
+            {
+                var next = terminal.GetRows();
+                history.UpdateSnapshotPosition(next);
+                tail.UpdateSnapshotPosition(next);
+                history.Scroller.UpdateLayout();
+                tail.Scroller.UpdateLayout();
+            }
+        });
+    }
+
+    private static void DragAndAutomationFollowAnEmptyRowJoinedBeforeReflow()
+    {
+        foreach (var (width, row, afterW) in new[] { (5, 0, 5), (3, 1, 2), (2, 2, 1) })
+        foreach (bool intermediate in new[] { true, false })
+        WithTerminal(4, 3, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "A\r\n\r\nBC"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var position = provider.GetVisibleRanges()[1];
+            Equal(position.GetText(-1), "");
+            var lineBreak = provider.DocumentRange.FindText("\n", true, false)
+                ?? throw new InvalidOperationException("Missing the break after the empty row.");
+            surface.BeginSelectionDrag(PointAtRowStart(surface, 1));
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[1;2H123W"u8);
+            if (intermediate) surface.SetSnapshot(terminal.GetRows());
+            terminal.Resize(width, 3);
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(provider.DocumentRange.GetText(-1), "A123W\nBC");
+            Equal(lineBreak.GetText(-1), "\n");
+            Equal(position.GetText(-1), "");
+            position.ExpandToEnclosingUnit(TextUnit.Character);
+            Equal(position.GetText(-1), "W");
+            if (!surface.ExtendSelectionDrag(PointAtTextBoundary(surface, row, afterW)))
+                throw new InvalidOperationException($"Lost the joined row, width={width}, intermediate={intermediate}.");
+            CheckDragSelection(surface, provider, "W");
         });
     }
 
