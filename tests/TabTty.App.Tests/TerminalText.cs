@@ -1185,6 +1185,25 @@ internal static partial class Program
         return (surface, new SelectionCheck(surface, provider, query, backward));
     }
 
+    private static void CheckAlternateClipAfterShift(string input, string query, int width,
+        string shift, Action<SelectionCheck> check)
+    {
+        const int originalWidth = 8;
+        var edit = Encoding.UTF8.GetBytes(shift);
+        foreach (bool showShift in new[] { false, true })
+        foreach (bool restoreWidth in new[] { false, true })
+        WithTerminal(originalWidth, 6, terminal =>
+        {
+            var (surface, selection) = SelectInput(terminal, "\x1b[?47h" + input, query);
+            terminal.Receive(TerminalReceiveSource.Data, edit);
+            if (showShift) surface.SetSnapshot(terminal.GetRows());
+            terminal.Resize(width, 6);
+            if (restoreWidth) terminal.Resize(originalWidth, 6);
+            surface.SetSnapshot(terminal.GetRows());
+            check(selection);
+        });
+    }
+
     private static void AlternateClipCollapsesAfterShiftedPrefix()
     {
         foreach (var (input, query, width, prefix) in new[]
@@ -1192,18 +1211,8 @@ internal static partial class Program
             ("ABCD", "B", 3, "  A"), ("ABCD", "C", 4, "  AB"),
             ("ABC界", "界", 6, "  ABC"), ("AB", "B", 3, "  A"),
         })
-        foreach (bool intermediate in new[] { false, true })
-        foreach (bool expand in new[] { false, true })
-        WithTerminal(8, 6, terminal =>
-        {
-            var (surface, selection) = SelectInput(terminal, "\x1b[?47h" + input, query);
-            terminal.Receive(TerminalReceiveSource.Data, "\x1b[H\x1b[2@"u8);
-            if (intermediate) surface.SetSnapshot(terminal.GetRows());
-            terminal.Resize(width, 6);
-            if (expand) terminal.Resize(8, 6);
-            surface.SetSnapshot(terminal.GetRows());
-            selection.CheckRetired(prefix);
-        });
+            CheckAlternateClipAfterShift(input, query, width, "\x1b[H\x1b[2@",
+                selection => selection.CheckRetired(prefix));
     }
 
     private static void AlternateClipDistinguishesRestoredColumns()
@@ -1236,18 +1245,8 @@ internal static partial class Program
             ("ABCDE", "DE", 3), ("ABC界", "界", 3), ("AB\tZ", "Z", 6),
             ("ABCDE\ufeffF", "E\ufeff", 3), ("ABCDE\r\nX", "DE\n", 3),
         })
-        foreach (bool intermediate in new[] { false, true })
-        foreach (bool restore in new[] { false, true })
-        WithTerminal(8, 6, terminal =>
-        {
-            var (surface, selection) = SelectInput(terminal, "\x1b[?47h" + input, query);
-            terminal.Receive(TerminalReceiveSource.Data, "\x1b[H\x1b[2P"u8);
-            if (intermediate) surface.SetSnapshot(terminal.GetRows());
-            terminal.Resize(width, 6);
-            if (restore) terminal.Resize(8, 6);
-            surface.SetSnapshot(terminal.GetRows());
-            selection.CheckMatch(query);
-        });
+            CheckAlternateClipAfterShift(input, query, width, "\x1b[H\x1b[2P",
+                selection => selection.CheckMatch(query));
     }
 
     private static void SelectionFollowsShiftedText()
