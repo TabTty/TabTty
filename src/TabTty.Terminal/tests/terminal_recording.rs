@@ -100,7 +100,8 @@ fn text_cutoff_admits_capacity_growth_before_consuming_the_fragment() {
         };
         feed(b"\x1b[0;0;0;0;0;0;0m", b"!![[SGR:0;0;0;0;0;0;0]]!!");
         feed(b"A\x1b]", b"A");
-        for chunk in vec![b'a'; 90_000].chunks(1024) { feed(chunk, b""); }
+        let (payload, fragment) = formats::osc_payload_and_fragment(90_000);
+        for chunk in payload.chunks(1024) { feed(chunk, b""); }
         let mut required = 0;
         assert_eq!(tc_part_end_required(display, formats, 1, &mut required), 0);
         let before = tc_quota_bytes(display);
@@ -114,7 +115,6 @@ fn text_cutoff_admits_capacity_growth_before_consuming_the_fragment() {
         assert_eq!(end(1, 2, b"", ""), 0);
         assert_eq!(tc_quota_bytes(display), before);
         assert_eq!(tc_set_limit(display, required), 0);
-        let fragment = [b"!![[FRG:hex=1B5D".as_slice(), &b"61".repeat(90_000), b"]]!!"].concat();
         let published = end(1, 0, &fragment, "A");
         assert!(tc_quota_bytes(display) + published <= required,
             "cutoff retained {} and published {published} against {required}", tc_quota_bytes(display));

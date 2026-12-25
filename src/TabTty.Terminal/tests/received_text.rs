@@ -59,22 +59,28 @@ fn legacy_character_bytes_survive_boundaries_and_string_decoding() {
     session.receive(b"\x1b$B\x24\x22\x1b(B", "!![[ESC:\"$B\"]]!!あ!![[ESC:\"(B\"]]!!".as_bytes());
 }
 
+#[track_caller]
+fn prepare_osc_cutoff(letters: usize) -> (Session, u64, Vec<u8>) {
+    let session = Session::new();
+    let (payload, fragment) = formats::osc_payload_and_fragment(letters);
+    session.receive(b"\x1b]", b"");
+    session.receive(&payload, b"");
+    let mut required = 0;
+    assert_eq!(unsafe { tc_part_end_required(session.display.0, TEXT, 1, &mut required) }, 0);
+    (session, required, fragment)
+}
+
 #[test]
 fn unfinished_osc_requires_the_entire_utf16_fragment_before_cutoff() {
-    let session = Session::new();
-    session.receive(b"\x1b]", b"");
-    session.receive(&vec![b'a'; 90_000], b"");
+    let (session, required, fragment) = prepare_osc_cutoff(90_000);
     let display = session.display.0;
-    let mut required = 0;
     unsafe {
-        assert_eq!(tc_part_end_required(display, TEXT, 1, &mut required), 0);
         assert_eq!(tc_set_limit(display, required - 1), 0);
         effects::end_part(display, TEXT, 1, 2, false, 2);
         assert_eq!(tc_set_limit(display, required), 0);
         let tail = effects::stop(display, TEXT, 1, 2);
         assert_eq!(tail.text_length, 360_040);
-        let expected = format!("!![[FRG:hex=1B5D{}]]!!", "61".repeat(90_000));
-        effects::assert_recording(&tail, expected.as_bytes(), "");
+        effects::assert_recording(&tail, &fragment, "");
         assert!(tc_quota_bytes(display) + u64::from(tail.text_length) <= required);
         effects::end_part(display, TEXT, 1, 2, false, PART_INACTIVE);
     }
@@ -84,21 +90,16 @@ fn unfinished_osc_requires_the_entire_utf16_fragment_before_cutoff() {
 fn text_accepts_exactly_512_kib_of_fragment_markers_and_rejects_a_larger_result() {
     // FRG adds 16 characters around two hex digits per original byte.
     for (letters, refused) in [(131_062, 0), (131_063, 1)] {
-        let session = Session::new();
-        session.receive(b"\x1b]", b"");
-        session.receive(&vec![b'a'; letters], b"");
+        let (session, required, fragment) = prepare_osc_cutoff(letters);
         let display = session.display.0;
         unsafe {
-            let mut required = 0;
-            assert_eq!(tc_part_end_required(display, TEXT, 1, &mut required), 0);
             assert_eq!(tc_set_limit(display, required), 0);
             let out = effects::expect_success(|out| tc_part_end(display, TEXT, 1, 2, 0, out));
             assert_eq!(out.recording_refused, refused);
             assert_eq!(out.terminal_length, 0);
             if refused == 0 {
                 assert_eq!(out.text_length, 512 * 1024);
-                let expected = format!("!![[FRG:hex=1B5D{}]]!!", "61".repeat(letters));
-                effects::assert_recording(&out, expected.as_bytes(), "");
+                effects::assert_recording(&out, &fragment, "");
             } else {
                 assert_eq!(out.text_length, 0);
             }
