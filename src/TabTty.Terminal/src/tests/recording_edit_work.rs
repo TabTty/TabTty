@@ -403,6 +403,74 @@ fn alternating_erases_in_a_reflowed_tab_gap_do_not_rescan_the_prefix() {
 }
 
 #[test]
+fn alternating_rows_do_not_rescan_survivors_after_reflow() {
+    let mut session = work_grid(10, 8, 100);
+    let original = "ABCDEFGHIJK\r\n\r\nABCDEFGHIJK";
+    session.check_recordings(original.as_bytes(), original.as_bytes(), "ABCDEFGHIJK\r\n\r\n");
+    for row in [1, 4] {
+        session.edit(
+            &format!("\x1b[{row};1H\x1b[KA\t\u{feff}\x1b[X"),
+            &format!("!![[CUP:{row};1]]!!!![[EL]]!!A\t\u{feff}!![[ECH]]!!"),
+        );
+    }
+    session.resize(240, "");
+    let run = "X".repeat(200);
+    for row in [1, 3] {
+        let next = row + 1;
+        session.edit(
+            &format!("\x1b[{row};2H\x1b[7X\x1b[12G{run}\x1b[{next};2HB"),
+            &format!("!![[CUP:{row};2]]!!!![[ECH:7]]!!!![[CHA:12]]!!{run}!![[CUP:{next};2]]!!B"),
+        );
+        session.erase_column(row, 220);
+    }
+    for _ in 0..4 {
+        for row in [1, 3] {
+            model::TEXT_CONTENT_COLUMN_VISITS.set(0);
+            session.erase_column(row, 220);
+            assert_eq!(model::TEXT_CONTENT_COLUMN_VISITS.get(), 0, "row {row}");
+        }
+    }
+    let line = format!("A         K{run}");
+    for row in [0, 2] {
+        assert_eq!(row_text(&mut session.display, row), line);
+        assert_eq!(row_text(&mut session.display, row + 1), " B");
+    }
+    // The first K was already captured at LF.
+    session.end_formats(2, b"", &format!("A         {run}\r\nB\r\n{line}\r\nB"));
+}
+
+#[test]
+fn a_shifted_leading_space_still_anchors_the_gap_after_rewriting_its_neighbor() {
+    for rewrite in [false, true] {
+        let mut session = work_grid(10, 3, 100);
+        session.edit(
+            "ABCDEFGHIJK\x1b[H\x1b[KA\t\u{feff}\x1b[X",
+            "ABCDEFGHIJK!![[CUP]]!!!![[EL]]!!A\t\u{feff}!![[ECH]]!!",
+        );
+        session.resize(240, "");
+        session.edit(
+            "\x1b[2G\x1b[7X\x1b[12GXX\x1b[12G \x1b[H\x1b[11P",
+            "!![[CHA:2]]!!!![[ECH:7]]!!!![[CHA:12]]!!XX!![[CHA:12]]!! !![[CUP]]!!!![[DCH:11]]!!",
+        );
+        if rewrite {
+            session.edit("\x1b[2GY\x1b[2GX", "!![[CHA:2]]!!Y!![[CHA:2]]!!X");
+        }
+        session.edit("\x1b[240GZQB\r\x1b[X", "!![[CHA:240]]!!ZQB\r!![[ECH]]!!");
+        session.erase_column(1, 10);
+        let run = "X".repeat(200);
+        session.edit(&format!("\x1b[3G{run}"), &format!("!![[CHA:3]]!!{run}"));
+        // The space before the first erase still precedes the longer prefix.
+        model::TEXT_CONTENT_COLUMN_VISITS.set(0);
+        session.erase_column(1, 220);
+        assert_eq!(model::TEXT_CONTENT_COLUMN_VISITS.get(), 0, "rewrite {rewrite}");
+        session.resize(250, "");
+        let line = format!(" X{run}{}Z B", " ".repeat(37));
+        assert_eq!(row_text(&mut session.display, 0), line);
+        session.end_formats(2, b"", &line);
+    }
+}
+
+#[test]
 fn clipping_a_lone_survivor_and_erasing_before_an_anchor_avoid_tail_scans() {
     for width in [40, 80, 240] {
         let mut session = work_grid(width, 12, 100);

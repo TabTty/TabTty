@@ -2822,6 +2822,31 @@ fn column_edits_at_either_scroll_margin_keep_wrapped_history_and_unwritten_outpu
 }
 
 #[test]
+fn editing_a_reflowed_gap_preserves_a_space_shifted_to_the_first_column() {
+    for (edit, marker) in [
+        ("", ""),
+        ("\x1b[@\x1b[P", "!![[ICH]]!!!![[DCH]]!!"),
+        ("\x1b[2GY\x1b[2GX", "!![[CHA:2]]!!Y!![[CHA:2]]!!X"),
+    ] {
+        let session = Session::all(10, 3);
+        session.receive_text("ABCDEFGHIJK\x1b[H\x1b[KA\t\u{feff}\x1b[X".as_bytes(),
+            "ABCDEFGHIJK!![[CUP]]!!!![[EL]]!!A\t\u{feff}!![[ECH]]!!");
+        session.display.resize_without_output(40, 3);
+        session.receive_text(b"\x1b[2G\x1b[7X\x1b[12GXX\x1b[12G \x1b[2;2HB",
+            "!![[CHA:2]]!!!![[ECH:7]]!!!![[CHA:12]]!!XX!![[CHA:12]]!! !![[CUP:2;2]]!!B");
+        session.receive_text(b"\x1b[1;20H\x1b[X\x1b[H\x1b[11P",
+            "!![[CUP:1;20]]!!!![[ECH]]!!!![[CUP]]!!!![[DCH:11]]!!");
+        if !edit.is_empty() { session.receive_text(edit.as_bytes(), marker); }
+        session.receive_text(b"\x1b[20G\x1b[X", "!![[CHA:20]]!!!![[ECH]]!!");
+        let rows = &[(" X", 0, 0), (" B", 0, 0)];
+        check_history(&session.display, 0, rows);
+        session.display.resize_widths_without_output(&[8, 40], 3);
+        check_history(&session.display, 0, rows);
+        session.stop(" X\r\nB");
+    }
+}
+
+#[test]
 fn wide_tabs_and_erasure_keep_history_positions_and_terminal_bytes_on_round_trip() {
     for width in [3, 5, 13] {
         let session = Session::all(10, 3);

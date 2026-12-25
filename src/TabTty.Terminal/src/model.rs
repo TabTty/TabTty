@@ -315,6 +315,7 @@ struct Row {
     sparse: Option<Box<RowColumns>>,
     positioned_wrap_anchors: PositionedWrapAnchors,
     positioned_graphic_query: std::cell::Cell<PositionedGraphicQuery>,
+    positioned_space: PositionedSpace,
     soft: bool,
     tail: HistoryTail,
     state: u8,
@@ -740,6 +741,7 @@ impl Row {
             sparse: None,
             positioned_wrap_anchors: PositionedWrapAnchors::default(),
             positioned_graphic_query: Default::default(),
+            positioned_space: PositionedSpace::default(),
             soft: false,
             tail: HistoryTail::End,
             state: ROW_DIRTY,
@@ -972,6 +974,7 @@ impl Row {
     fn remove_glyphs(&mut self, erase: &GlyphErase) -> bool {
         let GlyphErase { columns: Range { start, end }, style, revision, tab_glyph } = *erase;
         self.invalidate_positioned_graphics(start..end);
+        self.positioned_space.erase(start..end);
         self.erase_tab_columns(start as u16, end as u16);
         if start >= self.cells.len() || end <= start {
             return false;
@@ -1946,13 +1949,17 @@ impl Row {
     }
 
     fn set_wrap_anchor(&mut self, column: usize, anchored: bool) {
-        if self.cells[column].anchors_wrap_padding != anchored { self.invalidate_positioned_graphics(column..column + 1); }
-        let cell = &mut self.cells[column];
-        if cell.width > 0 && column != 0 && cell.anchors_wrap_padding != anchored {
+        let cell = self.cells[column];
+        if cell.anchors_wrap_padding == anchored { return; }
+        self.invalidate_positioned_graphics(column..column + 1);
+        if cell.width > 0 && column != 0 {
             if anchored { self.positioned_wrap_anchors.add(column); }
             else { self.positioned_wrap_anchors.remove(1); }
         }
-        cell.anchors_wrap_padding = anchored;
+        if column <= usize::from(self.positioned_space.prefix) && cell.width > 0 && self.text(cell) == [32] {
+            self.positioned_space.invalidate_from(column);
+        }
+        self.cells[column].anchors_wrap_padding = anchored;
     }
 
     // Reserve and capture the same whole glyphs before changing the row.
@@ -1967,6 +1974,7 @@ impl Row {
 
     fn clip_cells(&mut self, columns: usize, erase: Style) -> bool {
         if self.cells.len() <= columns { return false; }
+        self.positioned_space.invalidate_from(columns);
         let clips_wide = self.splits_glyph_at(columns);
         if clips_wide {
             self.set_wrap_anchor(columns - 1, false);
@@ -2040,32 +2048,26 @@ impl Row {
             .map_or(false, |cell| cell.width > 0 && cell.anchors_wrap_padding)
     }
 
-    fn has_positioned_space_before(&self, end: usize, cache: &mut Option<PositionedSpace>) -> bool {
+    fn has_positioned_space_before(&mut self, end: usize) -> bool {
+        if self.positioned_wrap_anchors.is_empty() { return false; }
+        let end = end.min(self.cells.len());
+        let checked = usize::from(self.positioned_space.prefix);
+        if checked >= end { return false; }
+        if self.positioned_space.found { return true; }
         let is_space = |cell: &CellView| {
             #[cfg(test)]
             TEXT_CONTENT_COLUMN_VISITS.with(|n| n.set(n.get() + 1));
             cell.width > 0 && cell.anchors_wrap_padding && self.text(*cell) == [32]
         };
-        if self.positioned_wrap_anchors.is_empty() { return false; }
-        let end = end.min(self.cells.len());
-        let (mut witness, checked) = cache.filter(|entry| entry.row == self.id)
-            .map_or((usize::MAX, 0), |PositionedSpace { revision, witness, checked, .. }| {
-                if revision == self.content_revision { (witness, checked) }
-                else { (self.cells.get(witness).filter(|cell| is_space(cell)).map_or(usize::MAX, |_| witness), 0) }
-            });
-        if witness < end {
-            *cache = Some(PositionedSpace { row: self.id, revision: self.content_revision, witness, checked });
-            return true;
-        }
-        if let Some(column) = self.positioned_wrap_anchors.single_column() {
-            witness = self.cells.get(column).filter(|cell| is_space(cell)).map_or(usize::MAX, |_| column);
-        } else if checked < end {
-            if let Some(column) = self.graphic_bases(checked..end).find(|&column| is_space(&self.cells[column])) {
-                witness = column;
-            }
-        }
-        *cache = Some(PositionedSpace { row: self.id, revision: self.content_revision, witness, checked: checked.max(end) });
-        witness < end
+        let first = if let Some(column) = self.positioned_wrap_anchors.single_column() {
+            // A shift can place an anchored space at the row head, which
+            // is excluded from the count of anchors at later columns.
+            [0, column].into_iter().find(|&i| (checked..end).contains(&i) && is_space(&self.cells[i]))
+        } else {
+            self.graphic_bases(checked..end).find(|&column| is_space(&self.cells[column]))
+        };
+        self.positioned_space = PositionedSpace { prefix: first.unwrap_or(end) as u16, found: first.is_some() };
+        first.is_some()
     }
 
     fn retained_padding_end(&self) -> Option<usize> {
@@ -2648,12 +2650,28 @@ impl Charset {
     }
 }
 
-#[derive(Clone, Copy)]
+// No positioned space precedes the prefix boundary. At the boundary
+// we either found the first one or stopped looking.
+#[derive(Default)]
 struct PositionedSpace {
-    row: i64,
-    revision: i64,
-    witness: usize,
-    checked: usize,
+    prefix: u16,
+    found: bool,
+}
+
+impl PositionedSpace {
+    fn invalidate_from(&mut self, start: usize) {
+        if usize::from(self.prefix) >= start {
+            self.prefix = start as u16;
+            self.found = false;
+        }
+    }
+
+    fn erase(&mut self, columns: Range<usize>) {
+        if self.found && columns.contains(&usize::from(self.prefix)) {
+            self.found = false;
+            self.prefix = columns.end as u16;
+        }
+    }
 }
 
 // Only the erased row changes. The same continuation governs both the
@@ -3068,7 +3086,6 @@ pub struct Model {
     generation: u64,
     content_stamp: i64,
     element_serial: u64,
-    positioned_space: Option<PositionedSpace>,
     prepared: PreparedOperation,
 
 }
@@ -3166,7 +3183,6 @@ impl Model {
             generation: 0,
             content_stamp: 0,
             element_serial: 0,
-            positioned_space: None,
             prepared: PreparedOperation::default(),
         };
         LIVE_MODELS.fetch_add(1, Ordering::Relaxed);
@@ -4438,11 +4454,7 @@ impl Model {
         if self.insert {
             self.shift_cursor_cells(width, true);
         }
-        let row = &self.screen[self.cursor_row];
-        // Only reuse positions valid after any insert-mode suffix shift.
-        let write_revision = row.content_revision;
-        let changed = row.glyph_columns(self.column, self.column + width);
-        let first_item = !row.has_history_content();
+        let first_item = !self.screen[self.cursor_row].has_history_content();
         let glyph_id = self.allocate_elements(1)?;
         self.screen[self.cursor_row].write_received(self.column, &GlyphWrite {
             text: graphic.units, width, style: self.style, revision: self.content_stamp, glyph_id,
@@ -4453,9 +4465,6 @@ impl Model {
 
         if first_item { self.mark_preceding_gap_interior(); }
         self.restore_interior_wraps(self.screen[self.cursor_row].content_revision != revision);
-        let writes_positioned_space = graphic.units == [32]
-            && self.screen[self.cursor_row].cells[self.column].anchors_wrap_padding;
-        self.update_positioned_space_after_edit(write_revision, changed, writes_positioned_space);
         self.after_cluster();
         if self.recording_terminal() && self.parked.is_none() {
             self.check_terminal_threshold(width);
@@ -4895,7 +4904,6 @@ impl Model {
     }
 
     fn invalidate_layout(&mut self) {
-        self.positioned_space = None;
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
     }
 
@@ -5579,8 +5587,9 @@ impl Model {
     // EL and ECH edit the active row and preserve wrap positions even when
     // Terminal recording is disabled.
     fn erase_cursor_row(&mut self, requested_start: usize, requested_end: usize) {
-        let row = &self.screen[self.cursor_row];
         let starts_line = !self.row_before_cursor().is_some_and(|previous| previous.soft);
+        let next = WrapContinuation::from_row(self.screen.get(self.cursor_row + 1));
+        let row = &mut self.screen[self.cursor_row];
         let extent = row.wrapped_columns.max(row.recorded_wrap_padding.end);
         let erase = RowErase {
             requested: requested_start..requested_end,
@@ -5589,22 +5598,21 @@ impl Model {
             tab_revision: row.tab_revision,
             extent,
             starts_line,
-            next: WrapContinuation::from_row(self.screen.get(self.cursor_row + 1)),
+            next,
         };
         let glyph = &erase.glyph;
         let promoted_position = (erase.next.preserves_columns || erase.next.graphic_after_gap)
-            && row.promoted_wrap_padding() && row.has_positioned_space_before(glyph.end, &mut self.positioned_space);
+            && row.promoted_wrap_padding() && row.has_positioned_space_before(glyph.end);
         let following_position = erase.next.preserves_columns || promoted_position && erase.next.graphic_after_gap;
         let inherited_position = following_position && (promoted_position || row.positioned_wrap_anchors.retains_following());
         let retained_following_position = inherited_position || following_position
             && row.text_end() < usize::from(extent) && !row.positioned_wrap_anchors.is_empty();
-        let retained_space = retained_following_position && row.has_positioned_space_before(glyph.start, &mut self.positioned_space);
+        let retained_space = retained_following_position && row.has_positioned_space_before(glyph.start);
         let interior_graphic = !retained_space && retained_following_position && row.promoted_wrap_padding()
             && row.graphic_end() > usize::from(row.recorded_wrap_padding.start)
             && row.graphic_bases(usize::from(row.recorded_wrap_padding.start)..glyph.start).next().is_some();
-        self.screen[self.cursor_row].positioned_wrap_anchors.set_retains_following(inherited_position);
+        row.positioned_wrap_anchors.set_retains_following(inherited_position);
         self.apply_row_erase(&erase);
-        self.update_positioned_space_after_edit(erase.content_revision, erase.glyph, false);
         if retained_following_position && self.screen[self.cursor_row].soft {
             let row = &mut self.screen[self.cursor_row];
             row.wrapped_columns = row.wrapped_columns.max(extent);
@@ -5647,22 +5655,6 @@ impl Model {
             unpositioned_tail,
             row_start,
         );
-    }
-
-    fn update_positioned_space_after_edit(&mut self, revision: i64, changed: Range<usize>, writes_space: bool) {
-        let row = &self.screen[self.cursor_row];
-        if let Some(entry) = &mut self.positioned_space {
-            if entry.row == row.id && entry.revision == revision {
-                // An erase or a non-space write cannot introduce a space
-                // anywhere in the prefix already known to be free of them.
-                let replaces_witness = changed.contains(&entry.witness);
-                if replaces_witness || writes_space {
-                    entry.checked = entry.checked.min(changed.start);
-                }
-                if replaces_witness { entry.witness = usize::MAX; }
-                entry.revision = row.content_revision;
-            }
-        }
     }
 
     fn apply_row_erase(&mut self, erase: &RowErase) {

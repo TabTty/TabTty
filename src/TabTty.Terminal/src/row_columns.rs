@@ -255,6 +255,7 @@ impl Row {
 
     pub(super) fn shift_column_index(&mut self, removed: Range<usize>, inserted: usize) {
         self.positioned_graphic_query.set(Default::default());
+        self.positioned_space.invalidate_from(removed.start);
         if self.sparse.is_some() || removed.start < self.graphic_end() {
             let columns = self.sparse_columns();
             columns.occupied.shift(removed.clone(), inserted);
