@@ -305,7 +305,7 @@ struct Row {
     split_cut: u16,
     clip_columns: u16,
     clip_text_end: u16,
-    clip_last_glyph: u64,
+    clip_glyphs: Option<Box<ClipGlyphs>>,
     // A later write made the full erased wrap part of the recorded gap.
     restored_wrap: bool,
     recorded_wrap_padding: Range<u16>,
@@ -378,6 +378,45 @@ struct RowAnnotations {
     positioned: usize,
 }
 
+// A reader can skip any number of exports. Reading right to left, a
+// glyph newer than one already seen cannot be the last original glyph
+// in any such reader's row. Store the decreasing minima as inclusive
+// runs, keeping the common consecutive case in the first pair.
+struct ClipGlyphs {
+    rightmost: [u64; 2],
+    earlier: Box<[[u64; 2]]>,
+}
+
+impl ClipGlyphs {
+    fn runs(cells: &[CellView], serial: u64) -> impl Iterator<Item = [u64; 2]> + '_ {
+        let mut ceiling = serial;
+        let mut candidates = cells.iter().rev().filter_map(move |cell| {
+            let id = cell.glyph_id;
+            if id == 0 || id > ceiling { return None; }
+            ceiling = id - 1;
+            Some(id)
+        }).peekable();
+        std::iter::from_fn(move || {
+            let last = candidates.next()?;
+            let mut first = last;
+            while candidates.next_if_eq(&(first - 1)).is_some() { first -= 1; }
+            Some([first, last])
+        })
+    }
+
+    fn bytes(runs: usize) -> usize {
+        if runs == 0 { 0 } else { size_of::<Self>() + (runs - 1) * size_of::<[u64; 2]>() }
+    }
+
+    fn capture(cells: &[CellView], serial: u64) -> Option<Box<Self>> {
+        let mut runs = Self::runs(cells, serial);
+        let rightmost = runs.next()?;
+        let mut earlier = vec![[0; 2]; Self::runs(cells, serial).count() - 1].into_boxed_slice();
+        for (slot, run) in earlier.iter_mut().zip(runs) { *slot = run; }
+        Some(Box::new(Self { rightmost, earlier }))
+    }
+}
+
 impl FormatView {
     fn column_index(&self) -> usize {
         #[cfg(test)]
@@ -387,6 +426,14 @@ impl FormatView {
 }
 
 impl RowAnnotations {
+    fn assign_tab_ids(&mut self, columns: Range<usize>, origin: u64) {
+        let ids = &mut self.alternate_tab_ids;
+        if ids.len() < columns.end { ids.resize(columns.end, 0); }
+        for (offset, id) in ids[columns].iter_mut().enumerate() {
+            *id = origin + offset as u64;
+        }
+    }
+
     fn shift_tab_ids(&mut self, shift: CellShift) {
         let CellShift { start, count, columns, insert } = shift;
         let ids = &mut self.alternate_tab_ids;
@@ -516,6 +563,16 @@ impl TabSpan {
         #[cfg(test)]
         TAB_TAIL_VISITS.set(TAB_TAIL_VISITS.get() + 1);
         self.expanded_at_wrap || !self.intact()
+    }
+
+    fn retain_and_count_displayed(tabs: &mut Vec<Self>, mut keep: impl FnMut(&mut Self) -> bool) -> u16 {
+        let mut displayed = 0;
+        tabs.retain_mut(|tab| {
+            if !keep(tab) { return false; }
+            displayed += u16::from(tab.displays_spaces());
+            true
+        });
+        displayed
     }
 
     fn extend_to(&mut self, end: u16, displayed: &mut u16) {
@@ -674,7 +731,7 @@ impl Row {
             split_cut: 0,
             clip_columns: 0,
             clip_text_end: 0,
-            clip_last_glyph: 0,
+            clip_glyphs: None,
             restored_wrap: false,
             recorded_wrap_padding: 0..0,
             promoted_padding: false,
@@ -718,6 +775,7 @@ impl Row {
             + self.positions.capacity() * size_of::<TextPosition>()
             + self.tabs.capacity() * size_of::<TabSpan>()
             + self.annotations.as_ref().map_or(0, |data| data.bytes())
+            + self.clip_glyphs.as_ref().map_or(0, |glyphs| ClipGlyphs::bytes(1 + glyphs.earlier.len()))
     }
     fn change_tab_revision(&mut self) { self.tab_revision = self.tab_revision.wrapping_add(1); }
     fn potential_units(&self) -> u64 {
@@ -1559,12 +1617,7 @@ impl Row {
                 tab.end -= count;
             }
         }
-        self.displayed_tabs = 0;
-        self.tabs.retain(|tab| {
-            if tab.start >= tab.end { return false; }
-            self.displayed_tabs += u16::from(tab.displays_spaces());
-            true
-        });
+        self.displayed_tabs = TabSpan::retain_and_count_displayed(&mut self.tabs, |tab| tab.start < tab.end);
         self.tabs.dedup_by(|next, prior| {
             if prior.joins(*next) {
                 self.displayed_tabs -= u16::from(next.displays_spaces());
@@ -1573,6 +1626,20 @@ impl Row {
             } else {
                 false
             }
+        });
+    }
+    fn resize_alternate_tabs(&mut self, columns: usize, element_serial: &mut u64) {
+        self.displayed_tabs = TabSpan::retain_and_count_displayed(&mut self.tabs, |tab| {
+            let old_end = tab.end;
+            if !tab.resize_alternate(columns as u16) { return false; }
+            if tab.end > old_end {
+                // Only the restored suffix needs new IDs. The original TAB
+                // already reserved the slots for these columns.
+                let restored = usize::from(old_end)..usize::from(tab.end);
+                self.annotations.as_mut().unwrap().assign_tab_ids(restored, *element_serial + 1);
+                *element_serial += u64::from(tab.end - old_end);
+            }
+            true
         });
     }
     fn add_tab(&mut self, start: usize, end: usize, terminal_recording: bool, origin: u64, alternate: bool) -> bool {
@@ -1609,11 +1676,7 @@ impl Row {
             return erased;
         }
         if alternate {
-            let ids = &mut self.annotations.get_or_insert_with(Box::default).alternate_tab_ids;
-            if ids.len() < end { ids.resize(end, 0); }
-            for (offset, id) in ids[start..end].iter_mut().enumerate() {
-                *id = origin + offset as u64;
-            }
+            self.annotations.get_or_insert_with(Box::default).assign_tab_ids(start..end, origin);
         }
         self.anchor_erased_gap(start);
         let added = self.tabs.len() - span_count;
@@ -1892,9 +1955,19 @@ impl Row {
         cell.anchors_wrap_padding = anchored;
     }
 
+    // Reserve and capture the same whole glyphs before changing the row.
+    // A repeated cut at the narrowest width replaces the previous evidence.
+    fn alternate_clip_cells(&self, old_columns: usize, columns: usize) -> Option<&[CellView]> {
+        if columns >= old_columns || self.clip_columns != 0 && columns > usize::from(self.clip_columns) {
+            return None;
+        }
+        let end = columns - usize::from(self.splits_glyph_at(columns));
+        Some(&self.cells[..self.graphic_end().min(end)])
+    }
+
     fn clip_cells(&mut self, columns: usize, erase: Style) -> bool {
         if self.cells.len() <= columns { return false; }
-        let clips_wide = self.cells[columns].width == -1;
+        let clips_wide = self.splits_glyph_at(columns);
         if clips_wide {
             self.set_wrap_anchor(columns - 1, false);
             self.cells[columns - 1] = CellView::blank(erase);
@@ -2968,6 +3041,9 @@ pub struct Model {
     bells: u32,
     normal_reflowed: bool,
     alternate_clipped: bool,
+    alternate_export_serial: u64,
+    narrowest_alternate: u16,
+    alternate_clip_serial: u64,
     terminal_log: TerminalLog,
     text_log: TextLog,
     terminal_previous_cr: bool,
@@ -3063,6 +3139,9 @@ impl Model {
             bells: 0,
             normal_reflowed: false,
             alternate_clipped: false,
+            alternate_export_serial: 0,
+            narrowest_alternate: u16::MAX,
+            alternate_clip_serial: 0,
             terminal_log: TerminalLog::new(),
             text_log: TextLog::new(),
             terminal_previous_cr: false,
@@ -3431,7 +3510,13 @@ impl Model {
             self.history.len(), Row::used_rows(&self.screen));
         let (required, page) = match resize {
             NormalResize::Unchanged => (staged, ResizePage::Unchanged),
-            _ if self.parked.is_some() => (staged, ResizePage::Alternate),
+            _ if self.parked.is_some() => {
+                let clips = self.screen.iter().take(rows)
+                    .filter_map(|row| row.alternate_clip_cells(self.columns, columns))
+                    .map(|cells| ClipGlyphs::bytes(ClipGlyphs::runs(cells, self.alternate_export_serial).count()) as u64)
+                    .sum::<u64>();
+                (staged + clips, ResizePage::Alternate)
+            }
             NormalResize::HeightOnly(placement) => {
                 let can_capture = self.recording_terminal() && self.terminal_threshold != 0
                     && self.terminal_pending_bound > self.terminal_threshold
@@ -3632,10 +3717,20 @@ impl Model {
         self.element_serial.checked_add(exposed as u64).ok_or(RESOURCE)?;
         // One receive may switch pages several times at the same width.
         self.alternate_clipped |= columns < old_columns;
+        if columns < old_columns && columns <= usize::from(self.narrowest_alternate) {
+            // All rows share this cut. A mark added at its column later
+            // has a higher ID, even if there was no intervening export.
+            self.narrowest_alternate = columns as u16;
+            self.alternate_clip_serial = self.element_serial;
+        }
         let truncated = self.screen.len() > rows;
         self.screen.truncate(rows);
         for (index, row) in self.screen.iter_mut().enumerate() {
             if old_columns == columns && !(truncated && index + 1 == rows && row.soft) { continue; }
+            // Only a successor present in the previous export proves
+            // that an earlier glyph was overwritten before this cut.
+            let capture = row.alternate_clip_cells(old_columns, columns)
+                .map(|cells| ClipGlyphs::capture(cells, self.alternate_export_serial));
             // The glyph may have appeared and disappeared between snapshots.
             // Only the narrowest cut can bound cells in the older snapshot.
             if row.clip_cells(columns, Style::default())
@@ -3643,17 +3738,7 @@ impl Model {
             {
                 row.split_cut = columns as u16;
             }
-            row.displayed_tabs = 0;
-            row.tabs.retain_mut(|tab| {
-                let old_end = tab.end;
-                if !tab.resize_alternate(columns as u16) { return false; }
-                row.displayed_tabs += u16::from(tab.displays_spaces());
-                for column in old_end..tab.end {
-                    self.element_serial += 1;
-                    row.annotations.as_mut().unwrap().alternate_tab_ids[usize::from(column)] = self.element_serial;
-                }
-                true
-            });
+            row.resize_alternate_tabs(columns, &mut self.element_serial);
             if let Some(formats) = &mut row.annotations {
                 let first = formats.views.partition_point(|mark| mark.column_index() <= columns);
                 formats.remove_formats(first..formats.views.len());
@@ -3662,13 +3747,10 @@ impl Model {
             row.wrapped_columns = 0;
             // An intact trailing tab no longer contributes display spaces
             // once the glyph it positioned has been clipped.
-            if columns < old_columns && (row.clip_columns == 0 || columns <= usize::from(row.clip_columns)) {
+            if let Some(glyphs) = capture {
                 row.clip_columns = columns as u16;
                 row.clip_text_end = row.text_end().max(row.displayed_tab_extent()).min(columns) as u16;
-                // A surviving successor proves that an earlier glyph was
-                // overwritten, even if that successor is later overwritten too.
-                row.clip_last_glyph = row.cells[..row.graphic_end()].iter().rev()
-                    .find(|cell| cell.glyph_id != 0).map_or(0, |cell| cell.glyph_id);
+                row.clip_glyphs = glyphs;
             }
             row.invalidate();
         }
@@ -5126,8 +5208,12 @@ impl Model {
         }))
     }
 
+    fn snapshot_history_len(&self) -> usize {
+        if self.parked.is_none() { self.history.len() } else { 0 }
+    }
+
     fn snapshot_extent(&self) -> (usize, usize) {
-        let history = if self.parked.is_none() { self.history.len() } else { 0 };
+        let history = self.snapshot_history_len();
         let displayed = Row::displayed_rows(&self.screen);
         let empty = history == 0
             && displayed == 1
@@ -5213,10 +5299,36 @@ impl Model {
         }
     }
 
+    // The preflight and the managed copy use the same row list and charge.
+    // A parked alternate page contributes nothing to a normal export.
+    pub fn snapshot_clip_plan(&self, mut emit: impl FnMut(u16)) -> (u16, u64, u64) {
+        let width = self.narrowest_alternate;
+        if self.parked.is_none() || width == u16::MAX { return (0, 0, 0); }
+        let mut bytes = 0;
+        for (index, row) in self.snapshot_rows().enumerate() {
+            // A row created after the narrowest cut or a split at a wider
+            // margin does not require an entry for this cut.
+            if row.clip_columns != width || (row.clip_glyphs.is_none() &&
+                row.split_cut != width && row.clip_text_end >= width) { continue; }
+            emit(index as u16);
+            bytes += 112; // Dictionary entry including the rightmost run.
+            if let Some(glyphs) = &row.clip_glyphs {
+                if !glyphs.earlier.is_empty() {
+                    bytes += 24 + size_of_val(&*glyphs.earlier) as u64;
+                }
+            }
+        }
+        // Charge the element ID limit once per cut, including a cut
+        // that needs no dictionary or backing arrays.
+        let charge = size_of::<u64>() as u64 + if bytes == 0 { 128 } else { 320 + bytes };
+        (width, self.alternate_clip_serial, charge)
+    }
+
     pub fn snapshot_copy_required(&self) -> u64 {
+        let (_, _, clip_bytes) = self.snapshot_clip_plan(|_| {});
         // Per row: snapshot slot and string headers, compact and expanded cell
         // slots, and UTF-16 units in the arena, row text and expanded strings.
-        256 + self.snapshot_rows()
+        256 + clip_bytes + self.snapshot_rows()
             .map(|row| {
                 let columns = row.cells.len().max(row.display_blank_extent()) as u64;
                 let format_units = row.format_units() as u64;
@@ -5227,10 +5339,7 @@ impl Model {
                 } else {
                     row.positions.len() as u64
                 };
-                // Charge only exported alternate rows with a clip edge.
-                let clip = self.parked.is_some() && row.clip_columns != 0 &&
-                    (row.clip_last_glyph != 0 || row.split_cut != 0 || row.clip_text_end < row.clip_columns);
-                424 + u64::from(clip) * 96 + columns * 166
+                424 + columns * 166
                     + row.arena.len() as u64 * 6
                     + format_units * 14
                     + if positions != 0 {
@@ -5240,31 +5349,47 @@ impl Model {
             .sum::<u64>()
     }
 
+    fn exported_row(&self, index: usize) -> Result<(&RowView, &Row), i32> {
+        let view = self.view_rows.get(index).ok_or(1)?;
+        let history = self.snapshot_history_len();
+        let row = if index < history { &self.history[index] } else { self.screen.get(index - history).ok_or(1)? };
+        if row.id != view.id || row.revision != view.display_revision || row.dirty() {
+            return Err(1);
+        }
+        Ok((view, row))
+    }
+
     // The snapshot consumes the pending cut. Its row view identifies
     // which saved glyphs belong to this export.
     pub fn snapshot_clip_glyphs(&self, count: usize, mut emit: impl FnMut(usize, u64)) -> Result<(), i32> {
         if self.parked.is_none() || count != self.view_rows.len() || count > self.screen.len() {
             return Err(1);
         }
-        for (i, (view, row)) in self.view_rows.iter().zip(&self.screen).enumerate() {
-            if row.id != view.id || row.revision != view.display_revision || row.dirty() {
-                return Err(1);
-            }
-            emit(i, if view.clip_columns == 0 { 0 } else { row.clip_last_glyph });
+        for i in 0..count {
+            let (view, row) = self.exported_row(i)?;
+            emit(i, if view.clip_columns == 0 { 0 } else {
+                row.clip_glyphs.as_ref().map_or(0, |g| g.rightmost[1])
+            });
         }
+        Ok(())
+    }
+
+    pub fn snapshot_clip_runs(&self, index: usize, mut emit: impl FnMut([u64; 2])) -> Result<(), i32> {
+        if self.parked.is_none() { return Err(1); }
+        let (view, row) = self.exported_row(index)?;
+        if view.clip_columns == 0 { return Ok(()); }
+        let Some(glyphs) = &row.clip_glyphs else { return Ok(()) };
+        emit(glyphs.rightmost);
+        for &run in glyphs.earlier.iter() { emit(run); }
         Ok(())
     }
 
     // Enumerate the same entries as the exported text positions. Plain
     // single-unit text omits positions and has one entry per column.
     pub fn snapshot_element_ids(&self, index: usize, count: usize, mut emit: impl FnMut(usize, u64)) -> Result<(), i32> {
-        let view = self.view_rows.get(index).ok_or(1)?;
-        let history = if self.parked.is_none() { self.history.len() } else { 0 };
-        let row = if index < history { &self.history[index] } else { self.screen.get(index - history).ok_or(1)? };
+        let (_, row) = self.exported_row(index)?;
         let length = if row.positions.is_empty() { row.plain.len() } else { row.positions.len() };
-        if row.id != view.id || row.revision != view.display_revision || row.dirty() || count != length {
-            return Err(1);
-        }
+        if count != length { return Err(1); }
         let mut marks = row.format_views().iter();
         let mut tabs = row.tabs.iter().peekable();
         for i in 0..count {
@@ -5291,6 +5416,10 @@ impl Model {
     pub fn snapshot(&mut self) -> Result<SnapshotView, i32> {
         self.invalidate_prepared();
         self.snapshots += 1;
+        if self.parked.is_some() {
+            self.alternate_export_serial = self.element_serial;
+            self.narrowest_alternate = u16::MAX;
+        }
         self.view_rows.clear();
         // Only view slots and the selected rows' display buffers can change.
         // Keep the existing charge for cells and all hidden pages.
@@ -5308,6 +5437,7 @@ impl Model {
         }
         for row in self.screen.iter_mut().take(screen_size) {
             owned -= row.bytes() as u64;
+            if row.clip_columns == 0 { row.clip_glyphs = None; }
             row.prepare_position(&mut previous);
             self.view_rows.push(view(row));
             row.split_cut = 0;

@@ -1881,7 +1881,10 @@ fn mark_at_the_start_of_a_reflowed_wide_continuation_keeps_exposed_columns() {
 #[test]
 fn reflowed_wide_wrap_positions_new_input_after_erasure() {
     for (color, marker) in ERASE_BACKGROUNDS {
-        for suffix in ["\u{feff}X", "\u{feff}", "X", "\t"] {
+        for (suffix, history) in [
+            ("\u{feff}X", "AAAA  \u{feff}X"), ("\u{feff}", "AAAA  \u{feff}"),
+            ("X", "AAAA  X"), ("\t", "AAAA"),
+        ] {
             for widths in [&[][..], &[2], &[2, 4, 6], &[8]] {
                 let session = Session::all(4, 3);
                 session.receive_text(format!("AAAAAAAAAAAAA{color}\x1b[2J\x1b[2;2H\u{feff}").as_bytes(),
@@ -1892,9 +1895,7 @@ fn reflowed_wide_wrap_positions_new_input_after_erasure() {
                 session.receive_text(format!("\x1b[2;1H{suffix}").as_bytes(), &format!("!![[CUP:2;1]]!!{suffix}"));
                 session.display.resize_widths_without_output(widths, 3);
                 let expected = format!("AAAA  {suffix}");
-                if suffix != "\t" {
-                    session.display.assert_history_lines(&[&expected], format_args!("{color:?} {suffix:?} {widths:?}"));
-                }
+                session.display.assert_history_lines(&[history], format_args!("{color:?} {suffix:?} {widths:?}"));
                 session.stop(&expected);
             }
         }
@@ -1962,7 +1963,7 @@ fn early_wrap_keeps_the_gap_before_a_tab_after_erasing_positioned_marks() {
 #[test]
 fn deleting_a_blank_at_an_early_wrap_keeps_the_gap_through_reflow() {
     for (color, marker) in ERASE_BACKGROUNDS {
-        for item in ["\u{feff}", "\t"] {
+        for (item, history) in [("\u{feff}", "A        \u{feff}"), ("\t", "A")] {
             let expected = format!("A        {item}");
             for widths in [&[][..], &[4], &[4, 6], &[7], &[2, 4, 6]] {
                 let session = Session::all(3, 3);
@@ -1972,9 +1973,7 @@ fn deleting_a_blank_at_an_early_wrap_keeps_the_gap_through_reflow() {
                 session.receive_text(format!("\x1b[1;6H界\r\x1b[X\x1b[1;5H\x1b[P\x1b[2;5H{item}").as_bytes(),
                     &format!("!![[CUP:1;6]]!!界\r!![[ECH]]!!!![[CUP:1;5]]!!!![[DCH]]!!!![[CUP:2;5]]!!{item}"));
                 session.display.resize_widths_without_output(widths, 3);
-                if item == "\u{feff}" {
-                    session.display.assert_history_lines(&[&expected], format_args!("{color:?} widths={widths:?}"));
-                }
+                session.display.assert_history_lines(&[history], format_args!("{color:?} {item:?} widths={widths:?}"));
                 session.stop(&expected);
             }
         }
@@ -1998,7 +1997,7 @@ fn a_pending_margin_mark_keeps_the_preceding_wrap_after_deletion() {
 #[test]
 fn deleting_across_a_wide_wrap_preserves_the_gap_to_later_input() {
     for (color, marker) in ERASE_BACKGROUNDS {
-        for item in ["\u{feff}", "\t"] {
+        for (item, history) in [("\u{feff}", "AAAAA     \u{feff}"), ("\t", "AAAAA")] {
             let expected = format!("AAAAA     {item}");
             for widths in [&[][..], &[4], &[4, 9], &[2, 5, 9]] {
                 let session = Session::all(6, 3);
@@ -2008,9 +2007,7 @@ fn deleting_across_a_wide_wrap_preserves_the_gap_to_later_input() {
                 session.receive_text(format!("\x1b[1;9H界\r\x1b[X\x1b[H\x1b[P\x1b[2;3H{item}").as_bytes(),
                     &format!("!![[CUP:1;9]]!!界\r!![[ECH]]!!!![[CUP]]!!!![[DCH]]!!!![[CUP:2;3]]!!{item}"));
                 session.display.resize_widths_without_output(widths, 3);
-                if item == "\u{feff}" {
-                    session.display.assert_history_lines(&[&expected], format_args!("{color:?} widths={widths:?}"));
-                }
+                session.display.assert_history_lines(&[history], format_args!("{color:?} {item:?} widths={widths:?}"));
                 session.stop(&expected);
             }
         }
@@ -2263,6 +2260,25 @@ fn snapshot_element_ids_follow_tabs_and_marks_until_they_are_erased() {
 }
 
 #[test]
+fn snapshot_row_queries_reject_a_same_length_overwrite_until_export() {
+    let display = Handle::create(6, 2, 100, 0, false);
+    display.feed(0, b"\x1b[?47hABC", 0, b"");
+    display.snapshot();
+    display.feed(0, b"\rX", 0, b"");
+    let check = |status| unsafe {
+        let mut ids = [0; 3];
+        let mut edge = 0;
+        let mut count = 0;
+        assert_eq!(tc_snapshot_element_ids(display.0, 0, ids.as_mut_ptr(), 3), status);
+        assert_eq!(tc_snapshot_clip_glyphs(display.0, &mut edge, 1), status);
+        assert_eq!(tc_snapshot_clip_runs(display.0, 0, std::ptr::null_mut(), 0, &mut count), status);
+    };
+    check(1);
+    display.snapshot();
+    check(0);
+}
+
+#[test]
 fn alternate_tab_restores_spacing_but_not_clipped_element_ids() {
     let display = Handle::create(12, 6, 100, 0, false);
     let ids = || {
@@ -2290,12 +2306,10 @@ fn alternate_tab_restores_spacing_but_not_clipped_element_ids() {
 #[test]
 fn alternate_clip_keeps_the_last_glyph_before_later_overwrites() {
     let display = Handle::create(8, 6, 100, 0, false);
-    let mut ids = [0; 4];
     let mut edge = 0;
     assert_eq!(unsafe { tc_snapshot_clip_glyphs(display.0, &mut edge, 1) }, 1);
     display.feed(0, b"\x1b[?47hABCD", 0, b"");
-    display.snapshot();
-    assert_eq!(unsafe { tc_snapshot_element_ids(display.0, 0, ids.as_mut_ptr(), 4) }, 0);
+    let ids = snapshot_row_ids::<4>(&display, 0);
     display.feed(0, b"\x1b[2GX", 0, b"");
     display.resize_widths_without_output(&[3, 8], 6);
     display.feed(0, b"\x1b[3GZ", 0, b"");
@@ -2306,6 +2320,52 @@ fn alternate_clip_keeps_the_last_glyph_before_later_overwrites() {
     display.snapshot();
     assert_eq!(unsafe { tc_snapshot_clip_glyphs(display.0, &mut edge, 1) }, 0);
     assert_eq!(edge, 0);
+}
+
+#[test]
+fn alternate_clip_runs_exclude_the_split_wide_glyph_at_the_reserved_limit() {
+    let display = Handle::create(6, 2, 100, 0, false);
+    display.feed(0, "\x1b[?47hABC界\x1b[2GX".as_bytes(), 0, b"");
+    let ids = snapshot_row_ids::<4>(&display, 0);
+
+    display.resize_at_advertised_limit(4, 2);
+    let view = display.snapshot();
+    assert_eq!(view.row_count, 1);
+    let row = unsafe { &*view.rows };
+    assert_eq!((row.split_cut, row.clip_text_end), (4, 3));
+    let mut runs = [[0; 2]; 2];
+    let mut count = 0;
+    assert_eq!(unsafe { tc_snapshot_clip_runs(display.0, 0, std::ptr::null_mut(), 0, &mut count) }, 0);
+    assert_eq!(count, 2);
+    count = 0;
+    assert_eq!(unsafe { tc_snapshot_clip_runs(display.0, 0, runs.as_mut_ptr(), 1, &mut count) }, 1);
+    assert_eq!(count, 2);
+    assert_eq!(runs, [[ids[2]; 2], [0; 2]]);
+    assert_eq!(unsafe { tc_snapshot_clip_runs(display.0, 0, runs.as_mut_ptr(), 2, &mut count) }, 0);
+    // C and A survive from the original line. X is newer than C.
+    assert_eq!(count, 2);
+    assert_eq!(runs, [[ids[2]; 2], [ids[0]; 2]]);
+}
+
+#[test]
+fn alternate_clip_copy_budget_omits_rows_created_after_the_narrowest_cut() {
+    let required = |cut_again: bool| {
+        let display = Handle::create(8, 6, 100, 0, false);
+        display.feed(0, b"\x1b[?47hABCDE", 0, b"");
+        display.snapshot();
+        display.resize_widths_without_output(&[2, 8], 6);
+        display.feed(0, b"\r\nZ\r\nZ", 0, b"");
+        if cut_again {
+            display.resize_widths_without_output(&[4, 8], 6);
+        }
+        let mut cost = 0;
+        assert_eq!(unsafe { tc_snapshot_copy_required(display.0, &mut cost) }, 0);
+        let snapshot = display.snapshot();
+        assert_eq!(snapshot.row_count, 3);
+        assert_eq!(unsafe { (*snapshot.rows).clip_columns }, 2);
+        cost
+    };
+    assert_eq!(required(true), required(false));
 }
 
 #[test]
@@ -2363,6 +2423,17 @@ fn normal_reflow_is_reported_once_when_the_parked_page_returns() {
         assert!(reflowed(display.prepare_resize(3, 6).apply(0)));
         assert!(!reflowed(display.prepare_resize(3, 8).apply(0)));
     }
+}
+
+#[test]
+fn short_reflow_buffer_returns_the_first_origin_and_total_count() {
+    let display = Handle::create(4, 6, 100, 0, false);
+    effects::assert_empty(&display.feed(0, b"ABCDEFGHI", 0, b""));
+    let mut origins = [ReflowOrigin { row_id: 0, columns: 0, trailing_marks: 0, cell_marks: 0, line: 0 }; 2];
+    let mut count = 0;
+    assert_eq!(unsafe { tc_reflow_origins(display.0, origins.as_mut_ptr(), 1, &mut count) }, 1);
+    assert_eq!(count, 2);
+    assert_eq!((origins[0].columns, origins[1].columns), (4, 0));
 }
 
 fn single_reflow_origin(display: &Handle) -> ReflowOrigin {

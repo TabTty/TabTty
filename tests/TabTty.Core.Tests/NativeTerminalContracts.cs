@@ -156,6 +156,9 @@ internal static class NativeTerminalContracts
 
     private static void CheckTerminalImports()
     {
+        ReadOnlySpan<TerminalSnapshot.GlyphRun> runs = [new(1, 2), new(3, 4)];
+        if (!MemoryMarshal.Cast<TerminalSnapshot.GlyphRun, ulong>(runs).SequenceEqual([1UL, 2UL, 3UL, 4UL]))
+            throw new InvalidOperationException("Unexpected terminal clip run layout.");
         if (Marshal.SizeOf<NativeSftpRequest.Plan>() != 12 ||
             Marshal.OffsetOf<NativeSftpRequest.Plan>(nameof(NativeSftpRequest.Plan.ReadLimit)) != 0 ||
             Marshal.OffsetOf<NativeSftpRequest.Plan>(nameof(NativeSftpRequest.Plan.FileData)) != 4 ||
@@ -176,7 +179,8 @@ internal static class NativeTerminalContracts
             .Select(import => import!.EntryPoint).ToHashSet(StringComparer.Ordinal);
         foreach (string entry in new[] { "tc_input_key", "tc_input_progress", "tc_transmit_boundaries", "tc_telnet_receive",
             "tc_decode_legacy_component", "tc_serial_transfer_checked",
-            "tc_receive_plan", "tc_feed", "tc_complete", "tc_part_begin", "tc_part_end_required", "tc_part_end" })
+            "tc_receive_plan", "tc_feed", "tc_complete", "tc_part_begin", "tc_part_end_required", "tc_part_end",
+            "tc_snapshot_element_ids", "tc_snapshot_clip_plan", "tc_snapshot_clip_glyphs", "tc_snapshot_clip_runs" })
             if (!imports.Contains(entry) || !NativeLibrary.TryGetExport(library, entry, out _))
                 throw new InvalidOperationException($"Missing terminal import or export {entry}.");
         foreach (string entry in new[] { "tc_receive_only", "tc_encode_key", "tc_transmit_cutoff", "tc_negotiation_parse",
@@ -340,19 +344,35 @@ internal static class NativeTerminalContracts
     private static void EmptySnapshotAfterAlternateClipHasNoRowCost()
     {
         const int limit = 64 * 1024 * 1024;
+        const int workspace = 128 * 1024, snapshotHeader = 256;
+        const int cutWithoutRows = 128 + sizeof(ulong); // Includes the last element ID at the cut.
+        foreach (int rows in new[] { 1, 512 })
         foreach (bool alternate in new[] { false, true })
         {
             var quota = new ResourceQuota(limit, collectOnPressure: false);
-            var terminal = new TerminalOutput(12, 512, 512, "utf-8", false, 1, quota);
+            var terminal = new TerminalOutput(12, 512, rows, "utf-8", false, 1, quota);
             try
             {
                 Feed(terminal, "\x1b[?47h");
-                terminal.Resize(8, 512);
+                terminal.Resize(8, rows);
                 if (!alternate) Feed(terminal, "\x1b[?47l");
-                using var held = quota.Reserve(limit - quota.Used - 140_000);
+                int allowance = workspace + snapshotHeader + (alternate ? cutWithoutRows : 0);
+                using var held = quota.Reserve(limit - quota.Used - allowance);
+                using (quota.Reserve(1))
+                {
+                    try
+                    {
+                        _ = terminal.GetRows();
+                        throw new InvalidOperationException("An empty snapshot omitted part of its fixed cost.");
+                    }
+                    catch (ResourceLimitException) { }
+                }
                 var snapshot = terminal.GetRows();
                 if (snapshot.Count != 0 || snapshot.IsAlternateScreen != alternate)
                     throw new InvalidOperationException("Clipping changed the empty snapshot.");
+                if (quota.Used != limit - workspace)
+                    throw new InvalidOperationException("An empty snapshot retained the wrong fixed cost.");
+                GC.KeepAlive(snapshot);
             }
             finally { terminal.ReleaseNativeState(); }
         }

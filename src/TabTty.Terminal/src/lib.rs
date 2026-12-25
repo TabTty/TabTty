@@ -855,15 +855,27 @@ unsafe fn copy_boundaries<T>(
     handle: *mut c_void, buffer: *mut T, capacity: u32, count: *mut u32,
     select: impl Fn(Option<ReflowOrigin>, Option<ReflowChange>, bool) -> Option<T>,
 ) -> i32 {
+    copy_entries(handle, buffer, capacity, count, |display, emit| {
+        display.visit_reflow_origins(|origin, change, joined| {
+            if let Some(entry) = select(origin, change, joined) { emit(entry); }
+        });
+        Ok(())
+    })
+}
+
+// Zero capacity queries the count. A short buffer receives the prefix
+// and the full required count before we report insufficient capacity.
+unsafe fn copy_entries<T>(
+    handle: *mut c_void, buffer: *mut T, capacity: u32, count: *mut u32,
+    visit: impl FnOnce(&Model, &mut dyn FnMut(T)) -> Result<(), i32>,
+) -> i32 {
     if !valid(count) || capacity != 0 && !valid(buffer) { return 1; }
     run(|| {
-        let display = model(handle)?;
         let mut length = 0;
-        display.visit_reflow_origins(|origin, change, joined| {
-            let Some(entry) = select(origin, change, joined) else { return; };
+        visit(model(handle)?, &mut |entry| {
             if length < capacity { buffer.add(length as usize).write(entry); }
             length += 1;
-        });
+        })?;
         count.write(length);
         if capacity != 0 && length > capacity { return Err(1); }
         Ok(())
@@ -1053,6 +1065,20 @@ pub unsafe extern "C" fn tc_snapshot_copy_required(handle: *mut c_void, out: *mu
     })
 }
 #[no_mangle]
+pub unsafe extern "C" fn tc_snapshot_clip_plan(
+    handle: *mut c_void, rows: *mut u16, capacity: u32, count: *mut u32, columns: *mut u16,
+    last_element_id: *mut u64, bytes: *mut u64,
+) -> i32 {
+    if !valid(columns) || !valid(last_element_id) || !valid(bytes) { return 1; }
+    copy_entries(handle, rows, capacity, count, |display, emit| {
+        let (width, serial, charge) = display.snapshot_clip_plan(emit);
+        columns.write(width);
+        last_element_id.write(serial);
+        bytes.write(charge);
+        Ok(())
+    })
+}
+#[no_mangle]
 pub unsafe extern "C" fn tc_snapshot(handle: *mut c_void, out: *mut SnapshotView) -> i32 {
     if !valid(out) {
         return 1;
@@ -1067,6 +1093,14 @@ pub unsafe extern "C" fn tc_snapshot(handle: *mut c_void, out: *mut SnapshotView
 pub unsafe extern "C" fn tc_snapshot_clip_glyphs(handle: *mut c_void, out: *mut u64, count: u32) -> i32 {
     if !valid(out) { return 1; }
     run(|| model(handle)?.snapshot_clip_glyphs(count as usize, |i, id| out.add(i).write(id)))
+}
+#[no_mangle]
+pub unsafe extern "C" fn tc_snapshot_clip_runs(
+    handle: *mut c_void, row: u32, out: *mut [u64; 2], capacity: u32, count: *mut u32,
+) -> i32 {
+    copy_entries(handle, out, capacity, count, |display, emit| {
+        display.snapshot_clip_runs(row as usize, emit)
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn tc_snapshot_element_ids(handle: *mut c_void, row: u32, out: *mut u64, count: u32) -> i32 {

@@ -231,17 +231,75 @@ in `tc_reflow_changes`. Report the next surviving continuation of that line
 even if its position is unchanged. Invalidate the entire selection if any
 selected cell was removed, even when both endpoints survive and the same
 text is retyped. Do not join the surviving endpoints around replacement
-text in a retained UI Automation range. Collapse an evicted range at the nearest
-surviving boundary, using the preceding fragment's end when available.
+text in a retained UI Automation range. Collapse an evicted range to a
+surviving boundary.
+
+When an edit removes the start of a held range, prefer the current end of
+the last surviving input before that start. For example, on separate lines
+write `BB`, `CC`, `DD`, `EE` and `FF`. Hold a range from the start of `CC`
+through the end of `FF` and delete only the `CC` row. Collapse the range
+immediately after `BB`. Using the surviving end after `FF` would skip `DD`
+and `EE` when reading forward.
+
+If the starting line is deleted, search earlier lines for surviving input,
+excluding the original hard breaks. This also applies when the range
+starts on a hard break removed by the line deletion. For example,
+write `AA`, `BB`, `CC` and `DD` on separate lines and hold a range on `CC`.
+In one display update, overwrite `BB` with `XX` and delete the `CC` row.
+Collapse immediately after `AA`, before its line break.
+
+If an edit leaves the original logical line in place, search only that
+line, including across soft wraps. At four columns,
+overwriting E and F in `ABCDEFG` with X and Y collapses a range on F
+immediately after D, at UTF-16 offset 4.
+
+Use the preceding glyph's current stored end even if it acquired combining
+marks. After `ZBC`, a carriage return and `A`, retain a range on B. Receive
+U+0301 and X together. The range collapses after A and its accent at UTF-16
+offset 2. This rule applies to collapse only.
+
+A variation selector can widen that glyph and move it across a soft wrap
+without a resize. On either screen at four columns, write `XYZ❤B`, move to
+row 1 column 4 and write ❤ again. Hold a range on B and receive U+FE0F.
+The widened ❤️ replaces B on row 2. Collapse after ❤️ at UTF-16 offset 5.
+
+If the search finds no input, use the surviving boundary nearest to the
+mapped start, choosing the earlier boundary in a tie. Inside a stored
+grapheme, measure the distance to each end in UTF-16 units. For example,
+write `P`, CRLF and `AB`. Hold B and overwrite `AB` with 😀. The second
+line survives and both ends of 😀 are equally close. Collapse at the
+start of that line, after the break and before 😀.
+
+When collapsing to the preceding input, skip layout gaps even if some or
+all of their columns remain visible. On either screen, write A in column 1
+and B in column 4, leaving columns 2 and 3 empty. Hold a range on B and
+write 😀 in column 3. In `A 😀`, the range collapses immediately after A
+at UTF-16 offset 1. If column 2 contained a received space instead, the
+same display text has a surviving input there. Collapse after that space
+at offset 2.
 
 Each received glyph, zero-width format mark and individual tab column has
 a nonzero 64-bit identity within its terminal. Keep these identities when
 shifting cells or reflowing text. Tab fragments retain the identities of
 their original columns. Replacing erased or deleted input allocates new
 identities even if the text is identical. Match the displayed text and
-the ordered identities of the selected elements.
+the ordered identities of the selected elements. If an edit moves the
+selection, locate the original endpoints by identity and verify the entire
+range. Track each part of a split selection through later edits separately.
+An input ID can survive the addition of a combining mark. Invalidate the
+selection if the stored grapheme changes, including when its old end now
+falls inside the extended grapheme. A UI Automation search may already
+have matched only part of a grapheme. Preserve its exact UTF-16 offsets
+within that grapheme while the entire stored grapheme stays unchanged.
+Track a selected hard break between
+the final fragment of the outgoing line and the next line, including
+after an empty outgoing line joins its predecessor.
 
-Track each part of a split selection through subsequent edits separately.
+If a later deletion covers the old position, check whether the selected
+input moved out of that interval before the deletion. For an endpoint
+in a layout gap, preserve its distance to the nearest selected input on
+the same logical line. Include zero IDs in the comparison so layout gaps
+and received spaces keep their order.
 
 `CellView.glyph_id` at byte offset 32 identifies a received glyph. It is
 zero on cells without an independent glyph. `FormatView.element_id` identifies
@@ -263,28 +321,119 @@ when the intermediate snapshots were never displayed.
 
 Bit 1 of `Effects.reserved0` reports that the alternate screen was clipped
 to a narrower width during the operation. Keep it set even if the same
-input returns to the normal screen. A restored tab suffix receives new column IDs.
+input returns to the normal screen. Track the narrowest width applied to
+the alternate screen between snapshots. Clipped cells remain removed after
+expansion and rewriting. A restored tab suffix receives new column IDs.
 Cells that survived the cut keep their IDs even if an edit later moves
-them past the former margin. In the 88-byte `RowView`, the 32-bit counts
+them past the former margin. Use the surviving row's clipped end for a range
+removed at the right edge. Discard a wide glyph that straddles the cut
+and retain any surviving format marks at the boundary.
+
+In the 88-byte `RowView`, the 32-bit counts
 `position_count`, `text_length` and `cell_text_length` precede the 16-bit
 `cell_count` and the byte flags `soft_wrap` and `display_only`. The next two
 16-bit fields are `split_cut` and `display_wrap_columns`. For each alternate
 row, `split_cut` reports the narrowest
 width that bisected a glyph since the row was last exported, or zero if
-none did. A zero-width mark at the cut can still survive.
+none did. Retain the split by row ID across undisplayed snapshots. When
+the narrowest applied width equals the split width, the surviving glyphs
+end one column earlier. A zero-width mark at the cut can still survive.
 
 The final two 16-bit fields in `RowView` are `clip_columns` and
 `clip_text_end`. Report the narrowest alternate-screen cut since the row
 was exported and the exclusive display column of the visible text at that
 cut. Use the latest cut at equal widths. Both fields are zero without a cut.
-An intact trailing tab can stop contributing spaces when
+For a clipped range, resolve `clip_text_end` to the UTF-16 boundary after
+all surviving marks at that column that were present at the cut. Stop
+before marks added there later, even without an intervening export or
+display. For example, hold E in `ABCDE`, clip to two columns, widen to
+eight and add U+FEFF at column 3. Resume at UTF-16 offset 2, before the
+new mark. If one U+FEFF was already between B and C at the cut, resume
+at offset 3, between the two marks.
+
+The reported column already accounts for a split glyph. For example,
+clipping `AB界X` to three columns with
+U+FEFF on the second cell of `界` leaves `AB`, a space and U+FEFF. A range
+on `X` collapses at UTF-16 offset 4. Keep the clipped end even if later
+input exposes more columns. An intact trailing tab can stop contributing spaces when
 the following glyph is clipped. Received spaces remain visible.
 
-For an alternate snapshot, call `tc_snapshot_clip_glyphs` with the handle,
+Before export, `tc_snapshot_copy_required` includes the complete clip
+charge. For a pending cut, `tc_snapshot_clip_plan` takes the handle, a
+caller-owned array of zero-based 16-bit row indices, its capacity, and
+outputs for the count, narrowest width, last 64-bit element ID issued at
+that cut and retained bytes. At equal widths use the latest cut's ID.
+Charge this ID once per cut, regardless of the row count. Zero capacity
+queries the plan without copying indices. A nonzero capacity below the
+count returns status 1. A normal screen or no cut yields four zeros.
+Use the listed rows and transfer the reported bytes from the reservation
+to the snapshot. A cut with no listed rows retains only the width record
+and element ID and requires no dictionary. A refused export leaves the
+plan intact.
+
+For a nonempty row list, call `tc_snapshot_clip_glyphs` with the handle,
 a caller-owned array of 64-bit IDs and the exact exported row count. Each
-entry identifies the last surviving glyph at the cut, or zero if there
-was no cut or no glyph. Copy it before the next mutation or snapshot.
-An invalid count or a normal screen returns status 1.
+entry identifies the rightmost glyph from the previous alternate export
+that survived the cut, or zero if none did. Copy it before the next mutation
+or snapshot. A reader may have skipped that export. For each nonzero entry,
+`tc_snapshot_clip_runs` takes the handle, zero-based row, caller-owned
+buffer, capacity in pairs and an output count. Each 16-byte pair of 64-bit IDs
+describes an inclusive run of candidates, lowest ID first. Zero capacity
+queries the count. Runs start at the rightmost survivor and proceed left,
+keeping only IDs smaller than every ID to their right. IDs increase with
+input, so the first run reaching the displayed row's highest ID identifies
+the rightmost surviving glyph from that display. For example, replacing
+B and D in `ABCDE` with X and Y before clipping to four columns leaves C
+as an original successor of B. The range on B collapses after A even when
+an intervening snapshot of `AXCYE` was never displayed.
+An invalid count or a normal screen returns status 1. Cell shifts preserve
+input order. If the missing glyph itself or a later original glyph survived
+the cut, a separate edit removed it. Collapse its range at the end of the
+preceding fragment when available, following that fragment if it moved.
+For example, insert a space before `ABCDE`, overwrite B with X and clip to
+four columns. In ` AXC`, the range on B collapses after A at offset 2.
+Clipping `ABCDE` to two columns, widening and then overwriting B with X
+leaves `AX`. The range on B collapses after A at offset 1.
+
+If the immediate predecessor also disappeared, follow the nearest earlier
+surviving fragment. Inserting three spaces before `ABCDE`, overwriting B
+and C with X and Y and clipping to seven columns leaves `   AXYD`. The
+range on C collapses after A at offset 4.
+
+Use the IDs of surviving format marks and tab columns to identify original
+successors too. In `AB` followed by U+FEFF, overwriting B with X and
+clipping to two columns leaves the original mark. The range on B collapses
+after A. A mark inside a wide glyph can survive a cut through that glyph.
+It does not count as a successor of the glyph.
+
+When a held range disappears on the alternate screen, use the final
+display and the available cut records to distinguish edits from clipping.
+If these leave the cause unclear, give the final display priority over
+undisplayed snapshots. For example, hold B in `ABCDE`, overwrite B with X,
+clip to three columns and export `AXC` without displaying it. Clip again
+and display `AX` at two columns. The range may collapse after X, skipping
+X when reading forward.
+
+If the cause remains indistinguishable, reading may skip or repeat text.
+This can also happen when a format mark or tab is erased, or when ❤ widens
+to ❤️ in combination with an insertion and a resize.
+
+For a single cut, start with `ABCDE` and either overwrite B with X or insert
+X before B. Clip to two columns. Both yield `AX` with only A surviving
+from the original row. Collapse a range on B at offset 1 for the overwrite
+and offset 2 for the insertion. Only if the available snapshots and cut
+records cannot distinguish the two may both collapse at offset 2.
+Displaying the edited row before the cut distinguishes the two.
+
+For two cuts, hold a range on B in `ABCDE` on an eight-column alternate
+screen. Narrow to two columns, widen to eight, insert `XZ` before B
+(`CSI 2 G`, `CSI 2 @`, `XZ`) and narrow to three columns. The second cut
+removes B. Collapse at the end of `AXZ` (offset 3) when the cause is
+identifiable. This includes exporting the two-column snapshot even if it
+was never displayed. Only if no intermediate snapshot was taken and the
+cut records cannot distinguish this loss from an overwrite may the range
+instead collapse just after A (offset 1).
+
 Charge clip entries only for exported alternate rows requiring
 them. A parked screen adds no clip entries to a normal snapshot.
 

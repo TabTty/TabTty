@@ -53,6 +53,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     private readonly WeakReference<TerminalSnapshot.DisplayLayout?> layout = new(null);
     private readonly WeakReference<TerminalSnapshot.ReflowPath?> path = new(null);
     private int currentWidth;
+    private bool pendingAlternateClip;
+    private TerminalSnapshot.AlternateClip? alternateClip;
     private PendingReflow? pendingReflow;
     private bool disposed, completed;
     // One source preview, its fixed parameter buffer and bounded parser stack.
@@ -298,7 +300,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     internal static void VerifyLayout()
     {
         if (sizeof(EffectsView) != 72 || sizeof(ReceivePlan) != 16 || sizeof(CellView) != 40 || sizeof(RowView) != 88 ||
-            sizeof(FormatView) != 24 ||
+            sizeof(FormatView) != 24 || sizeof(TerminalSnapshot.GlyphRun) != 16 ||
             sizeof(SnapshotView) != 80 || sizeof(TerminalSnapshot.ReflowOrigin) != 40 ||
             sizeof(TerminalSnapshot.ReflowChange) != 64 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
             sizeof(MouseInput) != 28 || sizeof(ScreenStateView) != 48 || sizeof(ScreenRowView) != 56 ||
@@ -756,6 +758,19 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         try { copies = quota.Reserve(checked((long)copyRequired)); }
         catch (ResourceLimitException) { return false; }
         using var unownedCopies = copies;
+        // The native snapshot consumes the pending cut. Copy the plan
+        // before exporting so its row list and charge match preflight.
+        Span<ushort> clipRows = pendingAlternateClip ? stackalloc ushort[512] : [];
+        ushort clipWidth = 0;
+        ulong clipLastId = 0, clipBytes = 0;
+        if (pendingAlternateClip)
+        {
+            uint count;
+            fixed (ushort* target = clipRows)
+                Check(Native.SnapshotClipPlan(handle, target, (uint)clipRows.Length, out count,
+                    out clipWidth, out clipLastId, out clipBytes), "snapshot clip plan");
+            clipRows = clipRows[..checked((int)count)];
+        }
         TerminalSnapshot.BoundaryChanges? edits = null;
         if (path.TryGetTarget(out var tail) && tail != null && !ReadScreenState().IsAlternate)
         {
@@ -795,6 +810,12 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 result[index] = cached;
             }
             TerminalSnapshot.DisplayLayout? current = null;
+            if (alternate)
+            {
+                if (clipWidth != 0) RecordAlternateClip(snapshot, clipWidth, clipLastId, clipRows,
+                    copies.Separate(checked((long)clipBytes)));
+                pendingAlternateClip = false;
+            }
             if (!alternate && (!layout.TryGetTarget(out current) || current == null))
             {
                 current = new();
@@ -808,6 +829,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             {
                 LayoutEpoch = LayoutEpoch,
                 Layout = current,
+                Clip = alternate ? alternateClip : null,
                 CurrentChanges = edits,
                 CaretAfterMargin = (snapshot.Flags & 8) != 0,
                 RetiredDisplayUnits = snapshot.RetiredDisplayUnits,
@@ -828,6 +850,38 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                 Stopwatch.GetTimestamp() - started);
             Interlocked.Increment(ref NativeTerminalCoreDiagnostics.SnapshotMaterializationCount);
         }
+    }
+
+    private void RecordAlternateClip(SnapshotView snapshot, ushort width, ulong lastId,
+        ReadOnlySpan<ushort> clipRows, ResourceReservation memory)
+    {
+        // A narrower cut supersedes wider ones. At equal widths the
+        // most recent visible end applies.
+        var prior = alternateClip;
+        while (prior != null && prior.Columns >= width) prior = prior.Previous;
+        Dictionary<long, TerminalSnapshot.ClipEdge>? edges = clipRows.IsEmpty ? null : new(clipRows.Length);
+        if (edges != null)
+        {
+            var rows = new ReadOnlySpan<RowView>(snapshot.Rows, checked((int)snapshot.RowCount));
+            Span<ulong> glyphs = stackalloc ulong[rows.Length];
+            fixed (ulong* target = glyphs)
+                Check(Native.SnapshotClipGlyphs(handle, target, snapshot.RowCount), "snapshot clip glyphs");
+            // At most one run per column. Keep a single run inline.
+            var runs = stackalloc TerminalSnapshot.GlyphRun[width];
+            foreach (ushort i in clipRows)
+            {
+                var row = rows[i];
+                uint length = 0;
+                if (glyphs[i] != 0)
+                    Check(Native.SnapshotClipRuns(handle, i, runs, width, out length),
+                        "snapshot clip runs");
+                var earlier = length <= 1 ? null :
+                    new ReadOnlySpan<TerminalSnapshot.GlyphRun>(runs + 1, checked((int)length - 1)).ToArray();
+                edges.Add(row.Id, new(row.SplitCut == width, row.ClipTextEnd,
+                    length == 0 ? default : runs[0], earlier));
+            }
+        }
+        alternateClip = new(LayoutEpoch, width, lastId, edges, prior, memory);
     }
 
     private TerminalSnapshot.Row MaterializeRow(int index, RowView row, ResourceReservation admittedCopies)
@@ -917,6 +971,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         ApplicationCursorKeys = (effects.ModeFlags & 32) != 0;
         ApplicationKeypad = (effects.ModeFlags & 64) != 0;
         MouseMode = DecodeMouseMode(effects.MouseTracking, effects.MouseGeneration);
+        pendingAlternateClip |= (effects.ModeFlags & AlternateClipped) != 0;
         LayoutEpoch = effects.LayoutEpoch;
         if (pendingReflow?.Complete(this, effects) == true)
         {
@@ -1035,6 +1090,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         disposed = true;
         pendingReflow?.Dispose();
         pendingReflow = null;
+        alternateClip = null;
         handle.Dispose();
         memory.Dispose();
         cachedSnapshot.SetTarget(null);
@@ -1257,6 +1313,14 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
         internal static extern int Snapshot(CoreHandle handle, out SnapshotView snapshot);
         [DllImport(Library, EntryPoint = "tc_snapshot_element_ids", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int SnapshotElementIds(CoreHandle handle, uint row, ulong* ids, uint count);
+        [DllImport(Library, EntryPoint = "tc_snapshot_clip_plan", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int SnapshotClipPlan(CoreHandle handle, ushort* rows, uint capacity,
+            out uint count, out ushort columns, out ulong lastElementId, out ulong bytes);
+        [DllImport(Library, EntryPoint = "tc_snapshot_clip_glyphs", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int SnapshotClipGlyphs(CoreHandle handle, ulong* ids, uint count);
+        [DllImport(Library, EntryPoint = "tc_snapshot_clip_runs", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int SnapshotClipRuns(CoreHandle handle, uint row, TerminalSnapshot.GlyphRun* runs,
+            uint capacity, out uint count);
         [DllImport(Library, EntryPoint = "tc_screen_state", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ScreenState(CoreHandle handle, out ScreenStateView state);
         [DllImport(Library, EntryPoint = "tc_screen_row", CallingConvention = CallingConvention.Cdecl)]

@@ -463,6 +463,47 @@ fn alternate_snapshot_only_expands_the_active_screen() {
 }
 
 #[test]
+fn alternate_clip_plan_survives_a_parked_page_and_a_refused_export() {
+    let h = Handle::create(8, 6, 100, 0, false);
+    let plan = |rows: &mut [u16], status| {
+        let (mut count, mut width, mut last_id, mut bytes) = (0, 0, 0, 0);
+        unsafe {
+            assert_eq!(tc_snapshot_clip_plan(h.0, rows.as_mut_ptr(), rows.len() as u32,
+                &mut count, &mut width, &mut last_id, &mut bytes), status);
+        }
+        (count, width, last_id, bytes)
+    };
+    // AXCY needs three runs (Y, C, A). The middle row has no previously
+    // exported glyph. The last row fits in a single consecutive run.
+    h.receive("\x1b[?47hABCD\x1b[3;1HABCD\x1b[1;2HX\x1b[4GY");
+    h.snapshot();
+    h.receive("\x1b[2;1HABCD");
+    h.prepare_resize(4, 6).apply(0);
+    h.receive("\x1b[?47lX");
+    assert_eq!(plan(&mut [], 0), (0, 0, 0, 0));
+    h.snapshot();
+    h.receive("\x1b[?47h");
+    let expected @ (count, width, last_id, bytes) = plan(&mut [], 0);
+    // Cut ID limit, dictionary, two edges and two additional runs.
+    assert_eq!((count, width, bytes), (2, 4, 608));
+    let mut partial = [u16::MAX; 2];
+    assert_eq!(plan(&mut partial[..1], 1), expected);
+    assert_eq!(partial, [0, u16::MAX]);
+    let cost = h.snapshot_costs();
+    h.assert_snapshot_refused(cost.native_extra - 1);
+    let mut rows = [u16::MAX; 2];
+    assert_eq!(plan(&mut rows, 0), expected);
+    assert_eq!(rows, [0, 2]);
+    assert_eq!(unsafe { tc_set_limit(h.0, u64::MAX) }, 0);
+    assert_eq!(h.snapshot().row_count, 3);
+    // The middle row's D preceded the cut. X arrived later on the normal screen.
+    let mut ids = [0; 4];
+    assert_eq!(unsafe { tc_snapshot_element_ids(h.0, 1, ids.as_mut_ptr(), 4) }, 0);
+    assert_eq!(last_id, ids[3]);
+    assert_eq!(plan(&mut [], 0), (0, 0, 0, 0));
+}
+
+#[test]
 fn visible_expansion_is_reserved_before_export_and_can_be_retried() {
     let h = Handle::create(80, 5, 4000, 0, false);
     assert_eq!(h.snapshot_costs().managed_copy, 256); // Only the managed snapshot header.
