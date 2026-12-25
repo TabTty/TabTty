@@ -293,17 +293,24 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
         internal Endpoint First, Last;
         internal Location Start => First.Position;
         internal Location End => Last.Position;
-        private bool expandedLine;
+        private TextUnit? expandedRowUnit;
         public TextRange(TerminalAutomationPeer peer, Location start, Location end)
         {
             this.peer = peer;
             First = new(start);
             Last = new(end);
         }
+
+        internal void Collapse(Location boundary)
+        {
+            First = Last = new(boundary);
+            expandedRowUnit = null;
+        }
+
         public ITextRangeProvider Clone() => peer.OnUi(() =>
         {
             var clone = peer.Range(Start, End);
-            clone.expandedLine = expandedLine;
+            clone.expandedRowUnit = expandedRowUnit;
             clone.First = First;
             clone.Last = Last;
             return clone;
@@ -315,11 +322,15 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
             Position(endpoint).CompareTo(Other(targetRange).Position(targetEndpoint)));
         public void ExpandToEnclosingUnit(TextUnit unit) => peer.OnUi(() =>
         {
-            if (unit == TextUnit.Line) { SetLine(Start.Row, expand: true); return; }
+            if (RowsPerUnit(unit) is int rows)
+            {
+                SetRowRange(unit, Start.Row / rows, rows, expand: true);
+                return;
+            }
             var bounds = Enclosing(Start.Offset, unit);
             First = new(bounds.Start);
             Last = new(bounds.End);
-            expandedLine = false;
+            expandedRowUnit = null;
         });
         public ITextRangeProvider? FindAttribute(int attributeId, object value, bool backward) =>
             Equals(GetAttributeValue(attributeId), value) ? Clone() : null;
@@ -354,13 +365,22 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
         public int Move(TextUnit unit, int count) => peer.OnUi(() =>
         {
             if (count == 0) return 0;
-            if (unit == TextUnit.Line)
+            if (RowsPerUnit(unit) is int rows)
             {
-                int row = Start.Row;
-                int target = (int)Math.Clamp((long)row + count, 0, Math.Max(0, peer.document.RowCount - 1));
-                if (target == row) return 0;
-                SetLine(target, expandedLine || Start != End);
-                return target - row;
+                bool expand = expandedRowUnit == unit || Start != End;
+                if (!expand && unit == TextUnit.Page)
+                {
+                    var insertion = Start;
+                    int moved = MoveRowBoundary(ref insertion, rows, count);
+                    if (moved != 0) Collapse(insertion);
+                    return moved;
+                }
+                int from = Start.Row / rows;
+                int last = Math.Max(0, peer.document.RowCount - 1) / rows;
+                int target = (int)Math.Clamp((long)from + count, 0, last);
+                if (target == from) return 0;
+                SetRowRange(unit, target, rows, expand);
+                return target - from;
             }
             bool empty = Start == End;
             var first = empty ? Start : Enclosing(Start.Offset, unit).Start;
@@ -368,14 +388,15 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
             if (actual == 0) return 0;
             First = new(first);
             Last = empty ? First : new(Enclosing(first.Offset, unit).End);
-            expandedLine = false;
+            expandedRowUnit = null;
             return actual;
         });
         public int MoveEndpointByUnit(TextPatternRangeEndpoint endpoint, TextUnit unit, int count) => peer.OnUi(() =>
         {
             var position = Position(endpoint);
-            if (unit == TextUnit.Line) return MoveLineEndpoint(endpoint, position, count);
-            int actual = MovePoint(ref position, unit, count, textEnd: endpoint == TextPatternRangeEndpoint.End);
+            int actual = RowsPerUnit(unit) is int rows
+                ? MoveRowBoundary(ref position, rows, count)
+                : MovePoint(ref position, unit, count, textEnd: endpoint == TextPatternRangeEndpoint.End);
             if (actual != 0) Set(endpoint, new(position));
             return actual;
         });
@@ -396,26 +417,34 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
             peer.surface.ScrollTextRange(peer.document.Match(Start, End), alignToTop));
         public IRawElementProviderSimple[] GetChildren() => [];
 
-        private void SetLine(int row, bool expand)
+        private void SetRowRange(TextUnit unit, int index, int rows, bool expand)
         {
+            int row = index * rows;
             First = new(peer.document.At(row, 0));
-            Last = expand ? new(peer.document.At(row + 1, 0)) : First;
-            // A final empty line has coincident endpoints even when expanded.
-            expandedLine = expand;
+            Last = expand ? new(peer.document.At(row + rows, 0)) : First;
+            // A final empty line or page has coincident endpoints even when expanded.
+            expandedRowUnit = expand ? unit : null;
         }
 
-        private int MoveLineEndpoint(TextPatternRangeEndpoint endpoint, Location point, int count)
+        private int? RowsPerUnit(TextUnit unit) => unit switch
+        {
+            TextUnit.Line => 1,
+            TextUnit.Page => peer.surface.PageRowCount,
+            _ => null,
+        };
+
+        private int MoveRowBoundary(ref Location point, int rows, int count)
         {
             var document = peer.document;
             if (document.RowCount == 0 || count == 0) return 0;
-            int from = point.Row;
-            if (count < 0 && point.Offset > document.Offset(from, 0)) from++;
-            int last = document.RowCount - 1;
-            if (document.Offset(last, 0) < document.Length) last++;
+            int from = point.Row / rows;
+            if (count < 0 && point != document.At(from * rows, 0)) from++;
+            int last = (document.RowCount - 1) / rows;
+            if (document.At(last * rows, 0) != document.Bounds.End) last++;
             int target = (int)Math.Clamp((long)from + count, 0, last);
-            var next = document.At(target, 0);
+            var next = document.At(target * rows, 0);
             if (next == point) return 0;
-            Set(endpoint, new(next));
+            point = next;
             return target - from;
         }
 
@@ -434,7 +463,7 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
         }
         private void Set(TextPatternRangeEndpoint endpoint, Endpoint value)
         {
-            expandedLine = false;
+            expandedRowUnit = null;
             if (endpoint == TextPatternRangeEndpoint.Start)
             {
                 First = value;
@@ -450,11 +479,6 @@ internal sealed class TerminalAutomationPeer : FrameworkElementAutomationPeer, I
         private (Location Start, Location End) Enclosing(int point, TextUnit unit)
         {
             if (UsesDocumentBounds(unit)) return peer.document.Bounds;
-            if (unit == TextUnit.Page)
-            {
-                var (first, end) = peer.surface.VisibleRows();
-                return (peer.document.At(first, 0), peer.document.At(end, 0));
-            }
             if (peer.document.Length == 0) return (Start, Start);
             var (left, right) = TextSpan(Math.Min(point, peer.document.Length - 1), unit);
             var start = peer.document.At(left);

@@ -2831,6 +2831,8 @@ internal static partial class Program
         }
 
         Run(CopyAndAutomationExcludePaintOnlyRows);
+        Run(PageEndpointsFollowRetainedRows);
+        Run(PagesUseWholeRowsAcrossSoftWraps);
         Run(TextProviderNavigatesEmptyWrapContinuations);
         Run(CaretStaysCollapsedAcrossReflow);
         Run(SearchEndsInsideTheRequestedRow);
@@ -4215,6 +4217,77 @@ internal static partial class Program
                 }
             });
         }
+    }
+
+    private static void PageEndpointsFollowRetainedRows()
+    {
+        WithTerminal(8, 20, terminal =>
+        {
+            var lines = Enumerable.Range(1, 100).Select(row => $"R{row:D3}");
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Join("\r\n", lines)));
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var frame = surface.Scroller;
+            double rowHeight = surface.ExtentHeight / 100;
+            var size = new Size(320, rowHeight * 20.5);
+            frame.Measure(size);
+            frame.Arrange(new Rect(size));
+            frame.UpdateLayout();
+            surface.ScrollToEnd();
+            frame.UpdateLayout();
+            if (surface.VisibleRows() != (80, 100))
+                throw new InvalidOperationException($"Expected rows 81–100 in view, got {surface.VisibleRows()}.");
+
+            var held = provider.DocumentRange.FindText("R045", false, false)!;
+            foreach (string first in new[] { "R041", "R021" })
+            {
+                if (held.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Page, -1) != -1)
+                    throw new InvalidOperationException("Could not move back one page boundary in scrollback.");
+                Equal(held.GetText(4), first);
+            }
+            const TextPatternRangeEndpoint start = TextPatternRangeEndpoint.Start, end = TextPatternRangeEndpoint.End;
+            if (held.MoveEndpointByUnit(start, TextUnit.Page, -2) != -1 ||
+                held.MoveEndpointByUnit(start, TextUnit.Page, -1) != 0 ||
+                held.MoveEndpointByUnit(end, TextUnit.Page, int.MaxValue) != 3 ||
+                held.MoveEndpointByUnit(end, TextUnit.Page, 1) != 0 || !held.Compare(provider.DocumentRange))
+                throw new InvalidOperationException("Page movement did not stop at the document boundaries.");
+        });
+    }
+
+    private static void PagesUseWholeRowsAcrossSoftWraps()
+    {
+        WithTerminal(2, 2, terminal =>
+        {
+            terminal.Receive(TerminalReceiveSource.Data, "AABBCCDDE"u8);
+            var (surface, provider) = LayoutTextProvider(terminal);
+            var frame = surface.Scroller;
+            var size = new Size(320, surface.ExtentHeight / 5 * 2.5);
+            frame.Measure(size);
+            frame.Arrange(new Rect(size));
+            frame.UpdateLayout();
+            frame.ScrollToTop();
+            frame.UpdateLayout();
+
+            var range = provider.DocumentRange.FindText("DD", false, false)!;
+            range.ExpandToEnclosingUnit(TextUnit.Page);
+            Equal(range.GetText(-1), "CCDD");
+            surface.ScrollToEnd();
+            frame.UpdateLayout();
+            range.ExpandToEnclosingUnit(TextUnit.Page);
+            Equal(range.GetText(-1), "CCDD");
+            if (range.Move(TextUnit.Page, 2) != 1 || range.Move(TextUnit.Page, 1) != 0)
+                throw new InvalidOperationException("Could not reach the partial last page.");
+            Equal(range.GetText(-1), "E");
+            if (range.Move(TextUnit.Page, int.MinValue) != -2)
+                throw new InvalidOperationException("Could not return to the first page.");
+            Equal(range.GetText(-1), "AABB");
+
+            const TextPatternRangeEndpoint start = TextPatternRangeEndpoint.Start, end = TextPatternRangeEndpoint.End;
+            var caret = provider.DocumentRange.FindText("DD", false, false)!;
+            caret.MoveEndpointByRange(end, caret, start);
+            if (caret.Move(TextUnit.Page, -1) != -1 ||
+                caret.CompareEndpoints(start, range, end) != 0 || caret.CompareEndpoints(start, caret, end) != 0)
+                throw new InvalidOperationException("The insertion point did not move to the preceding page boundary.");
+        });
     }
 
     private static void TextProviderNavigatesEmptyWrapContinuations()

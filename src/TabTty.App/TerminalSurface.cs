@@ -522,6 +522,15 @@ internal sealed partial class TerminalSurface : FrameworkElement
         (int)Math.Max(0, Math.Floor(available / cellSize + 1e-8));
 
     private int VisibleRowCount => FittedCells(ViewportHeight, rowHeight);
+    internal int PageRowCount
+    {
+        get
+        {
+            UpdateMetrics();
+            return Math.Max(1, VisibleRowCount);
+        }
+    }
+
     // Leave the fractional height black at the end. In history it can show part of the next row.
     private double VisibleGridHeight => FollowsEnd ? VisibleRowCount * rowHeight : ViewportHeight;
     private static bool AtEnd(double offset, double limit) => offset >= limit - 0.01;
