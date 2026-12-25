@@ -4121,9 +4121,7 @@ impl Model {
         let local_edit = self.terminal_threshold_deferred && unit.edits_row_columns()
             && self.screen.get(self.cursor_row).map_or(false, |row| {
                 if row.soft { return false; }
-                let previous = self.cursor_row.checked_sub(1).and_then(|i| self.screen.get(i))
-                    .or_else(|| self.history.back());
-                !previous.map_or(false, |row| row.soft)
+                !self.row_before_cursor().is_some_and(|row| row.soft)
                     || matches!(unit, Unit::Csi(Csi::Edit(Edit::ShiftCells { .. }), _))
                         && !row.shift_reaches_body(self.column, row.recording_end(false))
             });
@@ -4220,13 +4218,16 @@ impl Model {
         self.format_at_row_start(FormatOrigin::Received)
     }
 
-    fn format_at_row_start(&self, origin: FormatOrigin) -> FormatPlacement {
-        let previous = match self.cursor_row {
+    fn row_before_cursor(&self) -> Option<&Row> {
+        match self.cursor_row {
             0 if self.parked.is_some() => None,
             0 => self.history.back(),
             index => self.screen.get(index - 1),
-        };
-        let preserves_gap = previous.is_some_and(|row| row.anchors_following_format(origin, self.columns));
+        }
+    }
+
+    fn format_at_row_start(&self, origin: FormatOrigin) -> FormatPlacement {
+        let preserves_gap = self.row_before_cursor().is_some_and(|row| row.anchors_following_format(origin, self.columns));
         if self.screen[self.cursor_row].erased_wrap() || preserves_gap {
             FormatPlacement::Positioned
         } else {
@@ -4372,19 +4373,20 @@ impl Model {
         }
     }
 
+    fn can_restore_preceding_wrap(&self) -> bool {
+        self.cursor_row > 0 || self.parked.is_none() && self.history.has_erased_wraps()
+    }
+
     fn restore_interior_wraps(&mut self, changed: bool) {
-        let current = self.history.len() + self.cursor_row;
-        if !changed || current == 0 || self.cursor_row == 0 && !self.history.has_erased_wraps() {
-            return;
-        }
-        self.restore_preceding_wraps(current);
+        if !changed || !self.can_restore_preceding_wrap() { return; }
+        self.restore_preceding_wraps(self.history.len() + self.cursor_row);
         // Every newly received continuation item owns the preceding projection,
         // even if another item already promoted it. Erasing that other item
         // must not release the columns still needed by this one.
         if self.screen[self.cursor_row].preserves_preceding_columns()
             && !self.screen[self.cursor_row].cells.first().map_or(false, |cell|
                 cell.width > 0 && self.screen[self.cursor_row].text(*cell) == [32])
-            && self.normal_row(current - 1).soft && self.normal_row(current - 1).promoted_wrap_padding() {
+            && self.row_before_cursor().is_some_and(|row| row.soft && row.promoted_wrap_padding()) {
             self.screen[self.cursor_row].set_wrap_anchor(self.cluster_column, true);
         }
     }
@@ -5297,14 +5299,13 @@ impl Model {
     }
 
     fn restore_promoted_wrap_padding(&mut self, next: WrapContinuation) -> bool {
-        let index = self.history.len() + self.cursor_row;
         if self.screen[self.cursor_row].positioned_wrap_anchors.retains_following()
             && self.screen[self.cursor_row].soft
             && next.preserves_columns {
             return false;
         }
-        let preceding = index > 0 && (self.cursor_row > 0 || self.history.has_erased_wraps())
-            && self.normal_row(index - 1).promoted_wrap_padding();
+        let preceding = self.row_before_cursor().filter(|row|
+            self.can_restore_preceding_wrap() && row.promoted_wrap_padding());
         let current = &self.screen[self.cursor_row];
         // A positioned prefix owns the columns before it, not the temporary
         // gap before an unpositioned suffix sharing its reflowed display row.
@@ -5327,18 +5328,18 @@ impl Model {
         // A surviving received item retains the preceding logical columns.
         // A glyph replacing a tab slot retains that tab's projection instead;
         // erasing the final such anchor must still release the obsolete gap.
-        if preceding && current.preserves_preceding_columns()
+        if preceding.is_some() && current.preserves_preceding_columns()
             && current.last_graphic().is_some_and(|cell| !cell.blank.replaced_tab_slot()) {
             return false;
         }
         if self.screen[self.cursor_row].promoted_wrap_padding() && self.screen[self.cursor_row].soft
             && next.has_text { return false; }
-        let anchored_prefix = preceding && {
-            let prior = self.normal_row(index - 1);
+        let anchored_prefix = preceding.is_some_and(|prior| {
             prior.preserves_preceding_columns()
                 && prior.last_graphic().is_some_and(|cell| prior.text(*cell) != [32])
-        };
-        let interval_end = if preceding { self.normal_row(index - 1).retained_padding_end() } else { None };
+        });
+        let interval_end = preceding.and_then(Row::retained_padding_end);
+        let preceding = preceding.is_some();
         let row = &mut self.screen[self.cursor_row];
         let promoted = row.promoted_wrap_padding();
         if !(preceding || promoted) { return false; }
@@ -5358,10 +5359,11 @@ impl Model {
             return false;
         }
         if preceding {
+            let index = self.history.len() + self.cursor_row - 1;
             let columns = self.columns as u16;
             // A glyph beyond the interval does not own the gap inside it.
             if let Some(end) = interval_end {
-                self.edit_retained_row(index - 1, |prior| {
+                self.edit_retained_row(index, |prior| {
                     // Restoring the continuation ends its temporary promotion.
                     // The surviving anchors determine the interval again.
                     if end > usize::from(prior.recorded_wrap_padding.end) {
@@ -5372,10 +5374,10 @@ impl Model {
                 });
                 return true;
             }
-            self.edit_retained_row(index - 1, |prior| {
+            self.edit_retained_row(index, |prior| {
                 prior.set_promoted_wrap_padding(false);
                 if prior.text_end() > usize::from(prior.recorded_wrap_padding.end) {
-                prior.set_promoted_wrap_padding(prior.has_positioned_graphic(usize::from(prior.recorded_wrap_padding.start)..prior.cells.len()));
+                    prior.set_promoted_wrap_padding(prior.has_positioned_graphic(usize::from(prior.recorded_wrap_padding.start)..prior.cells.len()));
                 }
             });
         }
@@ -5386,8 +5388,7 @@ impl Model {
     // Terminal recording is disabled.
     fn erase_cursor_row(&mut self, requested_start: usize, requested_end: usize) {
         let row = &self.screen[self.cursor_row];
-        let starts_line = self.cursor_row.checked_sub(1).and_then(|i| self.screen.get(i))
-            .or_else(|| self.history.back()).map_or(true, |previous| !previous.soft);
+        let starts_line = !self.row_before_cursor().is_some_and(|previous| previous.soft);
         let extent = row.wrapped_columns.max(row.recorded_wrap_padding.end);
         let erase = RowErase {
             requested: requested_start..requested_end,

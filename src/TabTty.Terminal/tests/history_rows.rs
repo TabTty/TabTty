@@ -22,6 +22,27 @@ const HISTORY_BUSY: i32 = 6;
 const RANGE_EVICTED: i32 = 7;
 const RANGE_CHANGED: i32 = 8;
 
+#[test]
+fn alternate_first_row_edits_keep_parked_scrollback_readable() {
+    for edit in ["P", "K", "X"] {
+        let h = Handle::create(4, 5, 100, 0, false);
+        // Keep an erased wrap above a wide character that wrapped early.
+        // Widen to write past the character, then archive its leading gap.
+        h.receive("AAAAAAAAA\x1b[2J\x1b[4;1HABC界\x1b[4;1H\x1b[K");
+        effects::assert_empty(&h.prepare_resize(6, 5).apply(0));
+        h.receive("\x1b[6GZ");
+        effects::assert_empty(&h.prepare_resize(3, 1).apply(0));
+        h.receive("\x1b[?47hX\r");
+        let parked = h.history();
+        h.receive(&format!("\x1b[{edit}"));
+        let page = h.page(Some(&parked.view.range), None, 4096, 65536).unwrap();
+        assert_eq!(page.fragments, parked.fragments, "CSI {edit}");
+        h.receive("\x1b[?47l");
+        effects::assert_empty(&h.prepare_resize(7, 5).apply(0));
+        h.assert_history_lines(&["", "   界Z"], format_args!("CSI {edit}"));
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct SnapshotRow {
     text: String,
