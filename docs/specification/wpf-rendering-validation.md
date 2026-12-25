@@ -215,8 +215,10 @@ version and a new disposable fixture key. Keep keys and captures local.
 The JSON reports identify the packaged application DLL in `packageSha256`.
 The ZIP has its own digest above. Keep each JSON file alongside its
 `.counts` and `.counts.inputs` files for the per-session payload and
-input checks. To check the packaged reports offline,
-run from the final checkout containing this document.
+input checks. To check these archived reports offline, use the
+[checkout containing the reports and their verifier](https://github.com/TabTty/TabTty/tree/d94d4de1f29bca4cd0e74e3fce67e4634659938d).
+For a new run use the [current workload checks](rust-session-validation.md#workload-integrity)
+from the same checkout as the runner.
 
 ```powershell
 . ./eng/Assert-ArchitectureLoad.ps1

@@ -11,11 +11,13 @@ using TabTty.Core;
 internal static partial class Program
 {
     private sealed record TabSwitchTiming(int Sample, double DelayBeforeSubmissionMs, double DispatchWaitMs,
-        double SelectionMs, double LayoutMs, double TotalMs, double GcPauseMs,
+        long SelectionElapsedTicks, long LayoutElapsedTicks, double SelectionMs, double LayoutMs,
+        double TotalMs, double GcPauseMs,
         DateTimeOffset SubmittedUtc, DateTimeOffset CallbackUtc, bool ForegroundAvailable);
 
     private sealed record InteractionTiming(int Sample, string Operation, DateTimeOffset SubmittedUtc,
-        DateTimeOffset CallbackUtc, double TotalMs);
+        DateTimeOffset CallbackUtc, long SubmittedElapsedTicks, long CallbackElapsedTicks,
+        long CompletedElapsedTicks, double TotalMs);
 
     private static async Task ArchitectureWorkload(App app, string directory, int port, int duration, string report)
     {
@@ -300,29 +302,29 @@ internal static partial class Program
             {
                 for (int sample = 0; sample < duration / 3; sample++)
                 {
-                    double due = sample * 3000;
-                    double remaining;
-                    while ((remaining = due - watch.Elapsed.TotalMilliseconds) > 0)
-                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, remaining)), token).ConfigureAwait(false);
-                    double submittedAt = watch.Elapsed.TotalMilliseconds;
-                    var submittedUtc = DateTimeOffset.UtcNow;
+                    // Use the same elapsed clock for the schedule, dispatch and
+                    // local acceptance. UTC observations are independent evidence.
+                    var due = TimeSpan.FromSeconds(3 * sample);
+                    TimeSpan remaining;
+                    while ((remaining = due - watch.Elapsed) > TimeSpan.Zero)
+                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, remaining.TotalMilliseconds)), token).ConfigureAwait(false);
                     DateTimeOffset callbackUtc = default;
                     bool foregroundAvailable = false;
                     Task? submission = null;
-                    double callbackAt = 0, selectionAt = 0, layoutAt = 0;
+                    TimeSpan? acceptedAt = null;
+                    TimeSpan callbackAt = default, selectionAt = default, layoutAt = default;
                     TerminalSurface? surface = null;
                     TerminalSnapshot? previousViewport = null;
-                    TaskCompletionSource<double>? paint = sample % 3 == 0
+                    TaskCompletionSource<TimeSpan>? paint = sample % 3 == 0
                         ? new(TaskCreationOptions.RunContinuationsAsynchronously) : null;
-                    TimeSpan gcBefore = GC.GetTotalPauseDuration();
                     var window = windows[sample % 2];
                     if (sample % 3 == 1 && !menuCheckAvailable) continue;
-                    await app.Dispatcher.InvokeAsync(() =>
+                    Action dispatch = () =>
                     {
+                        callbackAt = watch.Elapsed;
                         callbackUtc = DateTimeOffset.UtcNow;
                         if (sample % 3 == 0)
                         {
-                            callbackAt = watch.Elapsed.TotalMilliseconds;
                             foregroundAvailable = VisualCheckForegroundWindow() != 0;
                             var strip = (TabControl)window.FindName("tabs");
                             int next = (strip.SelectedIndex + 1) % strip.Items.Count;
@@ -331,9 +333,9 @@ internal static partial class Program
                             if (tab.HasPendingFrame) previousViewport = surface.Snapshot;
                             surface.ViewportRendered += OnViewportPaint;
                             strip.SelectedIndex = next;
-                            selectionAt = watch.Elapsed.TotalMilliseconds;
+                            selectionAt = watch.Elapsed;
                             window.UpdateLayout();
-                            layoutAt = watch.Elapsed.TotalMilliseconds;
+                            layoutAt = watch.Elapsed;
                         }
                         else if (sample % 3 == 1)
                         {
@@ -345,9 +347,17 @@ internal static partial class Program
                         {
                             if (!sftp.IsOpen) throw new InvalidOperationException("The shared SFTP channel closed.");
                             submission = SubmitAsync(transferSession, "sample", token);
+                            acceptedAt = watch.Elapsed;
                         }
-                    }, DispatcherPriority.Input, token).Task.ConfigureAwait(false);
-                    double? viewportAt = paint is null ? null : await paint.Task.WaitAsync(token).ConfigureAwait(false);
+                    };
+                    // Charge all preparation to the delay before submission.
+                    var dispatcher = app.Dispatcher;
+                    TimeSpan gcBefore = GC.GetTotalPauseDuration();
+                    var submittedUtc = DateTimeOffset.UtcNow;
+                    var submittedAt = watch.Elapsed;
+                    await dispatcher.InvokeAsync(dispatch, DispatcherPriority.Input, token).Task.ConfigureAwait(false);
+                    if (paint is not null)
+                        acceptedAt = await paint.Task.WaitAsync(token).ConfigureAwait(false);
                     if (sample % 3 == 1)
                     {
                         await app.Dispatcher.InvokeAsync(() =>
@@ -357,23 +367,30 @@ internal static partial class Program
                                 System.Windows.PresentationSource.FromVisual(window)))
                                 throw new InvalidOperationException("The application menu did not open in its window.");
                         }, DispatcherPriority.Loaded, token).Task.ConfigureAwait(false);
-                    }
-                    if (sample % 3 == 1)
-                    {
                         await app.Dispatcher.InvokeAsync(() =>
                         {
+                            // Deactivation between callbacks can close this toggle menu.
+                            var menu = (Menu)window.FindName("mainMenu");
+                            if (!menu.IsVisible)
+                                throw new InvalidOperationException("The application menu closed before the close request.");
                             var button = (Button)window.FindName("menuButton");
                             button.RaiseEvent(new System.Windows.RoutedEventArgs(Button.ClickEvent, button));
+                            acceptedAt = watch.Elapsed;
+                            if (menu.Visibility != System.Windows.Visibility.Collapsed)
+                                throw new InvalidOperationException("The application menu did not close.");
                         }, DispatcherPriority.Input, token).Task.ConfigureAwait(false);
                     }
-                    double latency = (viewportAt ?? watch.Elapsed.TotalMilliseconds) - due;
+                    // Use the UI event time, never the continuation's resumption time.
+                    var completedAt = acceptedAt ?? throw new InvalidOperationException("Missing local interaction result.");
+                    double latency = (completedAt - due).TotalMilliseconds;
                     interactionTiming.Add(new(sample, (sample % 3) switch { 0 => "switch", 1 => "menu", _ => "input" },
-                        submittedUtc, callbackUtc, latency));
+                        submittedUtc, callbackUtc, submittedAt.Ticks, callbackAt.Ticks, completedAt.Ticks, latency));
                     // Validate the outcome outside the local input latency interval.
                     if (submission is not null) await submission.ConfigureAwait(false);
                     if (sample % 3 == 0)
-                        tabSwitchTiming.Add(new(sample, submittedAt - due, callbackAt - submittedAt,
-                            selectionAt - callbackAt, layoutAt - selectionAt, latency,
+                        tabSwitchTiming.Add(new(sample, (submittedAt - due).TotalMilliseconds,
+                            (callbackAt - submittedAt).TotalMilliseconds, selectionAt.Ticks, layoutAt.Ticks,
+                            (selectionAt - callbackAt).TotalMilliseconds, (layoutAt - selectionAt).TotalMilliseconds, latency,
                             (GC.GetTotalPauseDuration() - gcBefore).TotalMilliseconds, submittedUtc, callbackUtc, foregroundAvailable));
                     latencies.Add(latency);
                     samplesByKind[sample % 3].Add(latency);
@@ -388,7 +405,7 @@ internal static partial class Program
                         if (!surface!.IsPresentationActive || !surface.IsCurrentSnapshotRendered ||
                             ReferenceEquals(previousViewport, surface.Snapshot)) return;
                         surface.ViewportRendered -= OnViewportPaint;
-                        paint!.SetResult(watch.Elapsed.TotalMilliseconds);
+                        paint!.SetResult(watch.Elapsed);
                     }
                 }
             }

@@ -161,6 +161,35 @@ Check the original session closes once and the replacement sees no stale input.
 
 ## Workload integrity
 
+Schedule interaction zero at measurement start and each subsequent
+interaction three seconds after the preceding *scheduled* time. Record
+`SubmittedElapsedTicks`, `CallbackElapsedTicks` and `CompletedElapsedTicks`
+from the same stopwatch in 100 ns units since measurement start. They mark
+submission to the dispatcher, entry to the callback and the local result.
+Read the clock in the UI callback that observes the result. `TotalMs` must
+equal the interval from the scheduled time to that result, including any
+delay before submission and all dispatcher waiting. Exclude the subsequent
+wait for the measurement task to resume.
+
+- For a tab switch, capture the first rendered current viewport. Record
+  `SelectionElapsedTicks` after selecting the tab and `LayoutElapsedTicks`
+  when the layout update returns. Check the selection and layout durations
+  against those readings and the callback entry. Rendering can finish during
+  layout. The next submission waits for both the render and the layout.
+- For a menu, verify it opened in the expected window and remains visible
+  when the close request runs. Capture the time when the click returns and
+  verify the menu collapsed. An intervening dismissal invalidates the sample.
+- For input, capture the time immediately after local submission. Check the
+  transport outcome separately.
+
+Keep the UTC observations at measurement start, submission and callback.
+Compare each interval between consecutive observations to the corresponding
+stopwatch interval within 16 ms. The two clocks must also agree on elapsed
+time since measurement start within 100 ms at each observation. Consecutive
+UTC readings may coincide, including across interactions. Reject any UTC
+reversal, even within these bounds. Verify the schedule, ordering and
+latency on the stopwatch without either tolerance.
+
 The workload samples each session's cumulative received payload after
 protocol processing and admission to the terminal. Local echo, transport
 control bytes and delayed file writes do not contribute to the rate. The
@@ -179,9 +208,26 @@ file must match the expected cycle and its length must equal that independent
 counter. The portion after the baseline must cover at least the earlier
 pressure sample. The live and offline checks reject missing counts and a
 truncated tail even when the remaining content matches the cycle. Use
-[negative checks](../../eng/Test-ArchitectureLoadGuards.ps1) on disposable
-reports. Keep the original measurements unchanged. Formal review uses two
-1,800-second distributions. See [measured results](wpf-rendering-validation.md#formal-acceptance).
+[guard checks](../../eng/Test-ArchitectureLoadGuards.ps1) on disposable
+copies. Accept gradual UTC drift of 25 ms across an otherwise unchanged run.
+Reject a shifted start, a UTC jump, an early submission, missing elapsed
+time, omitted dispatch waiting and contradictory switch or completion times.
+Keep the original measurements unchanged.
+
+For a short check, run [the workload](../../eng/Test-ArchitectureWorkload.ps1)
+with `-Seconds 60` once for `-Distribution equal` and once for
+`-Distribution one-busy` on the same build. Use the same fresh
+`-OutputDirectory` for the pair. Keep both reports and their counters.
+Run `./eng/Test-ArchitectureLoadGuards.ps1 -WorkloadDirectory <directory> -Seconds 60`.
+
+Check each distribution separately. Apply the same timing rules to all
+20 interactions, including the first. Sort the `TotalMs` values from
+`interactionTiming` in ascending order. The 19th must match `localP95Ms`
+and be at most 100 ms. The 20th must match `localMaxMs`. Report both values.
+
+Formal review requires 1,800 seconds and 600 interactions per
+distribution. Omit `-Seconds` for those guard checks. See
+[measured results](wpf-rendering-validation.md#formal-acceptance).
 
 ## SFTP and SSH buffer accounting
 
