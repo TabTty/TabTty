@@ -616,49 +616,56 @@ internal static partial class RecordingCollisionContracts
     {
         string path = Path.Combine(directory, "profile.ttty");
         byte[] payload = "\u001b[31mdef\u001b[0m"u8.ToArray();
-        byte[][] expected = [[0xff, 0xfe, .. Encoding.Unicode.GetBytes("!![[SGR:31]]!!def!![[SGR:0]]!!")], payload, [0xff, 0xfe, 100, 0, 101, 0, 102, 0]];
-        byte[][] prefixes = [[255, 254, 65, 0], [255, 0, 128], [255, 254, 66, 0]];
+        byte[] bom = [0xff, 0xfe];
+        byte[] textBody = Encoding.Unicode.GetBytes("!![[SGR:31]]!!def!![[SGR:0]]!!");
+        byte[] terminalBody = Encoding.Unicode.GetBytes("def");
+        byte[] textPrefix = [.. bom, 65, 0];
+        byte[] rawPrefix = [255, 0, 128];
+        byte[] terminalPrefix = [.. bom, 66, 0];
         foreach (var policy in Enum.GetValues<LogCollisionPolicy>())
         {
             string stem = policy.ToString();
+            string text = Path.Combine(directory, stem + ".log");
+            string raw = Path.Combine(directory, stem + ".raw.tttylog");
+            string terminal = Path.Combine(directory, stem + ".term.tttylog");
             await Capture(stem, policy);
-            for (int i = 0; i < Suffixes.Length; i++)
-                Bytes(File.ReadAllBytes(Path.Combine(directory, stem + Suffixes[i])), expected[i]);
+            CheckCapture(append: false, terminalMissing: true);
 
-            // Run both an all-existing group and a mix with a missing Terminal file.
-            foreach (bool mixed in new[] { false, true })
+            foreach (bool terminalMissing in new[] { false, true })
             {
-                for (int i = 0; i < Suffixes.Length; i++)
-                {
-                    string file = Path.Combine(directory, stem + Suffixes[i]);
-                    if (mixed && i == 2) File.Delete(file);
-                    else File.WriteAllBytes(file, prefixes[i]);
-                }
+                File.WriteAllBytes(text, textPrefix);
+                File.WriteAllBytes(raw, rawPrefix);
+                if (terminalMissing) File.Delete(terminal);
+                else File.WriteAllBytes(terminal, terminalPrefix);
                 if (policy == LogCollisionPolicy.Error)
                 {
                     await RefusesOpen(stem, policy);
-                    Bytes(File.ReadAllBytes(Path.Combine(directory, stem + Suffixes[0])), prefixes[0]);
-                    Bytes(File.ReadAllBytes(Path.Combine(directory, stem + Suffixes[1])), prefixes[1]);
+                    Bytes(File.ReadAllBytes(text), textPrefix);
+                    Bytes(File.ReadAllBytes(raw), rawPrefix);
+                    if (!terminalMissing) Bytes(File.ReadAllBytes(terminal), terminalPrefix);
+                    else if (File.Exists(terminal)) CheckReleasedFile(terminal);
                     continue;
                 }
                 await Capture(stem, policy);
-                for (int i = 0; i < Suffixes.Length; i++)
-                {
-                    byte[] prefix = policy == LogCollisionPolicy.Append && (!mixed || i != 2) ? prefixes[i] : [];
-                    int skipBom = i != 1 && prefix.Length > 0 ? 2 : 0;
-                    Bytes(File.ReadAllBytes(Path.Combine(directory, stem + Suffixes[i])), [.. prefix, .. expected[i][skipBom..]]);
-                }
+                CheckCapture(policy == LogCollisionPolicy.Append, terminalMissing);
             }
             if (OperatingSystem.IsWindows())
             {
                 string locked = "lock-" + stem;
-                string first = Path.Combine(directory, locked + Suffixes[1]);
-                if (policy != LogCollisionPolicy.Error) File.WriteAllBytes(first, prefixes[1]);
-                using (File.Open(Path.Combine(directory, locked + Suffixes[2]), FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                string firstRaw = Path.Combine(directory, locked + ".raw.tttylog");
+                if (policy != LogCollisionPolicy.Error) File.WriteAllBytes(firstRaw, rawPrefix);
+                using (File.Open(Path.Combine(directory, locked + ".term.tttylog"), FileMode.CreateNew, FileAccess.Write, FileShare.Read))
                     await RefusesOpen(locked, policy);
-                if (policy != LogCollisionPolicy.Error) Bytes(File.ReadAllBytes(first), prefixes[1]);
-                CheckReleasedFile(first, policy == LogCollisionPolicy.Error ? 0 : prefixes[1].Length);
-                CheckReleasedFile(Path.Combine(directory, locked + Suffixes[0]));
+                if (policy != LogCollisionPolicy.Error) Bytes(File.ReadAllBytes(firstRaw), rawPrefix);
+                CheckReleasedFile(firstRaw, policy == LogCollisionPolicy.Error ? 0 : rawPrefix.Length);
+                CheckReleasedFile(Path.Combine(directory, locked + ".log"));
+            }
+
+            void CheckCapture(bool append, bool terminalMissing)
+            {
+                Bytes(File.ReadAllBytes(text), [.. append ? textPrefix : bom, .. textBody]);
+                Bytes(File.ReadAllBytes(raw), append ? [.. rawPrefix, .. payload] : payload);
+                Bytes(File.ReadAllBytes(terminal), [.. append && !terminalMissing ? terminalPrefix : bom, .. terminalBody]);
             }
         }
 
