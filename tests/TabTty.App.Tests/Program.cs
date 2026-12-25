@@ -3290,7 +3290,16 @@ internal static partial class Program
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
             int? CurrentRow(TerminalSurface pane) => (searchField.GetValue(pane) as TerminalMatch?)?.StartRow;
 
-            query.Text = "match";
+            // Identify the status by its localized pending text before the count can replace it.
+            TextBlock? searchStatus = null;
+            await WithSearchWorkersHeldAsync(deadline.Token, () =>
+            {
+                query.Text = "match";
+                searchStatus = FindControls<TextBlock>(tab.TerminalArea)
+                    .Single(label => label.IsVisible && label.Text == App.Text("Searching"));
+            });
+            bool ShowsSearchCount(string expected) => searchStatus is { IsVisible: true } && searchStatus.Text == expected;
+
             Click(next);
             Click(next);
             panes[1].Focus();
@@ -3327,8 +3336,7 @@ internal static partial class Program
                     foreach (var pane in panes) pane.Scroller.ScrollToHorizontalOffset(0);
                     tab.ShowSearch();
                     query.Text = "B";
-                    var count = ((Panel)query.Parent).Children.OfType<TextBlock>().Single();
-                    await Until(() => count.Text == "1");
+                    await Until(() => ShowsSearchCount("1"));
                     CheckSharedHighlight();
                     Action[] rewrites = [() => Rewrite(), () => Rewrite(blue: true), () => Rewrite(shrink: true)];
                     foreach (var rewrite in rewrites)
@@ -3359,7 +3367,7 @@ internal static partial class Program
 
                     void CheckSharedHighlight()
                     {
-                        if (count.Text != "1" || panes.Any(pane => CurrentRow(pane) != null))
+                        if (!ShowsSearchCount("1") || panes.Any(pane => CurrentRow(pane) != null))
                             throw new InvalidOperationException("Expected one match without moving either pane to it.");
                         foreach (var pane in panes) CheckHighlightedCells(pane, Color.FromRgb(255, 213, 79), [1]);
                     }
@@ -3373,8 +3381,7 @@ internal static partial class Program
                 panes[0].Focus();
                 tab.ShowSearch();
                 query.Text = "B";
-                var count = ((Panel)query.Parent).Children.OfType<TextBlock>().Single();
-                await Until(() => count.Text == "2");
+                await Until(() => ShowsSearchCount("2"));
                 Click(next);
                 await Until(() => CurrentRow(panes[0]) == 0);
                 CheckMatches(0, null);
@@ -3406,7 +3413,7 @@ internal static partial class Program
 
                 void CheckMatches(int? first, int? second)
                 {
-                    if (count.Text != "2") throw new InvalidOperationException("An identical rewrite changed the match count.");
+                    if (!ShowsSearchCount("2")) throw new InvalidOperationException("An identical rewrite changed the match count.");
                     var yellow = Color.FromRgb(255, 213, 79);
                     CheckHighlightedCells(panes[0], yellow, [0, 3], first);
                     CheckHighlightedCells(panes[1], yellow, [0, 3], second);
@@ -3423,13 +3430,12 @@ internal static partial class Program
                 if (horizontal == 0) throw new InvalidOperationException("The following pane must be scrolled horizontally.");
                 panes[0].Focus();
                 tab.ShowSearch();
-                var controls = ((Panel)query.Parent).Children;
-                var matchCase = controls.OfType<CheckBox>().Single();
-                var count = controls.OfType<TextBlock>().Single();
+                var matchCase = FindControls<CheckBox>(tab.TerminalArea)
+                    .Single(option => Equals(option.Content, App.Text("MatchCase")));
                 matchCase.IsChecked = true;
                 query.Text = "match";
                 Click(next);
-                await Until(() => count.Text == "3" && CurrentRow(panes[0]) == 55 && panes[0].VisibleRows().First > 0);
+                await Until(() => ShowsSearchCount("3") && CurrentRow(panes[0]) == 55 && panes[0].VisibleRows().First > 0);
 
                 // Leave a navigation request queued until the new terminal is displayed.
                 await WithSearchWorkersHeldAsync(deadline.Token, () =>
@@ -3443,7 +3449,7 @@ internal static partial class Program
                     });
                 });
 
-                await Until(() => count.Text == "2");
+                await Until(() => ShowsSearchCount("2"));
                 await host.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
                 if (query.Text != "match" || matchCase.IsChecked != true)
                     throw new InvalidOperationException("Reconnect lost the query or case option.");
