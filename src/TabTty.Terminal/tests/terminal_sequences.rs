@@ -1626,6 +1626,14 @@ fn an_erased_wide_continuation_keeps_the_gap_exposed_by_a_margin_mark() {
     }
 }
 
+#[track_caller]
+fn erase_and_mark_third_row_then_reflow(session: &Session, widths: &[i32]) {
+    session.display.resize_without_output(3, 3);
+    session.receive_text("\x1b[3;1H\x1b[K\u{feff}".as_bytes(),
+        "!![[CUP:3;1]]!!!![[EL]]!!\u{feff}");
+    session.display.resize_widths_without_output(widths, 3);
+}
+
 #[test]
 fn splitting_a_cleared_wide_glyph_keeps_recorded_and_display_only_gaps_separate() {
     for widths in [&[][..], &[2, 8, 3]] {
@@ -1636,10 +1644,7 @@ fn splitting_a_cleared_wide_glyph_keeps_recorded_and_display_only_gaps_separate(
         session.display.resize_without_output(7, 3);
         session.receive_text("\x1b[1;7H界\r\x1b[X".as_bytes(),
             "!![[CUP:1;7]]!!界\r!![[ECH]]!!");
-        session.display.resize_without_output(3, 3);
-        session.receive_text("\x1b[3;1H\x1b[K\u{feff}".as_bytes(),
-            "!![[CUP:3;1]]!!!![[EL]]!!\u{feff}");
-        session.display.resize_widths_without_output(widths, 3);
+        erase_and_mark_third_row_then_reflow(&session, widths);
         session.stop("AAAAAAAAA      \u{feff}");
     }
 }
@@ -1657,10 +1662,7 @@ fn a_wrapped_wide_glyph_and_its_deletion_keep_the_gap_to_a_later_mark() {
                     session.display.resize_without_output(4, 3);
                     session.receive_text(format!("\x1b[1;4HX\x1b[1;4H界{edit}").as_bytes(),
                         &format!("!![[CUP:1;4]]!!X!![[CUP:1;4]]!!界{text}"));
-                    session.display.resize_without_output(3, 3);
-                    session.receive_text("\x1b[3;1H\x1b[K\u{feff}".as_bytes(),
-                        "!![[CUP:3;1]]!!!![[EL]]!!\u{feff}");
-                    session.display.resize_widths_without_output(widths, 3);
+                    erase_and_mark_third_row_then_reflow(&session, widths);
                     // Without deletion the first mark survives beyond the glyph.
                     let mark = if first == "\u{feff}" && edit.is_empty() { first } else { "" };
                     let expected = format!("AAAAAAA            X{remaining} {mark}   \u{feff}");
