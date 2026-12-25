@@ -362,15 +362,21 @@ fn an_erase_beside_a_positioned_glyph_does_not_scan_the_preceding_gap() {
     }
 }
 
+fn reflowed_tab_gap(width: usize) -> RecordingSession {
+    let mut session = work_grid(10, 3, 100);
+    // Wrap K, then erase the mark after the tab before widening the row.
+    session.edit(
+        "ABCDEFGHIJK\x1b[H\x1b[KA\t\u{feff}\x1b[X",
+        "ABCDEFGHIJK!![[CUP]]!!!![[EL]]!!A\t\u{feff}!![[ECH]]!!",
+    );
+    session.resize(width as i32, "");
+    session
+}
+
 #[test]
 fn alternating_erases_in_a_reflowed_tab_gap_do_not_rescan_the_prefix() {
     for (width, following) in EDIT_WIDTHS.into_iter().flat_map(|width| [(width, false), (width, true)]) {
-        let mut session = work_grid(10, 3, 100);
-        session.edit(
-            "ABCDEFGHIJK\x1b[H\x1b[KA\t\u{feff}\x1b[X",
-            "ABCDEFGHIJK!![[CUP]]!!!![[EL]]!!A\t\u{feff}!![[ECH]]!!",
-        );
-        session.resize(width as i32, "");
+        let mut session = reflowed_tab_gap(width);
         let tail = width - 10;
         let far = width - 20;
         session.edit(
@@ -442,12 +448,7 @@ fn alternating_rows_do_not_rescan_survivors_after_reflow() {
 #[test]
 fn a_shifted_leading_space_still_anchors_the_gap_after_rewriting_its_neighbor() {
     for rewrite in [false, true] {
-        let mut session = work_grid(10, 3, 100);
-        session.edit(
-            "ABCDEFGHIJK\x1b[H\x1b[KA\t\u{feff}\x1b[X",
-            "ABCDEFGHIJK!![[CUP]]!!!![[EL]]!!A\t\u{feff}!![[ECH]]!!",
-        );
-        session.resize(240, "");
+        let mut session = reflowed_tab_gap(240);
         session.edit(
             "\x1b[2G\x1b[7X\x1b[12GXX\x1b[12G \x1b[H\x1b[11P",
             "!![[CHA:2]]!!!![[ECH:7]]!!!![[CHA:12]]!!XX!![[CHA:12]]!! !![[CUP]]!!!![[DCH:11]]!!",
