@@ -9,8 +9,6 @@ internal sealed class CompactTerminalCells
     private readonly ResourceReservation memory;
     private readonly long expandedCharge;
     private readonly ushort[]? wideWrapStarts;
-    internal bool StartsWideWrap(int column) =>
-        wideWrapStarts != null && Array.BinarySearch(wideWrapStarts, (ushort)column) >= 0;
     private Cell[]? compact;
     private string? arena;
     private TerminalTextPosition[]? positions;
