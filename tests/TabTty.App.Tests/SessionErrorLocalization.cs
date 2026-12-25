@@ -146,8 +146,13 @@ internal static partial class Program
             string invalid = language == "ja"
                 ? "端末からの記録データに不正な UTF-16 が含まれているか、データがサイズの上限を超えています。"
                 : "The terminal returned invalid UTF-16 recording data or exceeded the output limit.";
-            if (TerminalTab.RecordingFailureDetail(RecordingFailure.InvalidOutput) != invalid)
+            if (TerminalTab.RecordingFailureDetail(RecordingFailure.InvalidOutput) != invalid ||
+                TerminalTab.FailureDetail(new RecordingOperationException(RecordingFailure.InvalidOutput with { Message = "changed" })) != invalid)
                 throw new IOException("Invalid native recording data lost its localized cause.");
+            string diagnostic = RecordingFailure.InvalidOutput.Message;
+            if (TerminalTab.FailureDetail(new IOException(diagnostic)) != diagnostic ||
+                TerminalTab.RecordingFailureDetail(new(diagnostic)) != diagnostic)
+                throw new IOException("A diagnostic without a recording failure kind was classified as invalid output.");
             foreach (var (encoding, label) in new[]
             {
                 (LogFileEncoding.Utf8, "UTF-8"),

@@ -37,7 +37,6 @@ internal sealed record RecordingFailure(string Message, SerialReceiveFault? Seri
         SessionRecording.CloseTimedOut => RecordingFailureKind.CloseTimeout,
         RecordingPreparation.TimedOut => RecordingFailureKind.PreparationTimeout,
         RecordingDestinationChangedException.Description => RecordingFailureKind.DestinationChanged,
-        _ when diagnostic == InvalidOutput.Message => InvalidOutput.Kind,
         _ when diagnostic == OperationPending.Message => OperationPending.Kind,
         _ when diagnostic == FilesInUse.Message => FilesInUse.Kind,
         _ when diagnostic == QueueLimit.Message => QueueLimit.Kind,
