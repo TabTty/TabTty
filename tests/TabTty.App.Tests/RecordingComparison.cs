@@ -22,6 +22,7 @@ internal static partial class Program
             throw new InvalidDataException("Expected the 4,096-line performance cycle.");
         const int repeats = 4;
         const int edits = 4096;
+        const int columns = 120, rows = 40, retainedRows = 5000;
         var (payload, text, terminal) = ComparisonBodies(cycle, repeats, edits);
         bool enabled = mode != "off";
         string path = Path.Combine(directory, "comparison.ttty");
@@ -33,7 +34,7 @@ internal static partial class Program
         await profile.SaveNewAsync(path, token);
         var part = enabled ? SessionRecording.Open(path, profile) : null;
         var wire = new ComparisonWire(payload);
-        await using var session = new TerminalSession(wire, profile, part, 5000, (120, 40));
+        await using var session = new TerminalSession(wire, profile, part, retainedRows, (columns, rows));
         var surface = new TerminalSurface();
         var window = new Window { Width = 1250, Height = 830, Content = surface.Scroller, ShowInTaskbar = false };
         var uiMs = new List<double>();
@@ -95,7 +96,7 @@ internal static partial class Program
             await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new
             {
                 startedUtc, build, mode, os = RuntimeInformation.OSDescription, runtime = RuntimeInformation.FrameworkDescription,
-                processors = Environment.ProcessorCount, columns = 120, rows = 40, retainedRows = 5000,
+                processors = Environment.ProcessorCount, columns, rows, retainedRows,
                 cycleSha256 = Digest(cycle), repeats, edits, splits = ComparisonWire.Splits,
                 payloadSha256 = Digest(payload), session.ReceivedPayloadBytes, files,
                 seconds = watch.Elapsed.TotalSeconds, bytesPerSecond = payload.Length / watch.Elapsed.TotalSeconds,

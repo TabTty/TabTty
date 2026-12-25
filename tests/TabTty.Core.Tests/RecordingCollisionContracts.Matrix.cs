@@ -54,9 +54,7 @@ internal static partial class RecordingCollisionContracts
             string received = "A界😀e\u0301B!![[BS]]!!C\r\n!![[FRG:hex=C3]]!!";
             // EOF replaces the incomplete character once on screen. Text preserves its byte as FRG.
             string edited = "A界😀e\u0301LC\r\n\ufffd";
-            Check(".raw.tttylog", selection.Raw, raw, payload, payload, []);
-            CheckTextual(".log", selection.Text, text, received);
-            CheckTextual(".term.tttylog", selection.Terminal, terminal, edited);
+            CheckRecordingPart(folder.Path, 1, selection, utf8, (raw, text, terminal), (payload, received, edited));
 
             void Raw(int owner, ReadOnlySpan<byte> bytes)
             {
@@ -69,19 +67,6 @@ internal static partial class RecordingCollisionContracts
             {
                 collected.AddRange(bytes);
                 writer!.Enqueue(format, bytes);
-            }
-
-            void CheckTextual(string suffix, bool selected, List<byte> captured, string expected) =>
-                Check(suffix, selected, captured, Encoding.Unicode.GetBytes(expected),
-                    (utf8 ? Encoding.UTF8 : Encoding.Unicode).GetBytes(expected), utf8 ? [] : [0xff, 0xfe]);
-
-            void Check(string suffix, bool selected, List<byte> captured, byte[] native, byte[] body, byte[] setup)
-            {
-                var files = Directory.GetFiles(folder.Path, "*" + suffix, SearchOption.AllDirectories);
-                if (files.Length != (selected ? 1 : 0))
-                    throw new InvalidDataException($"{selection}, {profile.LogEncoding}: unexpected {suffix} file count.");
-                Bytes(captured.ToArray(), selected ? native : []);
-                if (selected) CheckFile(files.Single(), [.. setup, .. body]);
             }
         }
         Console.WriteLine("PASS native bodies and complete files for eight selections in both log encodings");
@@ -142,24 +127,33 @@ internal static partial class RecordingCollisionContracts
                 }
                 finally { await writer.FinishAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
                 if (writer.Failure is { } failure) throw new InvalidOperationException(failure);
-                Bytes(raw.ToArray(), selection.Raw ? expectedRaw : []);
-                Bytes(text.ToArray(), selection.Text ? Encoding.Unicode.GetBytes(expectedText) : []);
-                Bytes(terminal.ToArray(), selection.Terminal ? Encoding.Unicode.GetBytes(expectedTerminal) : []);
-                CheckFiles(".raw.tttylog", selection.Raw, expectedRaw);
-                CheckFiles(".log", selection.Text, utf8 ? Encoding.UTF8.GetBytes(expectedText) :
-                    [0xff, 0xfe, .. Encoding.Unicode.GetBytes(expectedText)]);
-                CheckFiles(".term.tttylog", selection.Terminal, utf8 ? Encoding.UTF8.GetBytes(expectedTerminal) :
-                    [0xff, 0xfe, .. Encoding.Unicode.GetBytes(expectedTerminal)]);
-
-                void CheckFiles(string suffix, bool selected, byte[] expected)
-                {
-                    var files = Directory.GetFiles(folder.Path, "*" + suffix, SearchOption.AllDirectories);
-                    if (files.Length != (selected ? writer.PartNumber : 0))
-                        throw new InvalidOperationException($"Unexpected {suffix} files for {selection}, interval {owner}.");
-                    if (selected) CheckFile(files.Order(StringComparer.Ordinal).Last(), expected);
-                }
+                CheckRecordingPart(folder.Path, writer.PartNumber, selection, utf8,
+                    (raw, text, terminal), (expectedRaw, expectedText, expectedTerminal));
             }
         }
         Console.WriteLine("PASS UTF-8 bytes across recording pauses at the adapter and in both parts for both encodings");
+    }
+
+    private static void CheckRecordingPart(string directory, int partNumber, Formats selection, bool utf8,
+        (List<byte> Raw, List<byte> Text, List<byte> Terminal) captured,
+        (byte[] Raw, string Text, string Terminal) expected)
+    {
+        var fileEncoding = utf8 ? Encoding.UTF8 : Encoding.Unicode;
+        byte[] bom = utf8 ? [] : [0xff, 0xfe];
+        Check(".raw.tttylog", selection.Raw, captured.Raw, expected.Raw, [], expected.Raw);
+        CheckTextual(".log", selection.Text, captured.Text, expected.Text);
+        CheckTextual(".term.tttylog", selection.Terminal, captured.Terminal, expected.Terminal);
+
+        void CheckTextual(string suffix, bool selected, List<byte> bytes, string content) =>
+            Check(suffix, selected, bytes, Encoding.Unicode.GetBytes(content), bom, fileEncoding.GetBytes(content));
+
+        void Check(string suffix, bool selected, List<byte> bytes, byte[] native, byte[] setup, byte[] body)
+        {
+            Bytes(bytes.ToArray(), selected ? native : []);
+            var files = Directory.GetFiles(directory, "*" + suffix, SearchOption.AllDirectories);
+            if (files.Length != (selected ? partNumber : 0))
+                throw new InvalidDataException($"{selection}, {fileEncoding.WebName}, part {partNumber}: unexpected {suffix} file count.");
+            if (selected) CheckFile(files.Order(StringComparer.Ordinal).Last(), [.. setup, .. body]);
+        }
     }
 }
