@@ -12,7 +12,11 @@ internal static partial class Program
     {
         static void Run(Action test)
         {
+            long before = ApplicationResources.LayoutCache.Used;
             test();
+            long retained = ApplicationResources.LayoutCache.Used - before;
+            if (retained > 0)
+                throw new InvalidOperationException($"{test.Method.Name} retained {retained} bytes of layout cache.");
             Console.WriteLine($"PASS {test.Method.Name}");
         }
 
@@ -188,6 +192,9 @@ internal static partial class Program
     {
         var (surface, provider) = CreateTextProvider(terminal.GetRows());
         ArrangeTextViewport(surface, TextProviderHeight);
+        // Text navigation needs measured cells and scrolling. Release the initial
+        // WPF drawings so detached viewports do not fill the shared layout cache.
+        surface.SetPresentationEnabled(false);
         return (surface, provider);
     }
 
