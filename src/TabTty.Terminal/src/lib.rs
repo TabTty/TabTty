@@ -2692,6 +2692,14 @@ mod tests {
         session
     }
 
+    #[track_caller]
+    fn end_graphic_count_session(session: &mut RecordingSession, formats: u32, spelling: &str) {
+        if formats != 0 {
+            let terminal = if formats & TERMINAL != 0 { spelling } else { "" };
+            session.end_formats(2, b"", terminal);
+        }
+    }
+
     #[test]
     fn each_received_graphic_is_encoded_once_across_recording_selections_and_reflow() {
         for formats in RECORDING_MASKS {
@@ -2706,10 +2714,7 @@ mod tests {
             session.resize(5, "");
             assert_eq!(row_text(&mut session.display, 0), "A界😀");
             assert_eq!(row_text(&mut session.display, 1), "e\u{301}");
-            if formats != 0 {
-                let terminal = if formats & TERMINAL != 0 { spelling } else { "" };
-                session.end_formats(2, b"", terminal);
-            }
+            end_graphic_count_session(&mut session, formats, spelling);
             assert_eq!(GRAPHIC_UTF16.get(), (5, 6), "formats {formats}");
         }
     }
@@ -2733,10 +2738,7 @@ mod tests {
             let spelling = "─😀は\u{3099}";
             assert_eq!(row_text(&mut session.display, 0), spelling);
             assert_eq!(RecordingSession::visible_cell(&mut session.display, 0, 3), [0x306f, 0x3099]);
-            if formats != 0 {
-                let terminal = if formats & TERMINAL != 0 { spelling } else { "" };
-                session.end_formats(2, b"", terminal);
-            }
+            end_graphic_count_session(&mut session, formats, spelling);
             assert_eq!(GRAPHIC_UTF16.get(), (4, 5), "after U+3099, formats {formats}");
         }
     }
