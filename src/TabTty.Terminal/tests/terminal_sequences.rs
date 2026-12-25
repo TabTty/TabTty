@@ -1963,6 +1963,7 @@ fn early_wrap_keeps_the_gap_before_a_tab_after_erasing_positioned_marks() {
 fn deleting_a_blank_at_an_early_wrap_keeps_the_gap_through_reflow() {
     for (color, marker) in ERASE_BACKGROUNDS {
         for item in ["\u{feff}", "\t"] {
+            let expected = format!("A        {item}");
             for widths in [&[][..], &[4], &[4, 6], &[7], &[2, 4, 6]] {
                 let session = Session::all(3, 3);
                 session.receive_text(format!("AAAAAAA\x1b[1;2H{color}\x1b[J\x1b[m").as_bytes(),
@@ -1972,9 +1973,9 @@ fn deleting_a_blank_at_an_early_wrap_keeps_the_gap_through_reflow() {
                     &format!("!![[CUP:1;6]]!!界\r!![[ECH]]!!!![[CUP:1;5]]!!!![[DCH]]!!!![[CUP:2;5]]!!{item}"));
                 session.display.resize_widths_without_output(widths, 3);
                 if item == "\u{feff}" {
-                    session.display.assert_history_lines(&["A        \u{feff}"], format_args!("{color:?} {widths:?}"));
+                    session.display.assert_history_lines(&[&expected], format_args!("{color:?} widths={widths:?}"));
                 }
-                session.stop(&format!("A        {item}"));
+                session.stop(&expected);
             }
         }
     }
@@ -1998,6 +1999,7 @@ fn a_pending_margin_mark_keeps_the_preceding_wrap_after_deletion() {
 fn deleting_across_a_wide_wrap_preserves_the_gap_to_later_input() {
     for (color, marker) in ERASE_BACKGROUNDS {
         for item in ["\u{feff}", "\t"] {
+            let expected = format!("AAAAA     {item}");
             for widths in [&[][..], &[4], &[4, 9], &[2, 5, 9]] {
                 let session = Session::all(6, 3);
                 session.receive_text(format!("AAAAAAAAAAAAA\x1b[2;1H{color}\x1b[J\x1b[m").as_bytes(),
@@ -2007,10 +2009,9 @@ fn deleting_across_a_wide_wrap_preserves_the_gap_to_later_input() {
                     &format!("!![[CUP:1;9]]!!界\r!![[ECH]]!!!![[CUP]]!!!![[DCH]]!!!![[CUP:2;3]]!!{item}"));
                 session.display.resize_widths_without_output(widths, 3);
                 if item == "\u{feff}" {
-                    session.display.assert_history_lines(&["AAAAA     \u{feff}"],
-                        format_args!("{color:?} widths={widths:?}"));
+                    session.display.assert_history_lines(&[&expected], format_args!("{color:?} widths={widths:?}"));
                 }
-                session.stop(&format!("AAAAA     {item}"));
+                session.stop(&expected);
             }
         }
     }
