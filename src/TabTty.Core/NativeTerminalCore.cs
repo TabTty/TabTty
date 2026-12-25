@@ -908,7 +908,9 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
             throw new InvalidDataException("The native terminal exceeded its admitted memory allowance.");
         memory.Resize(charged);
     }
-    private void PublishEffects(EffectsView effects, RecordingSinks sinks,
+
+    // The caller keeps the effect buffers valid until delivery copies them, before any callback runs.
+    internal void PublishEffects(EffectsView effects, RecordingSinks sinks,
         Action<byte[]>? replySink, Action? bell)
     {
         bracketedPaste = (effects.ModeFlags & 16) != 0;

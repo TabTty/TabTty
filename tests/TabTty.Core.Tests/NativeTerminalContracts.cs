@@ -699,18 +699,73 @@ internal static class NativeTerminalContracts
 
     private static void RejectInvalidRecordingBodies()
     {
+        byte[] valid = Encoding.Unicode.GetBytes("X\n");
         foreach (var format in new[] { RecordingFormat.Text, RecordingFormat.Terminal })
         {
             int limit = format == RecordingFormat.Text ? 512 * 1024 : 256 * 1024;
             if (NativeTerminalCore.CopyChunks(new byte[limit], format)?.Sum(c => c.Length) != limit)
                 throw new InvalidOperationException($"The maximum {format} effect was truncated.");
-            foreach (byte[] bytes in new byte[][] { [65], [0, 0xd8], [0, 0xdc], [0, 0xd8, 65, 0], new byte[limit + 2] })
+            (string Reason, byte[] Bytes)[] invalid =
+            [
+                ("odd length", [65]),
+                ("isolated high surrogate", [0, 0xd8]),
+                ("isolated low surrogate", [0, 0xdc]),
+                ("broken pair", [0, 0xd8, 65, 0]),
+                ("broken pair after a full chunk", [.. new byte[4096], 0, 0xd8, 65, 0]),
+                ("over limit", new byte[limit + 2])
+            ];
+            foreach (var (reason, bytes) in invalid)
             {
+                CheckRecordingRefusal(format == RecordingFormat.Text ? bytes : valid,
+                    format == RecordingFormat.Terminal ? bytes : valid, nativeRefused: false,
+                    RecordingFailureKind.InvalidOutput, $"{format}, {reason}");
                 try { NativeTerminalCore.CopyChunks(bytes, format); }
                 catch (InvalidDataException) { continue; }
                 throw new InvalidOperationException($"An invalid {format} body of {bytes.Length} bytes was accepted.");
             }
         }
+        CheckRecordingRefusal([], [], nativeRefused: true, RecordingFailureKind.ResourceLimit, "native resource refusal");
+    }
+
+    private static unsafe void CheckRecordingRefusal(byte[] text, byte[] terminal, bool nativeRefused,
+        RecordingFailureKind expected, string scenario)
+    {
+        using var model = new NativeTerminalCore(8, 4, 100, 1, new ResourceQuota(32 * 1024 * 1024, collectOnPressure: false));
+        // Rust has already updated the screen when the adapter receives the borrowed effects.
+        if (!model.TryFeed(0, "X\n"u8, 0, default))
+            throw new InvalidOperationException("Could not establish the screen for recording refusal.");
+        var failures = new List<RecordingFailure>();
+        var replies = new List<byte[]>();
+        var observations = new List<TerminalReceiveEvent>();
+        model.RecordingRefused = failures.Add;
+        model.ReceiveObserver = observations.Add;
+        int bells = 0;
+        void UnexpectedChunk(byte[] _) => throw new InvalidOperationException($"Partial recording for {scenario}.");
+        var observation = new NativeTerminalCore.ReceiveObservation { Scalar = 'X' };
+        ReadOnlySpan<byte> reply = "\u0004\u001b[0n"u8;
+        fixed (byte* textBytes = text, terminalBytes = terminal, replyBytes = reply)
+        {
+            model.PublishEffects(new()
+            {
+                Text = textBytes, TextLength = (uint)text.Length,
+                Terminal = terminalBytes, TerminalLength = (uint)terminal.Length,
+                RecordingRefused = nativeRefused ? 1u : 0u,
+                ModeFlags = 16 | 32 | 64 | (1 << 8), // Bracketed paste, cursor keys, keypad and one bell.
+                MouseTracking = 1000, MouseGeneration = 2, LayoutEpoch = 3,
+                Replies = replyBytes, ReplyLength = (uint)reply.Length,
+                Observations = &observation, ObservationCount = 1
+            }, new() { Text = UnexpectedChunk, Terminal = UnexpectedChunk }, replies.Add, () => bells++);
+        }
+        if (failures is not [var failure] || failure.Kind != expected)
+            throw new InvalidOperationException($"Expected one {expected} refusal for {scenario}.");
+        if (!model.BracketedPaste || !model.ApplicationCursorKeys || !model.ApplicationKeypad ||
+            model.MouseMode != new TerminalMouseMode(1000, false, 2) || model.LayoutEpoch != 3 ||
+            !model.TrySnapshot(out var screen) || screen![0] != "X")
+            throw new InvalidOperationException($"Recording refusal lost display state for {scenario}.");
+        if (bells != 1 || replies is not [var response] || !response.AsSpan().SequenceEqual("\u001b[0n"u8) ||
+            observations is not [var received] || received != new TerminalReceiveEvent(
+                TerminalReceiveEventKind.Character, TerminalReceiveSource.Data, new Rune('X')))
+            throw new InvalidOperationException($"Recording refusal changed replies, bells or observations for {scenario}.");
     }
 
     private static void VerifyRecordingChunkContract()
