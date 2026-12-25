@@ -178,6 +178,18 @@ fn rep_uses_the_bounded_prefix_and_tracks_the_next_boundary_per_source() {
 }
 
 #[test]
+fn rep_and_display_retain_256_supplementary_scalars_in_one_cluster() {
+    let prefix = format!("😀{}", "\u{e0100}".repeat(255));
+    let received = format!("{prefix}\u{e0101}");
+    let session = Session::all(20, 4);
+    session.receive_text(received.as_bytes(), &received);
+    session.receive_text(b"\x1b[b", "!![[REP]]!!");
+    let expected = prefix.repeat(2);
+    assert_eq!(session.first_row(), expected);
+    session.stop(&expected);
+}
+
+#[test]
 fn rep_over_budget_rejects_the_whole_edit_and_keeps_the_previous_graphic() {
     let session = Session::all(20, 4);
     session.receive_text(b"A", "A");

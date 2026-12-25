@@ -76,6 +76,8 @@ fn next_row_id() -> i64 {
         .expect("Native terminal row identity space exhausted.")
 }
 const NULL: u16 = u16::MAX;
+const MAX_RETAINED_CLUSTER_SCALARS: usize = 256;
+const MAX_RETAINED_CLUSTER_UNITS: usize = MAX_RETAINED_CLUSTER_SCALARS * char::MAX.len_utf16();
 const MAX_FORMATS_PER_COLUMN: usize = 256;
 const TEXT_EFFECT_LIMIT: usize = 512 * 1024;
 const TERMINAL_EFFECT_LIMIT: usize = 256 * 1024;
@@ -996,7 +998,7 @@ impl Row {
         if self.arena.len() > self.cells.len().max(128) * 8 {
             self.compact_arena();
         }
-        if self.arena.len() + value.len() > 1024 * 1024 || value.len() > 512 {
+        if self.arena.len() + value.len() > 1024 * 1024 || value.len() > MAX_RETAINED_CLUSTER_UNITS {
             if changed { self.replace_graphics(glyph.clone(), glyph.start..glyph.start); }
             return Err(RESOURCE);
         }
@@ -2357,7 +2359,7 @@ impl<'a> ResolvedScalar<'a> {
 // ends the cluster but leaves its spelling available to the next REP.
 #[derive(Clone, Copy)]
 struct PreviousGraphic {
-    prefix: [u16; 512],
+    prefix: [u16; MAX_RETAINED_CLUSTER_UNITS],
     len: usize,
     scalars: usize,
     breaks: GraphemeState,
@@ -2365,7 +2367,12 @@ struct PreviousGraphic {
 
 impl Default for PreviousGraphic {
     fn default() -> Self {
-        Self { prefix: [0; 512], len: 0, scalars: 0, breaks: GraphemeState::default() }
+        Self {
+            prefix: [0; MAX_RETAINED_CLUSTER_UNITS],
+            len: 0,
+            scalars: 0,
+            breaks: GraphemeState::default(),
+        }
     }
 }
 
@@ -2382,7 +2389,7 @@ impl PreviousGraphic {
             self.len = 0;
             self.scalars = 0;
         }
-        if self.scalars < 256 {
+        if self.scalars < MAX_RETAINED_CLUSTER_SCALARS {
             self.prefix[self.len..self.len + graphic.units.len()].copy_from_slice(graphic.units);
             self.len += graphic.units.len();
             self.scalars += 1;
@@ -2974,7 +2981,7 @@ impl Model {
             wrap_pending: false,
             projected_cursor: None,
             style: Style::default(),
-            cluster: Vec::with_capacity(256),
+            cluster: Vec::with_capacity(MAX_RETAINED_CLUSTER_SCALARS),
             cluster_breaks: GraphemeState::default(),
             layout_epoch: 0,
             cluster_location: ClusterLocation::None,
@@ -4260,11 +4267,11 @@ impl Model {
             self.cluster_breaks = GraphemeState::default();
         }
         if !self.cluster_breaks.push(&self.unicode, c) {
-            if self.cluster.len() == 256 {
+            if self.cluster.len() == MAX_RETAINED_CLUSTER_SCALARS {
                 return Ok(());
             }
             self.cluster.push(c);
-            let mut buffer = [0; 512];
+            let mut buffer = [0; MAX_RETAINED_CLUSTER_UNITS];
             return match self.cluster_location {
                 ClusterLocation::None => Err(RESOURCE),
                 ClusterLocation::Screen(id) => {
