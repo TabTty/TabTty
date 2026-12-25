@@ -2331,16 +2331,26 @@ struct ControlParser {
     string_bytes: usize,
 }
 
-fn encode_graphic(c: u32, buffer: &mut [u16], #[cfg(test)] received: bool) -> &[u16] {
-    let units = char::from_u32(c).unwrap().encode_utf16(buffer);
-    #[cfg(test)]
-    if received {
-        recording_work::GRAPHIC_UTF16.with(|count| {
-            let (scalars, total) = count.get();
-            count.set((scalars + 1, total + units.len()));
-        });
+// A graphic's boundary and width use the scalar whose spelling Text and the
+// display share. Non-graphic operations keep the scalar without encoding it.
+#[derive(Clone, Copy)]
+struct ResolvedScalar<'a> {
+    scalar: u32,
+    units: &'a [u16],
+}
+
+impl<'a> ResolvedScalar<'a> {
+    fn encode(scalar: u32, buffer: &'a mut [u16; 2], #[cfg(test)] received: bool) -> Self {
+        let units = char::from_u32(scalar).unwrap().encode_utf16(buffer);
+        #[cfg(test)]
+        if received {
+            recording_work::GRAPHIC_UTF16.with(|count| {
+                let (scalars, total) = count.get();
+                count.set((scalars + 1, total + units.len()));
+            });
+        }
+        Self { scalar, units }
     }
-    units
 }
 
 // Each source and its admission preview have independent REP state. A control
@@ -2363,18 +2373,18 @@ impl PreviousGraphic {
     fn interrupt(&mut self) { self.breaks = GraphemeState::default(); }
 
     fn preview(&mut self, unicode: &Unicode, scalar: u32) {
-        self.push(unicode, scalar, char::from_u32(scalar).unwrap().encode_utf16(&mut [0; 2]));
+        self.push(unicode, ResolvedScalar::encode(scalar, &mut [0; 2], #[cfg(test)] false));
     }
 
-    fn push(&mut self, unicode: &Unicode, scalar: u32, units: &[u16]) {
+    fn push(&mut self, unicode: &Unicode, graphic: ResolvedScalar<'_>) {
         // Even an unstored suffix can determine the next boundary.
-        if self.breaks.push(unicode, scalar) {
+        if self.breaks.push(unicode, graphic.scalar) {
             self.len = 0;
             self.scalars = 0;
         }
         if self.scalars < 256 {
-            self.prefix[self.len..self.len + units.len()].copy_from_slice(units);
-            self.len += units.len();
+            self.prefix[self.len..self.len + graphic.units.len()].copy_from_slice(graphic.units);
+            self.len += graphic.units.len();
             self.scalars += 1;
         }
     }
@@ -2386,13 +2396,13 @@ impl PreviousGraphic {
     }
 
     // Take a copy before the first write can change this source's graphic.
-    fn repeat(self, count: usize, mut write: impl FnMut(u32, &[u16]) -> Result<(), i32>) -> Result<(), i32> {
+    fn repeat(self, count: usize, mut write: impl FnMut(ResolvedScalar<'_>) -> Result<(), i32>) -> Result<(), i32> {
         if self.len == 0 { return Ok(()); }
         for _ in 0..count {
             let mut rest = self.spelling();
             for scalar in self.chars() {
                 let (units, tail) = rest.split_at(scalar.len_utf16());
-                write(scalar as u32, units)?;
+                write(ResolvedScalar { scalar: scalar as u32, units })?;
                 rest = tail;
             }
         }
@@ -4080,13 +4090,15 @@ impl Model {
         }
         // Resolve graphics once, while the current source still owns the
         // pre-edit character set. Macro observations use the decoded scalar.
-        let resolved = if matches!(unit, Unit::Graphic) { self.current_charset().graphic(c) } else { c };
         let mut text = [0; 2];
-        let graphic = if matches!(unit, Unit::Graphic | Unit::InterruptedGraphic) {
-            encode_graphic(resolved, &mut text, #[cfg(test)] { self.active_source < 2 && decoded.value.is_some() })
-        } else { &[] };
+        let resolved = if matches!(unit, Unit::Graphic | Unit::InterruptedGraphic) {
+            let scalar = if matches!(unit, Unit::Graphic) { self.current_charset().graphic(c) } else { c };
+            ResolvedScalar::encode(scalar, &mut text, #[cfg(test)] { self.active_source < 2 && decoded.value.is_some() })
+        } else {
+            ResolvedScalar { scalar: c, units: &[] }
+        };
         if self.active_source < 2 && self.recording_text() {
-            self.record_received_unit(source, &unit, &decoded, prior_escape, graphic)?;
+            self.record_received_unit(source, &unit, &decoded, prior_escape, resolved.units)?;
         }
         // Writes account for themselves. Only completed placement or erase
         // operations need a before/after comparison of deferred content.
@@ -4117,7 +4129,7 @@ impl Model {
             self.terminal_previous_cr = matches!(unit, Unit::Control) && self.recording_terminal() && self.parked.is_none();
         }
         let previous_cr = c == 10 && self.terminal_previous_cr && preceding.last().map_or(true, |&b| b == b'\r');
-        let result = self.apply_display_unit(source, unit, resolved, graphic, previous_cr);
+        let result = self.apply_display_unit(source, unit, resolved, previous_cr);
         if !self.terminal_threshold_checked && (self.terminal_retirement.is_some() || self.retirement_capture
             || local_before.map_or(false, |before| before != local_row(self)) || prior.map_or(false, |(history, rows)| {
             history != self.history.len() || rows.into_iter().ne(self.screen.iter().enumerate().filter_map(capture_row))
@@ -4128,7 +4140,9 @@ impl Model {
         result
     }
 
-    fn apply_display_unit(&mut self, source: &mut Stream, unit: Unit, c: u32, graphic: &[u16], previous_cr: bool) -> Result<(), i32> {
+    fn apply_display_unit(&mut self, source: &mut Stream, unit: Unit,
+        resolved: ResolvedScalar<'_>, previous_cr: bool) -> Result<(), i32>
+    {
         match unit {
             Unit::Ignored | Unit::StringEnd(..) | Unit::Cancel | Unit::InterruptedGraphic => {
                 return Ok(());
@@ -4140,8 +4154,8 @@ impl Model {
             Unit::Escape(command) => return self.escape(command),
             Unit::Modes(modes, set, _) => return self.apply_modes(modes, set),
             Unit::Csi(Csi::Repeat(count), _) => {
-                return source.previous.repeat(count, |scalar, units| {
-                    self.print(source, scalar, units)?;
+                return source.previous.repeat(count, |graphic| {
+                    self.print(source, graphic)?;
                     self.clear_terminal_retirement_flags();
                     Ok(())
                 });
@@ -4150,8 +4164,9 @@ impl Model {
                 return self.csi(command);
             }
             Unit::Control => {}
-            Unit::Graphic => return self.print(source, c, graphic),
+            Unit::Graphic => return self.print(source, resolved),
         }
+        let c = resolved.scalar;
         if matches!(c, 8 | 9 | 13) {
             self.clear_cluster_and_projected_cursor();
             self.wrap_pending = false;
@@ -4223,8 +4238,9 @@ impl Model {
         Ok(previous + 1)
     }
 
-    fn print(&mut self, source: &mut Stream, c: u32, value: &[u16]) -> Result<(), i32> {
-        source.previous.push(&self.unicode, c, value);
+    fn print(&mut self, source: &mut Stream, graphic: ResolvedScalar<'_>) -> Result<(), i32> {
+        source.previous.push(&self.unicode, graphic);
+        let c = graphic.scalar;
         if c == 0xfeff {
             self.clear_cluster_and_projected_cursor();
             self.ensure_cursor();
@@ -4254,12 +4270,12 @@ impl Model {
                 ClusterLocation::Screen(id) => {
                     self.projected_cursor = None;
                     let index = self.cluster_screen_row(id).ok_or(RESOURCE)?;
-                    let glyph = self.prepare_cluster_extension(&self.screen[index], value, &mut buffer);
+                    let glyph = self.prepare_cluster_extension(&self.screen[index], graphic.units, &mut buffer);
                     self.extend_screen_cluster(index, &glyph)
                 }
                 ClusterLocation::Retained(row) => {
                     let anchor = CellAnchor { row, column: self.cluster_column };
-                    let glyph = self.prepare_cluster_extension(&self.history[row], value, &mut buffer);
+                    let glyph = self.prepare_cluster_extension(&self.history[row], graphic.units, &mut buffer);
                     self.extend_archived_cluster(anchor, &glyph)
                 }
             };
@@ -4295,7 +4311,7 @@ impl Model {
         let first_item = !self.screen[self.cursor_row].has_history_content();
         let glyph_id = self.allocate_elements(1)?;
         self.screen[self.cursor_row].write_received(self.column, &GlyphWrite {
-            text: value, width, style: self.style, revision: self.content_stamp, glyph_id,
+            text: graphic.units, width, style: self.style, revision: self.content_stamp, glyph_id,
         })?;
         if self.recording_terminal() && self.parked.is_none() {
             self.screen[self.cursor_row].cells[self.column].glyph_flags |= CellView::UNWRITTEN;
@@ -6036,9 +6052,9 @@ impl<'a> Probe<'a> {
         source
     }
 
-    fn graphic(&mut self, c: u32) -> Result<(), i32> {
-        self.previous.preview(&self.model.unicode, c);
-        if c == 0xfeff {
+    fn graphic(&mut self, graphic: ResolvedScalar<'_>) -> Result<(), i32> {
+        self.previous.push(&self.model.unicode, graphic);
+        if graphic.scalar == 0xfeff {
             // Charge each page's marks to its busiest starting cell.
             let remaining = self.formats_remaining.active(self.alternate_active)
                 .get_or_insert_with(|| self.model.format_capacity(self.alternate_active, self.parked_resize));
@@ -6146,9 +6162,11 @@ impl<'a> Probe<'a> {
                 if self.repeated_bytes > 1024 * 1024 {
                     return Err(RESOURCE);
                 }
-                return self.previous.repeat(count, |scalar, _| self.graphic(scalar));
+                return self.previous.repeat(count, |graphic| self.graphic(graphic));
             }
-            Unit::Graphic => return self.graphic(self.charset.graphic(c)),
+            Unit::Graphic => return self.graphic(ResolvedScalar::encode(
+                self.charset.graphic(c), &mut [0; 2], #[cfg(test)] false,
+            )),
             Unit::Control if c == 14 || c == 15 => self.charset.invoke(c == 14),
             _ => {}
         }
