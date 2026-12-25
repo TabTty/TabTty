@@ -169,9 +169,24 @@ Hidden tabs and tabs in minimized windows continue receiving, updating terminal
 state, and logging while periodic snapshot capture, painting, and highlighting
 are suspended. When a tab is visible again, present its latest state.
 
-Schedule highlighting after approximately 500 ms without text changes. When
-switching tabs or scrolling, evaluate the visible area without waiting for that
-idle period. Automatic scrolling that follows output uses the same idle timing.
+On the normal screen, each visible pane tracks its own idle time. Text
+changes, manual scrolling and automatic scrolling with output all restart
+the same delay. For example, one pane can keep following new output while
+another shows older lines. When scrolling stops in the second pane, its
+uncached lines become eligible for highlighting after the delay expires.
+
+If any part of a logical output line is visible, changes anywhere in that
+line restart the wait, including edits to wrapped portions outside the pane.
+Changes to other lines, shifts in buffer indices that preserve the view and
+identical rewrites of the same line leave the deadline unchanged.
+
+Visible lines become eligible immediately when the tab becomes visible again,
+the user saves changes to matching rules or suspended rules resume. Style-only edits
+apply to valid matches at once. While a pane waits, it keeps valid highlights
+and immediately displays matching results from other panes for the same
+lines. For uncached lines, worker availability, matching and drawing also
+affect when colors appear.
+
 One queued revision per line/set is sufficient; supersede old unstarted work, discard stale results
 by session/content/set revision, and retain no history of superseded matches.
 Allow at most 100 rules, 4,096 UTF-16 units per pattern, 65,536 per line
@@ -327,6 +342,20 @@ Treat 1 GB as a measurement target for this workload. The internal admission
 budgets and the 20-session acceptance workload apply independently. Keep
 retention and output intact. See [WPF measurements](wpf-rendering-validation.md).
 
+## Highlight responsiveness and load checks
+
+Exercise automatic scrolling, manual scrolling and browsing history in one
+pane while another follows live output. Use the [reference cycle and ten
+patterns](#deterministic-performance-workload) and repeat with 100 enabled
+rules and dense matches.
+
+For an uncached matching line, measure from the last change to evaluation
+start and to the first WPF draw containing the correct highlight. Distinguish
+WPF drawing from presentation on the display. Record median and p95 delays,
+input and scroll latency, evaluation counts, discarded work, regex CPU time,
+redraw counts, drawing time and rule timeouts. Report short runs separately
+from formal acceptance.
+
 ## Short recording comparisons
 
 For a fixed build, compare recording off, both textual logs in UTF-16 LE
@@ -402,6 +431,8 @@ The [desktop and device acceptance inventory](desktop-acceptance-inventory.md) t
 | --- | --- |
 | Deployment | Clean supported Windows 11 x64 with no additional runtime installation; bundled native dependencies; absence of optional fonts/device drivers handled as specified |
 | Localization/theme | English/Japanese/system language including fallback; live saved theme changes and OS app-preference changes; terminal fixed defaults and ANSI/highlight composition |
+| Highlight timing in split panes | Keep one pane following output every 50 ms while scrolling another through older lines every 50 ms. With disjoint views, only the second pane should start matching after scrolling stops. Repeat with identical rewrites and with edits to a hidden fragment of a visible wrapped line. Only the fragment edits restart the wait. Verify that shared lines are evaluated once and cached colors persist while scrolling. |
+| Highlight latency and load | With a controlled clock, alternate text changes and manual and automatic scrolling. Check eligibility just before and at expiry of the common delay after the last event. Confirm tab activation and matching-rule changes bypass the wait. Measure [highlight responsiveness and load](#highlight-responsiveness-and-load-checks). |
 | Highlight suspension in split panes | Time out a rule in one pane while another pane is evaluating it. Check both panes, a newly opened pane and a separate tab using the same rule set. Verify one notification, removal of the stopped style, and correct underlying colors while the replacement is pending. Resume two suspended rules from the other pane. In a separate case, save a style edit and then a pattern correction to verify that only the correction resumes the affected rule. |
 | Highlight status on the tab | Verify that splitting, focusing or closing a pane preserves the tab's suspension indication while a rule remains suspended. Check that an empty set selection leaves highlighting off without a warning and an unresolved selection shows the missing-set warning. |
 | Profiles/settings | All transport fields/defaults; basic activation versus editor validation; unknown optional preservation; version/corruption recovery; copied/moved/missing profiles; relative/UNC/case-sensitive/long paths; no secret fields |
