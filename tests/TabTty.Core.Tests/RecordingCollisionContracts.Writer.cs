@@ -44,24 +44,26 @@ internal static partial class RecordingCollisionContracts
             }
         };
 
+    private sealed record WriterExample(string Id, LogStep[] Steps, int Columns = 80,
+        int Rows = 24, int Retained = 5_000, int Threshold = 0);
+
     private static async Task CheckExampleAsync(ConnectionProfile profile, string path,
-        LogStep[] steps, (int Step, int Offset)? split, CancellationToken token,
-        int columns = 80, int rows = 5, int retained = 100)
+        WriterExample example, (int Step, int Offset)? split, CancellationToken token)
     {
         foreach (string name in new[] { "utf-16le", "utf-8" })
         {
             bool utf8 = name == "utf-8";
-            await CheckEncodedExampleAsync(WithLogEncoding(profile, utf8), $"{path}-{name}", steps,
-                split, token, columns, rows, retained, utf8 ? Encoding.UTF8 : Encoding.Unicode);
+            await CheckEncodedExampleAsync(WithLogEncoding(profile, utf8), $"{path}-{name}", example,
+                split, token, utf8 ? Encoding.UTF8 : Encoding.Unicode);
         }
     }
 
     private static async Task CheckEncodedExampleAsync(ConnectionProfile profile, string path,
-        LogStep[] steps, (int Step, int Offset)? split, CancellationToken token,
-        int columns, int rows, int retained, Encoding encoding)
+        WriterExample example, (int Step, int Offset)? split, CancellationToken token, Encoding encoding)
     {
         var format = profile.RecordTerminal ? RecordingFormat.Terminal : RecordingFormat.Text;
-        var terminal = new TerminalOutput(columns, retained, rows);
+        var terminal = new TerminalOutput(columns: example.Columns, screenRows: example.Rows,
+            retainedRowLimit: example.Retained);
         var recording = new TerminalRecordings(terminal, profile,
             () => throw new InvalidOperationException($"{format} recording refused."));
         WriterProbe? active = null;
@@ -71,10 +73,10 @@ internal static partial class RecordingCollisionContracts
         try
         {
             Start();
-            for (int i = 0; i < steps.Length; i++)
+            for (int i = 0; i < example.Steps.Length; i++)
             {
                 operation = i + 1;
-                var step = steps[i];
+                var step = example.Steps[i];
                 string output = step.Output;
                 switch (step.Operation)
                 {

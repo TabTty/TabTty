@@ -3,9 +3,6 @@ using TabTty.Core;
 
 internal static partial class RecordingCollisionContracts
 {
-    private sealed record TerminalExample(string Id, LogStep[] Steps, int Columns = 80,
-        int Rows = 24, int Retained = 5_000, int Threshold = 0);
-
     private static async Task TerminalExamplesFlushAsync()
     {
         using var folder = new TemporaryDirectory();
@@ -24,8 +21,7 @@ internal static partial class RecordingCollisionContracts
             string path = Path.Combine(folder.Path, $"{example.Id}-{++runs}");
             try
             {
-                await CheckExampleAsync(profile, path, example.Steps, null, deadline.Token,
-                    example.Columns, example.Rows, example.Retained);
+                await CheckExampleAsync(profile, path, example, null, deadline.Token);
             }
             catch (Exception error)
             {
@@ -46,7 +42,7 @@ internal static partial class RecordingCollisionContracts
     private const string Mark = "\uFEFF";
     private static string Next(int rows) => string.Concat(Enumerable.Repeat(Esc + "E", rows));
 
-    private static IEnumerable<TerminalExample> BasicExamples()
+    private static IEnumerable<WriterExample> BasicExamples()
     {
         yield return new("T01", [Data("KY"), Data("\bX\bY\r"), Data("\n", "KY\r\n")]);
         foreach (var (id, saved, edit, output) in new[]
@@ -99,7 +95,7 @@ internal static partial class RecordingCollisionContracts
         yield return new("T43", [Data("A"), Data(Enter, "A"), Data("X"), Data(Leave, "\r\nX"), Data("B"), Stop("\r\nB")]);
     }
 
-    private static IEnumerable<TerminalExample> RetirementExamples()
+    private static IEnumerable<WriterExample> RetirementExamples()
     {
         // NEL scrolls without introducing an LF capture boundary.
         LogStep[] retire = [Data("A" + Next(99) + "B"), Data(Next(1), "A")];
@@ -109,8 +105,8 @@ internal static partial class RecordingCollisionContracts
         yield return new("T16", [.. saved, Data(Next(1)), Stop("B")], Rows: 2, Retained: 100);
         yield return new("T17", [.. saved, Stop("B")], Rows: 2, Retained: 100);
         LogStep[] wrapped = [Data("ABCDEF"), Resize(4, 99), Data(Esc + "[99;1H" + Next(1)), Data(Next(1), "ABCD")];
-        yield return new("T26", [.. wrapped, Stop("EF")], 4, 100, 100);
-        yield return new("T27", [.. wrapped, Data("\n", "EF\n")], 4, 100, 100);
+        yield return new("T26", [.. wrapped, Stop("EF")], Columns: 4, Rows: 100, Retained: 100);
+        yield return new("T27", [.. wrapped, Data("\n", "EF\n")], Columns: 4, Rows: 100, Retained: 100);
 
         var margin = Data(Esc + "[1;2rA" + Esc + "[2;1HB" + Esc + "[H");
         yield return new("T44", [margin, Data(Esc + "[M"), Stop("B")], Rows: 4, Retained: 100);
@@ -125,8 +121,9 @@ internal static partial class RecordingCollisionContracts
         foreach (var (id, threshold) in new[] { ("T51", 1_000), ("T54", 0) })
             yield return new(id, [Data("A" + Next(4_999) + "BBBBBBBBB"), Data(Next(1), "A"),
                 Stop("\r\nBBBBBBBBB")], Threshold: threshold);
-        yield return new("T52", [.. retire, Stop("\r\nB")], 80, 99, 100, 7_921);
-        yield return new("T53", [Data("A\n", "A\n"), Data("\rB"), Data(Esc + "[S"), Stop("B")], 80, 100, 100);
+        yield return new("T52", [.. retire, Stop("\r\nB")], Columns: 80, Rows: 99, Retained: 100, Threshold: 7_921);
+        yield return new("T53", [Data("A\n", "A\n"), Data("\rB"), Data(Esc + "[S"), Stop("B")],
+            Columns: 80, Rows: 100, Retained: 100);
         foreach (var view in new[] { ReadRow(true, 0, "A"), ReadRow(false, 0, "old") })
             yield return new("T55", [Data("old\r\n", "old\r\n"), Data(Next(4_998)),
                 Data(Esc + "[1;2rA" + Esc + "[2;1HBBBBBBBBB" + Esc + "[H"), view,
@@ -134,10 +131,10 @@ internal static partial class RecordingCollisionContracts
         // A hidden tab requests no snapshot.
         foreach (LogStep[] view in new LogStep[][] { [ReadRow(true, 1, "B")], [ReadRow(false, 0, "A")], [] })
             yield return new("T57", [Data("A" + Next(2) + "B" + Next(97)), .. view,
-                Data(Next(1), "A"), Stop("\r\nB")], 80, 99, 100);
+                Data(Next(1), "A"), Stop("\r\nB")], Columns: 80, Rows: 99, Retained: 100);
     }
 
-    private static IEnumerable<TerminalExample> ThresholdExamples()
+    private static IEnumerable<WriterExample> ThresholdExamples()
     {
         string history = new('A', 10_240);
         var scroll = Data(Next(24));
@@ -199,28 +196,29 @@ internal static partial class RecordingCollisionContracts
                 Data(string.Concat(Enumerable.Repeat(edit, 300))), Data(Esc + "[2G"), Data(edit, output)], Threshold: 3);
     }
 
-    private static IEnumerable<TerminalExample> ReflowExamples()
+    private static IEnumerable<WriterExample> ReflowExamples()
     {
         var wideTail = Stop("\r\nC界");
         yield return new("S20", [Data(Esc + "[100;1Hxxx"), Data(Esc + "[H\n", "xxx\n"),
             Data(Esc + "[HA" + Next(1) + "H" + Next(97) + "B" + Next(1) + Esc + "[4GC"),
-            Resize(4, 2), Data("界", "A\r\nH\r\nB"), wideTail], 4, 100, 100, 4);
+            Resize(4, 2), Data("界", "A\r\nH\r\nB"), wideTail], Columns: 4, Rows: 100, Retained: 100, Threshold: 4);
         yield return new("S22", [Data(Esc + "[98;1H12345\n", "12345\n"),
             Data(Esc + "[HA" + Esc + "[98;1H" + Esc + "[4XH" + Esc + "[99;1HB" + Esc + "[100;4HC"),
-            Resize(4, 2), Data("界", "A\r\nH   B"), wideTail], 4, 100, 100, 4);
+            Resize(4, 2), Data("界", "A\r\nH   B"), wideTail], Columns: 4, Rows: 100, Retained: 100, Threshold: 4);
 
         var tab = Data(Esc + "[4G\t");
         LogStep[] corner = [Data(Esc + "[100;4HC"), Resize(4, 99)];
         foreach (int threshold in new[] { 6, 7 })
         {
-            yield return new("S23", [tab, Resize(4, 100), .. corner, Data("界", "\t"), wideTail], 9, 99, 100, threshold);
+            yield return new("S23", [tab, Resize(4, 100), .. corner, Data("界", "\t"), wideTail],
+                Columns: 9, Rows: 99, Retained: 100, Threshold: threshold);
             yield return new("S23", [tab, Data(Esc + "[6G" + Mark), Resize(4, 100), .. corner,
-                Data("界", "\t" + Mark), wideTail], 9, 99, 100, threshold);
+                Data("界", "\t" + Mark), wideTail], Columns: 9, Rows: 99, Retained: 100, Threshold: threshold);
         }
         yield return new("S23", [tab, Resize(4, 100), Data(Esc + "[2;4H" + Esc + "[X"), .. corner,
-            Data("界", " "), Stop("   \r\nC界")], 9, 99, 100, 7);
+            Data("界", " "), Stop("   \r\nC界")], Columns: 9, Rows: 99, Retained: 100, Threshold: 7);
         yield return new("S23", [tab, Resize(4, 100), .. corner, Data("界", "\t"), Resize(4, 100),
-            Data(Esc + "[1;2HX"), Stop("X\r\nC界")], 9, 99, 100, 7);
+            Data(Esc + "[1;2HX"), Stop("X\r\nC界")], Columns: 9, Rows: 99, Retained: 100, Threshold: 7);
 
         var twoCells = Data(Esc + "[1;2rA" + Esc + "[2;2HC");
         var eraseRow = Data("\r" + Esc + "[2K");
@@ -243,8 +241,10 @@ internal static partial class RecordingCollisionContracts
             LogStep[] setup = [Data($"{Esc}[7G\t{Esc}[{9 + gap}GY"), Resize(7, 100),
                 Data(Esc + "[100;7HC"), Resize(7, 99)];
             string body = "\t" + new string(' ', gap) + "Y";
-            yield return new("S28", [.. setup, Data("界", body), wideTail], 16, 99, 100, 4);
-            yield return new("S28", [.. setup, Data("\n", body + "\r\nC\n")], 16, 99, 100, 4);
+            yield return new("S28", [.. setup, Data("界", body), wideTail],
+                Columns: 16, Rows: 99, Retained: 100, Threshold: 4);
+            yield return new("S28", [.. setup, Data("\n", body + "\r\nC\n")],
+                Columns: 16, Rows: 99, Retained: 100, Threshold: 4);
         }
         yield return new("S29", [Data("ABCDEFG"), Data(Esc + "[1;2H" + Esc + "[X"), Data(Esc + "[4;2HH"),
             margin, Data("界", "A CD界EFGH")], 2, 4, Threshold: 7);
@@ -260,7 +260,7 @@ internal static partial class RecordingCollisionContracts
         }
     }
 
-    private static IEnumerable<TerminalExample> AlternateResizeExamples()
+    private static IEnumerable<WriterExample> AlternateResizeExamples()
     {
         var tab = Data(Enter + "A\tB");
         var shrink = Resize(4, 3);

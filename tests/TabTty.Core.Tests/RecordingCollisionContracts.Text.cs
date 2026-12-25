@@ -57,11 +57,12 @@ internal static partial class RecordingCollisionContracts
         int runs = 0;
         for (int number = 0; number < examples.Length; number++)
         {
-            var example = examples[number];
+            var example = new WriterExample($"Text example {number + 1}", examples[number],
+                Columns: 80, Rows: 5, Retained: 100);
             await Run();
-            for (int i = 0; i < example.Length; i++)
+            for (int i = 0; i < example.Steps.Length; i++)
             {
-                int length = example[i].Input.Length;
+                int length = example.Steps[i].Input.Length;
                 if (length == 0) continue;
                 for (int split = 0; split <= length; split++) await Run((i, split));
             }
@@ -74,7 +75,7 @@ internal static partial class RecordingCollisionContracts
                 {
                     string input = split is { } cut ? $"step {cut.Step + 1} split at byte {cut.Offset}" : "whole input";
                     throw new InvalidOperationException(
-                        $"Text example {number + 1}, {input}. {error.Message}", error);
+                        $"{example.Id}, {input}. {error.Message}", error);
                 }
             }
         }

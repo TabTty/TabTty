@@ -15,7 +15,7 @@ internal static partial class RecordingCollisionContracts
             string path = Path.Combine(folder.Path, "matrix.ttty");
             await profile.SaveNewAsync(path);
             var writer = profile.RecordsOutput ? SessionRecording.Open(path, profile) : null;
-            var display = new TerminalOutput(80, 100, 5);
+            var display = new TerminalOutput(columns: 80, screenRows: 5, retainedRowLimit: 100);
             var raw = new List<byte>();
             var text = new List<byte>();
             var terminal = new List<byte>();
@@ -83,7 +83,8 @@ internal static partial class RecordingCollisionContracts
                 recordRaw: selection.Raw, recordText: selection.Text, recordTerminal: selection.Terminal), utf8);
             string path = Path.Combine(folder.Path, "split.ttty");
             await profile.SaveNewAsync(path);
-            using var model = new NativeTerminalCore(80, 5, 100, 1, new ResourceQuota(32 * 1024 * 1024));
+            using var model = new NativeTerminalCore(columns: 80, rows: 5, retainedRows: 100,
+                ambiguousWidth: 1, quota: new ResourceQuota(32 * 1024 * 1024));
             model.RecordingRefused = failure => throw new InvalidOperationException(failure.Message);
             uint flags = selection.Terminal ? NativeTerminalCore.TerminalRecording : 0;
             uint formats = flags | (selection.Text ? NativeTerminalCore.TextRecording : 0)
