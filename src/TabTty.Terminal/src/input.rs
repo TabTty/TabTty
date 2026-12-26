@@ -187,19 +187,37 @@ pub unsafe extern "C" fn tc_input_key(
     }
     crate::run(|| {
         let mut special = [0; 32];
-        let (wire, local): (&[u8], &[u8]) = match kind {
-            1 | 5 if kind == 1 || (code == 35 && modes & 2 == 0) => (
-                match enter { 0 => b"\r", 1 => b"\n", _ => b"\r\n" }, b"\r\n"),
-            2 => (if erase == 0 { b"\x08" } else { b"\x7f" }, b"\x08"),
-            3 => (b"\t", b"\t"),
-            4 if (65..=90).contains(&code) => {
+        let newline: (&[u8], &[u8]) = (
+            match enter { 0 => b"\r", 1 => b"\n", _ => b"\r\n" }, b"\r\n",
+        );
+        let (wire, local): (&[u8], &[u8]) = match (kind, code) {
+            (1, _) => newline,
+            (2, _) => (if erase == 0 { b"\x08" } else { b"\x7f" }, b"\x08"),
+            (3, _) => (b"\t", b"\t"),
+            (4, 65..=90) => {
                 special[0] = (code - 64) as u8;
                 (&special[..1], &[])
             }
-            5 => {
-                let n = key(code, modifiers, modes, &mut special)?;
-                let bytes = &special[..n];
-                (bytes, if code >= 24 && modes & 2 == 0 { bytes } else { &[] })
+            (5, 0..=23) => {
+                let n = escape_key(code, modifiers, modes & 1 != 0, &mut special)?;
+                (&special[..n], &[])
+            }
+            // TerminalKey.Keypad0 through KeypadDivide, with KeypadEnter at 35.
+            (5, 24..=39) => {
+                let index = (code - 24) as usize;
+                if modes & 2 != 0 {
+                    special[..3].copy_from_slice(&[27, b'O', b"pqrstuvwxynMjkmo"[index]]);
+                    (&special[..3], &[])
+                } else if code == 35 {
+                    newline
+                } else {
+                    special[0] = if code < 35 {
+                        b"0123456789."[index]
+                    } else {
+                        b"*+-/"[(code - 36) as usize]
+                    };
+                    (&special[..1], &special[..1])
+                }
             }
             _ => return Err(1),
         };
@@ -211,53 +229,161 @@ pub unsafe extern "C" fn tc_input_key(
     })
 }
 
-#[test]
-fn input_turn_resolves_physical_keys_and_their_echo_together() {
-    let resolve = |kind, code, modes, enter, erase| {
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyInput {
+    kind: u32,
+    code: u32,
+    modifiers: u32,
+    modes: u32,
+    enter: u32,
+    erase: u32,
+}
+
+#[cfg(test)]
+impl KeyInput {
+    fn special(code: u32) -> Self {
+        Self { kind: 5, code, ..Self::default() }
+    }
+
+    fn max_settings(code: u32) -> Self {
+        Self { modifiers: 7, modes: 3, enter: 2, erase: 1, ..Self::special(code) }
+    }
+
+    unsafe fn submit(self, payload: *mut u8, echo: *mut u8, lengths: *mut u32) -> i32 {
+        tc_input_key(self.kind, self.code, self.modifiers, self.modes, self.enter, self.erase,
+            payload, echo, lengths)
+    }
+
+    #[track_caller]
+    fn resolve(self) -> (Vec<u8>, Vec<u8>) {
         let mut payload = [0; 32];
         let mut echo = [0; 32];
         let mut lengths = [0; 2];
         assert_eq!(unsafe {
-            crate::tc_input_key(kind, code, 0, modes, enter, erase,
-                payload.as_mut_ptr(), echo.as_mut_ptr(), lengths.as_mut_ptr())
-        }, 0);
+            self.submit(payload.as_mut_ptr(), echo.as_mut_ptr(), lengths.as_mut_ptr())
+        }, 0, "{self:?}");
         (payload[..lengths[0] as usize].to_vec(), echo[..lengths[1] as usize].to_vec())
-    };
-    for (enter, wire) in [b"\r".as_slice(), b"\n", b"\r\n"].iter().enumerate() {
-        for (kind, key, mode) in [(1, 0, 2), (5, 35, 0)] {
-            assert_eq!(resolve(kind, key, mode, enter as u32, 0), (wire.to_vec(), b"\r\n".to_vec()));
-        }
-        assert_eq!(resolve(5, 35, 2, enter as u32, 0), (b"\x1bOM".to_vec(), vec![]));
     }
-    assert_eq!(resolve(2, 0, 0, 0, 0), (vec![8], vec![8]));
-    assert_eq!(resolve(2, 0, 0, 0, 1), (vec![127], vec![8]));
-    assert_eq!(resolve(3, 0, 0, 0, 0), (vec![9], vec![9]));
-    assert_eq!(resolve(4, 67, 0, 0, 0), (vec![3], vec![]));
-    assert_eq!(resolve(5, 25, 0, 0, 0), (vec![49], vec![49]));
 }
 
-fn key(
+#[test]
+fn invalid_physical_keys_leave_every_output_untouched() {
+    use std::ptr::null_mut;
+
+    let mut wire = [0xa5; 32];
+    let mut echo = [0x5a; 32];
+    let mut lengths = [999u32; 3];
+    let payload = wire.as_mut_ptr();
+    let local = echo.as_mut_ptr();
+    let sizes = lengths.as_mut_ptr();
+    let reject = |input: KeyInput, payload, local, sizes| {
+        assert_eq!(unsafe { input.submit(payload, local, sizes) }, 1, "{input:?}");
+    };
+    let max = KeyInput::max_settings(39);
+    let enter = KeyInput { kind: 1, ..Default::default() };
+    for input in [
+        KeyInput { kind: 0, ..Default::default() },
+        KeyInput { kind: 6, ..Default::default() },
+        KeyInput { kind: 4, code: 64, ..Default::default() },
+        KeyInput { kind: 4, code: 91, ..Default::default() },
+        KeyInput::special(40),
+        KeyInput { modifiers: 8, ..max },
+        KeyInput { modes: 4, ..max },
+        KeyInput { enter: 3, ..enter },
+        KeyInput { kind: 2, erase: 2, ..Default::default() },
+    ] {
+        reject(input, payload, local, sizes);
+    }
+    reject(enter, null_mut(), local, sizes);
+    reject(enter, payload, null_mut(), sizes);
+    reject(enter, payload, local, null_mut());
+    reject(enter, payload, local, sizes.wrapping_byte_add(1));
+    assert_eq!(wire, [0xa5; 32]);
+    assert_eq!(echo, [0x5a; 32]);
+    assert_eq!(lengths, [999; 3]);
+}
+
+#[test]
+fn input_turn_resolves_physical_keys_and_their_echo_together() {
+    for (enter, wire) in [(0, &b"\r"[..]), (1, b"\n"), (2, b"\r\n")] {
+        let main = KeyInput { kind: 1, modes: 2, enter, ..Default::default() };
+        let numeric = KeyInput { enter, ..KeyInput::special(35) };
+        let application = KeyInput { modes: 2, ..numeric };
+        for input in [main, numeric] {
+            assert_eq!(input.resolve(), (wire.to_vec(), b"\r\n".to_vec()));
+        }
+        assert_eq!(application.resolve(), (b"\x1bOM".to_vec(), vec![]));
+    }
+    let backspace = KeyInput { kind: 2, ..Default::default() };
+    let tab = KeyInput { kind: 3, ..Default::default() };
+    assert_eq!(backspace.resolve(), (vec![8], vec![8]));
+    assert_eq!(KeyInput { erase: 1, ..backspace }.resolve(), (vec![127], vec![8]));
+    assert_eq!(tab.resolve(), (vec![9], vec![9]));
+    for (code, control) in [(65, 1), (67, 3), (90, 26)] {
+        let input = KeyInput { kind: 4, code, ..Default::default() };
+        assert_eq!(input.resolve(), (vec![control], vec![]));
+    }
+}
+
+#[test]
+fn physical_key_ids_preserve_keypad_cursor_and_function_sequences() {
+    // TerminalKey IDs and TerminalModifiers at the managed boundary.
+    for (key, digit, application) in [
+        (24, b'0', b"\x1bOp"), (25, b'1', b"\x1bOq"), (33, b'9', b"\x1bOy"),
+        (34, b'.', b"\x1bOn"), (36, b'*', b"\x1bOj"), (37, b'+', b"\x1bOk"),
+        (38, b'-', b"\x1bOm"), (39, b'/', b"\x1bOo"),
+    ] {
+        let numeric = KeyInput { modes: 1, ..KeyInput::special(key) };
+        assert_eq!(numeric.resolve(), (vec![digit], vec![digit]));
+        assert_eq!(KeyInput::max_settings(key).resolve(), (application.to_vec(), vec![]));
+    }
+    let key = KeyInput::special;
+    for (input, wire) in [
+        (key(0), &b"\x1b[A"[..]),
+        (KeyInput { modes: 1, ..key(3) }, b"\x1bOD"),
+        (KeyInput { modifiers: 7, modes: 3, ..key(2) }, b"\x1b[1;8C"),
+        (key(4), b"\x1b[1~"),
+        (KeyInput { modifiers: 2, modes: 1, ..key(9) }, b"\x1b[6;3~"),
+        (KeyInput { modifiers: 1, ..key(10) }, b"\x1b[Z"),
+        (key(11), b"\x1b"),
+        (key(12), b"\x1bOP"),
+        (KeyInput { modifiers: 4, ..key(15) }, b"\x1b[1;5S"),
+        (KeyInput { modes: 1, ..key(16) }, b"\x1b[15~"),
+        (KeyInput { modifiers: 5, ..key(23) }, b"\x1b[24;6~"),
+    ] {
+        assert_eq!(input.resolve(), (wire.to_vec(), vec![]));
+    }
+}
+
+#[test]
+fn keypad_enter_echo_waits_for_the_entire_confirmed_key() {
+    const KEY: u32 = 2;
+    let (wire, echo) = KeyInput { enter: 2, ..KeyInput::special(35) }.resolve();
+    let progress = |confirmed, pending, echo_size| {
+        let mut out = [0; 4];
+        assert_eq!(unsafe {
+            tc_input_progress(0, std::ptr::null(), 0, KEY, wire.as_ptr(), wire.len() as u32,
+                confirmed, pending, echo_size, out.as_mut_ptr(), [0; 16].as_mut_ptr())
+        }, 0);
+        out
+    };
+    let size = echo.len() as u32;
+    // Echo bytes, next safe stop, reusable stream, encoding reset length.
+    assert_eq!(progress(1, 0, size), [0, 2, 0, 0]);
+    assert_eq!(progress(1, 1, size), [0, 2, 0, 0]);
+    assert_eq!(progress(2, 0, size), [2, 2, 1, 0]);
+    assert_eq!(progress(2, 0, 0), [0, 2, 1, 0]);
+}
+
+fn escape_key(
     key: u32,
     modifiers: u32,
-    modes: u32,
+    application_cursor: bool,
     mut output: &mut [u8],
 ) -> Result<usize, i32> {
-    if key >= 40 || modifiers > 7 || modes > 3 {
-        return Err(1);
-    }
     let capacity = output.len();
-    if key >= 24 {
-        let index = (key - 24) as usize;
-        if modes & 2 != 0 {
-            output
-                .write_all(&[27, b'O', b"pqrstuvwxynMjkmo"[index]])
-                .map_err(|_| 3)?;
-        } else {
-            output
-                .write_all(&[b"0123456789.\r*+-/"[index]])
-                .map_err(|_| 3)?;
-        }
-    } else if key <= 3 || (12..=15).contains(&key) {
+    if key <= 3 || (12..=15).contains(&key) {
         let function = key >= 12;
         let code = if function {
             b'P' + (key - 12) as u8
@@ -269,7 +395,7 @@ fn key(
                 .write_all(&[27, b'[', b'1', b';', b'1' + modifiers as u8, code])
                 .map_err(|_| 3)?;
         } else {
-            let prefix = if modes & 1 != 0 || function {
+            let prefix = if application_cursor || function {
                 b'O'
             } else {
                 b'['
