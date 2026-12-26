@@ -1324,10 +1324,7 @@ impl Row {
         }
     }
     fn erase_line_columns(&mut self, erase: &RowErase, columns: usize, style: Style, stamp: i64) -> WrapAfterErase {
-        let RowErase {
-            requested: Range { start, end }, ref glyph, content_revision, tab_revision,
-            extent, starts_line, next,
-        } = *erase;
+        let RowErase { requested: Range { start, end }, ref glyph, extent, starts_line, next } = *erase;
         let marks = self.format_range(glyph.clone());
         let erased_mark = !marks.is_empty();
         // If the glyph span extends beyond the request, the requested cells
@@ -1406,6 +1403,8 @@ impl Row {
         let clipped_slot = self.cells.get(glyph.start).map_or(false, |c| c.width == 1 && c.blank.replaced_tab_slot())
             && self.tabs.last().map_or(false, |tab| usize::from(tab.end) == glyph.start);
         let row_glyph_erased = self.cells.get(glyph.start).map_or(false, |cell| cell.width > 0);
+        let content_revision = self.content_revision;
+        let tab_revision = self.tab_revision;
         self.explicit_erase(GlyphErase {
             columns: glyph.clone(), style, revision: stamp, tab_glyph: clipped_prefix,
         }, marks);
@@ -2752,8 +2751,6 @@ enum WrapAfterErase {
 struct RowErase {
     requested: Range<usize>,
     glyph: Range<usize>,
-    content_revision: i64,
-    tab_revision: u64,
     extent: u16,
     starts_line: bool,
     next: WrapContinuation,
@@ -5645,8 +5642,6 @@ impl Model {
         let erase = RowErase {
             requested: requested_start..requested_end,
             glyph: row.glyph_columns(requested_start, requested_end),
-            content_revision: row.content_revision,
-            tab_revision: row.tab_revision,
             extent,
             starts_line,
             next,

@@ -1270,6 +1270,30 @@ fn erasing_from_a_wide_trailing_cell_keeps_the_preceding_tab_and_following_colum
 }
 
 #[test]
+fn repeated_erasure_after_a_tab_keeps_only_marks_outside_the_erased_columns() {
+    for (edit, marker, painted) in [("X", "ECH", &[9, 10][..]), ("K", "EL", &[9, 10, 11, 12][..])] {
+        let mut session = Session::all(12, 3);
+        session.receive_text("A\t界\u{feff}Z".as_bytes(), "A\t界\u{feff}Z");
+        session.receive_text(b"\x1b[10G\x1b[44m", "!![[CHA:10]]!!!![[SGR:44]]!!");
+        for _ in 0..2 {
+            session.receive_text(format!("\x1b[{edit}").as_bytes(), &format!("!![[{marker}]]!!"));
+            session.check_painted_blanks(BLUE, &[painted]);
+            assert_eq!(session.display.snapshot().cursor_column, 9);
+        }
+        session.display.resize_widths_without_output(&[6, 12], 3);
+        if edit == "X" {
+            check_history(&session.display, 0, &[("A         \u{feff}Z", 0, 0)]);
+            session.stop("A\t  \u{feff}Z");
+        } else {
+            // The second row retains only the background carried to it at width six.
+            let ids = check_display_rows(&session.display, 0, &[("A       ", 0, 0)], 1);
+            check_history_text(&session.display, &ids, &[("A", 0, 0)]);
+            session.stop("A\t");
+        }
+    }
+}
+
+#[test]
 fn rejected_display_erasure_preserves_the_page_and_pending_wrap() {
     for alternate in [false, true] {
         let session = erase_session(4, alternate);
