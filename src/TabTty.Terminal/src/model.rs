@@ -2598,9 +2598,7 @@ impl Stream {
     fn separate_string_escape(&mut self, log: &mut TextLog) {
         let recorded = self.text_sequence.last() == Some(&27);
         if recorded { self.text_sequence.pop(); }
-        if !self.text_sequence.is_empty() {
-            log.hex_marker(b"FRG", &[&self.text_sequence]);
-        }
+        log.fragment(&self.text_sequence);
         self.clear_text_sequence(!recorded);
         if recorded {
             self.text_sequence.push(27);
@@ -2634,7 +2632,7 @@ impl Source {
         }
     }
 
-    fn visit_text_fragments(&self, mut emit: impl FnMut(&[u8], &[u8])) {
+    fn write_text_fragments(&self, output: &mut impl TextMarker) {
         let pending = &self.decoder.pending;
         let suffix = pending.eligible();
         let mut sequence = self.stream.text_sequence.as_slice();
@@ -2642,18 +2640,18 @@ impl Source {
         // terminator, even if no scalar has reached the parser at cutoff.
         if matches!(self.stream.parser.escape, ParserState::StringEscape(_)) && pending.len != 0 && sequence.len() > 1 && sequence.last() == Some(&27) {
             let (string, escape) = sequence.split_at(sequence.len() - 1);
-            emit(string, &[]);
+            output.fragment(string);
             sequence = escape;
         }
         // A pending JIS ESC starts a different operation. A bare ESC in a
         // string may still be the first byte of ST. Pending character bytes
         // otherwise continue the same unfinished unit as the parser prefix.
         let new_escape = pending.raw().starts_with(&[27]) && !(matches!(self.stream.parser.escape, ParserState::String(_)) && pending.len == 1);
-        if new_escape && !sequence.is_empty() && !suffix.is_empty() {
-            emit(sequence, &[]);
-            emit(suffix, &[]);
-        } else if !sequence.is_empty() || !suffix.is_empty() {
-            emit(sequence, suffix);
+        if new_escape {
+            output.fragment(sequence);
+            output.fragment(suffix);
+        } else {
+            output.fragment_with_suffix(sequence, suffix);
         }
     }
 }
@@ -3869,7 +3867,7 @@ impl Model {
                     // Earlier bytes may already have been submitted as fragments.
                     if recording && unit.bytes.skipped != 0 && !unit.bytes.eligible().is_empty() {
                         self.text_log.release_text_prefix();
-                        self.text_log.hex_marker(b"FRG", &[unit.bytes.eligible()]);
+                        self.text_log.fragment(unit.bytes.eligible());
                     }
                 } else {
                     self.apply_scalar(source, unit, &payload[..offset])?;
@@ -3893,18 +3891,18 @@ impl Model {
         if source.parser.escape != ParserState::Ground {
             apply_codec_control(bytes, &mut source.parser.escape, Parameters::Live(&mut source.parameters));
             // This event interrupts the parser only. A JIS designation can still be in progress.
-            if !raw.is_empty() { self.text_log.fragment(&source.text_sequence, &[]); }
+            if !raw.is_empty() { self.text_log.fragment(&source.text_sequence); }
             source.clear_text_sequence(source.parser.escape != ParserState::Ground);
         }
         if raw.is_empty() { return Ok(()); }
         if interrupted || bytes.skipped != 0 {
-            self.text_log.hex_marker(b"FRG", &[raw]);
+            self.text_log.fragment(raw);
         } else if let [14 | 15] = raw {
             self.text_log.single_control(u32::from(raw[0]));
         } else if raw.starts_with(&[27]) {
             self.text_log.escape_marker(raw)?;
         } else {
-            self.text_log.hex_marker(b"BAD", &[raw]);
+            self.text_log.invalid_bytes(raw);
         }
         Ok(())
     }
@@ -4151,7 +4149,7 @@ impl Model {
 
     fn interrupt_text_source(source: &mut Source, log: &mut TextLog, submit: bool) {
         if submit {
-            source.visit_text_fragments(|first, second| log.fragment(first, second));
+            source.write_text_fragments(log);
         }
         source.stream.clear_text_sequence(source.stream.parser.escape != ParserState::Ground);
         source.decoder.pending.skip_recorded();
@@ -4188,13 +4186,12 @@ impl Model {
                 source.text_sequence.extend_from_slice(suffix);
                 source.text_sequence_split = true;
             } else {
-                if !source.text_sequence.is_empty() {
-                    self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
-                }
+                self.text_log.fragment(&source.text_sequence);
                 source.clear_text_sequence(source.parser.escape != Ground);
-                if !suffix.is_empty() {
-                    let name = if decoded.bytes.skipped == 0 { b"BAD" } else { b"FRG" };
-                    self.text_log.hex_marker(name, &[suffix]);
+                if decoded.bytes.skipped == 0 {
+                    self.text_log.invalid_bytes(suffix);
+                } else {
+                    self.text_log.fragment(suffix);
                 }
             }
             return Ok(());
@@ -4204,9 +4201,7 @@ impl Model {
         let interrupted = prior_escape != Ground && (matches!(unit, Unit::Cancel | Unit::InterruptedGraphic)
             || !in_string && is_control(c));
         if interrupted {
-            if !source.text_sequence.is_empty() {
-                self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
-            }
+            self.text_log.fragment(&source.text_sequence);
             source.clear_text_sequence(source.parser.escape != Ground && c != 27);
         }
         let sequence_byte = in_sequence && (!interrupted || c == 27);
@@ -4222,8 +4217,8 @@ impl Model {
         }
         match unit {
             _ if sequence_byte && source.text_sequence_split => {
-                if source.parser.escape == Ground && !source.text_sequence.is_empty() {
-                    self.text_log.hex_marker(b"FRG", &[&source.text_sequence]);
+                if source.parser.escape == Ground {
+                    self.text_log.fragment(&source.text_sequence);
                 }
             }
             _ if (!in_string || interrupted) && (0x80..=0x9f).contains(&c) => {

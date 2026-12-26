@@ -380,6 +380,24 @@ fn csi_split_by_another_source_or_a_control_logs_only_fragments_until_a_new_esca
 }
 
 #[test]
+fn a_csi_prefix_already_recorded_at_a_source_change_is_not_emitted_again() {
+    for (tail, text, reply) in [
+        (b"n", "!![[FRG:hex=6E]]!!", &b"\x06\x1b[1;2R"[..]),
+        (b"\x18", "!![[CAN]]!!", b""),
+        (b"\x1a", "!![[SUB]]!!", b""),
+        (b"\xff", "!![[BAD:hex=FF]]!!", b""),
+    ] {
+        let mut s = Session::new(0, false);
+        s.receive_checked(0, b"\x1b[6", "", "");
+        s.receive_checked(1, b"X", "!![[FRG:hex=1B5B36]]!!X", "");
+        s.receive_step(0, ExpectedReceive::new(tail, text.as_bytes(), "", reply));
+        s.receive_checked(0, b"Y", "Y", "");
+        assert_eq!(s.row(), "XY");
+        s.cutoff().check_recording(b"", "", "XY");
+    }
+}
+
+#[test]
 fn interrupted_lead_is_rejected_once_before_a_resumed_csi() {
     for (page, lead, fragment) in [
         (0, 0xe3, "!![[FRG:hex=E3]]!!S"),

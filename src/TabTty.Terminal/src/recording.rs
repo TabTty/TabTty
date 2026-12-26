@@ -239,7 +239,11 @@ pub(super) trait TextMarker {
         self.literal(TEXT_CLOSE);
     }
 
-    fn fragment(&mut self, first: &[u8], second: &[u8]) {
+    fn fragment(&mut self, bytes: &[u8]) {
+        self.fragment_with_suffix(bytes, &[]);
+    }
+
+    fn fragment_with_suffix(&mut self, first: &[u8], second: &[u8]) {
         if !first.is_empty() || !second.is_empty() {
             self.hex_marker(b"FRG", &[first, second]);
         }
@@ -294,17 +298,19 @@ impl TextLog {
     }
 
     pub(super) fn finish_text_prefix(&mut self) {
-        if self.state.len != 0 {
-            self.fragment(&TEXT_OPEN[..self.state.len], &[]);
-            self.state.len = 0;
-        }
+        self.fragment(&TEXT_OPEN[..self.state.len]);
+        self.state.len = 0;
+    }
+
+    pub(super) fn invalid_bytes(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() { self.hex_marker(b"BAD", &[bytes]); }
     }
 
     pub(super) fn cutoff_growth(&self, sources: &[Source]) -> u64 {
         let mut size = MarkerSize::default();
-        size.fragment(&TEXT_OPEN[..self.state.len], &[]);
+        size.fragment(&TEXT_OPEN[..self.state.len]);
         for source in sources {
-            source.visit_text_fragments(|first, second| size.fragment(first, second));
+            source.write_text_fragments(&mut size);
         }
         self.peak_growth(size.0.min(TEXT_EFFECT_LIMIT))
     }
