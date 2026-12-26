@@ -2436,23 +2436,38 @@ fn short_reflow_buffer_returns_the_first_origin_and_total_count() {
     assert_eq!((origins[0].columns, origins[1].columns), (4, 0));
 }
 
-fn single_reflow_origin(display: &Handle) -> ReflowOrigin {
-    let mut count = 0;
+// Safety: read must accept a null buffer at zero capacity and fully initialize
+// the output when a one-entry copy succeeds and reports one entry.
+#[track_caller]
+unsafe fn single_reflow_entry<T>(
+    display: &Handle,
+    read: unsafe extern "C" fn(*mut std::ffi::c_void, *mut T, u32, *mut u32) -> i32,
+) -> T {
+    let mut required = 0;
+    assert_eq!(unsafe { read(display.0, std::ptr::null_mut(), 0, &mut required) }, 0);
+    assert_eq!(required, 1);
+
+    let mut copied = 0;
     let mut entry = MaybeUninit::uninit();
-    assert_eq!(unsafe { tc_reflow_origins(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
-    assert_eq!(count, 1);
-    assert_eq!(unsafe { tc_reflow_origins(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
-    assert_eq!(count, 1);
+    assert_eq!(unsafe { read(display.0, entry.as_mut_ptr(), 1, &mut copied) }, 0);
+    assert_eq!(copied, 1);
+    // A successful copy of one entry initialized the entire value.
     unsafe { entry.assume_init() }
 }
 
+#[track_caller]
+fn single_reflow_origin(display: &Handle) -> ReflowOrigin {
+    unsafe { single_reflow_entry(display, tc_reflow_origins) }
+}
+
+#[track_caller]
+fn single_reflow_join(display: &Handle) -> ReflowOrigin {
+    unsafe { single_reflow_entry(display, tc_reflow_joins) }
+}
+
+#[track_caller]
 fn single_reflow_change(display: &Handle) -> ReflowChange {
-    let mut count = 0;
-    let mut entry = MaybeUninit::uninit();
-    assert_eq!(unsafe { tc_reflow_changes(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
-    assert_eq!(count, 1);
-    // A successful copy of one entry initialized the entire value.
-    unsafe { entry.assume_init() }
+    unsafe { single_reflow_entry(display, tc_reflow_changes) }
 }
 
 #[test]
@@ -2480,10 +2495,7 @@ fn joining_hard_lines_does_not_displace_existing_wraps() {
             let mut count = 0;
             assert_eq!(unsafe { tc_reflow_changes(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
             assert_eq!(count, 0, "{before:?}");
-            let mut entry = MaybeUninit::uninit();
-            assert_eq!(unsafe { tc_reflow_joins(display.0, entry.as_mut_ptr(), 1, &mut count) }, 0);
-            assert_eq!(count, 1);
-            let join = unsafe { entry.assume_init() };
+            let join = single_reflow_join(&display);
             assert_eq!((join.row_id, join.line, join.columns), (joined, head, 4));
             display.snapshot();
         }
@@ -2491,6 +2503,27 @@ fn joining_hard_lines_does_not_displace_existing_wraps() {
         let mut count = 0;
         assert_eq!(unsafe { tc_reflow_joins(display.0, std::ptr::null_mut(), 0, &mut count) }, 0);
         assert_eq!(count, 0);
+    }
+}
+
+#[test]
+fn widening_a_glyph_reports_the_joined_line_on_screen_and_in_scrollback() {
+    // Keep both rows on screen, archive only the glyph, or archive both rows.
+    for (height, visible) in [(2, 2), (2, 1), (3, 1)] {
+        let display = Handle::create(4, height, 100, 0, false);
+        let input = if height == 2 { "\r\nBCDE" } else { "\r\nBCDE\r\nZ" };
+        effects::assert_empty(&display.feed(0, input.as_bytes(), 0, b""));
+        let original = display.snapshot();
+        assert_eq!(original.row_count, height as u32);
+        let head = unsafe { (*original.rows).id };
+        let joined = unsafe { (*original.rows.add(1)).id };
+        effects::assert_empty(&display.feed(0, "\x1b[Habc❤".as_bytes(), 0, b""));
+        if height != visible { display.resize_without_output(4, visible); }
+        effects::assert_empty(&display.feed(0, "\u{fe0f}".as_bytes(), 0, b""));
+        let origin = single_reflow_origin(&display);
+        assert_eq!((origin.row_id, origin.line, origin.columns), (joined, head, 3));
+        let join = single_reflow_join(&display);
+        assert_eq!((join.row_id, join.line, join.columns), (joined, head, 3));
     }
 }
 

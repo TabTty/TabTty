@@ -79,6 +79,7 @@ internal static partial class Program
         Run(DeletedBreakFollowsTheShiftedPredecessor);
         Run(BreakReplacedByWrapKeepsItsLinePosition);
         Run(RecreatedBreakDoesNotRecoverTheSelection);
+        Run(WideningAGlyphRetiresTheOriginalBreak);
         Run(DeletedRangeStartKeepsFollowingLinesReadable);
         Run(DeletedContinuationDoesNotSelectItsReplacement);
         Run(DeletedTailCannotBeReselectedByNewInput);
@@ -934,6 +935,43 @@ internal static partial class Program
             surface.SetSnapshot(terminal.GetRows());
             Equal(selection.Document, "ABCD\nEF");
             selection.CheckRetired(query == "\n" ? "ABCD" : "ABC");
+        });
+    }
+
+    private static void WideningAGlyphRetiresTheOriginalBreak()
+    {
+        foreach (bool archived in new[] { false, true })
+        foreach (bool intermediate in new[] { false, true })
+        foreach (bool restore in new[] { false, true })
+        WithTerminal(4, 2, terminal =>
+        {
+            var (surface, selection) = SelectInput(terminal, "\r\nBCDE", "\n");
+            var (drag, provider) = LayoutTextProvider(terminal);
+            drag.BeginSelectionDrag(PointAtRowStart(drag, 0));
+            void Refresh()
+            {
+                var snapshot = terminal.GetRows();
+                surface.SetSnapshot(snapshot);
+                drag.SetSnapshot(snapshot);
+            }
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[Habc❤"u8);
+            if (archived) terminal.Resize(4, 1);
+            terminal.Receive(TerminalReceiveSource.Data, "\ufe0f"u8);
+            if (intermediate)
+            {
+                Refresh();
+                Equal(selection.Document, "abc❤️DE");
+            }
+            if (archived) terminal.Resize(4, 2);
+            if (restore) terminal.Receive(TerminalReceiveSource.Data, "\x1b[H\n"u8);
+            Refresh();
+            Equal(selection.Document, restore ? "abc\n❤️DE" : "abc❤️DE");
+            bool extended = drag.ExtendSelectionDrag(PointAtTextBoundary(drag, 0, 3));
+            if (extended || surface.Selection != null)
+                throw new InvalidOperationException($"Replaced break survived: selection={surface.Selection}, " +
+                    $"drag={drag.Selection}, archived={archived}, intermediate={intermediate}, restore={restore}.");
+            selection.CheckRetired();
+            CheckDragSelection(drag, provider, null);
         });
     }
 

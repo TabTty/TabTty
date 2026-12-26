@@ -4589,12 +4589,12 @@ impl Model {
         let covered_input_space = self.history[anchor.row].wide_tail_covers_input_space(anchor.column);
         let previous_end = anchor.column + self.cluster_width;
         let stamp = self.content_stamp;
-        let transition = self.history.edit_content(anchor.row, |row| {
+        self.history.edit_content(anchor.row, |row| {
             row.invalidate();
             row.clear_cells(anchor.column, previous_end, stamp, Style::default());
-            wrap.then(|| row.wrap(anchor.column, stamp, true))
         });
-        if let Some(transition) = transition {
+        if wrap {
+            let transition = self.wrap_row(anchor.row, anchor.column, true, false);
             anchor.row += 1;
             anchor.column = 0;
             self.apply_row_advance(anchor.row, transition);
@@ -4706,24 +4706,12 @@ impl Model {
             row.keep_interior_wrap_padding(self.column + usize::from(self.wrap_pending), 0, false);
         }
         let empty_fragment = !self.screen[self.cursor_row].has_history_content();
-        let joining = soft && !scroll && !self.screen[self.cursor_row].soft;
         let cut = !soft && self.screen[self.cursor_row].soft;
         let transition = if soft {
-            self.screen[self.cursor_row].wrap(self.column, self.content_stamp, !self.wrap_pending)
+            self.wrap_row(self.history.len() + self.cursor_row, self.column, !self.wrap_pending, scroll)
         } else {
             self.hard_break_before(self.cursor_row + 1)
         };
-        if joining {
-            if let Some(next) = self.screen.get_mut(self.cursor_row + 1) {
-                // A later LF or alternate-page resize can restore a hard
-                // break between these same two rows before the next snapshot.
-                next.join_revision = self.content_stamp;
-                if self.parked.is_none() {
-                    next.boundary_edited = true;
-                    self.history.record_join(next.id);
-                }
-            }
-        }
         if soft && empty_fragment { self.mark_preceding_gap_interior(); }
         else if cut {
             // The following fragment becomes a separate line again. Its
@@ -4741,6 +4729,27 @@ impl Model {
             }
             self.apply_row_advance(self.history.len() + self.cursor_row, transition);
         }
+    }
+
+    // Widening a glyph can wrap from scrollback onto another retained row.
+    // Scrolling or appending a new row has no existing line head to join.
+    fn wrap_row(&mut self, index: usize, column: usize, wide: bool, scroll: bool) -> RowAdvance {
+        let stamp = self.content_stamp;
+        let (was_soft, transition) = self.edit_retained_row(index, |row| {
+            (row.soft, row.wrap(column, stamp, wide))
+        });
+        if !was_soft && !scroll && index + 1 < self.history.len() + self.screen.len() {
+            let normal = self.parked.is_none();
+            let joined = self.edit_retained_row(index + 1, |next| {
+                // A later LF or alternate-page resize can restore a hard
+                // break between these same two rows before the next snapshot.
+                next.join_revision = stamp;
+                if normal { next.boundary_edited = true; }
+                next.id
+            });
+            if normal { self.history.record_join(joined); }
+        }
+        transition
     }
 
     fn apply_row_advance(&mut self, index: usize, transition: RowAdvance) {

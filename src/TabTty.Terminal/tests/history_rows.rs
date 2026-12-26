@@ -293,6 +293,25 @@ fn a_saved_offset_inside_a_new_grapheme_is_no_longer_a_history_boundary() {
 }
 
 #[test]
+fn a_line_joined_by_a_widening_glyph_remains_changed_after_reflow() {
+    for archived in [false, true] {
+        let h = Handle::create(4, 2, 100, 0, false);
+        h.receive("P\r\nBCDE");
+        h.history();
+        let line = h.page(None, None, 4, 4096).unwrap();
+        assert_eq!(line.fragments[0].text, "BCDE");
+        h.receive("\x1b[Habc❤");
+        if archived { effects::assert_empty(&h.prepare_resize(4, 1).apply(0)); }
+        h.receive("\u{fe0f}");
+        let joined = h.history().view.range;
+        effects::assert_empty(&h.prepare_resize(8, 2).apply(0));
+        h.assert_history_lines(&["abc❤️DE"], format_args!("archived={archived}"));
+        assert_eq!(verify(&h, &[line.view.range]), RANGE_CHANGED, "archived={archived}");
+        assert_eq!(verify(&h, &[joined]), 0);
+    }
+}
+
+#[test]
 fn a_saved_cursor_tracks_its_character_through_scroll_and_reflow_retirement() {
     for reflow in [false, true] {
         let h = Handle::create(10, 2, 100, 0, false);
