@@ -16,6 +16,9 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         CompactTerminalCells? DeferredCells = null, TerminalTextPosition[]? Positions = null,
         ushort DisplayWrapColumns = 0, ulong FirstGlyphId = 0, ulong[]? ElementIds = null)
     {
+        public long EntryRevision { get; init; }
+        public (long Row, long Revision) IncomingBreak => (Id, EntryRevision);
+
         public ReadOnlyMemory<TerminalCell> Cells => DeferredCells is null ? EagerCells : DeferredCells.GetCells();
 
         public ulong ElementId(int index) => ElementIds != null ? ElementIds[index]
@@ -508,7 +511,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         TerminalSnapshot? previous = null, object? terminalIdentity = null)
     {
         this.terminalIdentity = terminalIdentity ?? new();
-        long charge = rows.LongLength * 256 + 256;
+        long charge = rows.LongLength * 264 + 256;
         memory = admittedCopies?.Separate(charge) ?? budget?.Reserve(charge);
         this.rows = rows;
         TextRowCount = rows.Length;
@@ -1486,7 +1489,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
             if (kind == PointKind.BeforeBreak)
             {
                 if (outgoing + 1 >= TextRowCount || IsSoftWrapped(outgoing) ||
-                    rows[outgoing + 1].Id != previous.rows[row + 1].Id) return null;
+                    rows[outgoing + 1].IncomingBreak != previous.rows[row + 1].IncomingBreak) return null;
                 return (outgoing, this[outgoing].Length);
             }
         }
@@ -1503,6 +1506,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
             // surviving fragment of the outgoing line (even an empty one).
             if (!lookup.TryGetValue(previous.rows[source + 1].LogicalId, out int next) ||
                 next <= 0 || next >= TextRowCount || IsSoftWrapped(next - 1) ||
+                rows[next].IncomingBreak != previous.rows[source + 1].IncomingBreak ||
                 !DestinationLines(fragment).Contains(rows[next - 1].LogicalId)) return null;
             return (next - 1, this[next - 1].Length);
         }
@@ -1605,6 +1609,8 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
 
     private bool EqualRange(TerminalSnapshot previous, TerminalMatch before, TerminalMatch after)
     {
+        if (before.StartRow < before.EndRow &&
+            !previous.SelectedBreaks(before).SequenceEqual(SelectedBreaks(after))) return false;
         // FindText can select only part of a stored glyph. Its ID can
         // survive an extension beyond the selected substring.
         if (before.StartRow != before.EndRow || before.StartOffset != before.EndOffset)
@@ -1637,6 +1643,14 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
             left = left[count..];
             right = right[count..];
         }
+    }
+
+    // Reflow can move a break to a different outgoing fragment. Its
+    // incoming line head and revision survive until the break is removed.
+    private IEnumerable<(long Row, long Revision)> SelectedBreaks(TerminalMatch range)
+    {
+        for (int row = range.StartRow; row < range.EndRow; row++)
+            if (!rows[row].SoftWrapToNext) yield return rows[row + 1].IncomingBreak;
     }
 
     // The same UTF-16 text can contain newly typed replacements. Follow

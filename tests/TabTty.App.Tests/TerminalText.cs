@@ -78,6 +78,7 @@ internal static partial class Program
         Run(DeletedContinuationKeepsTheCaretOnItsLogicalLine);
         Run(DeletedBreakFollowsTheShiftedPredecessor);
         Run(BreakReplacedByWrapKeepsItsLinePosition);
+        Run(RecreatedBreakDoesNotRecoverTheSelection);
         Run(DeletedRangeStartKeepsFollowingLinesReadable);
         Run(DeletedContinuationDoesNotSelectItsReplacement);
         Run(DeletedTailCannotBeReselectedByNewInput);
@@ -918,6 +919,24 @@ internal static partial class Program
         });
     }
 
+    private static void RecreatedBreakDoesNotRecoverTheSelection()
+    {
+        foreach (string page in new[] { "", "\x1b[?47h" })
+        foreach (int width in new[] { 4, 8 })
+        foreach (string query in new[] { "\n", "D\nE" })
+        WithTerminal(4, 3, terminal =>
+        {
+            var (surface, selection) = SelectInput(terminal, page + "ABCD\r\nEF", query);
+            // Redraw the same margin cells, wrapping onto E, then restore
+            // the break without displaying the joined line.
+            terminal.Receive(TerminalReceiveSource.Data, "\x1b[1;4HDE\x1b[H\r\n"u8);
+            if (width != 4) terminal.Resize(width, 3);
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(selection.Document, "ABCD\nEF");
+            selection.CheckRetired(query == "\n" ? "ABCD" : "ABC");
+        });
+    }
+
     private static void DeletedRangeStartKeepsFollowingLinesReadable()
     {
         foreach (string page in new[] { "", "\x1b[?47h" })
@@ -1386,15 +1405,20 @@ internal static partial class Program
 
     private static void DragFromAnEmptyRowTracksItsHardBreak()
     {
-        const string replace = "\x1b[2;1H\x1b[2K";
+        const string home = "\x1b[2;1H";
+        const string newBreak = home + "\r\n";
         foreach (string page in new[] { "", "\x1b[?47h" })
-        foreach (string mark in new[] { "\ufeff", "" })
-        foreach (var (intermediate, edit, keepsBreak) in new[]
+        foreach (var (mark, replace) in new[] { ("", home), ("\ufeff", home + "\x1b[2K") })
+        foreach (var (intermediate, edit, document, keepsBreak) in new[]
         {
-            ("", replace + "WXYZQ", false),
-            (replace + "WXYZ", "Q", false),
-            ("", replace + "WXYZ", true),
-            (replace + "T", replace + "WXYZ", true),
+            ("", replace + "WXYZQ", "A\nWXYZQC", false),
+            (replace + "WXYZ", "Q", "A\nWXYZQC", false),
+            ("", replace + "WXYZQ" + newBreak, "A\nWXYZ\nQC", false),
+            (replace + "WXYZQ", newBreak, "A\nWXYZ\nQC", false),
+            ("", replace + "WXYZB" + newBreak, "A\nWXYZ\nBC", false),
+            ("", replace + "WXYZ" + newBreak, "A\nWXYZ\nBC", true),
+            ("", replace + "WXYZ", "A\nWXYZ\nBC", true),
+            (replace + "T", replace + "WXYZ", "A\nWXYZ\nBC", true),
         })
         WithTerminal(4, 3, terminal =>
         {
@@ -1408,10 +1432,11 @@ internal static partial class Program
             }
             terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(edit));
             surface.SetSnapshot(terminal.GetRows());
-            Equal(provider.DocumentRange.GetText(-1), keepsBreak ? "A\nWXYZ\nBC" : "A\nWXYZQC");
+            Equal(provider.DocumentRange.GetText(-1), document);
             if (surface.ExtendSelectionDrag(PointAtTextBoundary(surface, 1, 4)) != keepsBreak)
                 throw new InvalidOperationException($"Unexpected drag state for alternate={page.Length != 0}, " +
-                    $"marks={mark.Length}, intermediate={intermediate.Length != 0}, keepsBreak={keepsBreak}.");
+                    $"marks={mark.Length}, intermediate={intermediate.Length != 0}, " +
+                    $"restored={edit.EndsWith(newBreak, StringComparison.Ordinal)}, keepsBreak={keepsBreak}.");
             CheckDragSelection(surface, provider, keepsBreak ? "WXYZ" : null);
         });
     }

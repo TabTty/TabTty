@@ -577,7 +577,8 @@ fn styled_trailing_cells_do_not_increase_retained_snapshot_positions() {
 
 #[test]
 fn dense_format_positions_fit_the_snapshot_on_either_screen() {
-    const ALLOWANCE: u64 = 1_196_272;
+    // Includes two 96-byte RowView slots for the one-row export.
+    const ALLOWANCE: u64 = 1_196_288;
     let marks = "\u{feff}".repeat(128);
     let expected: Vec<u16> = vec![marks.as_str(); 256].join(" ").encode_utf16().collect();
     assert_eq!(expected.len(), 33_023);
@@ -590,7 +591,7 @@ fn dense_format_positions_fit_the_snapshot_on_either_screen() {
         let before = unsafe { tc_quota_bytes(h.0) };
         let cost = h.snapshot_costs();
         assert!(cost.native_extra <= ALLOWANCE);
-        assert!(cost.managed_copy >= buffer_bytes + 256 + 256 + 24 + 24);
+        assert!(cost.managed_copy >= buffer_bytes + 256 + 264 + 24 + 24);
         // Even tightly packed text and positions cannot fit.
         assert_eq!(h.exports(), 0);
         h.assert_snapshot_refused(buffer_bytes - 1);

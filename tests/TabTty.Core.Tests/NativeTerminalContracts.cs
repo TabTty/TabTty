@@ -409,7 +409,9 @@ internal static class NativeTerminalContracts
         var terminal = new TerminalOutput(80, 4000, 5, "utf-8", false, 1, quota);
         try
         {
-            const int batchSize = 100;
+            // Keep receive admission within the quota while filling history.
+            // Apply pressure only after capturing the complete normal screen.
+            const int batchSize = 50;
             for (int i = 0; i < lines; i += batchSize)
                 Feed(terminal, string.Concat(Enumerable.Repeat("ab\r\n", Math.Min(batchSize, lines - i))));
             using var pressure = HoldRemainingBudget(terminal, quota, lines);
@@ -456,7 +458,7 @@ internal static class NativeTerminalContracts
     private static void AlternateSnapshotAllocationIsIndependentOfCachedHistory()
     {
         // tc_snapshot_copy_required for the single X below, including snapshot and row storage.
-        const long oneRowBudget = 840;
+        const long oneRowBudget = 848;
         // 1,931 also fills a dictionary to a growth boundary on .NET 10.
         foreach (int lines in new[] { 0, 100, 1_931, 2_000, 20_000 })
         {

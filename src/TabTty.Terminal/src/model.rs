@@ -285,6 +285,9 @@ struct Row {
     boundary_edited: bool,
     // Included only by ranges crossing into this logical line.
     entry_revision: i64,
+    // A removed display break must not stamp the history of the joined
+    // line. A reflow can remove this physical boundary altogether.
+    join_revision: i64,
     break_revision: i64,
     revision: i64,
     content_revision: i64,
@@ -715,6 +718,7 @@ impl Row {
             reflow_start: None,
             boundary_edited: false,
             entry_revision: 0,
+            join_revision: 0,
             break_revision: 0,
             revision: 1,
             content_revision: 1,
@@ -4702,7 +4706,7 @@ impl Model {
             row.keep_interior_wrap_padding(self.column + usize::from(self.wrap_pending), 0, false);
         }
         let empty_fragment = !self.screen[self.cursor_row].has_history_content();
-        let joining = soft && !scroll && !self.screen[self.cursor_row].soft && self.parked.is_none();
+        let joining = soft && !scroll && !self.screen[self.cursor_row].soft;
         let cut = !soft && self.screen[self.cursor_row].soft;
         let transition = if soft {
             self.screen[self.cursor_row].wrap(self.column, self.content_stamp, !self.wrap_pending)
@@ -4711,8 +4715,13 @@ impl Model {
         };
         if joining {
             if let Some(next) = self.screen.get_mut(self.cursor_row + 1) {
-                next.boundary_edited = true;
-                self.history.record_join(next.id);
+                // A later LF or alternate-page resize can restore a hard
+                // break between these same two rows before the next snapshot.
+                next.join_revision = self.content_stamp;
+                if self.parked.is_none() {
+                    next.boundary_edited = true;
+                    self.history.record_join(next.id);
+                }
             }
         }
         if soft && empty_fragment { self.mark_preceding_gap_interior(); }
@@ -5347,7 +5356,7 @@ impl Model {
                 } else {
                     row.positions.len() as u64
                 };
-                424 + columns * 166
+                432 + columns * 166
                     + row.arena.len() as u64 * 6
                     + format_units * 14
                     + if positions != 0 {
@@ -5890,6 +5899,7 @@ fn view(r: &Row) -> RowView {
         logical_id: r.logical.id,
         logical_offset: r.logical.utf16,
         display_revision: r.revision,
+        entry_revision: r.entry_revision.max(r.join_revision),
         cells: r.cells.as_ptr(),
         text: r.plain.as_ptr(),
         cell_text: r.arena.as_ptr(),

@@ -162,6 +162,7 @@ impl<'a> Builder<'a> {
             self.current.logical = first.logical;
         }
         self.current.entry_revision = first.entry_revision;
+        self.current.join_revision = first.join_revision;
         self.current.revision = first.revision + 1;
     }
 

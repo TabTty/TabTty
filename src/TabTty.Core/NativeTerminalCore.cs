@@ -301,7 +301,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
 
     internal static void VerifyLayout()
     {
-        if (sizeof(EffectsView) != 72 || sizeof(ReceivePlan) != 16 || sizeof(CellView) != 40 || sizeof(RowView) != 88 ||
+        if (sizeof(EffectsView) != 72 || sizeof(ReceivePlan) != 16 || sizeof(CellView) != 40 || sizeof(RowView) != 96 ||
             sizeof(FormatView) != 24 || sizeof(TerminalSnapshot.GlyphRun) != 16 ||
             sizeof(SnapshotView) != 80 || sizeof(TerminalSnapshot.ReflowOrigin) != 40 ||
             sizeof(TerminalSnapshot.ReflowChange) != 64 || sizeof(TerminalTextPosition) != 12 || sizeof(RangeView) != 88 ||
@@ -809,7 +809,8 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
                     cached.LogicalOffset != row.LogicalOffset || cached.SoftWrapToNext != (row.SoftWrap != 0) ||
                     cached.DisplayWrapColumns != row.DisplayWrapColumns)
                     cached = MaterializeRow(index, row, copies);
-                result[index] = cached;
+                // A replaced break need not change the following row's cells.
+                result[index] = cached with { EntryRevision = row.EntryRevision };
             }
             TerminalSnapshot.DisplayLayout? current = null;
             if (alternate)
@@ -1165,7 +1166,7 @@ internal sealed unsafe partial class NativeTerminalCore : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     internal struct RowView
     {
-        public long Id, LogicalId, LogicalOffset, DisplayRevision;
+        public long Id, LogicalId, LogicalOffset, DisplayRevision, EntryRevision;
         public CellView* Cells;
         public char* Text;
         public char* CellText;

@@ -333,7 +333,14 @@ them past the former margin. Use the surviving row's clipped end for a range
 removed at the right edge. Discard a wide glyph that straddles the cut
 and retain any surviving format marks at the boundary.
 
-In the 88-byte `RowView`, the 32-bit counts
+In the 96-byte `RowView`, the signed 64-bit `entry_revision` follows
+`display_revision`. Identify a hard break by the next row's ID and
+entry revision. When a wrap replaces the break, update the revision
+even if a later LF restores a break between the same rows before the
+next snapshot. Advancing across an existing hard break preserves it.
+Reflow keeps the incoming line head and its revision together.
+
+The 32-bit counts
 `position_count`, `text_length` and `cell_text_length` precede the 16-bit
 `cell_count` and the byte flags `soft_wrap` and `display_only`. The next two
 16-bit fields are `split_cut` and `display_wrap_columns`. For each alternate

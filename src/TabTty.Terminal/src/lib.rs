@@ -155,6 +155,7 @@ pub struct RowView {
     pub logical_id: i64,
     pub logical_offset: i64,
     pub display_revision: i64,
+    pub entry_revision: i64,
     pub cells: *const CellView,
     pub text: *const u16,
     pub cell_text: *const u16,
@@ -2545,7 +2546,7 @@ mod tests {
     fn abi() {
         assert_eq!(size_of::<CellView>(), 40);
         assert_eq!(size_of::<FormatView>(), 24);
-        assert_eq!(size_of::<RowView>(), 88);
+        assert_eq!(size_of::<RowView>(), 96);
         assert_eq!(size_of::<SnapshotView>(), 80);
         assert_eq!(size_of::<ReflowChange>(), 64);
         assert_eq!(size_of::<ReflowOrigin>(), 40);

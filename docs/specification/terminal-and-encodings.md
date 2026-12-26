@@ -505,7 +505,10 @@ row 2. Before moving the pointer, erase that row and write `WXYZ` from
 column 1. Dragging to the right margin selects `WXYZ`. In a separate run,
 also write `Q` before moving. The wrap replaces the hard break, so the
 same movement selects nothing, with or without a display update before
-`Q`. Repeat with row 2 initially empty and on both screens.
+`Q`. Moving to row 2 column 1 and sending CRLF immediately after `Q`
+creates a new break. The drag still ends even when both operations
+appear in one display update. Repeat with row 2 initially empty and on
+both screens.
 
 Once a selection forms, returning to the start does not resume tracking
 the original break. For example, select `WX` and move back to the start
