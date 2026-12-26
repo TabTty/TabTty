@@ -1177,7 +1177,7 @@ impl Row {
         }
     }
 
-    fn write_received(&mut self, column: usize, glyph: &GlyphWrite<'_>) -> Result<(), i32> {
+    fn write_received(&mut self, column: usize, glyph: &GlyphWrite<'_>, recording: bool) -> Result<(), i32> {
         let width = glyph.width;
         let is_space = glyph.text == [32];
         self.anchor_erased_gap(column);
@@ -1226,6 +1226,8 @@ impl Row {
                 self.shorten_exposed_tab_tail();
             }
         }
+        // Even an identical rewrite makes the whole stored grapheme eligible.
+        if recording { self.cells[column].glyph_flags |= CellView::UNWRITTEN; }
         Ok(())
     }
 
@@ -3405,6 +3407,11 @@ impl Model {
         self.part.is_some_and(|part| part.formats & Self::RECORD_TERMINAL != 0)
     }
 
+    // The alternate screen is captured as a whole at exit or cutoff.
+    fn recording_normal_edits(&self) -> bool {
+        self.recording_terminal() && self.parked.is_none()
+    }
+
     fn recording_text(&self) -> bool {
         self.part.is_some_and(|part| part.formats & Self::RECORD_TEXT != 0)
     }
@@ -3537,7 +3544,7 @@ impl Model {
         // page may catch up later, after the host has set new margins.
         self.margin_top = 0;
         self.margin_bottom = self.screen_rows - 1;
-        if self.recording_terminal() && self.parked.is_none() && (placement_changed || self.terminal_retirement.is_some()) {
+        if self.recording_normal_edits() && (placement_changed || self.terminal_retirement.is_some()) {
             self.check_terminal_threshold(0);
         }
         self.invalidate_layout();
@@ -4309,7 +4316,7 @@ impl Model {
         // Pair only a display CR with the very next input byte. A codec
         // operation can consume bytes without reaching the display parser.
         if c == 13 {
-            self.terminal_previous_cr = matches!(unit, Unit::Control) && self.recording_terminal() && self.parked.is_none();
+            self.terminal_previous_cr = matches!(unit, Unit::Control) && self.recording_normal_edits();
         }
         let previous_cr = c == 10 && self.terminal_previous_cr && preceding.last().map_or(true, |&b| b == b'\r');
         let result = self.apply_display_unit(source, unit, resolved, previous_cr);
@@ -4361,7 +4368,7 @@ impl Model {
                 let next = next_tab_stop(self.column, self.columns, &self.tab_stops);
                 if next == self.column { return Ok(()); }
                 self.ensure_cursor();
-                let recording = self.recording_terminal() && self.parked.is_none();
+                let recording = self.recording_normal_edits();
                 let origin = self.allocate_elements(next - self.column)?;
                 let wrote_tab = self.screen[self.cursor_row].add_tab(self.column, next, recording, origin, self.parked.is_some());
                 if wrote_tab {
@@ -4372,7 +4379,7 @@ impl Model {
                 self.column = next;
             }
             10 | 11 | 12 => {
-                if c == 10 && self.recording_terminal() && self.parked.is_none() {
+                if c == 10 && self.recording_normal_edits() {
                     self.capture_terminal(true);
                     self.terminal_log.line_feed(previous_cr);
                 }
@@ -4427,7 +4434,7 @@ impl Model {
         if c == 0xfeff {
             self.clear_cluster_and_projected_cursor();
             self.ensure_cursor();
-            let recording = self.recording_terminal() && self.parked.is_none();
+            let recording = self.recording_normal_edits();
             let column = self.column + self.wrap_pending as usize;
             let placement = self.format_placement(column);
             let element_id = self.allocate_elements(1)?;
@@ -4490,19 +4497,15 @@ impl Model {
         }
         let first_item = !self.screen[self.cursor_row].has_history_content();
         let glyph_id = self.allocate_elements(1)?;
+        let recording = self.recording_normal_edits();
         self.screen[self.cursor_row].write_received(self.column, &GlyphWrite {
             text: graphic.units, width, style: self.style, revision: self.content_stamp, glyph_id,
-        })?;
-        if self.recording_terminal() && self.parked.is_none() {
-            self.screen[self.cursor_row].cells[self.column].glyph_flags |= CellView::UNWRITTEN;
-        }
+        }, recording)?;
 
         if first_item { self.mark_preceding_gap_interior(); }
         self.restore_interior_wraps(self.screen[self.cursor_row].content_revision != revision);
         self.after_cluster();
-        if self.recording_terminal() && self.parked.is_none() {
-            self.check_terminal_threshold(width);
-        }
+        if recording { self.check_terminal_threshold(width); }
         Ok(())
     }
     fn update_history_tails(&mut self, edited: Range<usize>) {
@@ -4652,20 +4655,19 @@ impl Model {
     ) -> Result<(), i32> {
         let width = glyph.width;
         self.cluster_width = width;
-        let record_terminal = self.recording_terminal() && self.parked.is_none();
+        let recording = self.recording_normal_edits();
         self.edit_retained_row(anchor.row, |row| -> Result<(), i32> {
             // Extending a grapheme preserves the slot consumed by its base.
             // A later independent write obtains ownership from the current tabs.
             let replaced_tab_slot = row.cells.get(anchor.column).map_or(false, |cell| cell.blank.replaced_tab_slot());
-            row.write_received(anchor.column, glyph)?;
-            if record_terminal { row.cells[anchor.column].glyph_flags |= CellView::UNWRITTEN; }
+            row.write_received(anchor.column, glyph, recording)?;
             if replaced_tab_slot { row.cells[anchor.column].blank.remember_replaced_tab_slot(); }
             if width == 2 && covered_input_space {
                 row.cells[anchor.column + 1].origin = CellOrigin::CoveredSpace;
             }
             Ok(())
         })?;
-        if record_terminal { self.check_terminal_threshold(width); }
+        if recording { self.check_terminal_threshold(width); }
         Ok(())
     }
     fn after_cluster(&mut self) {
@@ -4723,7 +4725,7 @@ impl Model {
             return;
         }
         let shift = if soft { RowShift::Wrap } else { RowShift::Scroll };
-        if soft && scroll && self.parked.is_none() && self.recording_terminal()
+        if soft && scroll && self.recording_normal_edits()
             && !shift.archives(self.margin_top, self.margin_bottom, self.screen_rows, false)
         {
             // Freeze the suffix's line before the wrap redirects the bottom
@@ -4808,7 +4810,7 @@ impl Model {
         self.use_rows_through(bottom);
         let count = count.min(bottom - top + 1);
         let removed = displaced_rows(top, bottom, count, down);
-        if normal && (shift == RowShift::Scroll || archives_rows) && self.recording_terminal() {
+        if (shift == RowShift::Scroll || archives_rows) && self.recording_normal_edits() {
             let archived = self.history.len();
             let displaced = if archives_rows {
                 0..(archived + Row::used_rows(&self.screen) + count).saturating_sub(self.retained)

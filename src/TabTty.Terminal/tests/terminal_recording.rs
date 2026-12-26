@@ -1182,6 +1182,25 @@ fn normal_edits_preserve_the_unwritten_cells_and_received_line_endings() {
 }
 
 #[test]
+fn extending_a_paused_base_records_the_whole_grapheme_on_screen_or_in_scrollback() {
+    for height in [3, 2] {
+        let s = Session::grid(8, 3);
+        s.receive(b"ABC\x1b[2;1HD\x1b[3;1HE", "");
+        s.stop("ABC\r\nD\r\nE");
+        s.feed(0, 0, b"\x1b[HXB", "");
+        s.resize(8, height, "");
+        assert_eq!(s.display.snapshot().screen_start, 3 - height);
+        s.resume();
+        s.receive("\u{301}".as_bytes(), "");
+        s.resize(6, 3, "");
+        // Local echo rewrites C identically. X was last written during pause.
+        s.feed(TERMINAL, 2, b"\x1b[1;3HC", "");
+        assert_eq!(s.viewed_line(false, 0), "XB\u{301}C");
+        s.stop("B\u{301}C");
+    }
+}
+
+#[test]
 fn changing_screens_and_intervals_captures_only_at_the_specified_boundary() {
     let enter = b"\x1b[?1049h";
     let leave = b"\x1b[?1049l";
