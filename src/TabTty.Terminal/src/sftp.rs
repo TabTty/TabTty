@@ -106,13 +106,6 @@ pub extern "C" fn tc_sftp_retire(s: &mut Session, id: u32) {
     }
 }
 
-impl Slot {
-    fn candidate(&self, header: ReplyHeader) -> Option<Response> {
-        let op = operation(i32::from(self.command))?;
-        op.possible_reply(self.read_limit, header).then_some(op.response)
-    }
-}
-
 enum Reply<'a> {
     Version,
     Request(&'a mut Slot, Response),
@@ -132,16 +125,34 @@ impl Session {
 
     // The adapter may cancel a request between the last feed and completion.
     // Borrow the matching slot only for the duration of the current call.
+    fn matching_request(
+        &mut self,
+        header: ReplyHeader,
+        id: u32,
+        id_bytes: u32,
+    ) -> Option<(&mut Slot, Response)> {
+        let mut candidates = self.slots.iter_mut().filter_map(|slot| {
+            if slot.id == 0 || slot.floor > self.start {
+                return None;
+            }
+            if id_bytes != 0 && slot.id >> (8 * (4 - id_bytes)) != id {
+                return None;
+            }
+            let op = operation(i32::from(slot.command))?;
+            op.possible_reply(slot.read_limit, header).then_some((slot, op.response))
+        });
+        let first = candidates.next()?;
+        // A complete ID is unique by registration. A prefix may still be ambiguous.
+        (id_bytes == 4 || candidates.next().is_none()).then_some(first)
+    }
+
     fn match_reply(&mut self, kind: u8, id: u32, size: u32) -> Option<Reply<'_>> {
         if self.phase != 2 {
             return (self.phase == 1 && kind == sftp_reply::FXP_VERSION && self.start >= self.version_floor)
                 .then_some(Reply::Version);
         }
-        if id == 0 {
-            return None;
-        }
-        let slot = self.slots.iter_mut().find(|r| r.id == id && r.floor <= self.start)?;
-        let response = slot.candidate(ReplyHeader { low: size, high: size, kind: Some(kind) })?;
+        let header = ReplyHeader { low: size, high: size, kind: Some(kind) };
+        let (slot, response) = self.matching_request(header, id, 4)?;
         Some(Reply::Request(slot, response))
     }
 }
@@ -190,17 +201,9 @@ fn feed(s: &mut Session, input: &[u8], out: &mut Step) -> bool {
     // A partial header can only advance a unique request already committed
     // when this frame started. Never refresh unrelated concurrent requests.
     if s.phase == 2 && s.used < 9 {
-        let header = s.partial_header();
-        let mut candidates = s.slots.iter().filter(|r| {
-            r.id != 0
-                && r.floor <= s.start
-                && r.candidate(header).is_some()
-                && (s.used <= 5 || r.id >> (8 * (9 - s.used)) == s.id)
-        });
-        if let Some(only) = candidates.next() {
-            if candidates.next().is_none() {
-                out.id = only.id;
-            }
+        let id_bytes = s.used.saturating_sub(5);
+        if let Some((slot, _)) = s.matching_request(s.partial_header(), s.id, id_bytes) {
+            out.id = slot.id;
         }
     }
     s.position += u64::from(out.consumed);
@@ -294,106 +297,115 @@ pub(crate) mod test_replies {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_session {
     use super::*;
 
+    pub(crate) fn ready() -> Session {
+        let mut session = Session::default();
+        assert_eq!(tc_sftp_commit(&mut session, 0, 0), 1);
+        assert_eq!(complete(&mut session, &[2, 0, 0, 0, 3]), 1);
+        session
+    }
+
+    #[track_caller]
+    pub(crate) fn request(session: &mut Session, command: i32, limit: u16, id: u32) {
+        assert_eq!(tc_sftp_begin(session, command, limit), id);
+        assert_eq!(tc_sftp_commit(session, id, 0), 1);
+    }
+
+    #[track_caller]
+    pub(crate) fn receive(session: &mut Session, bytes: &[u8]) -> Step {
+        let mut step = Step::default();
+        assert_eq!(unsafe { tc_sftp_feed(session, bytes.as_ptr(), bytes.len(), &mut step) }, 1);
+        assert!((1..=bytes.len()).contains(&(step.consumed as usize)));
+        step
+    }
+
+    pub(crate) fn complete(session: &mut Session, frame: &[u8]) -> i32 {
+        unsafe { tc_sftp_finish(session, frame.as_ptr(), frame.len()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
     use super::test_commands::*;
     use super::test_replies::{EOF, FX_EOF, FX_OK, INVALID, OK, STATUS};
+    use super::test_session::*;
+    use super::{tc_sftp_begin, tc_sftp_commit, tc_sftp_feed, tc_sftp_retire, Session, Step};
 
     const WRONG_VERSION: i32 = -2;
-    const VERSION: i32 = 1;
     const REPLACE: i32 = 2;
     const PAYLOAD: i32 = 6;
 
-    fn begin(session: &mut Session, command: i32) -> u32 {
-        let read_limit = if command == READ { 32_768 } else { 0 };
-        let id = tc_sftp_begin(session, command, read_limit);
-        assert_ne!(id, 0);
-        id
-    }
-
-    fn ready() -> Session {
-        let mut s = Session::default();
-        assert_eq!(tc_sftp_commit(&mut s, 0, 0), 1);
-        assert_eq!(finish(&mut s, &[2, 0, 0, 0, 3]), VERSION);
-        s
-    }
-
     #[test]
     fn reads_and_writes_share_eight_slots_independent_of_both_control_slots() {
-        let mut s = ready();
-        assert_eq!(tc_sftp_begin(&mut s, WRITE, 1), 0);
-        for id in 1..=8 {
-            assert_eq!(begin(&mut s, if id % 2 == 0 { WRITE } else { READ }), id);
+        for committed in [false, true] {
+            let mut s = ready();
+            assert_eq!(tc_sftp_begin(&mut s, WRITE, 1), 0);
+            for id in 1..=8 {
+                let (command, limit) = if id % 2 == 0 { (WRITE, 0) } else { (READ, 32_768) };
+                assert_eq!(tc_sftp_begin(&mut s, command, limit), id);
+                if committed {
+                    assert_eq!(tc_sftp_commit(&mut s, id, 0), 1);
+                }
+            }
+            assert_eq!(tc_sftp_begin(&mut s, READ, 1), 0);
+            assert_eq!(tc_sftp_begin(&mut s, WRITE, 0), 0);
+            assert_ne!(tc_sftp_begin(&mut s, READ_DIRECTORY, 0), 0);
+            assert_ne!(tc_sftp_begin(&mut s, CREATE_DIRECTORY, 0), 0);
+            assert_eq!(tc_sftp_begin(&mut s, STAT, 0), 0);
+            tc_sftp_retire(&mut s, 2);
+            assert_eq!(tc_sftp_commit(&mut s, 2, 0), 0);
+            assert_ne!(tc_sftp_begin(&mut s, READ, 1), 0);
+            assert_eq!(tc_sftp_begin(&mut s, WRITE, 0), 0);
         }
-        assert_eq!(tc_sftp_begin(&mut s, READ, 1), 0);
-        assert_eq!(tc_sftp_begin(&mut s, WRITE, 0), 0);
-        begin(&mut s, READ_DIRECTORY);
-        begin(&mut s, CREATE_DIRECTORY);
-        assert_eq!(tc_sftp_begin(&mut s, STAT, 0), 0);
-        tc_sftp_retire(&mut s, 2);
-        assert_ne!(tc_sftp_begin(&mut s, READ, 1), 0);
     }
 
     #[test]
     fn only_reads_carry_a_limit_and_invalid_data_never_completes_readdir() {
-        let finish = |s: &mut Session, bytes: &[u8]| unsafe {
-            tc_sftp_finish(s, bytes.as_ptr(), bytes.len())
-        };
         let mut s = ready();
         assert_eq!(tc_sftp_begin(&mut s, 0, 0), 0);
         assert_eq!(tc_sftp_begin(&mut s, READ_DIRECTORY, 4), 0);
         assert_eq!(tc_sftp_begin(&mut s, READ, 0), 0);
         assert_eq!(tc_sftp_begin(&mut s, READ, 32769), 0);
-        let directory = begin(&mut s, READ_DIRECTORY);
+        request(&mut s, READ_DIRECTORY, 0, 1);
         let read = tc_sftp_begin(&mut s, READ, 4);
-        assert_eq!((directory, read), (1, 2));
-        assert_eq!(tc_sftp_commit(&mut s, directory, 0), 1);
+        assert_eq!(read, 2);
         let data = b"g\0\0\0\x02\0\0\0\x04data";
-        assert_eq!(finish(&mut s, data), INVALID);
+        assert_eq!(complete(&mut s, data), INVALID);
         assert_eq!(tc_sftp_commit(&mut s, read, 0), 1);
         for invalid in [
             b"g\0\0\0\x02\0\0\0\x05data!".as_slice(),
             b"g\0\0\0\x02\0\0\0\0",
             b"g\0\0\0\x03\0\0\0\x04data",
         ] {
-            assert_eq!(finish(&mut s, invalid), INVALID);
+            assert_eq!(complete(&mut s, invalid), INVALID);
         }
-        assert_eq!(finish(&mut s, data), PAYLOAD);
-        assert_eq!(finish(&mut s, data), INVALID);
+        assert_eq!(complete(&mut s, data), PAYLOAD);
+        assert_eq!(complete(&mut s, data), INVALID);
         // The header fits this READ, so even a bad inner length retires it.
-        let next = tc_sftp_begin(&mut s, READ, 4);
-        assert_eq!(next, 3);
-        assert_eq!(tc_sftp_commit(&mut s, next, 0), 1);
-        assert_eq!(finish(&mut s, b"g\0\0\0\x03\0\0\0\x03data"), INVALID);
-        assert_eq!(finish(&mut s, b"g\0\0\0\x03\0\0\0\x04data"), INVALID);
+        request(&mut s, READ, 4, 3);
+        assert_eq!(complete(&mut s, b"g\0\0\0\x03\0\0\0\x03data"), INVALID);
+        assert_eq!(complete(&mut s, b"g\0\0\0\x03\0\0\0\x04data"), INVALID);
         let mut eof = [0; 17];
         eof[0] = STATUS;
         eof[4] = 1;
         eof[8] = FX_EOF;
-        assert_eq!(finish(&mut s, &eof), EOF);
+        assert_eq!(complete(&mut s, &eof), EOF);
     }
 
     #[test]
     fn impossible_empty_name_header_cannot_refresh_a_directory_request() {
         let mut s = ready();
-        let id = begin(&mut s, READ_DIRECTORY);
-        assert_eq!(tc_sftp_commit(&mut s, id, 0), 1);
-        let mut step = Step::default();
-        // 21 bytes would leave no space for a single nonempty filename.
-        let size = 21_u32.to_be_bytes();
-        assert_eq!(unsafe { tc_sftp_feed(&mut s, size.as_ptr(), size.len(), &mut step) }, 1);
-        assert_eq!(step.id, id); // A STATUS is still possible.
-        assert_eq!(unsafe { tc_sftp_feed(&mut s, &104, 1, &mut step) }, 1);
-        assert_eq!(step.id, 0);
+        request(&mut s, READ_DIRECTORY, 0, 1);
+        // A 21-byte body can hold STATUS but not a single nonempty name.
+        assert_eq!(receive(&mut s, &[0, 0, 0, 21]).id, 1);
+        assert_eq!(receive(&mut s, &[104]).id, 0);
     }
 
     #[test]
     fn version_must_follow_init_and_never_matches_a_numbered_request() {
         let mut session = Session::default();
-        let complete = |s: &mut Session, bytes: &[u8]| unsafe {
-            tc_sftp_finish(s, bytes.as_ptr(), bytes.len())
-        };
         let version = b"\x02\0\0\0\x03\0\0\0\x18posix-rename@openssh.com\0\0\0\x011";
         assert_eq!(complete(&mut session, version), INVALID);
         assert_eq!(tc_sftp_commit(&mut session, 0, 0), 1);
@@ -406,28 +418,18 @@ mod tests {
     #[test]
     fn cancellation_after_the_last_fragment_cannot_retire_the_replacement_read() {
         let mut session = ready();
-        let cancelled = tc_sftp_begin(&mut session, READ, 4);
-        assert_eq!(cancelled, 1);
-        assert_eq!(tc_sftp_commit(&mut session, cancelled, 0), 1);
-        let mut body = *b"g\0\0\0\x01\0\0\0\x04data";
-        let mut step = Step::default();
-        for bytes in [&[0, 0, 0, 13][..], &body] {
-            assert_eq!(unsafe {
-                tc_sftp_feed(&mut session, bytes.as_ptr(), bytes.len(), &mut step)
-            }, 1);
-        }
-        assert_eq!((step.id, step.complete), (cancelled, 1));
-        tc_sftp_retire(&mut session, cancelled);
-        let replacement = tc_sftp_begin(&mut session, READ, 4);
-        assert_eq!(replacement, 2);
-        assert_eq!(tc_sftp_commit(&mut session, replacement, 0), 1);
-        let mut complete = |bytes: &[u8]| unsafe {
-            tc_sftp_finish(&mut session, bytes.as_ptr(), bytes.len())
-        };
-        assert_eq!(complete(&body), INVALID);
-        body[4] = replacement as u8;
-        assert_eq!(complete(&body), PAYLOAD);
-        assert_eq!(complete(&body), INVALID);
+        request(&mut session, READ, 4, 1);
+        let body = b"g\0\0\0\x01\0\0\0\x04data";
+        receive(&mut session, &[0, 0, 0, 13]);
+        receive(&mut session, &body[..12]);
+        let step = receive(&mut session, &body[12..]);
+        assert_eq!((step.id, step.complete), (1, 1));
+        tc_sftp_retire(&mut session, 1);
+        request(&mut session, READ, 4, 2);
+        assert_eq!(complete(&mut session, body), INVALID);
+        let replacement = b"g\0\0\0\x02\0\0\0\x04data";
+        assert_eq!(complete(&mut session, replacement), PAYLOAD);
+        assert_eq!(complete(&mut session, replacement), INVALID);
     }
 
     #[test]
@@ -440,10 +442,10 @@ mod tests {
         assert_eq!(names.len(), 32_778);
         check_splits([&data, &names], 32_768);
         check_splits([&names, &data], 32_768);
-        check_splits([
-            b"g\0\0\0\x02\0\0\0\x04data",
-            b"h\0\0\0\x01\0\0\0\x01\0\0\0\x01z\0\0\0\0\0\0\0\0",
-        ], 4);
+        let data = b"g\0\0\0\x02\0\0\0\x04data";
+        let names = b"h\0\0\0\x01\0\0\0\x01\0\0\0\x01z\0\0\0\0\0\0\0\0";
+        check_splits([data, names], 4);
+        check_splits([names, data], 4);
     }
 
     fn check_splits(replies: [&[u8]; 2], limit: u16) {
@@ -455,27 +457,24 @@ mod tests {
         let mut body = Vec::new();
         for split in 0..=frames.len() {
             let mut session = ready();
-            for (command, limit, id) in [(READ_DIRECTORY, 0, 1), (READ, limit, 2)] {
-                assert_eq!(tc_sftp_begin(&mut session, command, limit), id);
-                assert_eq!(tc_sftp_commit(&mut session, id, 0), 1);
-            }
+            request(&mut session, READ_DIRECTORY, 0, 1);
+            request(&mut session, READ, limit, 2);
             let mut completed = 0;
             for mut bytes in [&frames[..split], &frames[split..]] {
                 while !bytes.is_empty() {
-                    let mut step = Step::default();
-                    assert_eq!(unsafe {
-                        tc_sftp_feed(&mut session, bytes.as_ptr(), bytes.len(), &mut step)
-                    }, 1);
+                    let step = receive(&mut session, bytes);
                     let (part, rest) = bytes.split_at(step.consumed as usize);
+                    let expected = replies[completed];
                     if step.size != 0 {
+                        assert_eq!(step.size as usize, expected.len());
+                        let id = u32::from_be_bytes(expected[1..5].try_into().unwrap());
+                        assert_eq!(step.id, id, "split {split}");
                         assert_eq!(step.offset as usize, body.len());
                         body.extend_from_slice(part);
                     }
                     if step.complete != 0 {
-                        let expected = replies[completed];
-                        assert_eq!(step.id, u32::from(expected[4]), "split {split}");
                         assert!(body == expected, "wrong body at split {split}");
-                        let result = unsafe { tc_sftp_finish(&mut session, body.as_ptr(), body.len()) };
+                        let result = complete(&mut session, &body);
                         assert_eq!(result, PAYLOAD, "split {split}");
                         completed += 1;
                         body.clear();
@@ -491,18 +490,18 @@ mod tests {
     fn one_byte_fragments_and_coalesced_frames_preserve_ids_and_offsets() {
         let mut s = ready();
         let mut stream = Vec::new();
-        for _ in 0..2 {
-            let id = begin(&mut s, READ);
-            assert_eq!(tc_sftp_commit(&mut s, id, 0), 1);
-            stream.extend_from_slice(&[0, 0, 0, 10, 103, 0, 0, 0, id as u8, 0, 0, 0, 1, 42]);
+        for id in 1..=2 {
+            request(&mut s, READ, 32_768, id);
+            stream.extend_from_slice(&[0, 0, 0, 10, 103]);
+            stream.extend_from_slice(&id.to_be_bytes());
+            stream.extend_from_slice(&[0, 0, 0, 1, 42]);
         }
         let mut body = [0; 10];
         let mut count = 0;
         let mut remaining = &stream[..];
         while !remaining.is_empty() {
-            let mut step = Step::default();
             let n = if count == 0 { 1 } else { remaining.len() };
-            assert!(feed(&mut s, &remaining[..n], &mut step));
+            let step = receive(&mut s, &remaining[..n]);
             let used = step.consumed as usize;
             if step.size != 0 {
                 let start = step.offset as usize;
@@ -511,7 +510,7 @@ mod tests {
             if step.complete != 0 {
                 count += 1;
                 assert_eq!(step.id, count);
-                assert_eq!(finish(&mut s, &body), PAYLOAD);
+                assert_eq!(complete(&mut s, &body), PAYLOAD);
             }
             remaining = &remaining[used..];
         }
@@ -519,73 +518,93 @@ mod tests {
     }
 
     #[test]
+    fn third_id_byte_distinguishes_reads_with_the_same_low_byte() {
+        let mut s = ready();
+        request(&mut s, READ, 1, 1);
+        for id in 2..=256 {
+            assert_eq!(tc_sftp_begin(&mut s, READ, 1), id);
+            tc_sftp_retire(&mut s, id);
+        }
+        request(&mut s, READ, 1, 257);
+
+        let high = [103, 0, 0, 1, 1, 0, 0, 0, 1, 42];
+        assert_eq!(receive(&mut s, &[0, 0, 0, 10]).id, 0);
+        assert_eq!(receive(&mut s, &high[..3]).id, 0);
+        let prefix = receive(&mut s, &high[3..4]);
+        assert_eq!((prefix.id, prefix.offset, prefix.complete), (257, 3, 0));
+        let end = receive(&mut s, &high[4..]);
+        assert_eq!((end.id, end.offset, end.complete), (257, 4, 1));
+        assert_eq!(complete(&mut s, &high), PAYLOAD);
+        assert_eq!(complete(&mut s, &high), INVALID);
+
+        let low = [103, 0, 0, 0, 1, 0, 0, 0, 1, 43];
+        assert_eq!(receive(&mut s, &[0, 0, 0, 10]).id, 1);
+        let end = receive(&mut s, &low);
+        assert_eq!((end.id, end.complete), (1, 1));
+        assert_eq!(complete(&mut s, &low), PAYLOAD);
+        assert_eq!(complete(&mut s, &low), INVALID);
+    }
+
+    #[test]
     fn matches_reordered_replies_once_and_checks_eof_by_operation() {
         let mut s = ready();
-        let read = begin(&mut s, READ);
-        let mkdir = begin(&mut s, CREATE_DIRECTORY);
-        assert_eq!((read, mkdir), (1, 2));
-        assert_eq!(tc_sftp_commit(&mut s, read, 0), 1);
-        assert_eq!(tc_sftp_commit(&mut s, mkdir, 0), 1);
+        request(&mut s, READ, 32_768, 1);
+        request(&mut s, CREATE_DIRECTORY, 0, 2);
         let mut status = [0; 17];
         status[0] = STATUS;
         status[4] = 2;
         status[8] = FX_OK;
-        assert_eq!(finish(&mut s, &status), OK);
-        assert_eq!(finish(&mut s, &status), INVALID);
+        assert_eq!(complete(&mut s, &status), OK);
+        assert_eq!(complete(&mut s, &status), INVALID);
         status[4] = 1;
         status[8] = FX_EOF;
-        assert_eq!(finish(&mut s, &status), EOF);
+        assert_eq!(complete(&mut s, &status), EOF);
     }
 
     #[test]
     fn fragmented_header_progress_belongs_only_to_an_eligible_request() {
         let mut s = ready();
-        let first = begin(&mut s, CREATE_DIRECTORY);
-        let second = begin(&mut s, CREATE_DIRECTORY);
-        tc_sftp_commit(&mut s, first, 0);
-        let mut step = Step::default();
-        for byte in [0, 0, 0, 17, STATUS, 0, 0, 0, 1] {
-            assert!(feed(&mut s, &[byte], &mut step));
-            assert_eq!(step.id, first);
-            tc_sftp_commit(&mut s, second, 1);
+        request(&mut s, CREATE_DIRECTORY, 0, 1);
+        let second = tc_sftp_begin(&mut s, CREATE_DIRECTORY, 0);
+        assert_eq!(second, 2);
+        assert_eq!(receive(&mut s, &[0]).id, 1);
+        assert_eq!(tc_sftp_commit(&mut s, second, 1), 1);
+        // Repeating the commitment cannot move it back to this frame's start.
+        assert_eq!(tc_sftp_commit(&mut s, second, 0), 0);
+        for byte in [0, 0, 17, STATUS, 0, 0, 0, 1] {
+            assert_eq!(receive(&mut s, &[byte]).id, 1);
         }
-        assert!(feed(&mut s, &[0; 12], &mut step));
+        let step = receive(&mut s, &[0; 12]);
+        assert_eq!((step.id, step.complete), (1, 1));
         // Both IDs are still pending until the caller completes the first reply.
-        assert!(feed(&mut s, &[0], &mut step));
-        assert_eq!(step.id, 0);
+        assert_eq!(receive(&mut s, &[0]).id, 0);
     }
 
     #[test]
-    fn reply_length_excludes_read_before_the_type_arrives() {
-        for (size, unique) in [(32777_u32, false), (32778, true), (57789, true)] {
-            let mut s = ready();
-            let read = begin(&mut s, READ);
-            let list = begin(&mut s, READ_DIRECTORY);
-            tc_sftp_commit(&mut s, read, 0);
-            tc_sftp_commit(&mut s, list, 0);
-            let mut step = Step::default();
-            assert!(feed(&mut s, &size.to_be_bytes(), &mut step));
-            assert_eq!(step.id, if unique { list } else { 0 });
-        }
+    fn partial_id_must_match_even_when_only_one_request_is_pending() {
+        let mut s = ready();
+        request(&mut s, READ, 4, 1);
+        assert_eq!(receive(&mut s, &[0, 0, 0, 13]).id, 1);
+        assert_eq!(receive(&mut s, &[103, 0, 0]).id, 1);
+        assert_eq!(receive(&mut s, &[1]).id, 0);
     }
 
     #[test]
     fn length_bounds_identify_short_data_and_large_directory_before_type() {
         for (prefix, expected_id) in [
             (&[0, 0, 0, 13][..], 1),
+            (&[0, 0, 128, 9][..], 0), // 32,777 bytes, either reply possible.
+            (&[0, 0, 128, 10][..], 2),
+            (&[0, 0, 225, 189][..], 2),
             (&[0, 1][..], 2),
             (&[0, 1, 86][..], 2),
             (&[0, 0, 0, 17][..], 0),
             (&[0, 0, 0, 9][..], 0),
         ] {
             let mut s = ready();
-            for command in [READ, READ_DIRECTORY] {
-                let id = begin(&mut s, command);
-                tc_sftp_commit(&mut s, id, 0);
-            }
-            let mut step = Step::default();
-            assert!(feed(&mut s, prefix, &mut step));
-            assert_eq!(step.id, expected_id);
+            request(&mut s, READ, 32_768, 1);
+            request(&mut s, READ_DIRECTORY, 0, 2);
+            assert_eq!(receive(&mut s, prefix).id, expected_id);
         }
     }
 
@@ -594,15 +613,42 @@ mod tests {
         for (command, limit) in [(READ, 4), (WRITE, 0)] {
             for (size, expected_id) in [(4096_u32, 0), (4097, 2), (8489, 2)] {
                 let mut s = ready();
-                let file = tc_sftp_begin(&mut s, command, limit);
-                let list = begin(&mut s, READ_DIRECTORY);
-                assert_eq!(tc_sftp_commit(&mut s, file, 0), 1);
-                assert_eq!(tc_sftp_commit(&mut s, list, 0), 1);
-                let mut step = Step::default();
-                let prefix = size.to_be_bytes();
-                assert_eq!(unsafe { tc_sftp_feed(&mut s, prefix.as_ptr(), prefix.len(), &mut step) }, 1);
-                assert_eq!(step.id, expected_id);
+                request(&mut s, command, limit, 1);
+                request(&mut s, READ_DIRECTORY, 0, 2);
+                assert_eq!(receive(&mut s, &size.to_be_bytes()).id, expected_id);
             }
+        }
+    }
+
+    #[test]
+    fn oversized_headers_leave_the_matching_request_available_at_its_limit() {
+        let mut s = ready();
+        request(&mut s, OPEN_READ, 0, 1);
+        // HANDLE containing a 257-byte string, then exactly 256 bytes.
+        let mut handle = vec![102, 0, 0, 0, 1, 0, 0, 1, 1];
+        handle.resize(266, b'h');
+        assert_eq!(complete(&mut s, &handle), INVALID);
+        handle.pop();
+        handle[8] = 0;
+        assert_eq!(complete(&mut s, &handle), 5);
+
+        request(&mut s, WRITE, 0, 2);
+        // STATUS with an empty message and a language tag filling the rest.
+        let mut status = vec![101, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 240];
+        status.resize(4097, b'a');
+        assert_eq!(complete(&mut s, &status), INVALID);
+        status.pop();
+        status[16] = 239;
+        assert_eq!(complete(&mut s, &status), OK);
+    }
+
+    #[test]
+    fn frame_prefix_accepts_at_most_256_kib() {
+        for (prefix, result) in [([0, 4, 0, 0], 1), ([0, 4, 0, 1], 0)] {
+            let mut s = ready();
+            request(&mut s, READ_DIRECTORY, 0, 1);
+            let mut step = Step::default();
+            assert_eq!(unsafe { tc_sftp_feed(&mut s, prefix.as_ptr(), 4, &mut step) }, result);
         }
     }
 
@@ -610,12 +656,9 @@ mod tests {
     fn read_progress_excludes_impossible_attribute_lengths() {
         for size in 10u32..=21 {
             let mut s = ready();
-            for command in [READ, STAT] {
-                let id = begin(&mut s, command);
-                tc_sftp_commit(&mut s, id, 0);
-            }
-            let mut step = Step::default();
-            assert!(feed(&mut s, &size.to_be_bytes(), &mut step));
+            request(&mut s, READ, 32_768, 1);
+            request(&mut s, STAT, 0, 2);
+            let step = receive(&mut s, &size.to_be_bytes());
             let unique = matches!(size, 10..=12 | 14..=16);
             assert_eq!(step.id, u32::from(unique), "size {size}");
         }
@@ -623,49 +666,38 @@ mod tests {
 
     #[test]
     fn minimal_attrs_length_excludes_empty_data_and_name() {
-        for command in [READ, READ_DIRECTORY] {
+        for (command, limit) in [(READ, 32_768), (READ_DIRECTORY, 0)] {
             let mut s = ready();
-            let other = begin(&mut s, command);
-            let stat = begin(&mut s, STAT);
-            tc_sftp_commit(&mut s, other, 0);
-            tc_sftp_commit(&mut s, stat, 0);
-            let mut step = Step::default();
-            assert!(feed(&mut s, &9u32.to_be_bytes(), &mut step));
-            assert_eq!(step.id, stat, "command {command}");
+            request(&mut s, command, limit, 1);
+            request(&mut s, STAT, 0, 2);
+            assert_eq!(receive(&mut s, &9u32.to_be_bytes()).id, 2, "command {command}");
         }
     }
 
     #[test]
     fn response_kind_distinguishes_read_from_stat_before_the_id_arrives() {
         let mut s = ready();
-        let read = begin(&mut s, READ);
-        let stat = begin(&mut s, STAT);
-        tc_sftp_commit(&mut s, read, 0);
-        tc_sftp_commit(&mut s, stat, 0);
-        let mut step = Step::default();
-        assert!(feed(&mut s, &[0, 0, 0, 13], &mut step));
-        assert_eq!(step.id, 0);
-        assert!(feed(&mut s, &[103], &mut step));
-        assert_eq!(step.id, read);
-        assert!(feed(
-            &mut s,
-            &[0, 0, 0, 1, 0, 0, 0, 4, 1, 2, 3, 4],
-            &mut step
-        ));
-        assert_eq!(step.complete, 1);
-        assert!(feed(&mut s, &[0, 0, 0, 17], &mut step));
-        assert!(feed(&mut s, &[STATUS], &mut step));
-        assert_eq!(step.id, 0);
+        request(&mut s, READ, 32_768, 1);
+        request(&mut s, STAT, 0, 2);
+        assert_eq!(receive(&mut s, &[0, 0, 0, 13]).id, 0);
+        assert_eq!(receive(&mut s, &[103]).id, 1);
+        let step = receive(&mut s, &[0, 0, 0, 1, 0, 0, 0, 4, 1, 2, 3, 4]);
+        assert_eq!((step.id, step.complete), (1, 1));
+        receive(&mut s, &[0, 0, 0, 17]);
+        assert_eq!(receive(&mut s, &[STATUS]).id, 0);
     }
 
     #[test]
     fn first_prefix_byte_precedes_commit_even_if_reply_header_arrives_later() {
         let mut s = ready();
-        let id = begin(&mut s, READ);
-        let mut step = Step::default();
-        assert!(feed(&mut s, &[0], &mut step));
+        let id = tc_sftp_begin(&mut s, READ, 4);
+        assert_eq!(id, 1);
+        assert_eq!(receive(&mut s, &[0]).id, 0);
         assert_eq!(tc_sftp_commit(&mut s, id, 1), 1);
-        assert!(feed(&mut s, &[0, 0, 9], &mut step));
-        assert!(!feed(&mut s, &[103, 0, 0, 0, 1], &mut step));
+        assert_eq!(receive(&mut s, &[0, 0, 13]).id, 0);
+        let data = b"g\0\0\0\x01\0\0\0\x04data";
+        let mut step = Step::default();
+        assert_eq!(unsafe { tc_sftp_feed(&mut s, data.as_ptr(), data.len(), &mut step) }, 0);
+        assert_eq!(complete(&mut s, data), INVALID);
     }
 }
