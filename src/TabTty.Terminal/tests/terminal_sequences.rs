@@ -2227,6 +2227,40 @@ fn extending_a_glyph_after_an_identical_redraw_across_a_wrap_keeps_the_visible_i
 }
 
 #[test]
+fn deleting_an_inserted_gap_rejoins_only_consecutive_original_tab_columns() {
+    for remove_tab_column in [false, true] {
+        let mut session = Session::all(12, 4);
+        session.receive(0, b"A\tB", "A\tB");
+        let row = session.first_row_identity().0;
+        let original = snapshot_row_ids::<9>(&session.display, 0);
+        session.receive(0, b"\x1b[4G\x1b[@", "!![[CHA:4]]!!!![[ICH]]!!");
+        let shifted = snapshot_row_ids::<10>(&session.display, 0);
+        assert_eq!(shifted[..3], original[..3]);
+        assert_eq!(shifted[3], 0);
+        assert_eq!(shifted[4..], original[3..]);
+
+        if remove_tab_column {
+            session.receive(0, b"\x1b[2P", "!![[DCH:2]]!!");
+        } else {
+            session.receive(0, b"\x1b[P", "!![[DCH]]!!");
+        }
+        session.display.resize_widths_without_output(&[4, 12], 4);
+        assert_eq!(session.first_row_identity().0, row);
+        if remove_tab_column {
+            assert_eq!(session.first_row(), "A      B");
+            let surviving = snapshot_row_ids::<8>(&session.display, 0);
+            assert_eq!(surviving[..3], original[..3]);
+            assert_eq!(surviving[3..], original[4..]);
+            session.stop("A      B");
+        } else {
+            assert_eq!(session.first_row(), "A       B");
+            assert_eq!(snapshot_row_ids::<9>(&session.display, 0), original);
+            session.stop("A\tB");
+        }
+    }
+}
+
+#[test]
 fn snapshot_element_ids_follow_tabs_and_marks_until_they_are_erased() {
     let display = Handle::create(12, 6, 100, 0, false);
     let ids = || {

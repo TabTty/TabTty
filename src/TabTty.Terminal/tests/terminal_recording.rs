@@ -417,6 +417,17 @@ fn a_tab_after_a_full_terminal_effect_refuses_the_entire_body() {
 }
 
 #[test]
+fn marks_inside_and_at_the_end_of_a_wrapped_tab_keep_their_columns_after_erasure() {
+    for erase in [false, true] {
+        let s = Session::grid(12, 4);
+        s.receive("A\t\u{feff}B\x1b[5G\u{feff}".as_bytes(), "");
+        s.resize(4, 4, "");
+        if erase { s.receive(b"\x1b[2;3H\x1b[X", ""); }
+        s.stop(if erase { "A   \u{feff}    \u{feff}B" } else { "A\t\u{feff}\u{feff}B" });
+    }
+}
+
+#[test]
 fn wrapped_tab_keeps_its_interior_marks_when_complete_or_partially_erased() {
     for erase in [false, true] {
         let s = Session::grid(16, 6);

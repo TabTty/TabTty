@@ -525,6 +525,14 @@ fn through_end<T>(rows: impl Iterator<Item = T>, mut soft: impl FnMut(&T) -> boo
     rows.take_while(move |row| std::mem::replace(&mut continues, soft(row)))
 }
 
+// A boundary in the original expansion, independent of the current row.
+// The exclusive end can also carry a format mark.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TabPosition {
+    origin: u64,
+    offset: u16,
+}
+
 // A tab may occupy several soft-wrapped rows. Its fragments remember where
 // they started in the original expansion so later reflow can join them again.
 #[derive(Clone, Copy)]
@@ -555,13 +563,25 @@ impl TabSpan {
         }
     }
 
-    fn original_columns(self) -> Range<usize> {
-        let start = usize::from(self.start.saturating_sub(self.offset));
-        start..usize::from(self.start).saturating_add(usize::from(self.width)).saturating_sub(usize::from(self.offset))
+    fn position(self, column: u16) -> TabPosition {
+        debug_assert!((self.start..=self.end).contains(&column));
+        TabPosition { origin: self.origin, offset: self.offset + (column - self.start) }
+    }
+
+    fn start_position(self) -> TabPosition { self.position(self.start) }
+    fn end_position(self) -> TabPosition { self.position(self.end) }
+
+    fn original_end(self) -> usize {
+        usize::from(self.end) + usize::from(self.width - self.end_position().offset)
+    }
+
+    fn fragment(self, start: u16, end: u16) -> Self {
+        debug_assert!(start < end && end <= self.end);
+        Self { start, end, offset: self.position(start).offset, ..self }
     }
 
     fn intact(self) -> bool {
-        self.offset == 0 && self.end - self.start == self.width
+        self.offset == 0 && self.end_position().offset == self.width
     }
 
     fn displays_spaces(self) -> bool {
@@ -608,8 +628,7 @@ impl TabSpan {
     }
 
     fn joins(self, next: Self) -> bool {
-        self.origin == next.origin && self.end == next.start
-            && self.offset + self.end - self.start == next.offset
+        self.end == next.start && self.end_position() == next.start_position()
     }
 
 }
@@ -704,7 +723,7 @@ impl Row {
             row.cells.iter().enumerate().filter(|(_, cell)| cell.width > 0)
                 .map(|(col, cell)| (col, cell.width, cell.revision))
         }
-        let tab = |t: &TabSpan| (t.origin, t.start, t.end, t.offset, t.width);
+        let tab = |t: &TabSpan| (t.start_position(), t.start, t.end, t.width);
         let mark = |m: &FormatView| (m.column, m.scalar);
         self.soft == other.soft && (!self.soft || self.recording_end(true) == other.recording_end(true))
             && graphics(self).eq(graphics(other))
@@ -1033,12 +1052,8 @@ impl Row {
         let mut right = self.tabs[after - 1];
         left.discard_clipped_suffix();
         right.discard_clipped_suffix();
-        let left = (left.start < start).then(|| TabSpan { end: start, ..left });
-        let right = (end < right.end).then(|| TabSpan {
-            start: end,
-            offset: right.offset + end - right.start,
-            ..right
-        });
+        let left = (left.start < start).then(|| left.fragment(left.start, start));
+        let right = (end < right.end).then(|| right.fragment(end, right.end));
         // Count only the removed spans and their at most two surviving edges.
         let edges = left.into_iter().chain(right);
         self.displayed_tabs += edges.clone().filter(|tab| tab.displays_spaces()).count() as u16;
@@ -1355,7 +1370,7 @@ impl Row {
             let tail = i + self.cells[i].width as usize;
             let clipped_tab = (self.cells[i].width == 2
                 || self.tabs.last().map_or(false, |tab| glyph.start >= usize::from(tab.end)
-                    && i + 1 == tab.original_columns().end))
+                    && i + 1 == tab.original_end()))
                 && self.replaced_tab_cell_retains_projection(i)
                 && self.tabs.last().map_or(false, |tab| usize::from(tab.start) < start && usize::from(tab.end) <= i);
             let outside_tab = self.cells[i].width == 2 && !self.cells[i].blank.replaced_tab_slot() && self.tabs.last().map_or(false, |tab|
@@ -1608,7 +1623,7 @@ impl Row {
         if insert && first > 0 && self.tabs[first - 1].end > start {
             let tab = &mut self.tabs[first - 1];
             tab.discard_clipped_suffix();
-            let right = TabSpan { start, offset: tab.offset + start - tab.start, ..*tab };
+            let right = tab.fragment(start, tab.end);
             tab.end = start;
             self.tabs.insert(first, right);
         } else if !insert {
@@ -1676,9 +1691,7 @@ impl Row {
             .filter(|(_, cell)| cell.width != 0).map(|(column, _)| column);
         self.tabs.splice(index..index, occupied.chain([end]).filter_map(|stop| {
             let from = std::mem::replace(&mut next_blank, stop + 1);
-            (from < stop).then(|| TabSpan {
-                start: from as u16, end: stop as u16, offset: (from - start) as u16, ..tab
-            })
+            (from < stop).then(|| tab.fragment(from as u16, stop as u16))
         }));
         if self.tabs.len() == span_count {
             return erased;
@@ -1707,7 +1720,7 @@ impl Row {
     }
 
     fn append_tab_column(&mut self, source: TabSpan, column: usize, target: usize) {
-        let offset = column as u16 - source.start + source.offset;
+        let offset = source.position(column as u16).offset;
         let target = target as u16;
         // A split tab has already exposed its spaces. Rejoining the fragments
         // restores TAB for recording without shortening the displayed text.
@@ -3999,16 +4012,16 @@ impl Model {
 
     // Validate every remaining column before consuming any part outside the
     // selected rows. An erased column leaves the unselected fragments pending.
-    fn intact_tab_suffix_end(&self, mut next: usize, origin: u64, mut offset: u16) -> Option<usize> {
+    fn intact_tab_suffix_end(&self, mut next: usize, mut position: TabPosition) -> Option<usize> {
         while next < self.history.len() + self.screen.len() {
             let row = self.normal_row(next);
             let tab = row.tabs.first()?;
-            if tab.origin != origin || tab.offset != offset || tab.start != 0 || tab.terminal_flags & CellView::UNWRITTEN == 0 {
+            if tab.start != 0 || tab.start_position() != position || tab.terminal_flags & CellView::UNWRITTEN == 0 {
                 return None;
             }
-            offset += tab.end;
+            position = tab.end_position();
             next += 1;
-            if offset == tab.width { return Some(next); }
+            if position.offset == tab.width { return Some(next); }
             if !row.soft || usize::from(tab.end) != self.columns { break; }
         }
         None
@@ -4031,8 +4044,8 @@ impl Model {
     }
 
     fn collect_intact_tab_suffix(&mut self, next: usize, retiring: bool) {
-        if let Some((line, tab)) = self.terminal_log.pending_tab_suffix() {
-            if let Some(end) = self.intact_tab_suffix_end(next, tab.origin, tab.columns) {
+        if let Some((line, position)) = self.terminal_log.pending_tab_suffix() {
+            if let Some(end) = self.intact_tab_suffix_end(next, position) {
                 for index in next..end {
                     self.collect_tab_fragment(index, self.normal_row(index).tabs[0], line, retiring);
                 }
@@ -4044,23 +4057,22 @@ impl Model {
     }
 
     fn collect_tab_before_margin(&mut self, start: usize, line: i64) {
-        let first = match self.normal_row(start).tabs.first() {
-            Some(tab) if tab.offset != 0 && tab.start == 0 => *tab,
+        let mut position = match self.normal_row(start).tabs.first() {
+            Some(tab) if tab.offset != 0 && tab.start == 0 => tab.start_position(),
             _ => return,
         };
-        if self.intact_tab_suffix_end(start, first.origin, first.offset).is_none() { return; }
+        if self.intact_tab_suffix_end(start, position).is_none() { return; }
         let mut head = start;
-        let mut offset = first.offset;
-        while offset != 0 {
+        while position.offset != 0 {
             if head == 0 { return; }
             head -= 1;
             let row = self.normal_row(head);
             let tab = match row.tabs.last() { Some(tab) => tab, None => return };
-            if !row.soft || usize::from(tab.end) != self.columns || tab.origin != first.origin ||
-                tab.terminal_flags & CellView::UNWRITTEN == 0 || tab.offset + (tab.end - tab.start) != offset {
+            if !row.soft || usize::from(tab.end) != self.columns || tab.end_position() != position ||
+                tab.terminal_flags & CellView::UNWRITTEN == 0 {
                 return;
             }
-            offset = tab.offset;
+            position = tab.start_position();
         }
         for index in head..start {
             self.collect_tab_fragment(index, *self.normal_row(index).tabs.last().unwrap(), line, true);
@@ -5453,7 +5465,7 @@ impl Model {
             let id = if glyph != 0 { glyph }
                 else if let Some(tab) = tabs.peek().filter(|tab| usize::from(tab.start) <= column) {
                     row.annotations.as_ref().and_then(|data| data.alternate_tab_ids.get(column)).copied()
-                        .unwrap_or_else(|| tab.origin + u64::from(tab.offset) + (column - usize::from(tab.start)) as u64)
+                        .unwrap_or_else(|| tab.origin + u64::from(tab.position(column as u16).offset))
                 } else { 0 };
             emit(i, id);
         }

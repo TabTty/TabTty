@@ -1,9 +1,8 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct PendingTerminalTab {
-    pub(super) origin: u64,
-    pub(super) columns: u16,
+struct PendingTerminalTab {
+    next: TabPosition,
     marks: usize,
 }
 
@@ -113,10 +112,10 @@ impl TerminalLog {
         &mut self.state.spacing
     }
 
-    pub(super) fn pending_tab_suffix(&self) -> Option<(i64, PendingTerminalTab)> {
+    pub(super) fn pending_tab_suffix(&self) -> Option<(i64, TabPosition)> {
         let spacing = &self.state.spacing;
         if spacing.gap != 0 || spacing.exposed != 0 { return None; }
-        Some((spacing.line?, self.state.pending_tab?))
+        Some((spacing.line?, self.state.pending_tab?.next))
     }
 
     pub(super) fn line_feed(&mut self, previous_cr: bool) {
@@ -158,7 +157,7 @@ impl TerminalLog {
 
     fn resolve_terminal_tab(&mut self, intact: bool) {
         let tab = match self.state.pending_tab.take() { Some(tab) => tab, None => return };
-        let width = usize::from(tab.columns);
+        let width = usize::from(tab.next.offset);
         let units = if intact { 1 } else { width };
         if units * 2 > TERMINAL_EFFECT_LIMIT - self.bytes.len() {
             self.refuse();
@@ -188,15 +187,14 @@ impl TerminalLog {
         }
     }
 
-    fn terminal_mark(&mut self, span: Option<TabSpan>, column: usize) {
+    fn terminal_mark(&mut self, position: Option<TabPosition>) {
         if let Some(pending) = &mut self.state.pending_tab {
-            if span.map_or(false, |tab| tab.origin == pending.origin &&
-                usize::from(pending.columns) == usize::from(tab.offset) + column - usize::from(tab.start)) {
+            if position == Some(pending.next) {
                 if self.bytes.len() + 2 > TERMINAL_EFFECT_LIMIT {
                     self.state.pending_tab = None;
                     self.refuse();
                 } else {
-                    self.bytes.extend_from_slice(&pending.columns.to_le_bytes());
+                    self.bytes.extend_from_slice(&pending.next.offset.to_le_bytes());
                     pending.marks += 1;
                 }
                 return;
@@ -206,16 +204,16 @@ impl TerminalLog {
     }
 
     fn terminal_tab(&mut self, tab: TabSpan) {
-        let width = tab.end - tab.start;
-        let continues = self.state.pending_tab.map_or(false, |p| p.origin == tab.origin && p.columns == tab.offset);
+        let start = tab.start_position();
+        let continues = self.state.pending_tab.is_some_and(|p| p.next == start);
         if !continues { self.finish_terminal_tab(); }
         if self.refused { return; }
-        if tab.offset == 0 || continues {
-            let pending = self.state.pending_tab.get_or_insert(PendingTerminalTab { origin: tab.origin, columns: 0, marks: 0 });
-            pending.columns += width;
-            if pending.columns == tab.width { self.resolve_terminal_tab(true); }
+        if start.offset == 0 || continues {
+            let pending = self.state.pending_tab.get_or_insert(PendingTerminalTab { next: start, marks: 0 });
+            pending.next = tab.end_position();
+            if pending.next.offset == tab.width { self.resolve_terminal_tab(true); }
         } else {
-            for _ in 0..width { self.write(b" \0"); }
+            for _ in tab.start..tab.end { self.write(b" \0"); }
         }
     }
 }
@@ -426,10 +424,10 @@ impl TerminalLog {
             CaptureItem::Blank { exposed } => {
                 if self.has_pending_spacing() { self.state.spacing.add_blank(exposed); }
             }
-            CaptureItem::Format { tab, column, anchors_exposed } => {
+            CaptureItem::Format { position, anchors_exposed } => {
                 if !anchors_exposed { self.state.spacing.exposed = 0; }
                 self.start_body(line);
-                self.terminal_mark(tab, column);
+                self.terminal_mark(position);
             }
             CaptureItem::Tab(tab) => {
                 self.start_body(line);
@@ -445,7 +443,7 @@ impl TerminalLog {
 
 enum CaptureItem<'a> {
     Blank { exposed: bool },
-    Format { tab: Option<TabSpan>, column: usize, anchors_exposed: bool },
+    Format { position: Option<TabPosition>, anchors_exposed: bool },
     Tab(TabSpan),
     Glyph(&'a [u16]),
 }
@@ -479,7 +477,8 @@ impl Row {
                         let span = tab.or_else(|| tab_index.checked_sub(1)
                             .and_then(|i| self.tabs.get(i)).copied()
                             .filter(|prior| usize::from(prior.end) == at));
-                        visit(CaptureItem::Format { tab: span, column: at, anchors_exposed: flags & ANCHORS_EXPOSED_PADDING != 0 });
+                        let position = span.map(|tab| tab.position(at as u16));
+                        visit(CaptureItem::Format { position, anchors_exposed: flags & ANCHORS_EXPOSED_PADDING != 0 });
                     }
                 }
                 mark_index += 1;
@@ -495,8 +494,7 @@ impl Row {
                     tab_index += 1;
                 }
                 if eligible && submit {
-                    let offset = tab.offset + (at as u16 - tab.start);
-                    visit(CaptureItem::Tab(TabSpan { start: at as u16, end: column as u16, offset, ..tab }));
+                    visit(CaptureItem::Tab(tab.fragment(at as u16, column as u16)));
                 }
                 continue;
             }
