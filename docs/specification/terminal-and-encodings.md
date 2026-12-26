@@ -551,8 +551,9 @@ matching B each highlight only the B cell. Its zero-based display column is 1
 and its UTF-16 start offset in the captured row text is 2.
 
 Show that row in two panes. Search for B without using Next or Previous.
-Once the count reaches one, send CR, EL 2 and the same text in a single
-update. The count stays at one and both panes still highlight only B.
+Once both panes highlight B in yellow and the count reaches one, send CR,
+EL 2 and the same text in a single update. The count stays at one and both
+panes still highlight only B.
 Close search and repeat the rewrite while a highlight rule matching B is
 being evaluated. Its result must highlight only B in both panes.
 

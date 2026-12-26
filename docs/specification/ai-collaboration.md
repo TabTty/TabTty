@@ -318,9 +318,13 @@ keeps a shared live screen independent of which human pane happens to be focused
 Read the completed matches for the requested rows from the tab's shared
 highlight cache. An AI read alone never schedules an evaluation. If one pane
 still shows a completed live `ERROR` line, a request for that line can return
-`current` while another pane has focus in history. After the last pane leaves
-the line and releases its result, the same request returns the text immediately
-with `pending`. A completed evaluation with zero matches is current. If a
+`current` while another pane has focus in history. A result from
+[highlight prefetch](resources-and-validation.md#scheduling-and-immutable-results)
+also counts as current for an authorized live-screen read, even when the row
+is outside every pane's viewport. This leaves the authorized region unchanged.
+After a line leaves every pane's visible and prefetch ranges, return its
+text immediately with `pending`. A completed evaluation with zero matches
+is current. A skipped or limited evaluation remains pending. If a
 requested region includes an unevaluated row, mark the response pending and
 allow valid highlights from its other rows within the response budget.
 

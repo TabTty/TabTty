@@ -402,9 +402,9 @@ Use the terminal context menu and keyboard shortcuts for copy, paste and literal
 search. Search covers normal retained output. To select text while the host
 receives mouse input, right-click the tab and choose **Use the mouse in TabTty**.
 To return mouse input to the host, use the tab or terminal context menu.
-Named highlight sets style only regex
-matches, with earlier rules taking precedence. A timed-out rule is suspended for
-that tab and can be resumed explicitly.
+Named highlight sets style only regex matches, with earlier rules taking
+precedence. If a rule times out while evaluating visible lines, TabTty suspends
+it for that tab. You can resume it explicitly.
 
 ## AI collaboration
 

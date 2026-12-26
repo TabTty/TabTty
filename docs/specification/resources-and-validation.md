@@ -46,7 +46,7 @@ while claiming a healthy connection. Log file preparation or a selected format's
 first payload write failure fails the connection. A write failure after that
 format's first successful payload stops the recording group and keeps the
 connection usable. [Recording lifecycle](session-and-recording.md#recording-state-and-boundaries)
-A regex timeout suspends the rule. Search/cache pressure degrades only the
+A regex timeout during visible matching suspends the rule. Search/cache pressure degrades only the
 recomputable operation.
 Long grapheme continuations follow the bounded retention policy; reaching the
 256-scalar stored prefix alone is not such a failure. Observations preserve the
@@ -169,52 +169,102 @@ Hidden tabs and tabs in minimized windows continue receiving, updating terminal
 state, and logging while periodic snapshot capture, painting, and highlighting
 are suspended. When a tab is visible again, present its latest state.
 
-On the normal screen, each visible pane tracks its own idle time. Text
-changes, manual scrolling and automatic scrolling with output all restart
-the same delay. For example, one pane can keep following new output while
-another shows older lines. When scrolling stops in the second pane, its
-uncached lines become eligible for highlighting after the delay expires.
+### Highlight timing and scope
 
-If any part of a logical output line is visible, changes anywhere in that
-line restart the wait, including edits to wrapped portions outside the pane.
-Changes to other lines, shifts in buffer indices that preserve the view and
-identical rewrites of the same line leave the deadline unchanged.
+Regular-expression rules and the shared yellow highlights for literal
+search use the same timing and scope. On the normal screen, each visible
+pane independently waits **100 ms** after the last text change in a
+visible logical output line, manual vertical scroll or automatic scroll
+with output. Opening a pane, showing a tab again or
+returning from the alternate screen starts the same wait. Neither type
+of highlight appears on the alternate screen. The [short WPF comparison
+of rule highlighting](evidence/highlight-20261226/measurements.md) explains
+the choice of delay.
 
-Visible lines become eligible immediately when the tab becomes visible again,
-the user saves changes to matching rules or suspended rules resume. Style-only edits
-apply to valid matches at once. While a pane waits, it keeps valid highlights
-and immediately displays matching results from other panes for the same
-lines. For uncached lines, worker availability, matching and drawing also
-affect when colors appear.
+Vertical scrolling or changing the viewport height restarts the wait even
+within one wrapped line. For example, expanding the view from rows 41–60
+to rows 41–70 of a 100-row logical output line resets the deadline and
+preserves any valid colors. Adding or removing rows that carry only a
+background color leaves the deadline unchanged unless it scrolls the
+pane or changes its viewport height.
 
-One queued revision per line/set is sufficient; supersede old unstarted work, discard stale results
-by session/content/set revision, and retain no history of superseded matches.
+One pane can keep following new output while another shows older lines.
+When scrolling stops in the second pane, its uncached lines become
+eligible for highlighting after the delay expires, even while the search
+count is pending and new output continues in the first pane.
+
+If a logical output line touches the viewport, evaluate the entire line.
+Changes anywhere in it restart the wait, including edits outside the
+visible columns or on wrapped rows above or below the pane.
+Horizontal scrolling, changes to other lines, shifts in buffer indices that
+preserve the view and identical rewrites of the same line leave the
+deadline unchanged. The same applies when only wrap positions or cell
+positions change.
+
+When any pane becomes eligible, evaluate a shared line once for the
+same text and matching conditions. All panes use valid results immediately,
+even during their own waits. For uncached lines, worker availability,
+matching and drawing also affect when colors appear.
+
+After evaluating the visible lines in a pane, prefetch up to ten pages
+above and ten below, starting with nearby lines. One page is the number
+of terminal rows that fit entirely in that pane, with a minimum of one.
+For a 20-row pane showing rows 401–420, prefetch rows 201–400 and 421–620.
+Include the complete logical output line at each boundary. Give visible
+work, search navigation and counting priority over prefetch. The application
+allows two search/highlight workers and 64 MiB for cached ranges. Use only
+spare worker and memory capacity for prefetch.
+
+Use valid prefetched colors as soon as their lines come into view. A pane
+browsing history can prefetch lines that another pane displays while it
+waits for output to stop. Both panes can use those results immediately.
+After prefetch finishes, edits or additions confined to the prefetch range
+invalidate changed results without starting another pass. The next visible
+evaluation can prefetch again.
+
+The C# tab shares results across all visible and prefetched ranges.
+Each pane draws the shared matches clipped to its viewport. Moving focus
+preserves the matches. Remap them after reflow by their text positions in
+the logical line. If the line's text is unchanged, keep valid colors even
+when the same update replaces input with identical text. This applies to
+prefetched lines and results awaiting publication.
+
+Release a line's cached results when no visible pane includes any fragment
+in its viewport or prefetch range, even for searches with fewer than
+10,000 matches. If the line returns, evaluate it under the same limits.
+Check that two panes displaying the same `ERROR` line share each evaluation
+and that scrolling both panes beyond ten pages releases the results.
+Opening or closing a split preserves valid colors in the remaining panes
+and leaves their idle deadlines intact when their views stay unchanged.
+
+### Regular-expression rules
+
+Visible lines become eligible for rule evaluation immediately when the
+user saves changes to matching rules or suspended rules resume. Style-only
+edits apply to valid matches at once.
+
+One queued revision per line and rule set is sufficient. Supersede old
+unstarted work, discard stale results after changes to session, content,
+matching rules or suspension, and retain no history of superseded matches.
 Allow at most 100 rules, 4,096 UTF-16 units per pattern, 65,536 per line
 and 4,096 enumerated matches per line. Use a 50 ms regex timeout and
 approximately 20 ms per cooperative work slice.
-Overlong/dense lines receive no partial overlay.
+Overlong or dense lines receive no partial overlay. Remember the limit
+while the line stays in scope to avoid repeating the same work. A timeout
+during prefetch skips the line without a warning or suspension. Retry it
+when eligible for visible matching. Only a timeout during that visible
+evaluation suspends the rule.
 
 The terminal tab owns the active highlight rule set revision and the rules
-suspended in its current session. A timeout in any pane suspends that rule
-in every pane of the tab, including panes opened later. The tab observes its
-shared suspension state directly and updates its status indicator. Notify once
+suspended in its current session. A timeout during visible matching in any
+pane suspends that rule in every pane of the tab, including panes opened
+later. The tab observes its shared suspension state directly and updates
+its status indicator. Notify once
 per suspension. Other tabs using the same set keep their own suspension state.
-The C# tab evaluates each logical output line visible in any of its panes
-once for the current text and matching rules. A visible wrapped fragment is
-enough to keep that line in scope. Panes draw from the shared matches, clipped
-to their own viewports. A change of focus preserves those matches. Discard
-late results after a content, matching-rule or suspension change. Remap valid
-matches after a layout-only reflow.
-
-Release a line's cached result when the last pane showing any part of that
-line leaves it. If the line becomes visible again, evaluate it under the
-existing worker and memory limits. Show the underlying terminal attributes
-until a valid result is available. Check that two panes displaying the same
-`ERROR` line use one evaluation, that moving focus leaves the highlight
-available, and that scrolling both panes away releases the result.
+Show the underlying terminal attributes until a valid rule result is available.
 
 The tab resolves the profile's highlight rule set selection. An empty selection
-turns highlighting off. If a selected set cannot be found, the tab shows a
+turns rule highlighting off. If a selected set cannot be found, the tab shows a
 nonfatal missing-set warning and the panes display the underlying terminal
 attributes. The localized missing-set warning takes precedence over the
 suspension status and updates on a display-language change. Resume from the
@@ -233,10 +283,21 @@ enabled flag alone preserve the suspension, as do edits to other rules.
 Reuse valid match spans after a style-only edit. Only enabled rules are
 evaluated. A fresh terminal session starts with no suspended rules.
 
-Search remains literal, ordinal case-insensitive by default, normal retained
-content only, query <=1024 UTF-16 units. Cache at most 10000 matches but continue
-bounded navigation through uncached content; reaching the cache cap is not the
-end of search. Bound work by the same revision/cancellation and worker policy.
+### Literal search
+
+Search uses ordinal comparison, case-insensitive by default. Use a nonempty
+query of at most 1,024 UTF-16 units without CR or LF. Include overlapping
+matches and matches across soft wraps within a logical output line. The
+line length, match count and timeout limits for regular expressions apply
+only to rules.
+
+Next, Previous and the count cover the entire retained terminal buffer,
+including lines outside every pane's prefetch range. Only shared yellow
+highlights use the [per-pane timing and scope](#highlight-timing-and-scope).
+Navigation, counting and highlighting use the same query and case option,
+share worker and memory limits and discard superseded work and results.
+Changing the query or case option starts counting and yellow highlighting
+without delay and preserves every pane's scroll position.
 Terminal content, selection/copy, logging, and transport never wait for a match.
 
 One search owner per terminal tab manages the query, case option, search work,
@@ -244,11 +305,89 @@ shared match ranges and their memory reservation. Each pane keeps its own
 current match. With no current match, Next starts at the beginning of the
 invoking pane's visible area and Previous starts at its end.
 
+Next and Previous use a bounded directional search. As soon as the nearest
+match in the requested direction is certain, reveal it in the invoking
+pane with a yellow background and white outline, even if it is uncached,
+that pane is waiting or the count is pending. This immediate indication is
+local to that pane. Before wrapping, rule out any match between the
+navigation anchor and the end in that direction.
+
+A separate bounded background scan updates the count independently of
+yellow highlighting. After the retained text changes, wait **100 ms** from
+the last such change in the tab before recounting. Scrolling and layout
+changes alone leave the count and its deadline unchanged. Navigation never
+waits for this delay. Keep navigation anchors and navigation callbacks
+out of the aggregation operation. Publishing its results preserves each
+pane's position and current match. Show a searching or partial state while
+the count is undetermined. Report an exact 10,000 when that is the final
+count, and show `10,000+` once an additional match is confirmed.
+
+The tab caches up to 10,000 shared yellow match ranges. First keep visible
+matches in document order across all panes, regardless of focus. A match
+is visible if any part intersects a pane's visible rows and columns, even
+if only part of a wide character is visible. Use the remaining capacity
+for matches in hidden portions of logical output lines that touch any
+viewport before caching matches on lines covered only by prefetch.
+
+On each prefetch pass, rank logical output lines outside all viewports
+by the distance in terminal rows from the nearest viewport edge to the
+nearest part of each line. All matches on a line share that distance,
+even those at the far end of a long wrap. Keep matches at equal distances
+in document order. Even when the cache holds 10,000 matches, matches on
+nearer lines displace those on more distant prefetched lines.
+Edits confined to the prefetch range invalidate stale results without
+starting a new pass.
+
+If scrolling frees space, each pane reconsiders previously omitted matches
+within its current range on its own next prefetch pass. A pass in one pane
+does not trigger prefetch in another. Where ranges overlap, both panes
+immediately share valid results from either pane.
+
+With unchanged text, keep the confirmed count. Horizontal scrolling,
+reflow and changes in cell positions alone can expose uncached matches.
+Update their priority without starting a new wait, even at the cache
+limit. Preserve any existing deadline for the pane. Vertical scrolling
+still restarts that pane's wait. Changes in another pane cannot defer
+work on a stationary pane's eligible lines.
+
 Each pane's current match follows the original characters. If an edit
 removes those characters, clear the current match and its white outline
 even if the same text is retyped at the same position before the next
 display update. When the retained text is unchanged, keep the shared
-highlights and count.
+highlights and count. If another logical line changes in the same update,
+keep highlighting the unchanged line while recounting the matches.
+
+If a pane loses its current match before a pending move takes effect,
+retry that move from the invoking pane's visible area. Start at the
+beginning for Next and at the end for Previous. Keep the other queued
+moves in order. For example, search for `B` in `XYBAB` in four columns.
+With the first `B` outlined, press Next. Erase and retype the line before
+the move finishes. Next selects the first `B` again. Starting from the
+last `B` with Previous selects the last `B` again. The same rule applies
+when the wrap position changes.
+
+Use the viewport for the new snapshot after following output or restoring
+the pane's position in history. For example, a pane following the end
+shows two rows, `BXYZ` and `B`. Press Next with the first `B` outlined.
+Erase and retype the text, then shrink the grid to two columns before
+the move finishes. The pane now shows `YZ` and `B`. Restart from this
+range and outline the last `B`, even if layout was pending when the
+search resumed.
+
+Check this across reflow as well. In four columns, display `ABCDB` as
+`ABCD` and `B` on two rows. Search for `B` and apply a rule matching
+`B`. Erase the second row, retype its `B` and widen to five columns
+before the next display update. Both matches keep their search and rule
+colors at the new positions, and the search count stays at two. A pane
+that selected the first `B` keeps its outline. A pane that selected the
+last `B` loses its outline. Repeat with three columns.
+
+At a fixed width of four columns, place U+FEFF between the `A` and
+`B` in `XYZAB`. Alternate between placing it at the start of the
+second row and at the end of the first. The logical text stays the
+same. Rewriting it every 33 ms must still allow matching at 100 ms.
+Check that `B` keeps its rule color, search highlight and count of one.
+Erasing and retyping `B` clears its current-match outline.
 
 For example, show `B1 B2` in two panes on the normal screen. Search for
 `B` and use Next to outline the first B in one pane. Erase the line and
@@ -276,14 +415,13 @@ For example, if the next matches are on rows 55 and 59, two presses of Next
 reach row 59 whether the second press arrives before or after row 55 appears.
 Changing focus leaves pending moves with their invoking pane. Changing the
 query or case option, or closing the search bar, discards pending moves for
-the previous search. Editing either search condition refreshes highlights
-and the count while preserving every pane's scroll position.
+the previous search.
 
-Closing the search bar cancels navigation and aggregation, clears match
-overlays and releases the retained-result reservation. Keep the query and case
-option for reopening in the same tab. Removing the tab ends its search owner
-and releases the retained results immediately. Discard late results from either
-operation. Each cancelled operation retains its worker slot and temporary
+Closing the search bar cancels navigation, counting and search highlighting,
+clears match overlays and releases the retained-result reservation. Keep the
+query and case option for reopening in the same tab. Removing the tab ends
+its search owner and releases the retained results immediately. Discard
+late results in both cases. Each cancelled operation retains its worker slot and temporary
 workspace until its work finishes. Moving a tab preserves its search state.
 
 When the tab [displays a new session after reconnect](broadcast-and-split-views.md#shared-grid-and-independent-views),
@@ -291,18 +429,6 @@ keep the query and case option. Clear each pane's current match and
 discard pending moves and late results from the previous session.
 If search is open, refresh the highlights and count on the new content
 without moving any pane to a match.
-
-Next and Previous use a bounded directional search. As soon as the nearest
-match in the requested direction is certain, reveal and outline it in the
-invoking pane, even while the count is pending. Before wrapping, rule
-out any match between the navigation anchor and the end in that direction.
-A separate bounded background scan uses the same query and case option to
-collect shared highlights and update the count. Keep navigation anchors and
-navigation callbacks out of the aggregation operation. Publishing its results
-preserves each pane's position and current match. Show a searching or partial
-state while the count is undetermined. Both operations use the shared worker
-and memory limits and discard results superseded by query, case or content
-changes.
 
 For a literal search for U+FEFF, count each occurrence in the retained text.
 In the invoking pane, draw a thin vertical line at the position of the current
@@ -316,11 +442,7 @@ time to reveal the nearest match and time to finish the count before and after
 separating the operations. Preserve the existing resource limits and report any
 extra work from scanning history twice.
 
-Within the tab's shared cache of 10,000 match ranges, give matches visible in
-its panes priority over offscreen matches. A pane can navigate to and outline
-its current match even when that range is outside the cache. Report an exact
-10,000 when that is the final count, and show `10,000+` once an additional match
-is confirmed.
+### File transfers
 
 The [SFTP contract](file-transfer.md#file-management-deadlines-and-limits)
 defines separate bounds for transfer batches, channel buffers, requests,
@@ -431,15 +553,26 @@ The [desktop and device acceptance inventory](desktop-acceptance-inventory.md) t
 | --- | --- |
 | Deployment | Clean supported Windows 11 x64 with no additional runtime installation; bundled native dependencies; absence of optional fonts/device drivers handled as specified |
 | Localization/theme | English/Japanese/system language including fallback; live saved theme changes and OS app-preference changes; terminal fixed defaults and ANSI/highlight composition |
-| Highlight timing in split panes | Keep one pane following output every 50 ms while scrolling another through older lines every 50 ms. With disjoint views, only the second pane should start matching after scrolling stops. Repeat with identical rewrites and with edits to a hidden fragment of a visible wrapped line. Only the fragment edits restart the wait. Verify that shared lines are evaluated once and cached colors persist while scrolling. |
-| Highlight latency and load | With a controlled clock, alternate text changes and manual and automatic scrolling. Check eligibility just before and at expiry of the common delay after the last event. Confirm tab activation and matching-rule changes bypass the wait. Measure [highlight responsiveness and load](#highlight-responsiveness-and-load-checks). |
+| Highlight timing in split panes | Keep one pane following output every 50 ms while scrolling another through older lines every 50 ms. With disjoint visible and prefetch ranges, only the second pane should start matching after scrolling stops. Repeat with identical rewrites and with edits to a hidden fragment of a visible wrapped line. Only the fragment edits restart the wait. Verify that shared lines are evaluated once and cached colors persist while scrolling. |
+| Highlight prefetch | Check the ten-page boundaries and move into a prefetched page. Allow history prefetch to overlap a waiting live pane and check that the live pane shows valid results immediately. Further output outside the history viewport invalidates changed results without restarting its prefetch. Verify that a prefetch timeout leaves the rule active until a visible retry times out. Under cache pressure, verify that search and visible matches in another tab take priority, including projection of 4,096 matches. |
+| Highlight latency and load | With a controlled clock, alternate text changes and manual and automatic vertical scrolling. Verify that new work waits at 99 ms and becomes eligible at 100 ms after the last change. Repeat after opening a pane, reactivating a tab and returning from the alternate screen. Scroll vertically and increase the viewport height within a single wrapped line. Both restart the wait and preserve valid colors. Horizontal scrolling leaves the deadline unchanged. Saving matching-rule changes and resuming suspended rules bypass the wait. Measure [highlight responsiveness and load](#highlight-responsiveness-and-load-checks). |
 | Highlight suspension in split panes | Time out a rule in one pane while another pane is evaluating it. Check both panes, a newly opened pane and a separate tab using the same rule set. Verify one notification, removal of the stopped style, and correct underlying colors while the replacement is pending. Resume two suspended rules from the other pane. In a separate case, save a style edit and then a pattern correction to verify that only the correction resumes the affected rule. |
 | Highlight status on the tab | Verify that splitting, focusing or closing a pane preserves the tab's suspension indication while a rule remains suspended. Check that an empty set selection leaves highlighting off without a warning and an unresolved selection shows the missing-set warning. |
 | Profiles/settings | All transport fields/defaults; basic activation versus editor validation; unknown optional preservation; version/corruption recovery; copied/moved/missing profiles; relative/UNC/case-sensitive/long paths; no secret fields |
 | Search navigation before the count is known | Keep the background count pending and invoke Next with a nearby match and a long unsearched tail. The invoking pane reveals the nearest match before aggregation finishes. Completing aggregation preserves both panes' positions and current matches. Repeat with Previous and exercise wrapping in both directions. |
 | First navigation in a split tab | Put matches on rows 1, 55, 59 and 90. In a pane showing rows 50–60 with no current match, Next reveals row 55. From the same initial state, Previous reveals row 59. The other pane keeps its position and current match in both cases. |
-| Close a tab with cached results during search | Exercise pending navigation and pending aggregation. The retained-result reservation returns on tab removal without waiting for garbage collection. Late results cannot restore highlights or move a pane. Each running operation releases its worker slot and temporary workspace when it exits. |
-| Search highlights in split panes | Show early and late output in separate panes with more than 10,000 matches across the tab and only a few visible in each pane. Both visible sets receive highlights within the shared cap. Navigate to an uncached match and verify its outline. Compare exactly 10,000 matches with 10,001 to check the count indicator. |
+| Close a tab with cached results during search | Exercise pending navigation, counting and yellow highlighting. The retained-result reservation returns on tab removal without waiting for garbage collection. Late results cannot restore highlights or move a pane. Each running operation releases its worker slot and temporary workspace when it exits. |
+| Search timing | Change the query, then the case option, during a wait. Each edit starts counting and yellow highlighting without delay. Change retained text every 50 ms. Check that recounting waits at 99 ms and becomes eligible at 100 ms after the last text change even if a pane scrolls. Use Next and Previous during the wait. Verify immediate yellow and a white outline for the current match in the invoking pane even beyond the prefetch range. |
+| Yellow highlights in split panes | Repeat the split-pane timing, prefetch boundary, overlap and eviction checks with literal search. Keep live output changing every 50 ms and scroll to uncached history. After scrolling stops, verify that history highlights become eligible at 100 ms while the count is still pending. Change a prefetched line outside both views. Counting alone must not restore its stale color or start another prefetch. |
+| Literal matches on long or dense lines | Search for `AA` in `AAA` across a soft wrap and count two matches. Check a match beyond UTF-16 unit 65,536 and a line with 4,097 matches. Verify counting, navigation and yellow highlights independently of rule limits. |
+| Shared search cache | With more than 10,000 matches and only a few visible in each pane, verify both visible sets receive highlights. Compare counts of 10,000 and 10,001. Then show 10,000 earlier matches in one pane and 100 later matches in another. Changing focus keeps the first 10,000 yellow. Navigate to a later match and check its local yellow background and white outline. |
+| Hidden matches on visible logical lines | In a 100-column, 20-row pane, show the first 20 rows of a logical line that wraps to 130 rows and contains a single `B` at its end. Put 100 `B` characters on each of the 100 separate lines immediately above it. Search for `B` without navigating. Verify that the cache retains the final `B` ahead of the 10,000 prefetch matches. Scroll to the end and check that it appears yellow during the wait. |
+| Search prefetch after scrolling | In a 100-column, 20-row pane, put 100 `B` characters on each of rows 101–200, one on row 401 and none elsewhere. Use separate logical lines. Search for `B` while showing rows 201–220. Verify that the 10,000 matches on rows 101–200 fill the cache. Scroll to rows 300–319 and wait for the next prefetch. The nearer match on row 401 replaces one match on row 101. Repeat from the initial full cache, scrolling directly to rows 402–421. Rows 101–200 leave the prefetch range and the next pass caches the previously omitted match on row 401. |
+| Distance to a wrapped line during search prefetch | In a 100-column, 20-row pane, put 100 `B` characters on each of rows 100–199 as separate logical lines. Wrap one logical line across rows 221–350 with the only other `B` at its end. Search for `B` while showing rows 100–119. Scroll to rows 201–220 and let prefetch finish. The line starting on row 221 is one row away, so its final `B` replaces one match on row 100. Scroll directly to row 350 without using Next or Previous and verify that `B` appears yellow immediately. Repeat with the wrapped line starting on row 321. Check the cache after prefetch at rows 201–220. Rows 100 and 321 are each 101 rows away, so document order keeps all 10,000 earlier matches. |
+| Search prefetch in separate panes | Keep both panes' visible and prefetch ranges disjoint. Show 10,000 matches for `B` in the upper pane and put one `B` on a separate line just below the lower pane. Scroll only the upper pane far enough to release all 10,000 matches. After its prefetch finishes, the lower `B` remains uncached. Scroll the lower pane down one row. The `B` becomes eligible for visible highlighting after 100 ms. Repeat by scrolling the lower pane up one row instead. The `B` stays offscreen and the lower pane caches it on its next prefetch pass. |
+| Visible matches at the cache limit | Put 10,000 earlier matches outside the visible columns. Reveal another match by scrolling one pane horizontally. Verify that both panes highlight their visible matches. In a separate case, widen an 80-column terminal to 81 columns so a match enters the bottom visible row without changing the visible row numbers. Check this during aggregation and after the count appears. |
+| Combining marks at the edge of a pane | With 10,000 earlier matches offscreen, search for B immediately after an isolated combining accent in the last visible cell. Rewrite the same text with the accent joined to the preceding e. Verify that B gains the search highlight in the last visible cell during aggregation and after the count appears. Check that the rule color and its evaluation deadline survive changes in cell positions. |
+| Search cache priority during movement | With a full cache and an idle pane, expose an uncached match by horizontal scrolling, reflow or a change in cell positions alone. Check that it becomes eligible without a new wait, even while another row changes layout or another pane scrolls every 33 ms. Keep the confirmed count. Repeat during a vertical scroll wait. A horizontal scroll 80 ms into that wait leaves 20 ms. |
 | Windows | Double-click ordering, modal queue/cancel, shared unlock, last-tab detach/merge, closure racing activation, per-monitor DPI/removal, disconnected retained output |
 | Terminal/encoding | Every supported control family and reset; every codec identity; all relevant byte splits; malformed prefixes; JIS/kana/extensions; combining/emoji/right-edge edits/reflow |
 | Input | All key/mouse modes, per-connection mouse routing, IME once-only commit, strict whole-unit rejects, preview/control filtering, pacing bounds/remember lifetime, Stop/rekey/disconnect, replies after paste |
