@@ -440,6 +440,23 @@ fn ris_resets_graphics_for_text_and_display_but_raw_and_observations_keep_the_in
 }
 
 #[test]
+fn only_each_remote_sources_initial_utf8_signature_is_consumed() {
+    let mut s = Session::recording(0, false, 0);
+    s.receive(0, b"\xef");
+    s.receive(1, b"\xef\xbb");
+    s.receive(0, b"\xbb\xbfA\xef\xbb\xbf");
+    s.receive(1, b"\xbfB\xef\xbb\xbf");
+    s.check_single_row("A\u{feff}B\u{feff}");
+
+    for page in [0, #[cfg(windows)] 50220] {
+        let mut s = Session::new(page, true);
+        s.echo("\u{feff}あ".as_bytes());
+        s.check_single_row("\u{feff}あ");
+        s.cutoff().check_recording(b"", "", "\u{feff}あ");
+    }
+}
+
+#[test]
 fn text_selection_preserves_echo_resize_cursor_replies_and_the_retained_screen_after_eof() {
     let input = b"\x1b[6n\x1b[?1049hZ\x1b[?1049lB\x1b[3";
     let capture = |formats| {

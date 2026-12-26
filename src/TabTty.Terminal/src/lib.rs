@@ -642,16 +642,14 @@ pub unsafe extern "C" fn tc_create(
         if creation_cost(columns, rows, retained, ambiguous, encoding)? > allowance {
             return Err(2);
         }
-        let mut terminal = Box::new(Model::new(
+        let mut terminal = Box::new(Model::with_encoding(
             columns as usize,
             rows as usize,
             retained as usize,
             ambiguous as usize,
+            encoding,
+            shift_kana != 0,
         ));
-        #[cfg(windows)]
-        if let Some(encoding) = encoding {
-            terminal.use_legacy_decoder(encoding, shift_kana != 0);
-        }
         terminal.set_limit(allowance)?;
         out.write(Box::into_raw(terminal) as *mut c_void);
         Ok(())
@@ -2435,9 +2433,9 @@ mod tests {
             (28601, &b"\xa1\xa2"[..], "กข"),
             (28604, &b"\xa1\xa2"[..], "Ḃḃ"),
         ] {
-            let mut model = Model::new(16, 4, 100, 1);
-            model.use_legacy_decoder(LegacyEncoding::select(page).unwrap(), false);
             OPEN_ATTEMPTS.with(|count| count.set(0));
+            let mut model = Model::with_encoding(16, 4, 100, 1, LegacyEncoding::for_profile(page).unwrap(), false);
+            assert_eq!(OPEN_ATTEMPTS.with(|count| count.get()), 0);
             model.preflight(0, 0, bytes, 0).unwrap();
             assert_eq!(OPEN_ATTEMPTS.with(|count| count.get()), 1);
             assert_eq!(receive_through_abi(&mut model, 0, bytes, 0).0, 0);
@@ -2449,11 +2447,35 @@ mod tests {
         }
     }
 
+    // NativeTerminalCore.Check maps this ABI status to ReceiveConverterInitializationException.
+    #[cfg(windows)]
+    const ABI_RECEIVE_CONVERTER_INITIALIZATION: i32 = 9;
+
+    #[cfg(windows)]
+    #[test]
+    fn jis_icu_opens_lazily_and_survives_a_failed_preview_on_the_other_source() {
+        use crate::legacy_receive::{FAIL_ON_OPEN, OPEN_ATTEMPTS};
+        OPEN_ATTEMPTS.with(|count| count.set(0));
+        let mut model = Model::with_encoding(16, 4, 100, 1, LegacyEncoding::for_profile(50220).unwrap(), true);
+        assert_eq!(OPEN_ATTEMPTS.with(|count| count.get()), 0);
+        assert_eq!(receive_through_abi(&mut model, 0, b"\x1b$B$", 0).0, 0);
+        // Estimate and Execute opened independent converters on DATA.
+        assert_eq!(OPEN_ATTEMPTS.with(|count| count.get()), 2);
+        FAIL_ON_OPEN.with(|failure| failure.set(Some(3)));
+        assert_eq!(receive_through_abi(&mut model, 1, b"X", 0).0, ABI_RECEIVE_CONVERTER_INITIALIZATION);
+        FAIL_ON_OPEN.with(|failure| failure.set(None));
+        assert_eq!(receive_through_abi(&mut model, 1, b"X", 0).0, 0);
+        assert_eq!(OPEN_ATTEMPTS.with(|count| count.get()), 5);
+        assert_eq!(receive_through_abi(&mut model, 0, b"\"", 0).0, 0);
+        assert_eq!(receive_through_abi(&mut model, 1, b"Y", 0).0, 0);
+        assert_eq!(OPEN_ATTEMPTS.with(|count| count.get()), 5);
+        assert_eq!(row_text(&mut model, 0), "XあY");
+    }
+
     #[cfg(windows)]
     #[test]
     fn icu_receive_partials_keep_their_source_and_recording_interval() {
-        let mut euc = Model::new(16, 4, 100, 1);
-        euc.use_legacy_decoder(LegacyEncoding::select(51932).unwrap(), false);
+        let mut euc = Model::with_encoding(16, 4, 100, 1, LegacyEncoding::for_profile(51932).unwrap(), false);
         euc.begin_part(1, 7).unwrap();
         assert_eq!(receive_through_abi(&mut euc, 0, b"\xa4", 1).0, 0);
         assert!(effects(&euc).1.is_empty());
@@ -2467,8 +2489,7 @@ mod tests {
         euc.end_part(1, 9, false).unwrap();
         assert_eq!(effects(&euc).1, utf16le("Xあ"));
 
-        let mut jis = Model::new(16, 4, 100, 1);
-        jis.use_legacy_decoder(LegacyEncoding::select(50220).unwrap(), true);
+        let mut jis = Model::with_encoding(16, 4, 100, 1, LegacyEncoding::for_profile(50220).unwrap(), true);
         assert_eq!(receive_through_abi(&mut jis, 0, b"\x1b$B$", 0).0, 0);
         assert_eq!(receive_through_abi(&mut jis, 1, b"X", 0).0, 0);
         let rejected = receive_through_abi(&mut jis, 0, b"\x22\x1b[6n", 128 << 8);
@@ -2482,7 +2503,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn icu_eof_initialization_failure_reports_its_original_status() {
-        use crate::legacy_receive::ICU_RECEIVE_INITIALIZATION;
         use crate::model::{EofConverterWalk, FAIL_EOF_CONVERTER_WALK};
         for (walk, retained, can_estimate_next) in [
             (EofConverterWalk::Estimate(0), "ready", true),
@@ -2490,12 +2510,11 @@ mod tests {
             (EofConverterWalk::Execute(0), "ready", false),
             (EofConverterWalk::Execute(1), "ready�", false),
         ] {
-            let mut terminal = Model::new(16, 2, 100, 1);
-            terminal.use_legacy_decoder(LegacyEncoding::select(50220).unwrap(), false);
+            let mut terminal = Model::with_encoding(16, 2, 100, 1, LegacyEncoding::for_profile(50220).unwrap(), false);
             terminal.begin_part(1, 1).unwrap();
             terminal.feed(0, b"ready\x1b$B$", 1).unwrap();
             FAIL_EOF_CONVERTER_WALK.with(|failure| failure.set(Some(walk)));
-            test_effects::expect_empty(ICU_RECEIVE_INITIALIZATION, |out| unsafe {
+            test_effects::expect_empty(ABI_RECEIVE_CONVERTER_INITIALIZATION, |out| unsafe {
                 tc_complete(&mut terminal as *mut Model as *mut c_void, 1, out)
             });
             assert!(FAIL_EOF_CONVERTER_WALK.with(|failure| failure.get().is_none()));
@@ -2507,17 +2526,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn icu_initialization_failure_is_distinct_in_estimate_and_execute() {
-        use crate::legacy_receive::{FAIL_ON_OPEN, ICU_RECEIVE_INITIALIZATION, OPEN_ATTEMPTS};
-        let mut working = Model::new(16, 4, 100, 1);
-        working.use_legacy_decoder(LegacyEncoding::select(51932).unwrap(), false);
+        use crate::legacy_receive::{FAIL_ON_OPEN, OPEN_ATTEMPTS};
+        let mut working = Model::with_encoding(16, 4, 100, 1, LegacyEncoding::for_profile(51932).unwrap(), false);
         working.begin_part(1, 1).unwrap();
         assert_eq!(receive_through_abi(&mut working, 0, b"\x8f\xa1\n", 1).0, 0);
         assert_eq!(effects(&working).1, utf16le("�\n"));
         assert_eq!(receive_through_abi(&mut working, 0, b"\xa4\xa2", 1).0, 0);
         assert!(row_text(&mut working, 1).contains('あ'));
 
-        let mut failing = Model::new(16, 4, 100, 1);
-        failing.use_legacy_decoder(LegacyEncoding::select(51932).unwrap(), false);
+        let mut failing = Model::with_encoding(16, 4, 100, 1, LegacyEncoding::for_profile(51932).unwrap(), false);
         failing.begin_part(1, 1).unwrap();
         assert_eq!(receive_through_abi(&mut failing, 0, b"ready", 1).0, 0);
         let before = failing.snapshot().unwrap();
@@ -2525,7 +2542,7 @@ mod tests {
         OPEN_ATTEMPTS.with(|count| count.set(0));
         FAIL_ON_OPEN.with(|failure| failure.set(Some(1)));
         let (status, _) = receive_through_abi(&mut failing, 0, rejected, 1);
-        assert_eq!(status, ICU_RECEIVE_INITIALIZATION);
+        assert_eq!(status, ABI_RECEIVE_CONVERTER_INITIALIZATION);
         let after = failing.snapshot().unwrap();
         assert_eq!((after.cursor_row, after.cursor_column), (before.cursor_row, before.cursor_column));
         assert_eq!(row_text(&mut failing, 0), "ready");
@@ -2534,7 +2551,7 @@ mod tests {
         failing.preflight(0, 0, rejected, 1).unwrap();
         let (status, _) = receive_through_abi(&mut failing, 0, rejected, 1);
         FAIL_ON_OPEN.with(|failure| failure.set(None));
-        assert_eq!(status, ICU_RECEIVE_INITIALIZATION);
+        assert_eq!(status, ABI_RECEIVE_CONVERTER_INITIALIZATION);
         assert_eq!(failing.snapshot().unwrap().cursor_row, before.cursor_row + 1);
         assert_eq!(row_text(&mut failing, 0), "ready");
         assert_eq!(row_text(&mut failing, 1), "");

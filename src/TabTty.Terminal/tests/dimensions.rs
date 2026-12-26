@@ -57,6 +57,25 @@ fn create_and_resize_check_the_same_dimensions_but_only_resize_clamps() {
 }
 
 #[test]
+fn invalid_creation_parameters_take_precedence_over_a_short_allowance() {
+    unsafe {
+        assert_eq!(tc_create_required(8, 2, 100, 1, 0, ptr::null_mut()), 1);
+        assert_eq!(tc_create(8, 2, 100, 1, 0, 0, 0, ptr::null_mut()), 1);
+        for (retained, page) in [(99, 0), (100001, 0), (100, 65001), (100, u32::MAX)] {
+            let mut cost = u64::MAX;
+            assert_eq!(tc_create_required(8, 2, retained, 1, page, &mut cost), 1);
+            assert_eq!(cost, 0);
+            let mut result = ptr::dangling_mut();
+            assert_eq!(tc_create(8, 2, retained, 1, page, 0, 0, &mut result), 1);
+            assert!(result.is_null());
+        }
+        let mut result = ptr::dangling_mut();
+        assert_eq!(tc_create(8, 2, 100, 1, 0, 2, 0, &mut result), 1);
+        assert!(result.is_null());
+    }
+}
+
+#[test]
 fn exact_creation_budget_and_resize_plan_ownership_are_checked_at_use() {
     unsafe {
         for page in [

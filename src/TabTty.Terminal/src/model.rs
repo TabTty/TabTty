@@ -1,3 +1,4 @@
+use crate::encoding::LegacyEncoding;
 use crate::unicode::{GraphemeState, Unicode};
 use crate::receive::{DecodedUnit, SourceBytes};
 use crate::{
@@ -2595,6 +2596,30 @@ impl Stream {
 }
 
 impl Source {
+    fn remote(encoding: Option<LegacyEncoding>, shift_kana: bool) -> Self {
+        #[cfg(windows)]
+        if let Some(encoding) = encoding {
+            return Self {
+                decoder: Decoder {
+                    pending: SourceBytes::default(),
+                    codec: Codec::Legacy(Receiver::new(encoding, shift_kana)),
+                },
+                stream: Stream { decoded_sequence: Some(Vec::new()), ..Stream::default() },
+            };
+        }
+        #[cfg(not(windows))]
+        let _ = (encoding, shift_kana);
+        Self::default()
+    }
+
+    fn local_echo() -> Self {
+        // A leading U+FEFF in confirmed local input is content, not a signature.
+        Self {
+            decoder: Decoder { pending: SourceBytes::default(), codec: Codec::Utf8 { started: true } },
+            stream: Stream::default(),
+        }
+    }
+
     fn visit_text_fragments(&self, mut emit: impl FnMut(&[u8], &[u8])) {
         let pending = &self.decoder.pending;
         let suffix = pending.eligible();
@@ -3099,7 +3124,15 @@ fn row_ring_bytes(rows: &VecDeque<Row>) -> usize {
 }
 
 impl Model {
+    #[cfg(test)]
     pub fn new(columns: usize, rows: usize, retained: usize, ambiguous: usize) -> Self {
+        Self::with_encoding(columns, rows, retained, ambiguous, None, false)
+    }
+
+    pub fn with_encoding(
+        columns: usize, rows: usize, retained: usize, ambiguous: usize,
+        encoding: Option<LegacyEncoding>, shift_kana: bool,
+    ) -> Self {
         let mut screen = VecDeque::with_capacity(rows);
         screen.push_back(Row::new(next_row_id(), columns));
         let mut result = Self {
@@ -3109,7 +3142,7 @@ impl Model {
             screen_rows: rows,
             retained,
             ambiguous,
-            decoder_workspace: 0,
+            decoder_workspace: encoding.map_or(0, LegacyEncoding::workspace_bytes),
             history: history::Scrollback::new(retained),
             reflow_starts: Vec::new(),
             archived_during_operation: 0,
@@ -3129,12 +3162,9 @@ impl Model {
             cluster_style: Style::default(),
             charsets: [Charset::default(); 2],
             sources: [
-                Source::default(),
-                Source::default(),
-                Source {
-                    decoder: Decoder { codec: Codec::Utf8 { started: true }, ..Decoder::default() },
-                    ..Source::default()
-                },
+                Source::remote(encoding, shift_kana),
+                Source::remote(encoding, shift_kana),
+                Source::local_echo(),
             ],
             part: None,
             finished: false,
@@ -3227,15 +3257,6 @@ impl Model {
         (owned, cells)
     }
 
-    #[cfg(windows)]
-    pub fn use_legacy_decoder(&mut self, encoding: crate::encoding::LegacyEncoding, shift_kana: bool) {
-        for index in REMOTE_SOURCES {
-            self.sources[index].decoder.codec = Codec::Legacy(Receiver::new(encoding, shift_kana));
-            self.sources[index].stream.decoded_sequence = Some(Vec::new());
-        }
-        self.decoder_workspace = encoding.workspace_bytes();
-        self.update_accounting();
-    }
     fn update_accounting(&mut self) {
         self.invalidate_prepared();
         let (owned, cells) = self.storage();

@@ -94,9 +94,14 @@ fn invalid_input_and_overflow_write_no_bytes() {
 #[cfg(windows)]
 #[test]
 fn all_profile_encodings_admit_their_declared_workspace_and_convert_the_same_input() {
-    use tabtty_terminal::{tc_create, tc_create_required, tc_quota_bytes, tc_transmit_boundaries};
+    use tabtty_terminal::{
+        tc_create, tc_create_required, tc_live_bytes, tc_live_models, tc_owned_bytes,
+        tc_peak_bytes, tc_quota_bytes, tc_transmit_boundaries,
+    };
+    // Only this test creates terminals in this process. The counters are process-wide.
     let mut utf8_cost = 0;
     let mut utf8_live = 0;
+    let mut utf8_owned = 0;
     for page in encodings::PROFILE_PAGES {
         let workspace = match page {
             50220 => 32 * 1024,
@@ -111,7 +116,12 @@ fn all_profile_encodings_admit_their_declared_workspace_and_convert_the_same_inp
             assert_eq!(cost, utf8_cost + workspace, "estimate for page {page}");
             assert_eq!(tc_create(8, 2, 100, 1, page, 0, cost - 1, &mut rejected), 2);
             assert!(rejected.is_null());
+            assert_eq!((tc_live_models(), tc_live_bytes()), (0, 0));
             let display = handle::Handle::create_with_limit(8, 2, 100, page, false, cost);
+            let owned = tc_owned_bytes(display.0);
+            if page == 0 { utf8_owned = owned; }
+            assert_eq!(owned, utf8_owned + workspace, "owned page {page}");
+            assert_eq!((tc_live_models(), tc_live_bytes()), (1, owned));
             let live = tc_quota_bytes(display.0);
             if page == 0 { utf8_live = live; }
             assert_eq!(live, utf8_live + workspace, "live page {page}");
@@ -128,7 +138,10 @@ fn all_profile_encodings_admit_their_declared_workspace_and_convert_the_same_inp
             assert_eq!(effect.observation_count, 1);
             assert!(!effect.observations.is_null());
             assert_eq!((*effect.observations).scalar, u32::from(b'A'));
+            assert_eq!(tc_live_bytes(), tc_owned_bytes(display.0));
+            assert!(tc_peak_bytes() >= tc_live_bytes());
         }
+        assert_eq!((tc_live_models(), tc_live_bytes()), (0, 0), "after page {page}");
     }
 }
 

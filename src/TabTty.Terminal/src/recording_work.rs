@@ -134,8 +134,7 @@ fn snapshot_reads_each_stored_column_at_most_once() {
 #[cfg(windows)]
 #[ignore = "isolated measurement; run explicitly with --test-threads=1 --nocapture"]
 fn measuring_interrupted_jis_at_cutoff_allocates_nothing_and_keeps_both_fragments() {
-    let mut model = Model::new(16, 2, 100, 1);
-    model.use_legacy_decoder(crate::encoding::LegacyEncoding::select(50220).unwrap(), false);
+    let mut model = Model::with_encoding(16, 2, 100, 1, crate::encoding::LegacyEncoding::for_profile(50220).unwrap(), false);
     model.begin_part(Model::RECORD_TEXT, 1).unwrap();
     let received = model.receive(0, b"\x1b[3\x1b(", 0).unwrap();
     crate::test_effects::assert_empty(&received);

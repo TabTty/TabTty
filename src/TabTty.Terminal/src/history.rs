@@ -5920,9 +5920,8 @@ mod tests {
             (b"\x1b[?1049", b'l'), (b"\x1b[", b'u'), (b"\x1b[31", b'm'),
             (b"\x1b[", b'L'), (b"\x1b[", b'M'), (b"\x1b[24;2", b'r'), (b"\x1b[38;2;1", b'm'),
         ] {
-            let mut model = Model::new(80, 24, 403, 1);
+            let mut model = Model::with_encoding(80, 24, 403, 1, crate::encoding::LegacyEncoding::for_profile(932).unwrap(), true);
             model.terminal_threshold = 0;
-            model.use_legacy_decoder(crate::encoding::LegacyEncoding::select(932).unwrap(), true);
             model.begin_part(1, 1).unwrap();
             model.feed(0, &row.repeat(400), 1).unwrap();
             assert!(model.terminal_log.bytes.is_empty());
