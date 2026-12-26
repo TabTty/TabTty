@@ -369,15 +369,19 @@ impl Body<'_> {
 }
 
 impl Protocol {
-    fn data(&mut self, byte: u8, body: &mut Body) {
-        if self.pending_cr {
-            body.push(13);
-            self.pending_cr = false;
-            if byte == 0 {
-                return;
-            }
+    fn flush_pending_cr(&mut self, body: &mut Body) -> bool {
+        let pending = std::mem::take(&mut self.pending_cr);
+        if pending {
+            body.push(b'\r');
         }
-        if byte == 13 && self.remote[0] != Enabled {
+        pending
+    }
+
+    fn data(&mut self, byte: u8, body: &mut Body) {
+        if self.flush_pending_cr(body) && byte == 0 {
+            return;
+        }
+        if byte == b'\r' && self.remote[BINARY as usize] != Enabled {
             self.pending_cr = true;
         } else {
             body.push(byte);
@@ -414,7 +418,9 @@ impl Protocol {
         }
         match (local, option) {
             (false, ECHO) => body.remote_echo(enabled)?,
-            (false, BINARY) if enabled && std::mem::take(&mut self.pending_cr) => body.push(13),
+            (false, BINARY) if enabled => {
+                self.flush_pending_cr(body);
+            }
             (true, NAWS) if enabled => window_size(self.size, &mut self.reply),
             _ => (),
         }
@@ -519,8 +525,8 @@ pub unsafe extern "C" fn tc_telnet_receive(
         }
         parsed.err().unwrap_or(0)
     };
-    if (length == 0 || status != 0) && std::mem::take(&mut p.pending_cr) {
-        body.push(13);
+    if length == 0 || status != 0 {
+        p.flush_pending_cr(&mut body);
     }
     body.finish_run();
     *result = ResultInfo {
@@ -539,6 +545,7 @@ mod send_tests {
 
     // Expected tc_telnet_receive ABI values, independent of the parser constants.
     const RECEIVE_OK: i32 = 0;
+    const RECEIVE_MALFORMED_COMMAND: i32 = -1;
     const RECEIVE_METADATA_LIMIT: i32 = -2;
     const RECEIVE_MALFORMED_SUBNEGOTIATION: i32 = -3;
     const RECEIVE_SUBNEGOTIATION_LIMIT: i32 = -4;
@@ -631,6 +638,40 @@ mod send_tests {
     }
 
     #[test]
+    fn carriage_returns_and_binary_nuls_survive_every_read_split() {
+        // Local BINARY leaves CR NUL decoding intact. Remote BINARY flushes the
+        // pending CR before the next NUL and preserves subsequent binary CR NUL.
+        let bytes = b"\r\0\r\n\r\rA\r\xff\xfd\0\0\xff\xfb\x01\r\xff\xfb\0\0\r\0\xff\xff\xff\xfc\x01Z";
+        for split in 0..=bytes.len() {
+            let mut p = negotiation(b"x");
+            let mut payload = Vec::new();
+            let mut replies = Vec::new();
+            let mut changes = Vec::new();
+            for part in [&bytes[..split], &bytes[split..]] {
+                if part.is_empty() { continue; }
+                let data = receive(&mut p, part, RECEIVE_OK);
+                let mut position = payload.len();
+                for event in data.events {
+                    if event < 0 {
+                        changes.push((position, event));
+                    } else {
+                        position += event as usize;
+                    }
+                }
+                payload.extend(data.payload);
+                assert_eq!(position, payload.len());
+                replies.extend(data.reply);
+            }
+            assert_eq!(payload, b"\r\r\n\r\rA\r\r\0\r\0\xffZ", "split {split}");
+            assert_eq!(replies, b"\xff\xfb\0\xff\xfd\x01\xff\xfd\0\xff\xfe\x01");
+            assert_eq!(changes, [(7, REMOTE_ECHO_ON), (12, REMOTE_ECHO_OFF)]);
+            assert_eq!(tc_negotiation_local_binary(&p), 1);
+            assert_eq!(tc_telnet_remote_echo(&p), 0);
+            assert!(receive(&mut p, &[], RECEIVE_OK).payload.is_empty());
+        }
+    }
+
+    #[test]
     fn naws_replies_once_and_a_pending_cr_precedes_the_first_binary_byte() {
         let mut p = negotiation(b"x");
         let mut startup = [0; 21];
@@ -642,6 +683,7 @@ mod send_tests {
         let binary = receive(&mut p, &[255, 251, 0, 0], RECEIVE_OK);
         assert_eq!(binary.reply, [255, 253, 0]);
         assert_eq!(binary.payload, [13, 0]);
+        assert_eq!(tc_negotiation_local_binary(&p), 0);
     }
 
     #[test]
@@ -659,6 +701,29 @@ mod send_tests {
         for split in 1..send.len() {
             assert!(receive(&mut p, &send[..split], RECEIVE_OK).reply.is_empty());
             assert_eq!(receive(&mut p, &send[split..], RECEIVE_OK).reply, b"\xff\xfa\x18\x00ansi\xff\xf0");
+        }
+    }
+
+    #[test]
+    fn eof_or_invalid_negotiation_delivers_a_pending_cr_once() {
+        for (prefix, last, status, eof_status) in [
+            (&b"\r"[..], &b""[..], RECEIVE_OK, RECEIVE_OK),
+            (b"\r\xff\xfb", b"", RECEIVE_INCOMPLETE, RECEIVE_INCOMPLETE),
+            (b"\r", b"\xff\x01", RECEIVE_MALFORMED_COMMAND, RECEIVE_OK),
+            (b"\r\xff\xfa", b"\xff\xf0", RECEIVE_MALFORMED_SUBNEGOTIATION, RECEIVE_OK),
+        ] {
+            let mut p = negotiation(b"x");
+            assert!(receive(&mut p, prefix, RECEIVE_OK).payload.is_empty());
+            let end = receive(&mut p, last, status);
+            assert_eq!(end.payload, b"\r");
+            assert_eq!(end.events, [1]);
+            assert!(end.reply.is_empty());
+            for _ in 0..2 {
+                let eof = receive(&mut p, &[], eof_status);
+                assert!(eof.payload.is_empty());
+                assert_eq!(eof.events, [0]);
+                assert!(eof.reply.is_empty());
+            }
         }
     }
 
