@@ -165,6 +165,28 @@ internal static partial class Program
                 Console.WriteLine("PASS CredentialProfileWrite");
                 return 0;
             }
+            if (args is ["--highlight-comparison", var cyclePath, var highlightReport])
+            {
+                RunScenario(application.Dispatcher, () => HighlightComparison(cyclePath, highlightReport));
+                return 0;
+            }
+            if (args is ["--highlight-stability"])
+            {
+                RunScenario(application.Dispatcher, CheckHighlightStability);
+                return 0;
+            }
+            if (args is ["--highlight-ai"])
+            {
+                RunScenario(application.Dispatcher, () => CheckAiHighlightCoverageAsync(application, settingsDirectory));
+                Console.WriteLine("PASS AI highlight coverage");
+                return 0;
+            }
+            if (args is ["--highlight-schedule"])
+            {
+                RunScenario(application.Dispatcher, HighlightWaitsForIdleOrViewportChange);
+                Console.WriteLine("PASS highlight scheduling");
+                return 0;
+            }
             if (args is ["--terminal-search-moves"])
             {
                 RunScenario(application.Dispatcher, CheckTerminalSearchMovesAsync);
@@ -3258,7 +3280,8 @@ internal static partial class Program
     private static async Task CheckTerminalSearchMovesAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-        var tab = new TerminalTab("search-moves-fixture.ttty");
+        var searchClock = new HistoryClock();
+        var tab = new TerminalTab("search-moves-fixture.ttty") { SearchClock = searchClock };
         var host = new Window { Content = tab, Width = 640, Height = 350, ShowInTaskbar = false };
         try
         {
@@ -3324,7 +3347,1436 @@ internal static partial class Program
                 throw new InvalidOperationException("A pending move survived closing the search bar.");
 
             await CheckSearchAfterReconnectAsync();
+            await CheckPendingSearchCountAsync();
             await CheckSearchAfterIdenticalRewriteAsync();
+            await CheckSearchAcrossMarkBoundaryAsync();
+            await CheckSearchMoveAfterOutlineLossAsync(moveMark: false);
+            await CheckSearchMoveAfterOutlineLossAsync(moveMark: true);
+            await CheckSearchMoveDuringReflowAsync(backwards: false);
+            await CheckSearchMoveDuringReflowAsync(backwards: true);
+            await CheckHistorySearchDuringReflowAsync();
+            deadline.CancelAfter(TimeSpan.FromSeconds(8));
+            await CheckQueuedSearchAfterScrollingAsync();
+            await CheckInterruptedSearchPrefetchAsync();
+            await CheckSearchPrefetchAfterWrapAsync(resize: false);
+            await CheckSearchPrefetchAfterWrapAsync(resize: true);
+            await CheckCappedSearchDuringOutputAsync();
+            await CheckSearchDuringLiveOutputAsync();
+            await CheckCappedSearchAcrossPanesAsync();
+            await CheckCappedSearchAfterInsertAsync();
+            await CheckCappedSearchColumnsAsync();
+            deadline.CancelAfter(TimeSpan.FromSeconds(8));
+            await CheckSearchPrefetchAfterEvictionAsync();
+            await CheckIndependentSearchPrefetchAsync();
+            await CheckCappedSearchReflowAsync(duringSearch: false);
+            await CheckCappedSearchReflowAsync(duringSearch: true);
+            await CheckCappedSearchCombiningMarkAsync(duringSearch: true);
+            await CheckCappedSearchCombiningMarkAsync(duringSearch: false);
+            foreach (int width in new[] { 4, 5, 3 }) await CheckReflowedSearchRewriteAsync(width);
+            // The visible scan needs workspace while the previous tab
+            // holds speculative rule colors. The count uses its own scan.
+            await CheckSearchOverPrefetchAsync(512 * 1024, 5001);
+            await CheckSearchOverPrefetchAsync(1024 * 1024, 10000);
+            await CheckSearchDuringPrefetchAsync();
+            await CheckSearchMemoryRecoveryAsync();
+
+            async Task CheckQueuedSearchAfterScrollingAsync()
+            {
+                var terminal = new TerminalOutput(columns: 80, retainedRowLimit: 100, screenRows: 60);
+                var history = panes[0];
+                var yellow = Color.FromRgb(255, 213, 79);
+                try
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, "row\r\nB\u001b[60;1HX"u8);
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    query.Clear();
+                    tab.ShowSearch();
+                    panes[1].SetPresentationEnabled(false);
+                    history.ScrollToRow(0);
+                    host.UpdateLayout();
+                    await WithSearchWorkersHeldAsync(deadline.Token, () =>
+                    {
+                        query.Text = "B";
+                        history.ScrollToRow(1);
+                        host.UpdateLayout();
+                        if (history.VisibleRows().First != 1)
+                            throw new InvalidOperationException("Expected B at the top after scrolling one row.");
+                        searchClock.Advance(20);
+                    });
+                    await DrainSearchColorsAsync();
+                    CheckHighlightedCells(history, yellow, []);
+                    searchClock.Advance(79);
+                    await tab.UpdateSearchIfDueAsync();
+                    CheckHighlightedCells(history, yellow, []);
+                    searchClock.Advance(1);
+                    await tab.UpdateSearchIfDueAsync();
+                    CheckHighlightedCells(history, yellow, [(1, 0)]);
+                    Click(close);
+                }
+                finally
+                {
+                    panes[1].SetPresentationEnabled(true);
+                    terminal.ReleaseNativeState();
+                }
+            }
+
+            async Task CheckInterruptedSearchPrefetchAsync()
+            {
+                var terminal = new TerminalOutput(columns: 80, retainedRowLimit: 2400, screenRows: 24);
+                var upper = panes[0];
+                var lower = panes[1];
+                try
+                {
+                    host.Height = 900;
+                    var text = string.Join("\r\n", Enumerable.Range(1, 2400).Select(row => row == 2021 ? "B" : "x"));
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(text));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    query.Clear();
+                    tab.ShowSearch();
+                    host.UpdateLayout();
+                    foreach (var pane in panes)
+                    {
+                        double height = pane.DesiredSize.Height / 2400;
+                        pane.Scroller.Height = 20 * height + pane.Scroller.ActualHeight - pane.ViewportHeight;
+                    }
+                    upper.ScrollToRow(400);
+                    lower.ScrollToRow(2000);
+                    host.UpdateLayout();
+                    if (upper.VisibleRows() != (400, 420) || lower.VisibleRows() != (2000, 2020))
+                        throw new InvalidOperationException($"Expected separate 20-row panes, got {upper.VisibleRows()} and {lower.VisibleRows()}.");
+
+                    // The first 256 candidates all belong to the upper
+                    // pane. Invalidate only those, before publication.
+                    await StartSearchPrefetchAsync(() =>
+                    {
+                        upper.ScrollToRow(1000);
+                        host.UpdateLayout();
+                    });
+                    await DrainSearchColorsAsync();
+                    await DrainSearchColorsAsync();
+                    lower.ScrollToRow(2001);
+                    host.UpdateLayout();
+                    CheckHighlightedCells(lower, Color.FromRgb(255, 213, 79), [(2020, 0)]);
+                    CheckHighlightedCells(upper, Color.FromRgb(255, 213, 79), []);
+                    Click(close);
+                }
+                finally
+                {
+                    foreach (var pane in panes) pane.Scroller.Height = double.NaN;
+                    host.Height = 350;
+                    host.UpdateLayout();
+                    terminal.ReleaseNativeState();
+                }
+            }
+
+            async Task CheckSearchPrefetchAfterWrapAsync(bool resize)
+            {
+                var terminal = new TerminalOutput(columns: 80, retainedRowLimit: 450, screenRows: 30);
+                var history = panes[0];
+                int target = resize ? 162 : 163;
+                try
+                {
+                    panes[1].SetPresentationEnabled(false);
+                    host.Height = 1300;
+                    Display(string.Join("\r\n", Enumerable.Range(1, 450)
+                        .Where(row => !resize || row != 252)
+                        .Select(row => row == target + 1 ? "B" : resize && row == 251 ? new string('x', 81) : "x")));
+                    query.Clear();
+                    tab.ShowSearch();
+                    host.UpdateLayout();
+                    double height = history.DesiredSize.Height / 450;
+                    history.Scroller.Height = 30 * height + history.Scroller.ActualHeight - history.ViewportHeight;
+                    host.UpdateLayout();
+                    history.ScrollToRow(400);
+                    host.UpdateLayout();
+                    if (history.VisibleRows() != (400, 430) || history.Snapshot!.IsSoftWrapped(430))
+                        throw new InvalidOperationException($"Expected rows 401–430 and a hard break after row 431, got {history.VisibleRows()}.");
+                    // With independent rows, joining 431 and 432 moves
+                    // row 164 from the 257th to the 256th candidate.
+                    // A width change can shift the distances as well.
+                    await StartSearchPrefetchAsync(() =>
+                    {
+                        if (resize)
+                        {
+                            terminal.Resize(81, 30);
+                            Display("");
+                            if (history.VisibleRows() != (399, 429) || history.Snapshot![target] != "B")
+                                throw new InvalidOperationException($"Expected reflow before the viewport, got {history.VisibleRows()}.");
+                            return;
+                        }
+                        Display("\u001b[11;80Hyy");
+                        if (history.VisibleRows() != (400, 430) || !history.Snapshot!.IsSoftWrapped(430) ||
+                            history.Snapshot[target] != "B")
+                            throw new InvalidOperationException("Expected only the offscreen rows to change.");
+                    });
+                    await DrainSearchColorsAsync();
+                    history.ScrollToRow(target);
+                    host.UpdateLayout();
+                    CheckHighlightedCells(history, Color.FromRgb(255, 213, 79), [(target, 0)]);
+                    Click(close);
+                }
+                finally
+                {
+                    panes[1].SetPresentationEnabled(true);
+                    history.Scroller.Height = double.NaN;
+                    host.Height = 350;
+                    host.UpdateLayout();
+                    terminal.ReleaseNativeState();
+                }
+
+                void Display(string text)
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(text));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    host.UpdateLayout();
+                }
+            }
+
+            async Task StartSearchPrefetchAsync(Action beforePublication)
+            {
+                // Allow the visible evaluation and count to complete,
+                // but leave no spare worker for prefetch until requested.
+                await TerminalHighlightView.Workers.WaitAsync(deadline.Token);
+                try
+                {
+                    query.Text = "B";
+                    await Until(() => ShowsSearchCount("1"));
+                    await tab.UpdateSearchIfDueAsync();
+                }
+                finally { TerminalHighlightView.Workers.Release(); }
+                searchClock.Advance(20);
+                await BeforeWorkerPublicationAsync(host.Dispatcher, tab.UpdateSearchIfDueAsync, beforePublication);
+            }
+
+            async Task CheckCappedSearchDuringOutputAsync()
+            {
+                var terminal = new TerminalOutput(columns: 1024, retainedRowLimit: 200, screenRows: 60);
+                var live = panes[1];
+                var yellow = Color.FromRgb(255, 213, 79);
+                try
+                {
+                    string hidden = new string(' ', 100) + new string('B', 920) + "\r\n";
+                    Display(string.Concat(Enumerable.Repeat(hidden, 11)) + "\u001b[60;1HB1");
+                    query.Clear();
+                    tab.ShowSearch();
+                    panes[0].ScrollToRow(0);
+                    live.ScrollToEnd();
+                    host.UpdateLayout();
+                    var history = panes[0];
+                    if (history.VisibleRows().End < 11 || history.VisibleColumns().End > 100 ||
+                        history.VisibleRows().End + 10 * history.PageRowCount < 60)
+                        throw new InvalidOperationException("Expected 10,120 clipped hits and the live line in prefetch range.");
+                    query.Text = "B";
+                    await Until(CappedCount);
+                    await DrainSearchColorsAsync();
+                    CheckHighlightedCells(live, yellow, [(59, 0)]);
+                    for (int step = 0; step < 4; step++)
+                    {
+                        searchClock.Advance(50);
+                        Display(step % 2 == 0 ? "\r\u001b[2KB2" : "\r\u001b[2KB1");
+                        await DrainSearchColorsAsync();
+                        CheckHighlightedCells(live, yellow, []);
+                    }
+                    searchClock.Advance(100);
+                    await DrainSearchColorsAsync();
+                    CheckHighlightedCells(live, yellow, [(59, 0)]);
+                    Click(close);
+                }
+                finally { terminal.ReleaseNativeState(); }
+
+                void Display(string text)
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(text));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    host.UpdateLayout();
+                }
+            }
+
+            async Task CheckSearchDuringLiveOutputAsync()
+            {
+                var terminal = new TerminalOutput(columns: 80, retainedRowLimit: 1200, screenRows: 24);
+                var history = panes[0];
+                var yellow = Color.FromRgb(255, 213, 79);
+                try
+                {
+                    host.Height = 200;
+                    Display(string.Concat(Enumerable.Range(0, 100).Select(row => row == 25 ? "B\r\n" : "x\r\n")));
+                    history.ScrollToRow(0);
+                    host.UpdateLayout();
+                    int distance = 10 * history.PageRowCount;
+                    int above = 350 - distance;
+                    int below = 350 + history.VisibleRows().End + distance - 1;
+                    int[] matches = [above - 1, above, 350, below, below + 1, 640];
+                    Display(string.Join("\r\n", Enumerable.Range(100, 900)
+                        .Select(row => matches.Contains(row) ? "B" : "x")));
+                    panes[1].ScrollToEnd();
+                    host.UpdateLayout();
+                    query.Clear();
+                    tab.ShowSearch();
+                    // Leave one worker for the visible pass and count.
+                    // Prefetch must not take the last free worker.
+                    await TerminalHighlightView.Workers.WaitAsync(deadline.Token);
+                    try
+                    {
+                        query.Text = "B";
+                        await Until(() => ShowsSearchCount("7"));
+                        await tab.UpdateSearchIfDueAsync();
+                        Move(25);
+                        CheckHighlightedCells(history, yellow, []);
+                    }
+                    finally { TerminalHighlightView.Workers.Release(); }
+                    history.ScrollToRow(350);
+                    host.UpdateLayout();
+                    CheckHighlightedCells(history, yellow, []);
+                    for (int i = 0; i < 3; i++)
+                    {
+                        searchClock.Advance(33);
+                        Display($"\r{i}");
+                        await tab.UpdateSearchIfDueAsync();
+                        CheckHighlightedCells(history, yellow, []);
+                    }
+                    searchClock.Advance(1);
+                    await tab.UpdateSearchIfDueAsync();
+                    CheckHighlightedCells(history, yellow, [(350, 0)]);
+                    if (!ShowsSearchCount(App.Text("Searching")))
+                        throw new InvalidOperationException("The stationary pane required a full recount.");
+                    await DrainSearchColorsAsync();
+                    Move(below);
+                    CheckHighlightedCells(history, yellow, [(below, 0)]);
+                    Move(350);
+                    searchClock.Advance(100);
+                    await DrainSearchColorsAsync();
+                    await DrainSearchColorsAsync();
+                    Move(above - 1);
+                    CheckHighlightedCells(history, yellow, [(above, 0)]);
+                    Move(640);
+                    Move(350);
+                    CheckHighlightedCells(history, yellow, []);
+
+                    // Leaving every scope also discards work still waiting
+                    // to be published, even when the pane returns at once.
+                    query.Clear();
+                    await WithSearchWorkersHeldAsync(deadline.Token, () => query.Text = "B",
+                        beforePublication: () => { Move(640); Move(350); });
+                    await DrainSearchColorsAsync();
+                    CheckHighlightedCells(history, yellow, []);
+                    searchClock.Advance(100);
+                    await DrainSearchColorsAsync();
+                    CheckHighlightedCells(history, yellow, [(350, 0)]);
+                    history.SetPresentationEnabled(false);
+                    history.SetPresentationEnabled(true);
+                    host.UpdateLayout();
+                    CheckHighlightedCells(history, yellow, []);
+
+                    // A recount after an offscreen edit does not start
+                    // another prefetch on the two stationary history panes.
+                    Move(950);
+                    panes[1].ScrollToRow(0);
+                    host.UpdateLayout();
+                    searchClock.Advance(100);
+                    await DrainSearchColorsAsync();
+                    await DrainSearchColorsAsync();
+                    Display("\rB");
+                    searchClock.Advance(100);
+                    await DrainSearchColorsAsync();
+                    if (!ShowsSearchCount("8")) throw new InvalidOperationException("Recount omitted a distant B.");
+                    Move(999);
+                    CheckHighlightedCells(history, yellow, []);
+                    Click(close);
+
+                    void Move(int row)
+                    {
+                        history.ScrollToRow(row);
+                        host.UpdateLayout();
+                    }
+                }
+                finally
+                {
+                    host.Height = 350;
+                    host.UpdateLayout();
+                    terminal.ReleaseNativeState();
+                }
+
+                void Display(string text)
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(text));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    host.UpdateLayout();
+                }
+            }
+
+            async Task CheckSearchPrefetchAfterEvictionAsync()
+            {
+                var terminal = new TerminalOutput(columns: 100, retainedRowLimit: 621, screenRows: 24);
+                var history = panes[0];
+                try
+                {
+                    panes[1].SetPresentationEnabled(false);
+                    host.Height = 540;
+                    string full = new('B', 100);
+                    Display(string.Join("\r\n", Enumerable.Range(1, 621)
+                        .Select(row => row is >= 101 and <= 200 ? full : row == 401 ? "B" : "x")));
+                    query.Clear();
+                    tab.ShowSearch();
+                    host.UpdateLayout();
+                    double rowHeight = history.DesiredSize.Height / 621;
+                    history.Scroller.Height = 20 * rowHeight + history.Scroller.ActualHeight - history.ViewportHeight;
+                    // Starting at row 402 evicts all the earlier matches.
+                    // At 300 they stay in range, but row 401 now outranks
+                    // the farthest one even with the cache still full.
+                    foreach (var (destination, inspect) in new[] { (401, 400), (299, 400), (299, 100) })
+                    {
+                        Move(200);
+                        if (history.PageRowCount != 20 || history.VisibleRows() != (200, 220))
+                            throw new InvalidOperationException($"Expected rows 201–220, got {history.VisibleRows()}.");
+                        await SearchThenScrollAsync(destination);
+                        Move(inspect);
+                        var yellow = Color.FromRgb(255, 213, 79);
+                        if (inspect == 400)
+                            CheckHighlightedCells(history, yellow, [(400, 0)]);
+                        else if (!DrawsBackground(history, yellow, 100, 0, 99))
+                            throw new InvalidOperationException("Expected only the last B of row 101 to lose its color.");
+                        query.Clear();
+                    }
+
+                    // Replace all 621 rows. The final B on a 130-row
+                    // logical line is either one row away or tied with
+                    // row 100, depending on where its first fragment lies.
+                    foreach (int start in new[] { 221, 321 })
+                    {
+                        Display("\r\n" + string.Join("\r\n", Enumerable.Range(1, 492)
+                            .Select(row => row is >= 100 and <= 199 ? full :
+                                row == start ? new string('x', 129 * 100) + "B" : "x")));
+                        Move(99);
+                        int last = start + 128;
+                        if (history.VisibleRows() != (99, 119) || history.Snapshot![last] != "B" ||
+                            !history.Snapshot.IsSoftWrapped(last - 1) || history.Snapshot.IsSoftWrapped(start - 2))
+                            throw new InvalidOperationException($"Expected a wrapped line from row {start} through {last + 1}.");
+                        await SearchThenScrollAsync(200);
+                        var yellow = Color.FromRgb(255, 213, 79);
+                        if (start == 221)
+                        {
+                            Move(349);
+                            CheckHighlightedCells(history, yellow, [(349, 0)]);
+                        }
+                        else
+                        {
+                            Move(99);
+                            if (!DrawsBackground(history, yellow, 99, 0, 100))
+                                throw new InvalidOperationException("Row 321 displaced an equally distant, earlier match on row 100.");
+                        }
+                        query.Clear();
+                    }
+                    Click(close);
+                }
+                finally
+                {
+                    history.Scroller.Height = double.NaN;
+                    host.Height = 350;
+                    panes[1].SetPresentationEnabled(true);
+                    host.UpdateLayout();
+                    terminal.ReleaseNativeState();
+                }
+
+                async Task SearchThenScrollAsync(int destination)
+                {
+                    query.Text = "B";
+                    await Until(CappedCount);
+                    // Both 200-row prefetch ranges may need several batches.
+                    await DrainSearchColorsAsync();
+                    await DrainSearchColorsAsync();
+                    Move(destination);
+                    if (history.VisibleRows() != (destination, destination + 20))
+                        throw new InvalidOperationException($"Unexpected search viewport {history.VisibleRows()}.");
+                    searchClock.Advance(100);
+                    await DrainSearchColorsAsync();
+                    await DrainSearchColorsAsync();
+                }
+
+                void Display(string text)
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(text));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                }
+
+                void Move(int row)
+                {
+                    history.ScrollToRow(row);
+                    host.UpdateLayout();
+                }
+            }
+
+            async Task CheckIndependentSearchPrefetchAsync()
+            {
+                var terminal = new TerminalOutput(columns: 160, retainedRowLimit: 3000, screenRows: 24);
+                var upper = panes[0];
+                var lower = panes[1];
+                var yellow = Color.FromRgb(255, 213, 79);
+                try
+                {
+                    tab.Zoom(-16);
+                    host.Width = 1500;
+                    host.Height = 700;
+                    string full = new('B', 160);
+                    string block = string.Concat(Enumerable.Repeat(full + "\r\n", 62)) + new string('B', 80) + "\r\n";
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(block +
+                        string.Concat(Enumerable.Repeat("g\r\n", 2336)) + "B"));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    query.Clear();
+                    tab.ShowSearch();
+                    host.UpdateLayout();
+                    double height = lower.DesiredSize.Height / 2400;
+                    lower.Scroller.Height = 20 * height + lower.Scroller.ActualHeight - lower.ViewportHeight;
+
+                    await FreeSpaceAsync(1200);
+                    Move(lower, 2380);
+                    CheckHighlightedCells(lower, yellow, []);
+                    searchClock.Advance(99);
+                    await tab.UpdateSearchIfDueAsync();
+                    CheckHighlightedCells(lower, yellow, []);
+                    searchClock.Advance(1);
+                    await DrainSearchColorsAsync();
+                    CheckHighlightedCells(lower, yellow, [(2399, 0)]);
+
+                    await FreeSpaceAsync(1200);
+                    Move(lower, 2378);
+                    await FinishPassAsync();
+                    Move(lower, 2380);
+                    CheckHighlightedCells(lower, yellow, [(2399, 0)]);
+
+                    // An overlapping upper pass can still supply this B.
+                    await FreeSpaceAsync(2100);
+                    Move(lower, 2380);
+                    CheckHighlightedCells(lower, yellow, [(2399, 0)]);
+
+                    // The lower B is now cached. Let 10,000 new upper
+                    // matches compete with it, then move all or part of
+                    // that batch out of scope. At row 500 they stay in
+                    // scope but are farther away than the lower B.
+                    foreach (int destination in new[] { 1200, 10 * upper.PageRowCount + 1, 500 })
+                    {
+                        Move(lower, 2379);
+                        Move(upper, 1200);
+                        await FinishPassAsync();
+                        Move(upper, 0);
+                        searchClock.Advance(100);
+                        await BeforeWorkerPublicationAsync(host.Dispatcher, tab.UpdateSearchIfDueAsync,
+                            () => Move(upper, destination));
+                        Move(lower, 2380);
+                        CheckHighlightedCells(lower, yellow, [(2399, 0)]);
+                        if (destination != 1200)
+                        {
+                            Move(upper, 1);
+                            if (!DrawsBackground(upper, yellow, 1, 0, 160))
+                                throw new InvalidOperationException("Discarding superseded search hits lost the retained rows.");
+                        }
+                    }
+
+                    // Leave the lower B cached while the upper pane queues
+                    // work. A reflow moves that B beyond the original end.
+                    Move(lower, 2379);
+                    Move(upper, 1200);
+                    await FinishPassAsync();
+                    Move(upper, 150);
+                    searchClock.Advance(100);
+                    Task pending = Task.CompletedTask;
+                    await WithSearchWorkersHeldAsync(deadline.Token, () =>
+                    {
+                        pending = tab.UpdateSearchIfDueAsync();
+                        if (pending.IsCompleted) throw new InvalidOperationException("Expected search to wait for a worker.");
+                        terminal.Resize(80, 24);
+                        render.Invoke(tab, [terminal.GetRows()]);
+                        host.UpdateLayout();
+                    });
+                    await pending.WaitAsync(deadline.Token);
+                    int last = lower.Snapshot!.Count - 1;
+                    if (last < 2400 || lower.Snapshot[last] != "B")
+                        throw new InvalidOperationException("Expected the final B to move beyond the old snapshot.");
+                    Move(lower, last - 19);
+                    CheckHighlightedCells(lower, yellow, [(last, 0)]);
+                    Click(close);
+                }
+                finally
+                {
+                    lower.Scroller.Height = double.NaN;
+                    host.Width = 640;
+                    host.Height = 350;
+                    tab.Zoom(0);
+                    host.UpdateLayout();
+                    terminal.ReleaseNativeState();
+                }
+
+                async Task FreeSpaceAsync(int destination)
+                {
+                    query.Clear();
+                    Move(upper, 0);
+                    Move(lower, 2379);
+                    if (upper.VisibleRows().End < 63 || upper.VisibleColumns() is not (0, >= 160))
+                        throw new InvalidOperationException("Expected 10,000 upper matches and one B just below the lower viewport.");
+                    query.Text = "B";
+                    await Until(CappedCount);
+                    await FinishPassAsync();
+                    if (!Enumerable.Range(0, 62).All(row => DrawsBackground(upper, yellow, row, 0, 160)) ||
+                        !DrawsBackground(upper, yellow, 62, 0, 80))
+                        throw new InvalidOperationException("Expected all 10,000 upper matches to be cached.");
+                    Move(upper, destination);
+                    var (first, end) = upper.VisibleRows();
+                    int distance = 10 * upper.PageRowCount;
+                    if (first - distance < 63 || end > 2399 ||
+                        (destination == 1200 ? end + distance > 2379 - 10 * lower.PageRowCount : end + distance < 2400))
+                        throw new InvalidOperationException("Unexpected upper prefetch range after scrolling.");
+                    await FinishPassAsync();
+                    if (lower.VisibleRows() != (2379, 2399))
+                        throw new InvalidOperationException("Moving the upper pane moved the lower viewport.");
+                }
+
+                async Task FinishPassAsync()
+                {
+                    searchClock.Advance(100);
+                    // Two passes per drain cover both panes' ten-page
+                    // ranges. Advance the clock for any worker retries.
+                    for (int batch = 0; batch < 5; batch++)
+                    {
+                        searchClock.Advance(20);
+                        await DrainSearchColorsAsync();
+                    }
+                    host.UpdateLayout();
+                }
+
+                void Move(TerminalSurface pane, int row)
+                {
+                    pane.ScrollToRow(row);
+                    host.UpdateLayout();
+                    var rows = pane.VisibleRows();
+                    if (rows.First != row || pane == lower && rows.End != row + 20)
+                        throw new InvalidOperationException($"Expected a viewport starting at {row}, got {rows}.");
+                }
+            }
+
+            async Task CheckCappedSearchAcrossPanesAsync()
+            {
+                var terminal = new TerminalOutput(columns: 160, retainedRowLimit: 3000, screenRows: 24);
+                try
+                {
+                    tab.Zoom(-16);
+                    host.Width = 1500;
+                    host.Height = 700;
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(
+                        string.Concat(Enumerable.Repeat(new string('B', 160) + "\r\n", 64))));
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(
+                        string.Concat(Enumerable.Repeat("g\r\n", 2335)) + "B"));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    query.Clear();
+                    tab.ShowSearch();
+                    panes[1].ScrollToEnd();
+                    foreach (int destination in new[] { 100, 1200 })
+                    {
+                        panes[0].ScrollToRow(0);
+                        host.UpdateLayout();
+                        if (panes[0].VisibleRows().End < 64 || panes[0].VisibleColumns().End < 160 ||
+                            panes[1].VisibleRows().End != 2400)
+                            throw new InvalidOperationException("Expected 10,240 earlier visible hits before the last B.");
+                        query.Text = "B";
+                        await Until(CappedCount);
+                        await DrainSearchColorsAsync();
+                        CheckHighlightedCells(panes[1], Color.FromRgb(255, 213, 79), []);
+                        long retainedBytes = ApplicationResources.SearchCache.Used;
+                        // The first block remains in prefetch range at row
+                        // 100, then leaves every pane's scope at row 1200.
+                        panes[0].ScrollToRow(destination);
+                        host.UpdateLayout();
+                        searchClock.Advance(100);
+                        await ExpectYellowAsync(panes[1], 2399, 0);
+                        if (destination == 1200)
+                        {
+                            await DrainSearchColorsAsync();
+                            if (ApplicationResources.SearchCache.Used > retainedBytes - 1024 * 1024)
+                                throw new InvalidOperationException("Leaving the dense block did not release its cached ranges.");
+                        }
+                        query.Clear();
+                    }
+                    Click(close);
+                }
+                finally
+                {
+                    host.Width = 640;
+                    host.Height = 350;
+                    tab.Zoom(0);
+                    host.UpdateLayout();
+                    terminal.ReleaseNativeState();
+                }
+            }
+
+            async Task CheckCappedSearchAfterInsertAsync()
+            {
+                var terminal = new TerminalOutput(columns: 200, retainedRowLimit: 300, screenRows: 300);
+                var first = panes[0];
+                var last = panes[1];
+                var yellow = Color.FromRgb(255, 213, 79);
+                try
+                {
+                    tab.Zoom(-16);
+                    host.Width = 900;
+                    host.Height = 1150;
+                    string block = string.Concat(Enumerable.Repeat(new string('B', 100) + "\r\n", 100));
+                    Display(block + "\u001b[300;1HB");
+                    query.Clear();
+                    tab.ShowSearch();
+                    first.ScrollToRow(0);
+                    last.ScrollToEnd();
+                    host.UpdateLayout();
+                    double width = (first.DesiredSize.Width - 8) / 200;
+                    first.Scroller.Width = 100.5 * width + 8 + first.Scroller.ActualWidth - first.Scroller.ViewportWidth;
+                    host.UpdateLayout();
+                    if (first.VisibleRows() is not (0, >= 102) || first.VisibleColumns() != (0, 100) ||
+                        last.VisibleRows() is not (>= 102, 300))
+                        throw new InvalidOperationException($"Expected 10,000 visible hits before the last B, got {first.VisibleRows()}, {first.VisibleColumns()}, {last.VisibleRows()}.");
+                    query.Text = "B";
+                    await Until(CappedCount);
+                    await DrainSearchColorsAsync();
+                    CheckHighlightedCells(last, yellow, []);
+                    if (!DrawsBackground(first, yellow, 0, 0, 100))
+                        throw new InvalidOperationException("The initial row of 100 matches was not fully highlighted.");
+
+                    // ICH retains all 10,000 hits, but one crosses the edge.
+                    // DCH brings it back ahead of the other pane's B.
+                    Display("\u001b[H\u001b[@");
+                    if (first.Snapshot![0] != " " + new string('B', 100))
+                        throw new InvalidOperationException("Expected all B characters to survive insertion.");
+                    searchClock.Advance(100);
+                    await DrainSearchColorsAsync();
+                    CheckHighlightedCells(last, yellow, [(299, 0)]);
+                    if (!CappedCount() || !DrawsBackground(first, yellow, 0, 1, 99))
+                        throw new InvalidOperationException("Insertion did not displace just the clipped B.");
+                    Display("\u001b[P");
+                    searchClock.Advance(100);
+                    await DrainSearchColorsAsync();
+                    CheckHighlightedCells(last, yellow, []);
+                    if (!CappedCount() || !DrawsBackground(first, yellow, 0, 0, 100))
+                        throw new InvalidOperationException("Deletion did not restore all 100 earlier matches.");
+
+                    // Reposition just one mark without changing the text
+                    // of any matching line. Edit a different line in the
+                    // same pane and frame, including during the first scan.
+                    string prefix = "\u001b[H\u001b[2K" + new string('B', 98) + "e";
+                    foreach (bool duringSearch in new[] { false, true })
+                    {
+                        query.Clear();
+                        Display(prefix + "\u0301B\r\n\u001b[2KX\r\n\u001b[2KB\r\n" +
+                            string.Concat(Enumerable.Repeat(new string('B', 100) + "\r\n", 99)));
+                        var original = first.Snapshot!;
+                        if (duringSearch)
+                            await WithSearchWorkersHeldAsync(deadline.Token, () => query.Text = "B",
+                                beforePublication: SeparateMark);
+                        else
+                        {
+                            query.Text = "B";
+                            await Until(CappedCount);
+                            await DrainSearchColorsAsync();
+                            CheckHighlightedCells(last, yellow, []);
+                            SeparateMark();
+                        }
+                        searchClock.Advance(100);
+                        await DrainSearchColorsAsync();
+                        CheckHighlightedCells(last, yellow, [(299, 0)]);
+
+                        void SeparateMark()
+                        {
+                            Display(prefix + "\u001b[100G\u0301B\r\nY");
+                            var current = first.Snapshot!;
+                            if (current[0] != original[0] || current[1] != "Y" ||
+                                original.ColumnRange(0, 100, 101).Start != 99 ||
+                                current.ColumnRange(0, 100, 101).Start != 100)
+                                throw new InvalidOperationException("Expected only the layout of the first line and text of the second to change.");
+                        }
+                    }
+                    Click(close);
+                }
+                finally
+                {
+                    first.Scroller.Width = double.NaN;
+                    host.Width = 640;
+                    host.Height = 350;
+                    tab.Zoom(0);
+                    host.UpdateLayout();
+                    terminal.ReleaseNativeState();
+                }
+
+                void Display(string text)
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(text));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    host.UpdateLayout();
+                }
+            }
+
+            async Task CheckCappedSearchCombiningMarkAsync(bool duringSearch)
+            {
+                var terminal = new TerminalOutput(columns: duringSearch ? 1024 : 120, retainedRowLimit: 200, screenRows: 24);
+                try
+                {
+                    string hidden = new string(' ', 100) + new string('B', 920) + "\r\n";
+                    Display(duringSearch ? string.Concat(Enumerable.Repeat("gap\r\n", 11)) +
+                        string.Concat(Enumerable.Repeat(hidden, 11)) + "gap\r\nX" :
+                        string.Concat(Enumerable.Repeat(new string('B', 100) + "\r\n", 100)) +
+                        string.Concat(Enumerable.Repeat("gap\r\n", 24)) + "X");
+                    query.Clear();
+                    tab.ShowSearch();
+                    foreach (var surface in panes) surface.ScrollToEnd();
+                    host.UpdateLayout();
+                    var pane = panes.MaxBy(p => p.VisibleColumns().End)!;
+                    int edge = pane.VisibleColumns().End;
+                    int target = pane.Snapshot!.Count - 1;
+                    string prefix = "\r\u001b[2K" + new string('a', edge - 2) + "e";
+                    // CHA separates the combining accent from e. The B is
+                    // one cell to the right of the widest visible range.
+                    string separate = $"\u001b[{edge}G";
+                    string upper = "\u001b[23;1H" + prefix;
+                    Display(upper + separate + "\u0301C\u001b[24;1H" + prefix + separate + "\u0301B");
+                    var before = pane.Snapshot!;
+                    if (edge >= before.Columns || before.ColumnRange(target, edge, edge + 1).Start != edge ||
+                        (duringSearch ? pane.VisibleRows().First > 11 : panes.Any(p => p.VisibleRows().First < 100)))
+                        throw new InvalidOperationException($"Expected the isolated accent at cell {edge}, got B at {before.ColumnRange(target, edge, edge + 1)} in rows {pane.VisibleRows()}.");
+                    if (duringSearch)
+                        await WithSearchWorkersHeldAsync(deadline.Token, () => query.Text = "B", beforePublication: JoinAccent);
+                    else
+                    {
+                        query.Text = "B";
+                        await Until(CappedCount);
+                        JoinAccent();
+                        if (!CappedCount()) throw new InvalidOperationException("Joining the accent lost the count.");
+                    }
+                    await ExpectYellowAsync(pane, target, edge - 1, duringSearch ? null : ToggleUpperAccent);
+                    Click(close);
+
+                    void ToggleUpperAccent(int step)
+                    {
+                        Display(upper + (step % 2 == 0 ? "" : separate) + "\u0301C");
+                        var current = pane.Snapshot!;
+                        if (current[target - 1] != before[target - 1] || current[target] != before[target] ||
+                            current.ColumnRange(target - 1, edge, edge + 1).Start != (step % 2 == 0 ? edge - 1 : edge) ||
+                            current.ColumnRange(target, edge, edge + 1).Start != edge - 1 || !CappedCount())
+                            throw new InvalidOperationException("Expected only C to move while B and the count stayed put.");
+                    }
+
+                    void JoinAccent()
+                    {
+                        Display(prefix + "\u0301B");
+                        var after = pane.Snapshot!;
+                        if (before[target] != after[target] || after.ColumnRange(target, edge, edge + 1).Start != edge - 1 ||
+                            pane.VisibleColumns().End != edge)
+                            throw new InvalidOperationException("Expected the same text with B in the last visible cell.");
+                    }
+                }
+                finally { terminal.ReleaseNativeState(); }
+
+                void Display(string text)
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(text));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    host.UpdateLayout();
+                }
+            }
+
+            async Task CheckCappedSearchReflowAsync(bool duringSearch)
+            {
+                const int target = 260;
+                var terminal = new TerminalOutput(columns: 80, retainedRowLimit: 500, screenRows: 24);
+                var pane = panes[0];
+                try
+                {
+                    tab.Zoom(-16);
+                    host.Width = 920;
+                    string text = string.Concat(Enumerable.Repeat(new string('B', 50) + "\r\n", 200)) +
+                        string.Concat(Enumerable.Repeat("gap\r\n", target - 200)) +
+                        new string('A', 80) + "BZ" + string.Concat(Enumerable.Repeat("\r\ntail", 60));
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(text));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    query.Clear();
+                    tab.ShowSearch();
+                    pane.ScrollToRow(200);
+                    panes[1].ScrollToEnd();
+                    host.UpdateLayout();
+                    var (first, end) = pane.VisibleRows();
+                    pane.ScrollToRow(target + 1 - (end - first));
+                    host.UpdateLayout();
+                    var rows = pane.VisibleRows();
+                    if (rows.First < 200 || rows.End != target + 1 || panes[1].VisibleRows().First <= target + 1 ||
+                        pane.Snapshot![target + 1] != "BZ" || pane.VisibleColumns().End <= 80)
+                        throw new InvalidOperationException($"Expected the wrapped B just below {rows}, columns {pane.VisibleColumns()}.");
+                    if (duringSearch)
+                        await WithSearchWorkersHeldAsync(deadline.Token, () => query.Text = "B", beforePublication: Resize);
+                    else
+                    {
+                        query.Text = "B";
+                        await Until(CappedCount);
+                        Resize();
+                        if (!CappedCount()) throw new InvalidOperationException("Reflow lost the confirmed count.");
+                    }
+                    await ExpectYellowAsync(pane, target, 80, duringSearch ? null : ScrollOtherPane);
+                    CheckHighlightedCells(pane, Color.FromRgb(255, 213, 79), [(target, 80)]);
+                    Click(close);
+
+                    void ScrollOtherPane(int step)
+                    {
+                        int top = target + 3 + step % 2;
+                        panes[1].ScrollToRow(top);
+                        host.UpdateLayout();
+                        if (panes[1].VisibleRows().First != top || pane.VisibleRows() != rows || !CappedCount())
+                            throw new InvalidOperationException("Expected only the pane below B to scroll.");
+                    }
+
+                    void Resize()
+                    {
+                        terminal.Resize(81, 24);
+                        render.Invoke(tab, [terminal.GetRows()]);
+                        host.UpdateLayout();
+                        if (pane.VisibleRows() != rows || pane.Snapshot![target][80] != 'B' || pane.Snapshot[target + 1] != "Z")
+                            throw new InvalidOperationException("Expected only B to enter the same visible rows.");
+                    }
+                }
+                finally
+                {
+                    host.Width = 640;
+                    tab.Zoom(0);
+                    host.UpdateLayout();
+                    terminal.ReleaseNativeState();
+                }
+            }
+
+            async Task CheckCappedSearchColumnsAsync()
+            {
+                var terminal = new TerminalOutput(columns: 768, retainedRowLimit: 100, screenRows: 60);
+                try
+                {
+                    tab.Zoom(-16);
+                    string hidden = new string(' ', 230) + new string('B', 500) + "\r\n";
+                    string line = new string('X', 768);
+                    string text = string.Concat(Enumerable.Repeat(hidden, 20)) + "B" + new string(' ', 119) + "B\r\n" +
+                        line + "\uFEFFY\u001b[60;1HZ";
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(text));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    query.Clear();
+                    tab.ShowSearch();
+                    foreach (var surface in panes) surface.ScrollToRow(0);
+                    host.UpdateLayout();
+                    if (panes.Any(p => p.VisibleRows().First != 0 || p.VisibleRows().End <= 20 ||
+                        p.VisibleColumns().First != 0 || p.VisibleColumns().End > 120))
+                        throw new InvalidOperationException("Expected all rows and only the last row's first B in view.");
+                    query.Text = "B";
+                    await ExpectYellowAsync(panes[1], 20, 0);
+                    // A subsequent prefetch sees only rows without hits.
+                    // It must not forget that the earlier pass was capped.
+                    await DrainSearchColorsAsync();
+                    double width = (panes[0].DesiredSize.Width - 8) / panes[0].Snapshot!.Columns;
+                    panes[0].Scroller.ScrollToHorizontalOffset(110 * width);
+                    host.UpdateLayout();
+                    if (panes[0].VisibleColumns() is not (110, > 120 and <= 230))
+                        throw new InvalidOperationException($"Expected to reveal just the right B, got {panes[0].VisibleColumns()}.");
+                    await ExpectYellowAsync(panes[0], 20, 120, MoveWrapMark);
+                    await ExpectYellowAsync(panes[1], 20, 0);
+                    Click(close);
+
+                    void MoveWrapMark(int step)
+                    {
+                        string rewrite = "\u001b[22;1H\u001b[J" + line +
+                            (step % 2 == 0 ? "Y\u001b[23;1H\uFEFF" : "\uFEFFY") + "\u001b[60;1HZ";
+                        terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(rewrite));
+                        var current = terminal.GetRows();
+                        render.Invoke(tab, [current]);
+                        if (current[21] + current[22] != line + "\uFEFFY" || !current.IsSoftWrapped(21) ||
+                            current[22].Length != (step % 2 == 0 ? 2 : 1) || !CappedCount())
+                            throw new InvalidOperationException($"Expected only the position of the wrap mark to change, step {step}, lengths {current[21].Length}/{current[22].Length}, wrapped {current.IsSoftWrapped(21)}, count {searchStatus!.Text}.");
+                    }
+                }
+                finally
+                {
+                    panes[0].Scroller.ScrollToHorizontalOffset(0);
+                    tab.Zoom(0);
+                    host.UpdateLayout();
+                    terminal.ReleaseNativeState();
+                }
+            }
+
+            bool CappedCount() => ShowsSearchCount(TerminalSearch.Limit.ToString("N0") + "+");
+
+            async Task DrainSearchColorsAsync()
+            {
+                // The visible pass and the count finish independently.
+                // Also allow a prefetch pass to follow the visible pass.
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    await WithSearchWorkersHeldAsync(deadline.Token, () => { });
+                    await tab.UpdateSearchIfDueAsync();
+                }
+                await WithSearchWorkersHeldAsync(deadline.Token, () => { });
+            }
+
+            async Task WaitForSharedSearchAsync(string count)
+            {
+                await Until(() => ShowsSearchCount(count));
+                await DrainSearchColorsAsync();
+            }
+
+            async Task ExpectYellowAsync(TerminalSurface pane, int row, int column, Action<int>? change = null)
+            {
+                bool IsYellow() => CappedCount() && DrawsYellow(pane, row, column);
+                // No clock advance: horizontal movement and layout-only
+                // rewrites must not introduce a new idle delay.
+                await tab.UpdateSearchIfDueAsync();
+                for (int attempt = 0; !IsYellow(); attempt++)
+                {
+                    if (attempt == 100)
+                        throw new InvalidOperationException($"Missing visible B at ({row}, {column}) with count {searchStatus!.Text}.");
+                    await Task.Delay(10, deadline.Token);
+                }
+                for (int step = 0; change is not null && step < 5; step++)
+                {
+                    change(step);
+                    searchClock.Advance(33);
+                    await tab.UpdateSearchIfDueAsync();
+                    if (!IsYellow()) throw new InvalidOperationException("Movement displaced a valid visible hit.");
+                }
+
+            }
+
+            static bool DrawsYellow(TerminalSurface pane, int row, int column)
+            {
+                pane.UpdateLayout();
+                return DrawsBackground(pane, Color.FromRgb(255, 213, 79), row, column, 1);
+            }
+
+            async Task CheckPendingSearchCountAsync()
+            {
+                var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 8);
+                try
+                {
+                    Display("A");
+                    tab.ShowSearch();
+                    query.Text = "B";
+                    await Until(() => ShowsSearchCount(App.Text("NoSearchMatch")));
+                    Display("\r\u001b[2KA");
+                    if (!ShowsSearchCount(App.Text("NoSearchMatch")))
+                        throw new InvalidOperationException("An identical rewrite invalidated a count of zero.");
+                    for (int i = 0; i < 3; i++)
+                    {
+                        if (i > 0)
+                        {
+                            searchClock.Advance(50);
+                            await tab.UpdateSearchIfDueAsync();
+                        }
+                        Display("\r\nB");
+                        ExpectSearching();
+                    }
+                    searchClock.Advance(99);
+                    await tab.UpdateSearchIfDueAsync();
+                    ExpectSearching();
+                    searchClock.Advance(1);
+                    await tab.UpdateSearchIfDueAsync();
+                    if (!ShowsSearchCount("3")) throw new InvalidOperationException("Text edits did not restart the recount delay.");
+                    Display("\r\u001b[2KB");
+                    if (!ShowsSearchCount("3"))
+                        throw new InvalidOperationException("An identical rewrite invalidated a confirmed count.");
+                    Display("\r\nB");
+                    ExpectSearching();
+                    await Until(() => ShowsSearchCount("4"));
+                    query.Clear();
+                    Display("B");
+                    if (!ShowsSearchCount("")) throw new InvalidOperationException("An empty search acquired a pending count.");
+                    Click(close);
+                }
+                finally { terminal.ReleaseNativeState(); }
+
+                void Display(string text)
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(text));
+                    render.Invoke(tab, [terminal.GetRows()]);
+                }
+
+                void ExpectSearching()
+                {
+                    if (!ShowsSearchCount(App.Text("Searching")))
+                        throw new InvalidOperationException($"Expected a pending count before the delayed recount, got '{searchStatus!.Text}'.");
+                }
+            }
+
+            void PrepareSearch(TerminalOutput newer, int count)
+            {
+                string hidden = count == 5001
+                    ? string.Join("\r\n", Enumerable.Repeat(new string('X', 100), 50))
+                    : string.Join("\r\n", Enumerable.Repeat(new string('X', 303), 33));
+                newer.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(hidden + "\u001b[100;1HX"));
+                render.Invoke(tab, [newer.GetRows()]);
+                foreach (var pane in panes)
+                {
+                    pane.ScrollToEnd();
+                    pane.Scroller.ScrollToHorizontalOffset(0);
+                }
+                host.UpdateLayout();
+                query.Clear();
+                tab.ShowSearch();
+            }
+
+            async Task CheckSearchResultsAsync(int count)
+            {
+                query.Text = "X";
+                await Until(() => !ShowsSearchCount(App.Text("Searching")));
+                if (!ShowsSearchCount(count.ToString("N0")))
+                    throw new InvalidOperationException($"Prefetch blocked search aggregation for {count} matches.");
+                await Until(() => panes.All(pane => DrawsYellow(pane, 99, 0)));
+                foreach (var pane in panes) CheckHighlightedCells(pane, Color.FromRgb(255, 213, 79), [(99, 0)]);
+            }
+
+            async Task CheckSearchDuringPrefetchAsync()
+            {
+                var history = new TerminalSurface();
+                var state = new TerminalHighlightState();
+                using var resume = new ManualResetEventSlim();
+                var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var highlights = new TerminalHighlightView(history.Dispatcher, state)
+                {
+                    PrefetchStarted = (_, _) =>
+                    {
+                        started.TrySetResult();
+                        if (!resume.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("Search did not complete.");
+                    }
+                };
+                var window = new Window { Content = history.Scroller, Width = 580, Height = 320, ShowActivated = false, ShowInTaskbar = false };
+                var older = new TerminalOutput(columns: 80, retainedRowLimit: 100, screenRows: 100);
+                var newer = new TerminalOutput(columns: 320, retainedRowLimit: 100, screenRows: 100);
+                try
+                {
+                    window.Show();
+                    highlights.Attach(history);
+                    DisplayHighlightText("history\u001b[100;1HA", older, highlights, window, history);
+                    PrepareSearch(newer, 10000);
+                    state.SetRules(new HighlightSet(Guid.NewGuid(), "Busy", true,
+                        [new TerminalHighlightRule(Guid.NewGuid(), "A", "A", true, false, new(null, 0x00FF00, null, null))]));
+                    await highlights.UpdateAsync();
+                    var quota = ApplicationResources.SearchCache;
+                    using var held = quota.Reserve(quota.Available - 2_400_000);
+                    var prefetch = highlights.UpdateAsync();
+                    try
+                    {
+                        await started.Task.WaitAsync(deadline.Token);
+                        await CheckSearchResultsAsync(10000);
+                        CheckHighlightedCells(history, Colors.Lime, [(99, 0)]);
+                    }
+                    finally
+                    {
+                        resume.Set();
+                        await prefetch;
+                    }
+                    foreach (var pane in panes) CheckHighlightedCells(pane, Color.FromRgb(255, 213, 79), [(99, 0)]);
+                    Click(close);
+                }
+                finally
+                {
+                    highlights.Detach();
+                    window.Close();
+                    older.ReleaseNativeState();
+                    newer.ReleaseNativeState();
+                }
+            }
+
+            async Task CheckSearchMemoryRecoveryAsync()
+            {
+                var output = new TerminalOutput(columns: 1024, retainedRowLimit: 100, screenRows: 10);
+                var quota = ApplicationResources.SearchCache;
+                var yellow = Color.FromRgb(255, 213, 79);
+                try
+                {
+                    string block = string.Join("\r\n", Enumerable.Repeat(new string('B', 1000), 10));
+                    output.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(block));
+                    render.Invoke(tab, [output.GetRows()]);
+                    query.Clear();
+                    tab.ShowSearch();
+                    host.UpdateLayout();
+                    long baseline = quota.Used;
+                    using (var held = quota.Reserve(quota.Available - 512 * 1024))
+                    {
+                        query.Text = "B";
+                        await WaitForSharedSearchAsync(TerminalSearch.Limit.ToString("N0"));
+                        // Initially even the scan cannot fit. Then it fits,
+                        // but retaining all 10,000 hits still cannot.
+                        foreach (long available in new long[] { 512 * 1024, 512 * 1024, 1_100_000 })
+                        {
+                            held.Resize(held.Size + quota.Available - available);
+                            searchClock.Advance(500);
+                            await DrainSearchColorsAsync();
+                            if (quota.Used != baseline + held.Size)
+                                throw new InvalidOperationException("Deferred search retained its working memory.");
+                            CheckHighlightedCells(panes[0], yellow, []);
+                        }
+                    }
+                    searchClock.Advance(500);
+                    await DrainSearchColorsAsync();
+                    host.UpdateLayout();
+                    foreach (var pane in panes)
+                        if (!DrawsBackground(pane, yellow, 0, 0, 1000))
+                            throw new InvalidOperationException($"Search did not recover after cache pressure ended. Rows {pane.VisibleRows()}, bytes {quota.Used - baseline}.");
+                    Click(close);
+                }
+                finally { output.ReleaseNativeState(); }
+            }
+
+            async Task CheckSearchOverPrefetchAsync(long available, int count)
+            {
+                var rules = new HighlightSet(Guid.NewGuid(), "Prefetched", true,
+                    [new TerminalHighlightRule(Guid.NewGuid(), "A", "A", true, false, new(null, 0x00FF00, null, null))]);
+                var other = new TerminalTab("prefetch-fixture.ttty", null, fixtureHighlights: rules);
+                var window = new Window { Content = other, Width = 580, Height = 320, ShowActivated = false, ShowInTaskbar = false };
+                var older = new TerminalOutput(columns: 160, retainedRowLimit: 100, screenRows: 100);
+                var newer = new TerminalOutput(columns: 320, retainedRowLimit: 100, screenRows: 100);
+                var quota = ApplicationResources.SearchCache;
+                long baseline = quota.Used;
+                try
+                {
+                    window.Show();
+                    window.UpdateLayout();
+                    var history = FindControls<TerminalSurface>(other).Single();
+                    older.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes(
+                        string.Join("\r\n", Enumerable.Repeat(new string('A', 128), 75)) + "\u001b[100;1HA"));
+                    render.Invoke(other, [older.GetRows()]);
+                    window.UpdateLayout();
+                    await Until(() => other.CaptureAiHighlightRow(1) is { Spans.Length: 128 });
+                    CheckHighlightedCells(history, Colors.Lime, [(99, 0)]);
+
+                    PrepareSearch(newer, count);
+                    using var held = quota.Reserve(quota.Available - available);
+                    await CheckSearchResultsAsync(count);
+                    CheckHighlightedCells(history, Colors.Lime, [(99, 0)]);
+                    Click(close);
+                }
+                finally
+                {
+                    await other.ReleaseRemovedOutputAsync();
+                    window.Close();
+                    older.ReleaseNativeState();
+                    newer.ReleaseNativeState();
+                }
+                if (quota.Used > baseline)
+                    throw new InvalidOperationException("Closing search and its competing tab retained cache memory.");
+            }
+
+            async Task CheckSearchMoveDuringReflowAsync(bool backwards)
+            {
+                var terminal = new TerminalOutput(columns: 4, retainedRowLimit: 100, screenRows: 3);
+                var pane = panes[0];
+                var yellow = Color.FromRgb(255, 213, 79);
+                try
+                {
+                    // Keep the split pane above its minimum height with only
+                    // two complete terminal rows visible.
+                    tab.Zoom(27);
+                    terminal.Receive(TerminalReceiveSource.Data, "BXYZB"u8);
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    pane.Focus();
+                    tab.ShowSearch();
+                    query.Text = "B";
+                    await WaitForSharedSearchAsync("2");
+                    host.UpdateLayout();
+                    double rowHeight = pane.DesiredSize.Height / 2;
+                    pane.Scroller.Height = 2.25 * rowHeight + pane.Scroller.ActualHeight - pane.ViewportHeight;
+                    pane.ScrollToEnd();
+                    host.UpdateLayout();
+                    Click(next);
+                    await Until(() => CurrentRow(pane) == 0);
+                    if (pane.PageRowCount != 2 || pane.VisibleRows() != (0, 2))
+                        throw new InvalidOperationException($"Expected two rows, got {pane.PageRowCount} in {pane.ViewportHeight}px at {rowHeight}px per row.");
+                    CheckHighlightedCells(pane, yellow, [(0, 0), (1, 0)], outlined: (0, 0));
+                    await WithSearchWorkersHeldAsync(deadline.Token, () =>
+                    {
+                        Click(backwards ? previous : next);
+                        terminal.Receive(TerminalReceiveSource.Data, "\u001b[H\u001b[2JBXYZB"u8);
+                        terminal.Resize(2, 3);
+                        var narrow = terminal.GetRows();
+                        if (narrow is not ["BX", "YZ", "B"])
+                            throw new InvalidOperationException($"Unexpected reflow: {string.Join("|", narrow)}.");
+                        render.Invoke(tab, [narrow]);
+                        if (CurrentRow(pane) is not null)
+                            throw new InvalidOperationException("The original B kept its outline after erasure.");
+                    });
+                    await Until(() => CurrentRow(pane) is not null);
+                    host.UpdateLayout();
+                    if (CurrentRow(pane) != 2 || pane.VisibleRows() != (1, 3))
+                        throw new InvalidOperationException($"Expected the last B on YZ/B, selected row {CurrentRow(pane)}, viewport {pane.VisibleRows()}.");
+                    CheckHighlightedCells(pane, yellow, [(2, 0)], outlined: (2, 0));
+                    Click(close);
+                }
+                finally
+                {
+                    pane.Scroller.ClearValue(FrameworkElement.HeightProperty);
+                    tab.Zoom(0);
+                    host.UpdateLayout();
+                    terminal.ReleaseNativeState();
+                }
+            }
+
+            async Task CheckHistorySearchDuringReflowAsync()
+            {
+                var terminal = new TerminalOutput(columns: 4, retainedRowLimit: 100, screenRows: 80);
+                var pane = panes[0];
+                var yellow = Color.FromRgb(255, 213, 79);
+                try
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, "BBBB\r\nA\r\nB\u001b[60;1HZ"u8);
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    pane.Focus();
+                    tab.ShowSearch();
+                    query.Text = "B";
+                    await WaitForSharedSearchAsync("5");
+                    pane.ScrollToRow(1);
+                    host.UpdateLayout();
+                    Click(next);
+                    await Until(() => CurrentRow(pane) == 2);
+                    CheckHighlightedCells(pane, yellow, [(2, 0)], outlined: (2, 0));
+                    // The hidden BBBB takes an extra row. The pane must
+                    // stay anchored at A when it retries the pending move.
+                    await WithSearchWorkersHeldAsync(deadline.Token, () =>
+                    {
+                        Click(next);
+                        terminal.Receive(TerminalReceiveSource.Data, "\u001b[3;1H\u001b[2KB"u8);
+                        terminal.Resize(2, 80);
+                        render.Invoke(tab, [terminal.GetRows()]);
+                        if (CurrentRow(pane) is not null)
+                            throw new InvalidOperationException("Expected to lose the outline below the history anchor.");
+                    });
+                    await Until(() => CurrentRow(pane) is not null);
+                    host.UpdateLayout();
+                    if (CurrentRow(pane) != 3 || pane.VisibleRows().First != 2 || pane.Snapshot![2] != "A")
+                        throw new InvalidOperationException($"Search left its history anchor: row {CurrentRow(pane)}, viewport {pane.VisibleRows()}.");
+                    CheckHighlightedCells(pane, yellow, [(3, 0)], outlined: (3, 0));
+                    Click(close);
+                }
+                finally { terminal.ReleaseNativeState(); }
+            }
+
+            async Task CheckSearchMoveAfterOutlineLossAsync(bool moveMark)
+            {
+                var terminal = new TerminalOutput(columns: 4, retainedRowLimit: 100, screenRows: 3);
+                var yellow = Color.FromRgb(255, 213, 79);
+                try
+                {
+                    Show(false);
+                    panes[0].Focus();
+                    tab.ShowSearch();
+                    query.Text = "B";
+                    await WaitForSharedSearchAsync("2");
+                    foreach (bool backwards in new[] { false, true })
+                    {
+                        var button = backwards ? previous : next;
+                        var edge = backwards ? (Row: 1, Column: 0) : (Row: 0, Column: 2);
+                        Click(button);
+                        await Until(() => CurrentRow(panes[0]) == edge.Row);
+                        CheckHighlightedCells(panes[0], yellow, [(0, 2), (1, 0)], edge);
+                        // Lose the outline either while queued or after the
+                        // worker has received the original search anchor.
+                        await WithSearchWorkersHeldAsync(deadline.Token, () =>
+                        {
+                            Click(button);
+                            if (!backwards) EraseAnchor();
+                        }, beforePublication: backwards ? EraseAnchor : null);
+
+                        void EraseAnchor()
+                        {
+                            Show(!backwards);
+                            if (CurrentRow(panes[0]) is not null)
+                                throw new InvalidOperationException("Erasing the search anchor did not clear its outline.");
+                        }
+                        await Until(() => CurrentRow(panes[0]) is not null);
+                        CheckHighlightedCells(panes[0], yellow, [(0, 2), (1, 0)], edge);
+                        CheckHighlightedCells(panes[1], yellow, [(0, 2), (1, 0)]);
+                    }
+                    Click(close);
+                }
+                finally { terminal.ReleaseNativeState(); }
+
+                void Show(bool trailing)
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, !moveMark ? "\u001b[H\u001b[2JXYBAB"u8 :
+                        trailing ? "\u001b[H\u001b[2JXYBA\uFEFFB"u8 : "\u001b[H\u001b[2JXYBAB\u001b[2;1H\uFEFF"u8);
+                    render.Invoke(tab, [terminal.GetRows()]);
+                }
+            }
+
+            async Task CheckSearchAcrossMarkBoundaryAsync()
+            {
+                var terminal = new TerminalOutput(columns: 4, retainedRowLimit: 100, screenRows: 3);
+                try
+                {
+                    render.Invoke(tab, [WriteWrapMark(terminal, trailing: false, initial: true)]);
+                    panes[0].Focus();
+                    tab.ShowSearch();
+                    query.Text = "B";
+                    Click(next);
+                    await Until(() => ShowsSearchCount("1") && CurrentRow(panes[0]) == 1);
+                    await DrainSearchColorsAsync();
+                    var yellow = Color.FromRgb(255, 213, 79);
+                    CheckHighlightedCells(panes[0], yellow, [(1, 0)], outlined: (1, 0));
+                    foreach (bool trailing in new[] { true, false })
+                    {
+                        render.Invoke(tab, [WriteWrapMark(terminal, trailing)]);
+                        // Refresh the label synchronously to distinguish a
+                        // retained count from stale text awaiting a recount.
+                        tab.UpdateLabels();
+                        if (!ShowsSearchCount("1") || panes.Any(pane => CurrentRow(pane) is not null))
+                            throw new InvalidOperationException("Moving a wrap mark lost the count or retained the erased B.");
+                        foreach (var pane in panes) CheckHighlightedCells(pane, yellow, [(1, 0)]);
+                    }
+                    Click(close);
+                }
+                finally { terminal.ReleaseNativeState(); }
+            }
+
+            async Task CheckReflowedSearchRewriteAsync(int width)
+            {
+                var terminal = new TerminalOutput(columns: 4, retainedRowLimit: 100, screenRows: 3);
+                try
+                {
+                    terminal.Receive(TerminalReceiveSource.Data, "ABCDB"u8);
+                    render.Invoke(tab, [terminal.GetRows()]);
+                    panes[0].Focus();
+                    tab.ShowSearch();
+                    query.Text = "B";
+                    Click(next);
+                    Click(next);
+                    await Until(() => ShowsSearchCount("2") && CurrentRow(panes[0]) == 1);
+                    await DrainSearchColorsAsync();
+                    var yellow = Color.FromRgb(255, 213, 79);
+                    CheckHighlightedCells(panes[0], yellow, [(0, 1), (1, 0)], outlined: (1, 0));
+                    panes[1].Focus();
+                    Click(next);
+                    await Until(() => CurrentRow(panes[1]) == 0);
+                    var rewritten = RewriteAcrossWidths(terminal, width);
+                    render.Invoke(tab, [rewritten]);
+                    if (!ShowsSearchCount("2") || CurrentRow(panes[0]) is not null || CurrentRow(panes[1]) != 0)
+                        throw new InvalidOperationException("Reflow lost the count or failed to distinguish retained and replaced input.");
+                    (int, int)[] cells = width switch { 5 => [(0, 1), (0, 4)], 4 => [(0, 1), (1, 0)], 3 => [(0, 1), (1, 1)],
+                        _ => throw new ArgumentOutOfRangeException(nameof(width)) };
+                    CheckHighlightedCells(panes[0], yellow, cells);
+                    CheckHighlightedCells(panes[1], yellow, cells, outlined: (0, 1));
+                    if (width == 5)
+                    {
+                        // Complete a pending query after its single-row match
+                        // has wrapped onto two rows in the published frame.
+                        await WithSearchWorkersHeldAsync(deadline.Token, () => query.Text = "DB",
+                            beforePublication: () => render.Invoke(tab, [RewriteAcrossWidths(terminal, 4)]));
+                        await WaitForSharedSearchAsync("1");
+                        foreach (var pane in panes) CheckHighlightedCells(pane, yellow, [(0, 3), (1, 0)]);
+                        // A different line now needs recounting. Its update
+                        // must not hide the unchanged match during that work.
+                        RewriteAcrossWidths(terminal, 5);
+                        terminal.Receive(TerminalReceiveSource.Data, "\u001b[2;1HDB"u8);
+                        render.Invoke(tab, [terminal.GetRows()]);
+                        foreach (var pane in panes) CheckHighlightedCells(pane, yellow, [(0, 3)], span: 2);
+                        await WaitForSharedSearchAsync("2");
+                        foreach (var pane in panes) CheckHighlightedCells(pane, yellow, [(0, 3), (1, 0)], span: 2);
+                    }
+                    Click(close);
+                }
+                finally { terminal.ReleaseNativeState(); }
+            }
 
             async Task CheckSearchAfterIdenticalRewriteAsync()
             {
@@ -3336,7 +4788,7 @@ internal static partial class Program
                     foreach (var pane in panes) pane.Scroller.ScrollToHorizontalOffset(0);
                     tab.ShowSearch();
                     query.Text = "B";
-                    await Until(() => ShowsSearchCount("1"));
+                    await WaitForSharedSearchAsync("1");
                     CheckSharedHighlight();
                     Action[] rewrites = [() => Rewrite(), () => Rewrite(blue: true), () => Rewrite(shrink: true)];
                     foreach (var rewrite in rewrites)
@@ -3369,7 +4821,7 @@ internal static partial class Program
                     {
                         if (!ShowsSearchCount("1") || panes.Any(pane => CurrentRow(pane) != null))
                             throw new InvalidOperationException("Expected one match without moving either pane to it.");
-                        foreach (var pane in panes) CheckHighlightedCells(pane, Color.FromRgb(255, 213, 79), [1]);
+                        foreach (var pane in panes) CheckHighlightedCells(pane, Color.FromRgb(255, 213, 79), [(0, 1)]);
                     }
                 }
                 finally { terminal.ReleaseNativeState(); }
@@ -3381,7 +4833,7 @@ internal static partial class Program
                 panes[0].Focus();
                 tab.ShowSearch();
                 query.Text = "B";
-                await Until(() => ShowsSearchCount("2"));
+                await WaitForSharedSearchAsync("2");
                 Click(next);
                 await Until(() => CurrentRow(panes[0]) == 0);
                 CheckMatches(0, null);
@@ -3415,8 +4867,8 @@ internal static partial class Program
                 {
                     if (!ShowsSearchCount("2")) throw new InvalidOperationException("An identical rewrite changed the match count.");
                     var yellow = Color.FromRgb(255, 213, 79);
-                    CheckHighlightedCells(panes[0], yellow, [0, 3], first);
-                    CheckHighlightedCells(panes[1], yellow, [0, 3], second);
+                    CheckHighlightedCells(panes[0], yellow, [(0, 0), (0, 3)], first is int a ? (0, a) : null);
+                    CheckHighlightedCells(panes[1], yellow, [(0, 0), (0, 3)], second is int b ? (0, b) : null);
                 }
             }
 
@@ -3571,7 +5023,11 @@ internal static partial class Program
             static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, button));
             async Task Until(Func<bool> condition)
             {
-                while (!condition()) await Task.Delay(10, deadline.Token);
+                while (!condition())
+                {
+                    await Task.Delay(10, deadline.Token);
+                    searchClock.Advance(10);
+                }
             }
         }
         finally
@@ -3579,6 +5035,25 @@ internal static partial class Program
             await tab.ReleaseRemovedOutputAsync();
             host.Close();
         }
+    }
+
+    private static async Task BeforeWorkerPublicationAsync(Dispatcher dispatcher, Func<Task> start, Action change)
+    {
+        using var continuation = new ManualResetEventSlim();
+        void Posted(object? _, DispatcherHookEventArgs args)
+        {
+            if (args.Operation.Priority == DispatcherPriority.Normal && !dispatcher.CheckAccess()) continuation.Set();
+        }
+        dispatcher.Hooks.OperationPosted += Posted;
+        try
+        {
+            var publication = start();
+            if (publication.IsCompleted || !continuation.Wait(TimeSpan.FromSeconds(4)))
+                throw new InvalidOperationException("The worker did not queue its result.");
+            change();
+            await publication.WaitAsync(TimeSpan.FromSeconds(4));
+        }
+        finally { dispatcher.Hooks.OperationPosted -= Posted; }
     }
 
     private static async Task WithSearchWorkersHeldAsync(CancellationToken token, Action whileHeld,
@@ -3648,26 +5123,43 @@ internal static partial class Program
             if (view.CaptureAiRow(1) is not { } row || (row.Id, row.Revision) != panes[0].Snapshot!.DisplayIdentity(0) ||
                 row.Spans.Span is not [{ Start: 2, End: 3 }])
                 throw new InvalidOperationException("The rule lost B at UTF-16 offset 2 after an identical rewrite.");
-            foreach (var pane in panes) CheckHighlightedCells(pane, Colors.Lime, [1]);
+            foreach (var pane in panes) CheckHighlightedCells(pane, Colors.Lime, [(0, 1)]);
         }
     }
 
-    private static void CheckHighlightedCells(TerminalSurface pane, Color expected, int[] columns, int? outlined = null)
+    private static void CheckHighlightedCells(TerminalSurface pane, Color expected, (int Row, int Column)[] cells,
+        (int Row, int Column)? outlined = null, int span = 1)
     {
         pane.UpdateLayout();
-        double width = (pane.DesiredSize.Width - 8) / pane.Snapshot!.Columns;
-        var drawings = Drawings<GeometryDrawing>(SurfaceDrawing(pane)).ToArray();
-        var cells = drawings.Where(item => item.Brush is SolidColorBrush brush && brush.Color == expected)
-            .Select(item => item.Geometry.Bounds).OrderBy(rect => rect.Left).ToArray();
-        if (cells.Length != columns.Length || cells.Where((cell, i) => !AtColumn(cell, columns[i])).Any())
-            throw new InvalidOperationException($"Expected background {expected} at columns {string.Join(", ", columns)}, got {cells.Length} rectangles.");
-        var outlines = drawings.Where(item => item.Pen?.Brush is SolidColorBrush brush && brush.Color == Colors.White)
-            .Select(item => item.Geometry.Bounds).ToArray();
-        if (outlined is int column ? outlines is not [var rect] || !AtColumn(rect, column) : outlines.Length != 0)
-            throw new InvalidOperationException($"Expected current match at {outlined?.ToString() ?? "no column"}, got {outlines.Length} outlines.");
+        var (first, end) = pane.VisibleRows();
+        var layer = DrawnRowLayer(pane);
+        if (layer is null || layer.Children.Count != end - first || !pane.IsCurrentSnapshotRendered)
+            throw new InvalidOperationException("Expected the visible rows of the current snapshot to be drawn.");
+        // Row drawings use local coordinates. Include the offset of the WPF
+        // visual so that moving a valid rectangle to a different row fails.
+        var backgrounds = new List<Rect>();
+        var outlines = new List<Rect>();
+        foreach (DrawingVisual row in layer.Children)
+            foreach (var item in Drawings<GeometryDrawing>(row.Drawing))
+            {
+                var bounds = Rect.Offset(item.Geometry.Bounds, row.Offset);
+                if (item.Brush is SolidColorBrush brush && brush.Color == expected) backgrounds.Add(bounds);
+                if (item.Pen?.Brush is SolidColorBrush pen && pen.Color == Colors.White) outlines.Add(bounds);
+            }
+        Check(backgrounds, cells, span, $"background {expected}");
+        Check(outlines, outlined is { } current ? [current] : [], 1, "white outline");
 
-        bool AtColumn(Rect rect, int column) =>
-            Math.Abs(rect.Left - (4 + column * width)) <= 0.1 && Math.Abs(rect.Width - width) <= 0.1;
+        void Check(List<Rect> actual, (int Row, int Column)[] positions, int length, string kind)
+        {
+            foreach (var (row, column) in positions)
+            {
+                int index = actual.FindIndex(rect => CoversCells(pane, rect, row, column, length));
+                if (index < 0)
+                    throw new InvalidOperationException($"Missing {kind} at ({row}, {column}), width {length}. Drawn: {string.Join(", ", actual)}");
+                actual.RemoveAt(index);
+            }
+            if (actual.Count != 0) throw new InvalidOperationException($"Unexpected {kind}: {string.Join(", ", actual)}");
+        }
     }
 
     private static void TerminalSearchFloatsOverThePanes()
@@ -3777,8 +5269,1392 @@ internal static partial class Program
         }
     }
 
+    private static (HistoryClock Clock, TerminalHighlightState State, List<string> Evaluated, TerminalHighlightView View)
+        TimedHighlights(Dispatcher dispatcher)
+    {
+        var clock = new HistoryClock();
+        var state = new TerminalHighlightState();
+        var evaluated = new List<string>();
+        var view = new TerminalHighlightView(dispatcher, state, clock)
+        {
+            EvaluationStarted = (snapshot, row) => evaluated.Add(snapshot[row])
+        };
+        return (clock, state, evaluated, view);
+    }
+
+    private static void DisplayHighlightText(string text, TerminalOutput terminal, TerminalHighlightView view,
+        Window window, params TerminalSurface[] panes)
+    {
+        terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(text));
+        var snapshot = terminal.GetRows();
+        foreach (var pane in panes) pane.UpdateSnapshotPosition(snapshot);
+        view.SetSnapshot(snapshot);
+        window.UpdateLayout();
+    }
+
+    private static TerminalSnapshot RewriteAcrossWidths(TerminalOutput terminal, int width)
+    {
+        terminal.Resize(4, 3);
+        terminal.Receive(TerminalReceiveSource.Data, "\r\u001b[2KB"u8);
+        terminal.Resize(5, 3);
+        if (width != 5) terminal.Resize(width, 3);
+        var snapshot = terminal.GetRows();
+        if (string.Concat(snapshot) != "ABCDB" || snapshot.TextRowCount != (width == 5 ? 1 : 2) ||
+            snapshot.IsSoftWrapped(0) != (width != 5))
+            throw new InvalidOperationException("Expected the same wrapped text after restoring the width.");
+        return snapshot;
+    }
+
+    private static TerminalSnapshot WriteWrapMark(TerminalOutput terminal, bool trailing, bool initial = false)
+    {
+        if (!initial) terminal.Receive(TerminalReceiveSource.Data, "\u001b[H\u001b[2J"u8);
+        terminal.Receive(TerminalReceiveSource.Data, trailing
+            ? "XYZA\uFEFFB"u8
+            : "XYZAB\u001b[2;1H\uFEFF"u8);
+        var snapshot = terminal.GetRows();
+        if (snapshot.TextRowCount != 2 || !snapshot.IsSoftWrapped(0) ||
+            snapshot[0] != (trailing ? "XYZA\uFEFF" : "XYZA") || snapshot[1] != (trailing ? "B" : "\uFEFFB"))
+            throw new InvalidOperationException("Expected the same logical text with U+FEFF on opposite sides of the wrap.");
+        return snapshot;
+    }
+
+    private static async Task CheckCombiningMarkHighlightAsync()
+    {
+        var pane = new TerminalSurface();
+        var (clock, state, evaluated, view) = TimedHighlights(pane.Dispatcher);
+        var window = new Window { ShowActivated = false, Width = 420, Height = 195, Content = pane.Scroller };
+        var terminal = new TerminalOutput(columns: 4, retainedRowLimit: 100, screenRows: 3);
+        try
+        {
+            window.Show();
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Accent", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "B", "B", true, false, new(null, 0x00FF00, null, null))]));
+            view.Attach(pane);
+            DisplayHighlightText("e\u001b[2G\u0301B", terminal, view, window, pane);
+            clock.Advance(99);
+            DisplayHighlightText("\r\u001b[2Ke\u0301B", terminal, view, window, pane);
+            await view.UpdateAsync();
+            if (evaluated.Count != 0) throw new InvalidOperationException("Joining the accent started matching early.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            CheckHighlightedCells(pane, Colors.Lime, [(0, 1)]);
+            DisplayHighlightText("\r\u001b[2Ke\u001b[2G\u0301B", terminal, view, window, pane);
+            CheckHighlightedCells(pane, Colors.Lime, [(0, 2)]);
+            clock.Advance(100);
+            await view.UpdateAsync();
+            if (evaluated is not ["e\u0301B"]) throw new InvalidOperationException("The unchanged text required another match.");
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckHighlightAcrossMarkBoundaryAsync()
+    {
+        var pane = new TerminalSurface();
+        var (clock, state, evaluated, view) = TimedHighlights(pane.Dispatcher);
+        var window = new Window { ShowActivated = false, Width = 420, Height = 195, Content = pane.Scroller };
+        var terminal = new TerminalOutput(columns: 4, retainedRowLimit: 100, screenRows: 3);
+        try
+        {
+            window.Show();
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Boundary", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "B", "B", true, false, new(null, 0x00FF00, null, null))]));
+            view.Attach(pane);
+            Show(false, initial: true);
+            foreach (bool trailing in new[] { true, false, true })
+            {
+                clock.Advance(33);
+                Show(trailing);
+                await view.UpdateAsync();
+                if (evaluated.Count != 0) throw new InvalidOperationException("A wrap mark triggered early matching.");
+            }
+            clock.Advance(1);
+            await view.UpdateAsync();
+            // Erasing the screen can also expose a paint-only row.
+            if (evaluated.Count(text => text == "XYZA\uFEFF") != 1 ||
+                view.CaptureAiRow(2) is not { Spans.Length: 1 })
+                throw new InvalidOperationException($"Wrap mark at 100 ms: expected a match on B, evaluated {evaluated.Count} lines.");
+            foreach (bool trailing in new[] { false, true })
+            {
+                Show(trailing);
+                if (view.CaptureAiRow(2) is not { } result || result.Spans.Span is not [var match] ||
+                    match.Start != (trailing ? 0 : 1) || match.End != match.Start + 1)
+                    throw new InvalidOperationException("The B match did not follow its UTF-16 offset after the rewrite.");
+                CheckHighlightedCells(pane, Colors.Lime, [(1, 0)]);
+            }
+            clock.Advance(100);
+            await view.UpdateAsync();
+            if (evaluated.Count(text => text.Length != 0) != 1)
+                throw new InvalidOperationException("The wrap mark caused repeated matching.");
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+
+        void Show(bool trailing, bool initial = false)
+        {
+            var snapshot = WriteWrapMark(terminal, trailing, initial);
+            pane.UpdateSnapshotPosition(snapshot);
+            view.SetSnapshot(snapshot);
+            window.UpdateLayout();
+        }
+    }
+
+    private static async Task CheckReflowedHighlightRewriteAsync()
+    {
+        var pane = new TerminalSurface();
+        var (clock, state, evaluated, view) = TimedHighlights(pane.Dispatcher);
+        var window = new Window { ShowActivated = false, Width = 420, Height = 195, Content = pane.Scroller };
+        var terminal = new TerminalOutput(columns: 4, retainedRowLimit: 100, screenRows: 3);
+        try
+        {
+            window.Show();
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Rewrite", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "B", "B", true, false, new(null, 0x00FF00, null, null))]));
+            view.Attach(pane);
+            DisplayHighlightText("ABCDB", terminal, view, window, pane);
+            clock.Advance(99);
+            Rewrite(5);
+            await view.UpdateAsync();
+            if (evaluated.Count != 0) throw new InvalidOperationException("A reflowed rewrite allowed early matching.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (evaluated is not ["ABCDB"]) throw new InvalidOperationException("An identical continuation rewrite restarted the wait.");
+            CheckHighlightedCells(pane, Colors.Lime, [(0, 1), (0, 4)]);
+            Rewrite(4);
+            CheckHighlightedCells(pane, Colors.Lime, [(0, 1), (1, 0)]);
+            Rewrite(5);
+            CheckHighlightedCells(pane, Colors.Lime, [(0, 1), (0, 4)]);
+            if (view.CaptureAiRow(1) is not { Spans.Length: 2 })
+                throw new InvalidOperationException("The widened logical line lost one or both matches.");
+            Rewrite(3);
+            CheckHighlightedCells(pane, Colors.Lime, [(0, 1), (1, 1)]);
+            Rewrite(4);
+            CheckHighlightedCells(pane, Colors.Lime, [(0, 1), (1, 0)]);
+            if (view.CaptureAiRow(2) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("An identical reflowed continuation lost its completed result.");
+            clock.Advance(100);
+            await view.UpdateAsync();
+            if (evaluated.Count != 1) throw new InvalidOperationException("Reflow repeated the logical line evaluation.");
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+
+        void Rewrite(int width)
+        {
+            var snapshot = RewriteAcrossWidths(terminal, width);
+            pane.UpdateSnapshotPosition(snapshot);
+            view.SetSnapshot(snapshot);
+            window.UpdateLayout();
+        }
+    }
+
+    private static async Task CheckReflowedPrefetchAsync()
+    {
+        var pane = new TerminalSurface();
+        var state = new TerminalHighlightState();
+        using var done = new ManualResetEventSlim();
+        int target = -1, evaluations = 0;
+        bool matching = false;
+        var view = new TerminalHighlightView(pane.Dispatcher, state, new HistoryClock())
+        {
+            EvaluationStarted = (_, row) =>
+            {
+                matching = row == target;
+                if (matching) Interlocked.Increment(ref evaluations);
+            },
+            EvaluationFinished = () => { if (matching) done.Set(); }
+        };
+        var window = new Window { ShowActivated = false, Width = 420, Height = 195, Content = pane.Scroller };
+        var terminal = new TerminalOutput(columns: 4, retainedRowLimit: 100, screenRows: 80);
+        try
+        {
+            window.Show();
+            view.Attach(pane);
+            DisplayHighlightText("\u001b[60;1Hend", terminal, view, window, pane);
+            pane.ScrollToRow(0);
+            window.UpdateLayout();
+            target = pane.VisibleRows().End;
+            DisplayHighlightText($"\u001b[{target + 1};1HABCDB", terminal, view, window, pane);
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Prefetch", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "B", "B", true, false, new(null, 0x00FF00, null, null))]));
+            await view.UpdateAsync();
+            if (evaluations != 0) throw new InvalidOperationException("The reflow fixture must start outside the viewport.");
+            var pass = view.UpdateAsync();
+            if (!done.Wait(TimeSpan.FromSeconds(3))) throw new InvalidOperationException("The first prefetched line did not finish.");
+            // Reflow before the worker can publish, then split the cached line again.
+            terminal.Receive(TerminalReceiveSource.Data, "\r\u001b[2KB"u8);
+            Show(5);
+            await pass;
+            if (view.CaptureAiRow(target + 1) is not { Spans.Length: 2 })
+                throw new InvalidOperationException("An unpublished prefetched result was lost during reflow.");
+            Show(3);
+            pane.ScrollToRow(target);
+            window.UpdateLayout();
+            if (evaluations != 1 || view.CaptureAiRow(target + 2) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("Moving into the reflowed prefetched line lost its completed match.");
+            CheckHighlightedCells(pane, Colors.Lime, [(target, 1), (target + 1, 1)]);
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+
+        void Show(int width)
+        {
+            terminal.Resize(width, 80);
+            var snapshot = terminal.GetRows();
+            pane.UpdateSnapshotPosition(snapshot);
+            view.SetSnapshot(snapshot);
+            window.UpdateLayout();
+        }
+    }
+
+    private static async Task CheckDisconnectedHighlightZoomAsync()
+    {
+        var tab = new TerminalTab("highlight-zoom-fixture.ttty");
+        var window = new Window { ShowActivated = false, Width = 510, Height = 270, Content = tab };
+        var terminal = new TerminalOutput(columns: 200, retainedRowLimit: 500, screenRows: 500);
+        var (clock, state, evaluated, view) = TimedHighlights(window.Dispatcher);
+        try
+        {
+            window.Show();
+            var pane = FindControls<TerminalSurface>(tab).Single();
+            pane.SetConnected(true);
+            view.Attach(pane);
+            DisplayHighlightText("\u001b[500;1Hend", terminal, view, window, pane);
+            await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            pane.ScrollToRow(0);
+            window.UpdateLayout();
+            await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            int firstHidden = pane.VisibleRows().End;
+            int oldLimit = firstHidden + 10 * pane.PageRowCount;
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Zoom", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "Error", "ERROR", true, false, new(null, 0x00FF00, null, null))]));
+            await view.UpdateAsync();
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(oldLimit) is null || view.CaptureAiRow(oldLimit + 1) is not null)
+                throw new InvalidOperationException("Expected ten prefetched pages before zoom.");
+            DisplayHighlightText($"\u001b[{firstHidden + 1};1HERROR", terminal, view, window, pane);
+            pane.SetConnected(false);
+            if (pane.VisibleRows() != (0, firstHidden) || view.CaptureAiRow(firstHidden + 1) is not null || view.IsHighlighting)
+                throw new InvalidOperationException($"Expected unchanged history before zoom, got {pane.VisibleRows()}, work={view.IsHighlighting}.");
+            evaluated.Clear();
+            double height = pane.ViewportHeight;
+            tab.Zoom(-6);
+            window.UpdateLayout();
+            var (first, end) = pane.VisibleRows();
+            int newLimit = end + 10 * pane.PageRowCount;
+            if (pane.ViewportHeight != height || first != 0 || end <= firstHidden || newLimit <= oldLimit || newLimit >= 500)
+                throw new InvalidOperationException($"Expected more rows in the same height. Height {height} to {pane.ViewportHeight}, " +
+                    $"rows [0,{firstHidden}) to [{first},{end}), limits {oldLimit} to {newLimit}.");
+            clock.Advance(99);
+            await view.UpdateAsync();
+            if (evaluated.Count != 0 || view.CaptureAiRow(firstHidden + 1) is not null)
+                throw new InvalidOperationException("Zoom bypassed the visible row idle delay.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(firstHidden + 1) is not { Spans.Length: 1 } || evaluated is not ["ERROR"])
+                throw new InvalidOperationException("Zoom after disconnection left the newly visible row unevaluated.");
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(newLimit) is null || view.CaptureAiRow(newLimit + 1) is not null)
+                throw new InvalidOperationException("Zoom did not extend prefetch to ten new pages.");
+            tab.Zoom(0);
+            window.UpdateLayout();
+            if (view.CaptureAiRow(newLimit) is not null || view.CaptureAiRow(firstHidden + 1) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("Restoring zoom retained a distant line or evicted a nearby one.");
+            foreach (int row in new[] { 40, 350 })
+            {
+                pane.ScrollToRow(row);
+                window.UpdateLayout();
+                foreach (int zoom in new[] { -6, 0 })
+                {
+                    tab.Zoom(zoom);
+                    window.UpdateLayout();
+                    if (pane.VisibleRows().First != row)
+                        throw new InvalidOperationException($"Zoom moved the history anchor from {row} to {pane.VisibleRows().First}.");
+                }
+            }
+            pane.ScrollToEnd();
+            window.UpdateLayout();
+            foreach (int zoom in new[] { -6, 0 })
+            {
+                tab.Zoom(zoom);
+                window.UpdateLayout();
+                if (pane.VisibleRows().End != 500)
+                    throw new InvalidOperationException("Zoom stopped following the last row.");
+            }
+        }
+        finally
+        {
+            view.Detach();
+            await tab.ReleaseRemovedOutputAsync();
+            window.Close();
+            terminal.ReleaseNativeState();
+        }
+    }
+
+    private static async Task CheckPaintOnlyHighlightDeadlineAsync()
+    {
+        var pane = new TerminalSurface();
+        var (clock, state, evaluated, view) = TimedHighlights(pane.Dispatcher);
+        var window = new Window { ShowActivated = false, Width = 420, Height = 195, Content = pane.Scroller };
+        var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 100, screenRows: 3);
+        try
+        {
+            window.Show();
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Paint", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "A", "A", true, false, new(0x00FF00, null, null, null))]));
+            view.Attach(pane);
+            DisplayHighlightText("A", terminal, view, window, pane);
+            if (pane.Snapshot!.Count != 1) throw new InvalidOperationException("Expected one row before painting.");
+            clock.Advance(99);
+            DisplayHighlightText("\u001b[44m\u001b[J\u001b[m", terminal, view, window, pane);
+            if (pane.VisibleRows() != (0, 3) || pane.Snapshot is not { TextRowCount: 1 })
+                throw new InvalidOperationException("Expected two visible paint-only rows.");
+            await view.UpdateAsync();
+            if (evaluated.Count != 0) throw new InvalidOperationException("Painting bypassed the idle delay.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(1) is not { Spans.Length: 1 } || evaluated.Count(line => line == "A") != 1)
+                throw new InvalidOperationException("Painting empty rows delayed A past the original 100 ms deadline.");
+            evaluated.Clear();
+            DisplayHighlightText("A", terminal, view, window, pane);
+            foreach (int color in new[] { 41, 42, 44 })
+            {
+                clock.Advance(30);
+                DisplayHighlightText($"\u001b[{color}m\u001b[J\u001b[m", terminal, view, window, pane);
+            }
+            clock.Advance(9);
+            terminal.Resize(8, 1);
+            terminal.Resize(8, 3);
+            DisplayHighlightText("\u001b[m", terminal, view, window, pane);
+            await view.UpdateAsync();
+            if (pane.Snapshot!.Count != 1 || evaluated.Count != 0)
+                throw new InvalidOperationException("Expected the paint-only rows to disappear before the deadline.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (evaluated is not ["AA"] || view.CaptureAiRow(1) is not { Spans.Length: 2 })
+                throw new InvalidOperationException("Repeated color changes or shrinking the painted area delayed AA.");
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckPaintOnlyScrollDeadlineAsync()
+    {
+        var panes = new[] { new TerminalSurface(), new TerminalSurface() };
+        var (clock, state, evaluated, view) = TimedHighlights(panes[0].Dispatcher);
+        var stack = new UniformGrid { Rows = 2, Children = { panes[0].Scroller, panes[1].Scroller } };
+        var window = new Window { ShowActivated = false, Width = 960, Height = 440, Content = stack };
+        var terminal = new TerminalOutput(columns: 80, retainedRowLimit: 100, screenRows: 24);
+        string line = new('X', 1681);
+        string firstRow = line[..80];
+        try
+        {
+            window.Show();
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Paint", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "Tail", "X$", true, false, new(0x00FF00, null, null, null))]));
+            foreach (var pane in panes) view.Attach(pane);
+            DisplayHighlightText(line, terminal, view, window, panes);
+            double rowHeight = panes[0].ExtentHeight / 22;
+            window.Height += 2 * (10.5 * rowHeight - panes[0].ViewportHeight);
+            window.UpdateLayout();
+            if (panes.Any(pane => pane.VisibleRows() != (12, 22)))
+                throw new InvalidOperationException("Expected both panes to follow the last ten rows of the wrapped line.");
+            clock.Advance(99);
+            DisplayHighlightText("\u001b[44m\u001b[J", terminal, view, window, panes);
+            if (panes.Any(pane => pane.VisibleRows() != (14, 24) || pane.Snapshot!.TextRowCount != 22))
+                throw new InvalidOperationException("Painting the last two rows did not scroll both panes.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (evaluated.Count != 0) throw new InvalidOperationException("Following painted rows kept the old deadline.");
+            clock.Advance(98);
+            await view.UpdateAsync();
+            if (evaluated.Count != 0) throw new InvalidOperationException("The automatic scroll waited less than 100 ms.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (evaluated.Count(text => text == firstRow) != 1 || view.CaptureAiRow(22) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("The scrolled line missed the new idle deadline.");
+
+            // Clear the paint while matching is queued behind search. The
+            // reverse movement must also cancel work that has not started.
+            evaluated.Clear();
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Repaint", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "Tail", "XX$", true, false, new(0x00FF00, null, null, null))]));
+            Task queued = Task.CompletedTask;
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await WithSearchWorkersHeldAsync(deadline.Token, () =>
+            {
+                queued = view.UpdateAsync();
+                if (queued.IsCompleted) throw new InvalidOperationException("Expected a queued visible evaluation.");
+                terminal.Resize(80, 22);
+                terminal.Resize(80, 24);
+                DisplayHighlightText("\u001b[m", terminal, view, window, panes);
+                if (panes.Any(pane => pane.VisibleRows() != (12, 22)))
+                    throw new InvalidOperationException("Removing the painted rows did not restore the wrapped viewport.");
+            });
+            await queued;
+            clock.Advance(99);
+            await view.UpdateAsync();
+            if (evaluated.Count != 0) throw new InvalidOperationException("Queued work bypassed the reverse scroll deadline.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (evaluated.Count(text => text == firstRow) != 1)
+                throw new InvalidOperationException("The reverse scroll missed the new idle deadline.");
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckPaneHighlightDelayAsync()
+    {
+        var pane = new TerminalSurface();
+        var (clock, state, evaluated, view) = TimedHighlights(pane.Dispatcher);
+        var live = new TerminalSurface();
+        var columns = new UniformGrid { Columns = 2, Children = { pane.Scroller, live.Scroller } };
+        var window = new Window { ShowActivated = false, Width = 1000, Height = 215, Content = columns };
+        var terminal = new TerminalOutput(columns: 40, retainedRowLimit: 400, screenRows: 8);
+        var rule = new TerminalHighlightRule(Guid.NewGuid(), "Error", "ERROR", true, false, new(0xFF0000, null, null, null));
+        var set = new HighlightSet(Guid.NewGuid(), "Timing", true, [rule]);
+        view.Attach(pane);
+        try
+        {
+            window.Show();
+            Display(string.Join("\r\n", Enumerable.Range(0, 340).Select(i => $"ERROR {i}")));
+            state.SetRules(set);
+            await view.UpdateAsync();
+            evaluated.Clear();
+            Display("!");
+            clock.Advance(50);
+            Display("\r\nERROR live");
+            clock.Advance(50);
+            pane.ScrollToRow(4);
+            window.UpdateLayout();
+            clock.Advance(99);
+            await view.UpdateAsync();
+            if (evaluated.Count != 0)
+                throw new InvalidOperationException("Manual scrolling allowed evaluation before the pane was idle.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (!evaluated.Contains("ERROR 4"))
+                throw new InvalidOperationException("The history pane missed its idle deadline.");
+            view.Attach(live);
+            await view.UpdateAsync();
+            evaluated.Clear();
+            for (int i = 0; i < 7; i++)
+            {
+                clock.Advance(50);
+                Display($"\r\nERROR live {i}");
+                if (i < 4)
+                {
+                    pane.ScrollToRow(162 + i);
+                    window.UpdateLayout();
+                }
+                await view.UpdateAsync();
+                if (i < 5 && evaluated.Count != 0)
+                    throw new InvalidOperationException("A pane started matching while both were moving.");
+            }
+            if (!evaluated.Contains("ERROR 165") || evaluated.Any(text => text.Contains("live")))
+                throw new InvalidOperationException("Only the idle history pane should evaluate amid continuing live output.");
+            evaluated.Clear();
+            Display(string.Concat(Enumerable.Repeat("\r\nERROR live", 52)));
+            pane.ScrollToRow(25);
+            window.UpdateLayout();
+            for (int i = 0; i < 3; i++)
+            {
+                clock.Advance(50);
+                Display("\r\nERROR live");
+                await view.UpdateAsync();
+            }
+            int first = pane.VisibleRows().First;
+            if (first != 22 || pane.Snapshot![first] != "ERROR 25" || !evaluated.Contains("ERROR 25"))
+                throw new InvalidOperationException("A retained row changed its buffer index and delayed the anchored pane.");
+            evaluated.Clear();
+            clock.Advance(99);
+            await view.UpdateAsync();
+            if (evaluated.Any(text => text.Contains("live")))
+                throw new InvalidOperationException("Following output allowed early matching.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(8) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("Following output missed the common deadline.");
+
+            pane.ScrollToRow(360);
+            window.UpdateLayout();
+            for (int i = 0; i < 3; i++)
+            {
+                clock.Advance(50);
+                Display($"\r\nERROR live {i}");
+            }
+            await view.UpdateAsync();
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(8) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("History prefetch missed the waiting live pane.");
+            evaluated.Clear();
+            for (int i = 0; i < 5; i++)
+            {
+                clock.Advance(50);
+                Display("\r\nERROR live");
+                await view.UpdateAsync();
+                if (view.CaptureAiRow(8) is not null || evaluated.Count != 0)
+                    throw new InvalidOperationException("An edit confined to completed prefetch restarted background matching.");
+            }
+            clock.Advance(100);
+            await view.UpdateAsync();
+            evaluated.Clear();
+            pane.ScrollToEnd();
+            window.UpdateLayout();
+            if (view.CaptureAiRow(8) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("A shared line lost its color during a scroll.");
+            Display(" shared");
+            clock.Advance(50);
+            pane.ScrollToRow(75);
+            window.UpdateLayout();
+            pane.ScrollToEnd();
+            window.UpdateLayout();
+            clock.Advance(50);
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(8) is not { Spans.Length: 1 } || evaluated.Count(text => text.EndsWith("shared")) != 1)
+                throw new InvalidOperationException("A ready pane did not supply the shared line to its waiting neighbor.");
+            clock.Advance(50);
+            await view.UpdateAsync();
+            if (evaluated.Count(text => text.EndsWith("shared")) != 1)
+                throw new InvalidOperationException("The second pane repeated an evaluation.");
+
+            pane.SetPresentationEnabled(false);
+            live.SetPresentationEnabled(false);
+            if (view.CaptureAiRow(8) is not null)
+                throw new InvalidOperationException("Leaving the last pane did not evict the shared result.");
+            evaluated.Clear();
+            live.SetPresentationEnabled(true);
+            clock.Advance(99);
+            await view.UpdateAsync();
+            if (evaluated.Count != 0)
+                throw new InvalidOperationException("Reactivating a tab bypassed the idle delay.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (evaluated.Count(text => text.EndsWith("shared")) != 1)
+                throw new InvalidOperationException("Returning to an evicted line did not evaluate it again.");
+
+            evaluated.Clear();
+            Display("\u001b[?1049h\u001b[HERROR");
+            clock.Advance(100);
+            await view.UpdateAsync();
+            if (!live.Snapshot!.IsAlternateScreen || evaluated.Count != 0 || view.CaptureAiRow(1) is not null)
+                throw new InvalidOperationException("The alternate screen received regular-expression highlighting.");
+            Display("\u001b[?1049l");
+            clock.Advance(99);
+            await view.UpdateAsync();
+            if (live.Snapshot!.IsAlternateScreen || evaluated.Count != 0 || view.CaptureAiRow(8) is not null)
+                throw new InvalidOperationException("Returning to the normal screen bypassed the idle delay.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (evaluated.Count(text => text.EndsWith("shared")) != 1 || view.CaptureAiRow(8) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("The normal screen missed the deadline after leaving the alternate screen.");
+
+            Display("!");
+            var replacement = rule with { Pattern = "shared!" };
+            state.SetRules(set with { Rules = [replacement] });
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(8) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("Saving a matching rule did not bypass the idle delay.");
+            state.Suspend([rule.Id]);
+            Display("?");
+            state.Resume();
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(8) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("Resuming suspended rules did not bypass the idle delay.");
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+
+        void Display(string text) => DisplayHighlightText(text, terminal, view, window, pane, live);
+    }
+
+    private static async Task CheckWrappedPaneDeadlineAsync()
+    {
+        var pane = new TerminalSurface();
+        var (clock, state, evaluated, view) = TimedHighlights(pane.Dispatcher);
+        var window = new Window { ShowActivated = false, Width = 410, Height = 190, Content = pane.Scroller };
+        var terminal = new TerminalOutput(columns: 80, retainedRowLimit: 100, screenRows: 40);
+        var rule = new TerminalHighlightRule(Guid.NewGuid(), "Error", "ERROR", true, false, new(0xFF0000, null, null, null));
+        state.SetRules(new HighlightSet(Guid.NewGuid(), "Timing", true, [rule]));
+        try
+        {
+            window.Show();
+            Display("ERROR" + new string('x', 80 * 23) + "\r\nother");
+            pane.ScrollToRow(3);
+            window.UpdateLayout();
+            view.Attach(pane);
+            clock.Advance(99);
+            await ExpectPending("opening the pane");
+            pane.ScrollToRow(4);
+            window.UpdateLayout();
+            if (pane.VisibleRows().First != 4 || pane.VisibleRows().End >= 24)
+                throw new InvalidOperationException("Expected only a middle fragment of the wrapped line.");
+            clock.Advance(99);
+            await ExpectPending("scrolling within one logical output line");
+            var before = pane.VisibleRows();
+            window.Height += 40;
+            window.UpdateLayout();
+            if (pane.VisibleRows().End <= before.End || pane.VisibleRows().End >= 24)
+                throw new InvalidOperationException("Expected to uncover more of the same wrapped line.");
+            clock.Advance(99);
+            await ExpectPending("enlarging a pane within one logical output line");
+            var lower = new TerminalSurface();
+            var enlarged = pane.VisibleRows();
+            using (view.ChangeLayout(window))
+            {
+                window.Content = null;
+                var split = new SplitLayout(pane.Scroller);
+                split.Split(pane.Scroller, lower.Scroller, Orientation.Vertical);
+                window.Content = split;
+            }
+            if (pane.VisibleRows().End >= enlarged.End || !pane.IsPresentationActive)
+                throw new InvalidOperationException("The stacked split did not reduce the visible fragment.");
+            clock.Advance(99);
+            await ExpectPending("splitting within one logical output line");
+            using (view.ChangeLayout(window))
+            {
+                var split = (SplitLayout)window.Content;
+                split.Remove(lower.Scroller);
+                split.Children.Remove(pane.Scroller);
+                window.Content = pane.Scroller;
+            }
+            if (pane.VisibleRows() != enlarged)
+                throw new InvalidOperationException("Removing the stacked split did not restore the previous viewport.");
+            clock.Advance(99);
+            await ExpectPending("removing the stacked split within one logical output line");
+            Display("\u001b[1;6Hy");
+            clock.Advance(50);
+            Display("\u001b[1;6Hy\u001b[25;1H!");
+            pane.Scroller.ScrollToRightEnd();
+            window.UpdateLayout();
+            clock.Advance(49);
+            await ExpectPending("editing an offscreen fragment");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(1) is not { Spans.Length: 1 } || evaluated.Count != 1)
+                throw new InvalidOperationException("An identical rewrite, offscreen edit or horizontal scroll delayed evaluation.");
+            window.Height -= 40;
+            window.UpdateLayout();
+            if (view.CaptureAiRow(1) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("Resizing a pane discarded a valid highlight.");
+            Display("\u001b[25;1H\u001b[2KERROR\u001b[40;1H.");
+            pane.ScrollToRow(23);
+            window.UpdateLayout();
+            clock.Advance(50);
+            Display("\u001b[25;1H\u001b[2KERROR\u001b[40;1H?");
+            clock.Advance(50);
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(25) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("An identical visible rewrite paired with a separate edit moved the deadline.");
+            Display("\u001b[25;1H\u001b[2KERROR\u001b[40;1H!");
+            if (view.CaptureAiRow(25) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("An identical visible rewrite paired with a hidden edit lost its cached highlight.");
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+
+        async Task ExpectPending(string reason)
+        {
+            await view.UpdateAsync();
+            if (evaluated.Count != 0)
+                throw new InvalidOperationException($"Evaluation started too soon after {reason}.");
+        }
+
+        void Display(string text) => DisplayHighlightText(text, terminal, view, window, pane);
+    }
+
+    private static async Task CheckSupersededPrefetchAsync()
+    {
+        var pane = new TerminalSurface();
+        var state = new TerminalHighlightState();
+        var clock = new HistoryClock();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        var evaluated = new List<string>();
+        var view = new TerminalHighlightView(pane.Dispatcher, state, clock)
+        {
+            EvaluationStarted = (snapshot, row) => evaluated.Add(snapshot[row]),
+            PrefetchStarted = (_, _) =>
+            {
+                if (!started.TrySetResult()) return;
+                if (!resume.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("The offscreen edit did not arrive.");
+                Thread.Sleep(25); // End this slice before visiting the edited row.
+            }
+        };
+        var terminal = new TerminalOutput(columns: 40, retainedRowLimit: 100, screenRows: 40);
+        var window = new Window { ShowActivated = false, Width = 580, Height = 240, Content = pane.Scroller };
+        try
+        {
+            window.Show();
+            view.Attach(pane);
+            DisplayHighlightText("first\u001b[39;1HKEEP\r\nOLD", terminal, view, window, pane);
+            pane.ScrollToRow(0);
+            window.UpdateLayout();
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Prefetch", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "Tail", "KEEP|OLD|NEW", true, false, new(null, 0x00FF00, null, null))]));
+            await view.UpdateAsync();
+            var pass = view.UpdateAsync();
+            try
+            {
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                DisplayHighlightText("\r\u001b[2KNEW", terminal, view, window, pane);
+            }
+            finally { resume.Set(); await pass; }
+            clock.Advance(100);
+            await view.UpdateAsync();
+            if (evaluated.Contains("OLD") || evaluated.Contains("NEW") || view.CaptureAiRow(40) is not null)
+                throw new InvalidOperationException("Prefetch started a superseded match or followed its offscreen replacement.");
+            if (view.CaptureAiRow(39) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("An offscreen edit prevented prefetch of the unchanged neighbor.");
+            pane.ScrollToEnd();
+            window.UpdateLayout();
+            clock.Advance(99);
+            await view.UpdateAsync();
+            if (evaluated.Contains("NEW")) throw new InvalidOperationException("The replacement bypassed the scroll delay.");
+            clock.Advance(1);
+            await view.UpdateAsync();
+            if (evaluated.Count(text => text == "NEW") != 1 || view.CaptureAiRow(40) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("The replacement was not evaluated at its visible deadline.");
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckHighlightDuringPrefetchAsync()
+    {
+        var history = new TerminalSurface();
+        var live = new TerminalSurface();
+        var state = new TerminalHighlightState();
+        var clock = new HistoryClock();
+        var laterLine = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        int target = -1, timeouts = 0;
+        var highlight = new TerminalHighlightView(history.Dispatcher, state, clock)
+        {
+            RuleTimedOut = _ => Interlocked.Increment(ref timeouts),
+            PrefetchStarted = (_, row) =>
+            {
+                if (row != target + 2) return;
+                laterLine.TrySetResult();
+                if (!resume.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("The dispatcher did not sample the completed prefetch slice.");
+            }
+        };
+        var terminal = new TerminalOutput(columns: 200, retainedRowLimit: 100, screenRows: 100);
+        var window = new Window { ShowActivated = false, Width = 950, Height = 245,
+            Content = new UniformGrid { Columns = 2, Children = { history.Scroller, live.Scroller } } };
+        try
+        {
+            window.Show();
+            DisplayHighlightText("first\u001b[100;1Hlast", terminal, highlight, window, history, live);
+            history.ScrollToRow(0);
+            window.UpdateLayout();
+            target = history.VisibleRows().End;
+            string slow = new string('a', 160) + "!";
+            DisplayHighlightText($"\u001b[{target + 1};1HERROR\r\n{slow}\r\n{slow}", terminal, highlight, window, history, live);
+            live.ScrollToRow(target);
+            window.UpdateLayout();
+            highlight.Attach(history);
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Early publication", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "Error", "ERROR", true, false, new(null, 0x00FF00, null, null)),
+                 new TerminalHighlightRule(Guid.NewGuid(), "Slow", "^(a+)+$", true, false, new(0xFF0000, null, null, null))]));
+            await highlight.UpdateAsync();
+            highlight.Attach(live);
+            var prefetch = highlight.UpdateAsync();
+            try
+            {
+                await laterLine.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                clock.Advance(50);
+                DisplayHighlightText($"\u001b[{live.VisibleRows().End};1Hmore", terminal, highlight, window, history, live);
+                if (timeouts != 1 || state.Suspended.Count != 0)
+                    throw new InvalidOperationException("Expected one skipped timeout before the later prefetch line.");
+                if (highlight.CaptureAiRow(target + 1) is not { Spans.Length: 1 })
+                    throw new InvalidOperationException("A completed prefetch slice was unavailable while later lines were still matching.");
+                CheckHighlightedCells(live, Colors.Lime, [(target, 0)], span: 5);
+            }
+            finally
+            {
+                resume.Set();
+                await prefetch;
+            }
+        }
+        finally { highlight.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private enum PrefetchInterruption { Scroll, Hide, EditRules }
+
+    private static async Task CheckInterruptedHighlightPrefetchAsync(PrefetchInterruption transition)
+    {
+        var pane = new TerminalSurface();
+        var state = new TerminalHighlightState();
+        var clock = new HistoryClock();
+        using var slice = new ManualResetEventSlim();
+        bool prefetching = false;
+        int firstRowStarts = 0;
+        var highlight = new TerminalHighlightView(pane.Dispatcher, state, clock)
+        {
+            EvaluationStarted = (_, row) => { if (row == 0) Interlocked.Increment(ref firstRowStarts); },
+            PrefetchStarted = (_, _) => prefetching = true,
+            EvaluationFinished = () =>
+            {
+                if (!prefetching || slice.IsSet) return;
+                // End a real cooperative slice after the first prefetched line.
+                Thread.Sleep(25);
+                slice.Set();
+            }
+        };
+        var terminal = new TerminalOutput(columns: 40, retainedRowLimit: 400, screenRows: 400);
+        var window = new Window { ShowActivated = false, Width = 600, Height = 220, Content = pane.Scroller };
+        try
+        {
+            window.Show();
+            highlight.Attach(pane);
+            DisplayHighlightText("ERROR\u001b[400;1Hend", terminal, highlight, window, pane);
+            var set = new HighlightSet(Guid.NewGuid(), "Interrupted", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "Error", "ERROR", true, false, new(0xFF0000, null, null, null))]);
+            state.SetRules(set);
+            await highlight.UpdateAsync();
+            var pass = highlight.UpdateAsync();
+            if (!slice.Wait(TimeSpan.FromSeconds(3)) || !TerminalHighlightView.Workers.Wait(0))
+                throw new InvalidOperationException("Expected one available worker during prefetch.");
+            try
+            {
+                // Interrupt before the dispatcher accepts the slice. The old pass
+                // would need to yield because the second worker is occupied.
+                if (transition == PrefetchInterruption.Hide)
+                {
+                    pane.SetPresentationEnabled(false);
+                    await pass;
+                    if (highlight.IsHighlighting)
+                        throw new InvalidOperationException("An interrupted prefetch rescheduled a hidden pane.");
+                    return;
+                }
+                if (transition == PrefetchInterruption.EditRules)
+                {
+                    state.SetRules(set with { Rules = [set.Rules[0] with { Pattern = "end" }] });
+                    await pass;
+                    await highlight.UpdateAsync();
+                    if (highlight.CaptureAiRow(400) is not { Spans.Length: 1 })
+                        throw new InvalidOperationException("An interrupted prefetch delayed a saved rule change.");
+                    return;
+                }
+                if (transition != PrefetchInterruption.Scroll) throw new ArgumentOutOfRangeException(nameof(transition));
+                pane.ScrollToRow(0);
+                window.UpdateLayout();
+                await pass;
+                clock.Advance(20);
+                await highlight.UpdateAsync();
+                if (firstRowStarts != 0)
+                    throw new InvalidOperationException("An old prefetch retry triggered matching after 20 ms.");
+                clock.Advance(79);
+                await highlight.UpdateAsync();
+                if (firstRowStarts != 0)
+                    throw new InvalidOperationException("An interrupted prefetch shortened the new viewport's idle wait.");
+                clock.Advance(1);
+                await highlight.UpdateAsync();
+                if (firstRowStarts != 1 || highlight.CaptureAiRow(1) is not { Spans.Length: 1 })
+                    throw new InvalidOperationException("The new viewport missed its 100 ms deadline.");
+            }
+            finally { TerminalHighlightView.Workers.Release(); }
+        }
+        finally { highlight.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckJoinedEmptyHighlightRowsAsync()
+    {
+        var pane = new TerminalSurface();
+        var (clock, state, _, view) = TimedHighlights(pane.Dispatcher);
+        var terminal = new TerminalOutput(columns: 3, retainedRowLimit: 100, screenRows: 6);
+        var window = new Window { ShowActivated = false, Width = 460, Height = 235, Content = pane.Scroller };
+        try
+        {
+            window.Show();
+            view.Attach(pane);
+            DisplayHighlightText("\r\n\r\n\r\nX", terminal, view, window, pane);
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Join", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "End", "Y", true, false, new(null, 0x00FF00, null, null))]));
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(3) is not { Spans.Length: 0 } || pane.Snapshot!.IsSoftWrapped(1))
+                throw new InvalidOperationException("Expected three separate empty lines above X.");
+            // Join and erase the three rows before the next displayed frame.
+            DisplayHighlightText("\u001b[1;1HAAAAAAA\u001b[2J\u001b[4;1HY", terminal, view, window, pane);
+            clock.Advance(100);
+            await view.UpdateAsync();
+            if (!pane.Snapshot.IsSoftWrapped(1) || view.CaptureAiRow(3) is not { Spans.Length: 0 } ||
+                view.CaptureAiRow(4) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("Joining empty lines prevented the next result from appearing.");
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckEmptyHighlightWrapAsync(string erase, string text, bool inFlight)
+    {
+        var pane = new TerminalSurface();
+        var clock = new HistoryClock();
+        var state = new TerminalHighlightState();
+        using var done = new ManualResetEventSlim();
+        int evaluations = 0;
+        var highlight = new TerminalHighlightView(pane.Dispatcher, state, clock)
+        {
+            EvaluationStarted = (_, _) => Interlocked.Increment(ref evaluations),
+            EvaluationFinished = done.Set
+        };
+        var terminal = new TerminalOutput(columns: 3, retainedRowLimit: 100, screenRows: 6);
+        var window = new Window { ShowActivated = false, Width = 460, Height = 235, Content = pane.Scroller };
+        try
+        {
+            window.Show();
+            highlight.Attach(pane);
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.ASCII.GetBytes("AAAAAAA" + erase));
+            Show(8);
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Wrap", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "Run", "AAA$", true, false, new(null, 0x00FF00, null, null))]));
+            var publication = highlight.UpdateAsync();
+            if (!done.Wait(TimeSpan.FromSeconds(3)))
+                throw new InvalidOperationException("The widened logical line did not finish matching.");
+            if (!inFlight)
+            {
+                await publication;
+                CheckColor();
+            }
+            Show(3);
+            await publication;
+            CheckColor();
+            Show(8);
+            CheckColor();
+            clock.Advance(100);
+            await highlight.UpdateAsync();
+            if (evaluations != 1) throw new InvalidOperationException("Reflow repeated a valid logical line evaluation.");
+            terminal.Resize(3, 6);
+            DisplayHighlightText("\u001b[3;1HX", terminal, highlight, window, pane);
+            if (highlight.CaptureAiRow(1) is not null)
+                throw new InvalidOperationException("Writing into the restored continuation retained a stale result.");
+            CheckHighlightedCells(pane, Colors.Lime, []);
+        }
+        finally { highlight.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+
+        void Show(int columns)
+        {
+            terminal.Resize(columns, 6);
+            var snapshot = terminal.GetRows();
+            pane.UpdateSnapshotPosition(snapshot);
+            highlight.SetSnapshot(snapshot);
+            window.UpdateLayout();
+        }
+
+        void CheckColor()
+        {
+            window.UpdateLayout();
+            var snapshot = pane.Snapshot!;
+            int count = snapshot.Columns == 3 ? 3 : 1;
+            if (snapshot.TextRowCount != count || string.Concat(snapshot) != text)
+                throw new InvalidOperationException($"Unexpected layout at {snapshot.Columns} columns: {string.Join("|", snapshot)}.");
+            for (int row = 0; row < count; row++)
+            {
+                int offset = snapshot[row].IndexOf("AAA", StringComparison.Ordinal);
+                if (highlight.CaptureAiRow(row + 1) is not { } result ||
+                    (offset < 0 ? result.Spans.Length != 0 :
+                        result.Spans.Span is not [var span] || span.Start != offset || span.End != offset + 3))
+                    throw new InvalidOperationException($"Lost '{text}' at {snapshot.Columns} columns, row {row}, inFlight={inFlight}.");
+            }
+            int start = text.IndexOf("AAA", StringComparison.Ordinal);
+            CheckHighlightedCells(pane, Colors.Lime, start < 0 ? [] : [(start / snapshot.Columns, start % snapshot.Columns)], span: 3);
+        }
+    }
+
+    private static async Task CheckSharedHighlightPublicationAsync(bool keepVisible)
+    {
+        var first = new TerminalSurface();
+        var second = new TerminalSurface();
+        var clock = new HistoryClock();
+        var state = new TerminalHighlightState();
+        int evaluations = 0;
+        using var done = new ManualResetEventSlim();
+        var highlight = new TerminalHighlightView(first.Dispatcher, state, clock)
+        {
+            EvaluationStarted = (_, row) => { if (row == 0) Interlocked.Increment(ref evaluations); },
+            EvaluationFinished = done.Set
+        };
+        var terminal = new TerminalOutput(columns: 40, retainedRowLimit: 400, screenRows: 400);
+        var window = new Window { ShowActivated = false, Width = 950, Height = 215,
+            Content = new UniformGrid { Columns = 2, Children = { first.Scroller, second.Scroller } } };
+        try
+        {
+            window.Show();
+            terminal.Receive(TerminalReceiveSource.Data, "ERROR\u001b[400;1Hend"u8);
+            var snapshot = terminal.GetRows();
+            foreach (var pane in new[] { first, second })
+            {
+                pane.UpdateSnapshotPosition(snapshot);
+                highlight.Attach(pane);
+            }
+            window.UpdateLayout();
+            first.ScrollToRow(0);
+            second.ScrollToRow(0);
+            window.UpdateLayout();
+            highlight.SetSnapshot(snapshot);
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Sharing", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "Error", "ERROR", true, false, new(null, 0x00FF00, null, null))]));
+            second.SetPresentationEnabled(false);
+            if (keepVisible) second.SetPresentationEnabled(true);
+            var publication = highlight.UpdateAsync();
+            if (!done.Wait(TimeSpan.FromSeconds(3)))
+                throw new InvalidOperationException("The first shared line did not finish matching.");
+            first.ScrollToEnd();
+            window.UpdateLayout();
+            if (!keepVisible)
+            {
+                first.ScrollToRow(0);
+                window.UpdateLayout();
+            }
+            await publication;
+            if (!keepVisible)
+            {
+                clock.Advance(99);
+                await highlight.UpdateAsync();
+                if (highlight.CaptureAiRow(1) is not null || evaluations != 1)
+                    throw new InvalidOperationException("An unpublished result returned after leaving every pane's prefetch range.");
+                CheckHighlightedCells(first, Colors.Lime, []);
+                clock.Advance(1);
+                await highlight.UpdateAsync();
+                if (highlight.CaptureAiRow(1) is not { Spans.Length: 1 } || evaluations != 2)
+                    throw new InvalidOperationException("A returning line was not evaluated again at its new deadline.");
+                return;
+            }
+            if (highlight.CaptureAiRow(1) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("Moving the evaluating pane dropped a completed match in its waiting neighbor.");
+            clock.Advance(100);
+            await highlight.UpdateAsync();
+            await highlight.UpdateAsync();
+            if (evaluations != 1)
+                throw new InvalidOperationException("The waiting pane repeated an already completed evaluation.");
+        }
+        finally { highlight.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckLimitedLineSharingAsync()
+    {
+        var panes = new[] { new TerminalSurface(), new TerminalSurface() };
+        var state = new TerminalHighlightState();
+        int attempts = 0;
+        var highlight = new TerminalHighlightView(panes[0].Dispatcher, state)
+        {
+            EvaluationStarted = (_, row) => { if (row == 0) Interlocked.Increment(ref attempts); }
+        };
+        var terminal = new TerminalOutput(columns: 200, retainedRowLimit: 100, screenRows: 80);
+        var window = new Window { ShowActivated = false, Width = 850, Height = 225,
+            Content = new UniformGrid { Columns = 2, Children = { panes[0].Scroller, panes[1].Scroller } } };
+        var rule = new TerminalHighlightRule(Guid.NewGuid(), "Dense", "A", true, false, new(0xFF0000, null, null, null));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            window.Show();
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(new string('A', 4097) + "END\r\n" +
+                string.Join("\r\n", Enumerable.Repeat("other", 20))));
+            var snapshot = terminal.GetRows();
+            foreach (var pane in panes)
+            {
+                pane.UpdateSnapshotPosition(snapshot);
+                highlight.Attach(pane);
+            }
+            window.UpdateLayout();
+            highlight.SetSnapshot(snapshot);
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Dense", true,
+                [rule, rule with { Id = Guid.NewGuid(), Name = "End", Pattern = "END" }]));
+            while (highlight.IsHighlighting) await Task.Delay(15, deadline.Token);
+            foreach (var pane in panes) pane.ScrollToRow(14);
+            window.UpdateLayout();
+            while (highlight.IsHighlighting) await Task.Delay(15, deadline.Token);
+            if (attempts != 1 || highlight.CaptureAiRow(21) is not null)
+                throw new InvalidOperationException($"Expected one limited evaluation across prefetch and visible panes, got {attempts}.");
+            state.Suspend([rule.Id]);
+            while (highlight.IsHighlighting) await Task.Delay(15, deadline.Token);
+            if (attempts != 2 || highlight.CaptureAiRow(21) is not { Spans.Length: 1 })
+                throw new InvalidOperationException("A suspension did not make the limited line eligible again.");
+        }
+        finally { highlight.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckHighlightPrefetchTimeoutAsync()
+    {
+        var pane = new TerminalSurface();
+        var state = new TerminalHighlightState();
+        int warnings = 0, timeouts = 0;
+        state.Changed += reason => { if (reason == HighlightChange.Suspension) warnings++; };
+        var highlight = new TerminalHighlightView(pane.Dispatcher, state)
+        {
+            RuleTimedOut = _ => Interlocked.Increment(ref timeouts)
+        };
+        var terminal = new TerminalOutput(columns: 200, retainedRowLimit: 100, screenRows: 80);
+        var window = new Window { ShowActivated = false, Width = 580, Height = 210, Content = pane.Scroller };
+        var rule = new TerminalHighlightRule(Guid.NewGuid(), "Timeout", "^(a+)+$", true, false, new(0xFF0000, null, null, null));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            window.Show();
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(new string('a', 2000) + "!\r\n" +
+                string.Join("\r\n", Enumerable.Repeat("safe", 20))));
+            var snapshot = terminal.GetRows();
+            pane.UpdateSnapshotPosition(snapshot);
+            window.UpdateLayout();
+            if (pane.VisibleRows().First <= 10)
+                throw new InvalidOperationException("Expected an entire timeout line above the pane.");
+            highlight.Attach(pane);
+            highlight.SetSnapshot(snapshot);
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Timeout", true, [rule]));
+            while (highlight.IsHighlighting) await Task.Delay(15, deadline.Token);
+            if (timeouts != 1 || state.Suspended.Count != 0 || warnings != 0 || highlight.CaptureAiRow(1) is not null)
+                throw new InvalidOperationException("Prefetch must skip a timed-out line without suspending its rule.");
+            pane.ScrollToRow(0);
+            window.UpdateLayout();
+            while (highlight.IsHighlighting) await Task.Delay(15, deadline.Token);
+            if (timeouts != 2 || warnings != 1 || !state.Suspended.Contains(rule.Id))
+                throw new InvalidOperationException("The first visible timeout did not suspend its rule exactly once.");
+        }
+        finally { highlight.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckDeferredHighlightDrawingAsync()
+    {
+        var pane = new TerminalSurface();
+        var state = new TerminalHighlightState();
+        var clock = new HistoryClock();
+        bool advanced = false;
+        var highlight = new TerminalHighlightView(pane.Dispatcher, state, clock)
+        {
+            PrefetchStarted = (_, _) =>
+            {
+                if (advanced) return;
+                clock.Advance(500);
+                advanced = true;
+            }
+        };
+        var terminal = new TerminalOutput(columns: 1024, retainedRowLimit: 100, screenRows: 100);
+        var window = new Window { ShowActivated = false, Width = 580, Height = 210, Content = pane.Scroller };
+        try
+        {
+            window.Show();
+            highlight.Attach(pane);
+            DisplayHighlightText("\u001b[100;1H" + new string('A', 1024), terminal, highlight, window, pane);
+            var quota = ApplicationResources.SearchCache;
+            // Let the last visible line match but defer its projection until
+            // the 500 ms retry, which falls during an offscreen-only slice.
+            using (quota.Reserve(quota.Available - 1024 * 1024))
+            {
+                state.SetRules(new HighlightSet(Guid.NewGuid(), "Deferred", true, Enumerable.Range(1, 4).Select(i =>
+                    new TerminalHighlightRule(Guid.NewGuid(), $"A{i}", "A", true, false, new(null, 0x00FF00, null, null))).ToArray()));
+                await highlight.UpdateAsync();
+                window.UpdateLayout();
+                if (highlight.CaptureAiRow(100) is not null)
+                    throw new InvalidOperationException("Expected memory pressure to defer the visible projection.");
+            }
+            await highlight.UpdateAsync();
+            window.UpdateLayout();
+            if (!advanced || highlight.CaptureAiRow(100) is not { Spans.Length: 4096 })
+                throw new InvalidOperationException("The completed prefetch did not retry the deferred projection.");
+            CheckHighlightedCells(pane, Colors.Lime, [(99, 0)], span: 1024);
+        }
+        finally { highlight.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckDenseHighlightPriorityAsync()
+    {
+        var history = new TerminalSurface();
+        var live = new TerminalSurface();
+        var background = new TerminalHighlightState();
+        var visible = new TerminalHighlightState();
+        int limitedAttempts = 0;
+        var prefetch = new TerminalHighlightView(history.Dispatcher, background)
+        {
+            EvaluationStarted = (_, first) => { if (first == 0) Interlocked.Increment(ref limitedAttempts); }
+        };
+        var foreground = new TerminalHighlightView(live.Dispatcher, visible);
+        var older = new TerminalOutput(columns: 160, retainedRowLimit: 100, screenRows: 100);
+        var newer = new TerminalOutput(columns: 1024, retainedRowLimit: 100, screenRows: 8);
+        var window = new Window { ShowActivated = false, Width = 950, Height = 245,
+            Content = new UniformGrid { Columns = 2, Children = { history.Scroller, live.Scroller } } };
+        var rule = new TerminalHighlightRule(Guid.NewGuid(), "A", "A", true, false, new(0xFF0000, null, null, null));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        try
+        {
+            window.Show();
+            prefetch.Attach(history);
+            foreground.Attach(live);
+            // The first 26 rows form a single line exceeding the match
+            // limit. The remaining 54 rows hold reclaimable dense colors.
+            DisplayHighlightText(new string('A', 4097) + "\r\n" +
+                string.Join("\r\n", Enumerable.Repeat(new string('A', 128), 54)), older, prefetch, window, history);
+            DisplayHighlightText(new string('A', 1024), newer, foreground, window, live);
+            background.SetRules(new HighlightSet(Guid.NewGuid(), "Prefetched", true, [rule]));
+            while (prefetch.IsHighlighting) await Task.Delay(15, deadline.Token);
+            if (limitedAttempts != 1 || prefetch.CaptureAiRow(35) is not { Spans.Length: 128 })
+                throw new InvalidOperationException("The dense history fixture did not populate its prefetch range.");
+            var quota = ApplicationResources.SearchCache;
+            using (quota.Reserve(quota.Available - 1024 * 1024))
+            {
+                visible.SetRules(new HighlightSet(Guid.NewGuid(), "Visible", true,
+                    Enumerable.Range(1, 4).Select(i => rule with { Id = Guid.NewGuid(), Name = $"A{i}" }).ToArray()));
+                await foreground.UpdateAsync();
+                if (foreground.CaptureAiRow(1) is not { Spans.Length: 4096 } ||
+                    prefetch.CaptureAiRow(80) is not { Spans.Length: 128 } || prefetch.CaptureAiRow(35) is not null)
+                    throw new InvalidOperationException("Expected to reclaim speculative colors for a visible 4,096-match line.");
+            }
+            history.ScrollToRow(14);
+            window.UpdateLayout();
+            while (prefetch.IsHighlighting) await Task.Delay(15, deadline.Token);
+            if (limitedAttempts != 1 || prefetch.CaptureAiRow(15) is not null)
+                throw new InvalidOperationException($"Reclaiming prefetch colors caused {limitedAttempts} attempts on a limited line.");
+        }
+        finally
+        {
+            prefetch.Detach();
+            foreground.Detach();
+            window.Close();
+            older.ReleaseNativeState();
+            newer.ReleaseNativeState();
+        }
+    }
+
+    private static async Task CheckWrappedPrefetchOrderAsync(bool wrapsAbove)
+    {
+        var pane = new TerminalSurface();
+        var state = new TerminalHighlightState();
+        var prefetched = new List<int>();
+        var view = new TerminalHighlightView(pane.Dispatcher, state, new HistoryClock())
+        {
+            PrefetchStarted = (_, row) => prefetched.Add(row)
+        };
+        var terminal = new TerminalOutput(columns: 8, retainedRowLimit: 512, screenRows: 512);
+        var window = new Window { ShowActivated = false, Width = 510, Height = 270, Content = pane.Scroller };
+        try
+        {
+            window.Show();
+            DisplayHighlightText("\u001b[512;1HX", terminal, view, window, pane);
+            pane.ScrollToRow(240);
+            window.UpdateLayout();
+            var (first, end) = pane.VisibleRows();
+            int distance = 10 * pane.PageRowCount;
+            // One visible fragment covers all but the farthest row on its side.
+            // A nearby line on the opposite side is also wrapped.
+            int visible = wrapsAbove ? first - distance + 1 : end - 1;
+            int nearby = wrapsAbove ? end : first - distance + 2;
+            int next = wrapsAbove ? end + distance - 2 : first - distance + 1;
+            int distant = wrapsAbove ? first - distance : end + distance - 1;
+            DisplayHighlightText($"\u001b[{visible + 1};1H" + new string('A', 8 * distance) +
+                $"\u001b[{nearby + 1};1H" + new string('B', 8 * (distance - 2)), terminal, view, window, pane);
+            if (pane.VisibleRows() != (first, end) || first != 240 || distance < 4 || end + distance >= 512)
+                throw new InvalidOperationException("Expected an unchanged viewport with ten pages on both sides.");
+            view.Attach(pane);
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Nearby", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "Runs", "[AB]+", true, false, new(0x00FF00, null, null, null))]));
+            await view.UpdateAsync();
+            if (view.CaptureAiRow(visible + 1) is not { Spans.Length: 1 } ||
+                view.CaptureAiRow(visible + distance) is not { Spans.Length: 1 } || prefetched.Count != 0)
+                throw new InvalidOperationException("Expected the full visible line before prefetch.");
+            await view.UpdateAsync();
+            if (prefetched.Count != 4 || prefetched[0] != nearby || prefetched[1] != next ||
+                !prefetched.Contains(distant) || view.CaptureAiRow(nearby + distance - 2) is not { Spans.Length: 1 })
+                throw new InvalidOperationException($"Expected prefetch at {nearby}, {next} before {distant}, got {string.Join(", ", prefetched)}.");
+        }
+        finally { view.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
+    private static async Task CheckHighlightPrefetchAsync()
+    {
+        var pane = new TerminalSurface();
+        var state = new TerminalHighlightState();
+        var starts = new List<int>();
+        var highlight = new TerminalHighlightView(pane.Dispatcher, state)
+        {
+            EvaluationStarted = (_, row) => starts.Add(row)
+        };
+        var terminal = new TerminalOutput(columns: 40, retainedRowLimit: 400, screenRows: 400);
+        var window = new Window { ShowActivated = false, Width = 580, Height = 205, Content = pane.Scroller };
+        try
+        {
+            window.Show();
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(
+                string.Join("\r\n", Enumerable.Range(0, 400).Select(i => i == 198 ? "other" : $"ERROR {i}"))));
+            var snapshot = terminal.GetRows();
+            pane.UpdateSnapshotPosition(snapshot);
+            window.UpdateLayout();
+            pane.ScrollToRow(200);
+            window.UpdateLayout();
+            var (first, end) = pane.VisibleRows();
+            int distance = 10 * pane.PageRowCount;
+            if (first != 200 || first <= distance || end + distance >= 400)
+                throw new InvalidOperationException("Expected room for ten full pages in both directions.");
+            highlight.Attach(pane);
+            highlight.SetSnapshot(snapshot);
+            state.SetRules(new HighlightSet(Guid.NewGuid(), "Prefetch", true,
+                [new TerminalHighlightRule(Guid.NewGuid(), "Error", "ERROR", true, false, new(0xFF0000, null, null, null))]));
+            long until = Environment.TickCount64 + 2000;
+            while ((highlight.CaptureAiRow(first - distance + 1) is null ||
+                highlight.CaptureAiRow(end + distance) is null) && Environment.TickCount64 < until)
+                await Task.Delay(15);
+            if (highlight.CaptureAiRow(first - distance + 1) is not { Spans.Length: 1 } ||
+                highlight.CaptureAiRow(end + distance) is not { Spans.Length: 1 } ||
+                highlight.CaptureAiRow(199) is not { Spans.Length: 0 })
+                throw new InvalidOperationException("Ten pages of completed results were not available above and below the pane.");
+            if (highlight.CaptureAiRow(first - distance) is not null || highlight.CaptureAiRow(end + distance + 1) is not null ||
+                starts.Count != end - first + 2 * distance || !starts.Take(end - first).All(row => row >= first && row < end))
+                throw new InvalidOperationException("Prefetch crossed a boundary, repeated matching or preceded visible work.");
+            pane.ScrollToRow(first - distance);
+            window.UpdateLayout();
+            if (highlight.CaptureAiRow(first - distance + 1) is not { Spans.Length: 1 } ||
+                highlight.CaptureAiRow(end + distance) is not null)
+                throw new InvalidOperationException("Moving into a prefetched page lost its color or kept a distant result.");
+
+            // A different tab must still be able to match its visible rows
+            // when speculative results occupy the last available workspace.
+            var other = new TerminalSurface();
+            var otherState = new TerminalHighlightState();
+            var otherView = new TerminalHighlightView(other.Dispatcher, otherState);
+            var otherWindow = new Window { Content = other.Scroller, Width = 550, Height = 180, ShowActivated = false };
+            try
+            {
+                otherWindow.Show();
+                other.UpdateSnapshotPosition(snapshot);
+                otherWindow.UpdateLayout();
+                otherView.Attach(other);
+                otherView.SetSnapshot(snapshot);
+                var quota = ApplicationResources.SearchCache;
+                using var held = quota.Reserve(quota.Available - 780_000);
+                otherState.SetRules(new HighlightSet(Guid.NewGuid(), "Priority", true,
+                    [new TerminalHighlightRule(Guid.NewGuid(), "Error", "ERROR", true, false, new(0xFF0000, null, null, null))]));
+                await otherView.UpdateAsync();
+                if (otherView.CaptureAiRow(400) is not { Spans.Length: 1 } ||
+                    highlight.CaptureAiRow(first - distance + 1) is not { Spans.Length: 1 })
+                    throw new InvalidOperationException("Prefetch displaced visible matching in another tab.");
+            }
+            finally { otherView.Detach(); otherWindow.Close(); }
+        }
+        finally { highlight.Detach(); window.Close(); terminal.ReleaseNativeState(); }
+    }
+
     private static async Task HighlightWaitsForIdleOrViewportChange()
     {
+        await CheckReflowedHighlightRewriteAsync();
+        await CheckCombiningMarkHighlightAsync();
+        await CheckHighlightAcrossMarkBoundaryAsync();
+        await CheckReflowedPrefetchAsync();
+        await CheckDisconnectedHighlightZoomAsync();
+        await CheckPaintOnlyHighlightDeadlineAsync();
+        await CheckPaintOnlyScrollDeadlineAsync();
+        await CheckWrappedPrefetchOrderAsync(wrapsAbove: true);
+        await CheckWrappedPrefetchOrderAsync(wrapsAbove: false);
+        await CheckHighlightDuringPrefetchAsync();
+        await CheckSupersededPrefetchAsync();
+        await CheckDeferredHighlightDrawingAsync();
+        foreach (var transition in Enum.GetValues<PrefetchInterruption>())
+            await CheckInterruptedHighlightPrefetchAsync(transition);
+        await CheckHighlightPrefetchAsync();
+        await CheckDenseHighlightPriorityAsync();
+        await CheckHighlightPrefetchTimeoutAsync();
+        await CheckLimitedLineSharingAsync();
+        await CheckJoinedEmptyHighlightRowsAsync();
+        foreach (bool inFlight in new[] { false, true })
+        {
+            await CheckEmptyHighlightWrapAsync("\u001b[2;1H\u001b[J", "AAA", inFlight);
+            await CheckEmptyHighlightWrapAsync("\u001b[1;1H\u001b[2K\u001b[3;1H\u001b[J", "   AAA", inFlight);
+            await CheckEmptyHighlightWrapAsync("\u001b[2J", "", inFlight);
+        }
+        await CheckSharedHighlightPublicationAsync(keepVisible: true);
+        await CheckSharedHighlightPublicationAsync(keepVisible: false);
+        await CheckWrappedPaneDeadlineAsync();
+        await CheckPaneHighlightDelayAsync();
         await CheckHighlightTimeoutOwnershipAsync();
         await CheckHighlightPreservationUnderPressureAsync();
         var surface = new TerminalSurface();
@@ -3800,7 +6676,7 @@ internal static partial class Program
         tab.Items.Add(terminalTab);
         tab.Items.Add(otherTab);
         var window = new Window { Content = tab, Width = 500, Height = 330, ShowActivated = false };
-        var terminal = new TerminalOutput(columns: 40, retainedRowLimit: 100, screenRows: 8);
+        var terminal = new TerminalOutput(columns: 40, retainedRowLimit: 512, screenRows: 8);
         long cacheBefore = ApplicationResources.SearchCache.Used;
         var errorRule = Guid.NewGuid();
         try
@@ -3814,7 +6690,7 @@ internal static partial class Program
             rules.SetRules(initial);
             await WaitForHighlight();
             var quota = ApplicationResources.SearchCache;
-            using (quota.Reserve(64L * 1024 * 1024 - quota.Used - 64))
+            using (quota.Reserve(quota.Available - 64))
             {
                 long reserved = quota.Used;
                 rules.SetRules(initial with { Rules = [initial.Rules[0], initial.Rules[1] with { Style = new(0x0000FF, null, null, null) }] });
@@ -3822,11 +6698,12 @@ internal static partial class Program
                     throw new InvalidOperationException("Changing an unrelated style displaced a visible highlight under cache pressure.");
                 rules.SetRules(initial);
             }
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("history\r\n", 250))));
             for (int i = 0; i < 27; i++)
             {
                 terminal.Receive(TerminalReceiveSource.Data, "next ERROR\r\n"u8);
                 SetSnapshot();
-                await Task.Delay(90);
+                await Task.Delay(40);
                 if (CurrentErrorHasHighlight())
                     throw new InvalidOperationException($"Continuous output triggered a rule evaluation at update {i}.");
             }
@@ -3839,7 +6716,7 @@ internal static partial class Program
             await Task.Delay(170);
             surface.ScrollToEnd();
             window.UpdateLayout();
-            await WaitForHighlight(timeoutMilliseconds: 300);
+            await WaitForHighlight();
 
             tab.SelectedItem = otherTab;
             window.UpdateLayout();
@@ -3848,7 +6725,7 @@ internal static partial class Program
             SetSnapshot();
             tab.SelectedItem = terminalTab;
             window.UpdateLayout();
-            await WaitForHighlight(timeoutMilliseconds: 350);
+            await WaitForHighlight();
 
             panes.ColumnDefinitions[1].Width = new GridLength(1, GridUnitType.Star);
             secondPane.UpdateSnapshotPosition(surface.Snapshot!);
@@ -3996,7 +6873,8 @@ internal static partial class Program
 
     private static async Task CheckHighlightPreservationUnderPressureAsync()
     {
-        var terminal = new TerminalOutput(columns: 40, retainedRowLimit: 256, screenRows: 32);
+        const int rows = 350;
+        var terminal = new TerminalOutput(columns: 40, retainedRowLimit: 512, screenRows: rows);
         var surface = new TerminalSurface();
         var window = new Window { ShowActivated = false, Width = 650, Height = 460, Content = surface.Scroller };
         var rules = new TerminalHighlightState();
@@ -4007,20 +6885,20 @@ internal static partial class Program
         window.Show();
         try
         {
-            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Join("\r\n", Enumerable.Repeat("ERROR", 32))));
+            terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes(string.Join("\r\n", Enumerable.Repeat("ERROR", rows))));
             surface.SetPresentationEnabled(true);
             highlight.Attach(surface);
             ShowSnapshot();
             surface.ScrollToEnd();
             window.UpdateLayout();
             var visible = surface.VisibleRows();
-            if (visible.First == 0 || visible.End != 32)
+            if (visible.First == 0 || visible.End != rows)
                 throw new InvalidOperationException("The pressure fixture requires both visible and offscreen lines.");
             int count = visible.End - visible.First;
             rules.SetRules(new HighlightSet(Guid.NewGuid(), "Pressure", true, [matching, unrelated]));
-            await WaitUntil(() => CurrentRows() == count);
+            await WaitUntil(() => CurrentRows() == count && !highlight.IsHighlighting);
             var quota = ApplicationResources.SearchCache;
-            using (quota.Reserve(64L * 1024 * 1024 - quota.Used - 64))
+            using (quota.Reserve(quota.Available - 64))
             {
                 await WithSearchWorkersHeldAsync(deadline.Token, () =>
                 {
@@ -4033,7 +6911,7 @@ internal static partial class Program
                         throw new InvalidOperationException("An offscreen edit discarded completed highlights.");
                 });
 
-                terminal.Receive(TerminalReceiveSource.Data, "\u001b[32;6H!"u8);
+                terminal.Receive(TerminalReceiveSource.Data, Encoding.UTF8.GetBytes($"\u001b[{rows};6H!"));
                 ShowSnapshot();
                 if (CurrentRows() != count - 1)
                     throw new InvalidOperationException("A visible edit retained a stale highlight or discarded other rows.");
@@ -4048,12 +6926,16 @@ internal static partial class Program
             ShowSnapshot();
             if (surface.VisibleRows() != visible || surface.Snapshot!.DisplayIdentity(visible.First - 1).Id != displaced)
                 throw new InvalidOperationException("The deleted row did not move an existing highlight above the viewport.");
+            if (highlight.CaptureAiRow(visible.First) is not { } kept || kept.Id != displaced)
+                throw new InvalidOperationException("A row still within ten pages lost its AI highlight.");
+            surface.Scroller.ScrollToTop();
+            window.UpdateLayout();
             if (highlight.CaptureAiRow(visible.First) is not null)
-                throw new InvalidOperationException("A row moved outside the only viewport retained its AI highlight.");
+                throw new InvalidOperationException("A row outside the prefetch range retained its AI highlight.");
             await Task.Delay(650, deadline.Token);
             if (highlight.CaptureAiRow(visible.First) is not null)
                 throw new InvalidOperationException("Reading an offscreen row scheduled evaluation outside the viewport.");
-            surface.Scroller.ScrollToTop();
+            surface.ScrollToEnd();
             await WaitUntil(() => highlight.CaptureAiRow(visible.First) is { } row && row.Id == displaced && row.Spans.Length == 1);
 
             int CurrentRows() => Enumerable.Range(visible.First + 1, count).Count(row =>
@@ -4075,12 +6957,14 @@ internal static partial class Program
         }
     }
 
+    private enum HighlightTimeoutTransition { DetachPane, ResetSession, EditRules }
+
     private static async Task CheckHighlightTimeoutOwnershipAsync()
     {
         string text = new string('a', 12_000) + "!";
         var line = new TerminalSnapshot.Row(1, 1, 0, text, false, default, null, null, 0);
         var snapshot = new TerminalSnapshot([line], false, 0, 0, 80, 1, 0, false, TerminalCursorShape.Block, false, default);
-        foreach (string transition in new[] { "viewport", "session", "rules" })
+        foreach (var transition in Enum.GetValues<HighlightTimeoutTransition>())
         {
             var dispatcher = Dispatcher.CurrentDispatcher;
             var state = new TerminalHighlightState();
@@ -4090,36 +6974,42 @@ internal static partial class Program
             var set = new HighlightSet(Guid.NewGuid(), "Timeout fixture", true, [rule]);
             int warnings = 0;
             state.Changed += change => { if (change == HighlightChange.Suspension) warnings++; };
-            state.SetRules(set);
+            var window = new Window { ShowActivated = false, Width = 500, Height = 200, Content = pane.Scroller };
+            window.Show();
+            pane.UpdateSnapshotPosition(snapshot);
+            window.UpdateLayout();
             view.Attach(pane);
             view.SetSnapshot(snapshot);
-            const System.Reflection.BindingFlags flags =
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-            typeof(TerminalHighlightView).GetField("visible", flags)!.SetValue(view, new[] { (0, 1) });
-            typeof(TerminalHighlightView).GetMethod("Queue", flags)!.Invoke(view, [true]);
-            using var continuation = new ManualResetEventSlim();
-            void Posted(object? _, DispatcherHookEventArgs args)
-            {
-                if (args.Operation.Priority == DispatcherPriority.Normal && !dispatcher.CheckAccess()) continuation.Set();
-            }
-            dispatcher.Hooks.OperationPosted += Posted;
+            state.SetRules(set);
             try
             {
-                var evaluation = (Task)typeof(TerminalHighlightView).GetMethod("UpdateAsync", flags)!.Invoke(view, [])!;
-                if (!continuation.Wait(TimeSpan.FromSeconds(4)))
-                    throw new InvalidOperationException("The regex worker did not queue its result.");
-                if (transition == "viewport") view.Detach(pane);
-                else if (transition == "session") { view.ResetForSession(); state.Resume(); state.SetRules(set); }
-                else state.SetRules(set with { Rules = [rule with { Pattern = "safe" }] });
-                await evaluation.WaitAsync(TimeSpan.FromSeconds(4));
-                bool sameSessionAndRules = transition == "viewport";
+                await BeforeWorkerPublicationAsync(dispatcher, view.UpdateAsync, () =>
+                {
+                    switch (transition)
+                    {
+                        case HighlightTimeoutTransition.DetachPane:
+                            view.Detach(pane);
+                            break;
+                        case HighlightTimeoutTransition.ResetSession:
+                            view.ResetForSession();
+                            state.Resume();
+                            state.SetRules(set);
+                            break;
+                        case HighlightTimeoutTransition.EditRules:
+                            state.SetRules(set with { Rules = [rule with { Pattern = "safe" }] });
+                            break;
+                        default:
+                            throw new InvalidOperationException($"Unhandled timeout transition: {transition}.");
+                    }
+                });
+                bool sameSessionAndRules = transition == HighlightTimeoutTransition.DetachPane;
                 if (state.Suspended.Contains(rule.Id) != sameSessionAndRules || warnings != (sameSessionAndRules ? 1 : 0))
                     throw new InvalidOperationException("A timeout did not follow the session and rule revision that owned it.");
             }
             finally
             {
-                dispatcher.Hooks.OperationPosted -= Posted;
                 view.Detach();
+                window.Close();
             }
         }
     }

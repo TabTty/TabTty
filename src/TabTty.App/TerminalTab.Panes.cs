@@ -39,6 +39,13 @@ internal sealed partial class TerminalTab
     private sealed class PaneState
     {
         public TerminalMatch? CurrentMatch;
+        public TerminalHighlightView.PaneScope SearchScope;
+        public TerminalSearch.Viewport Viewport;
+        public long PositionRevision;
+        public long LastPositionRevision;
+        public TimeSpan? SearchDue;
+        public SearchPass Pass;
+        public (long? Above, long? Below) LastPrefetched;
     }
 
     private bool broadcastChecked = true;
@@ -108,7 +115,13 @@ internal sealed partial class TerminalTab
         pane.ViewportChanged += _ =>
         {
             if (pane == output) UpdateMouseRouting();
-            if (searchWork is null) ScheduleSearchRefresh();
+        };
+        // Only search needs to redistribute a capped set across columns.
+        pane.Scroller.ScrollChanged += (_, change) =>
+        {
+            if (change.OriginalSource == pane.Scroller &&
+                (change.HorizontalChange != 0 || change.ViewportWidthChange != 0 || change.ExtentWidthChange != 0))
+                UpdateSearchScopes();
         };
         pane.PreviewTextInput += OnTextInput;
         pane.PreviewKeyDown += OnKeyDown;
@@ -232,6 +245,7 @@ internal sealed partial class TerminalTab
     private void SplitPane(TerminalSurface source, Orientation orientation)
     {
         if (!panes.ContainsKey(source) || !SplitLayout.CanSplit(source.Scroller, orientation, source.PaneMinimum())) return;
+        using var layout = visibleHighlights.ChangeLayout(terminalArea);
         var added = new TerminalSurface();
         double x = source.Scroller.HorizontalOffset;
         var anchor = source.HistoryAnchor;
@@ -270,6 +284,7 @@ internal sealed partial class TerminalTab
     private void RemovePane(TerminalSurface pane)
     {
         if (paneLayout is null || panes.Count == 1 || !panes.ContainsKey(pane)) return;
+        using var layout = visibleHighlights.ChangeLayout(terminalArea);
         pane.CancelRemoteGesture(notify: true);
         pane.CancelComposition();
         pane.SetPresentationEnabled(false);

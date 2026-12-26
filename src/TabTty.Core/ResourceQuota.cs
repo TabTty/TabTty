@@ -33,6 +33,7 @@ internal sealed class ResourceQuota(long limit, ResourceQuota? parent = null,
         }
     }
     public long Used => Interlocked.Read(ref used);
+    internal long Available => limit - Used;
     internal long Peak => Interlocked.Read(ref peak);
 
     public ResourceReservation Reserve(long size)

@@ -377,10 +377,14 @@ try
         }
         return 0;
     }
-    NativeTerminalContracts.Run();
-    Console.WriteLine("PASS NativeTerminalContracts");
+    if (args is not ["--terminal-search"])
+    {
+        NativeTerminalContracts.Run();
+        Console.WriteLine("PASS NativeTerminalContracts");
+    }
     await TerminalSearchRevealsNearbyMatchesAndPrioritizesVisibleRows();
     Console.WriteLine("PASS TerminalSearchRevealsNearbyMatchesAndPrioritizesVisibleRows");
+    if (args is ["--terminal-search"]) return 0;
     await ArchitectureOwnershipContracts.RunAsync();
     Console.WriteLine("PASS ArchitectureOwnershipContracts");
     await MacroContracts.RunAsync();
@@ -2842,7 +2846,7 @@ static async Task TerminalSearchRevealsNearbyMatchesAndPrioritizesVisibleRows()
     var search = Task.Run(async () =>
     {
         await startAggregation.Task.WaitAsync(token);
-        return TerminalSearch.Aggregate(snapshot, "match", true, [(0, 2), (10_003, 10_005)], token);
+        return TerminalSearch.Count(snapshot, "match", true, token);
     }, token);
     foreach (var (backwards, anchorRow, expectedRow) in new[]
     {
@@ -2855,12 +2859,71 @@ static async Task TerminalSearchRevealsNearbyMatchesAndPrioritizesVisibleRows()
             throw new InvalidOperationException("Navigation required the count or returned the wrong nearest match.");
     }
     startAggregation.SetResult();
-    var result = await search;
-    if (result.Count != 10_001 || result.Matches.Length != 10_000 ||
+    var result = TerminalSearch.Prioritize(snapshot, snapshot.FindMatches("match", true, token),
+        [new(0, 2, 0, 6), new(10_003, 10_005, 0, 6)], token);
+    if (await search != 10_001 || result.Incomplete.Count != 5 || result.Matches.Length != 10_000 ||
         !new[] { 0, 1, 10_003, 10_004 }.All(row => result.Matches.Any(match => match.StartRow == row)))
         throw new InvalidOperationException("The search cache did not retain both visible sets.");
-    var exact = TerminalSearch.Aggregate(Snapshot(10_000), "match", true, [], token);
-    if (exact.Count != 10_000) throw new InvalidOperationException("Search marked exactly 10,000 results as partial.");
+    int exact = TerminalSearch.Count(Snapshot(10_000), "match", true, token);
+    if (exact != 10_000) throw new InvalidOperationException("Search marked exactly 10,000 results as partial.");
+    var allVisible = TerminalSearch.Prioritize(snapshot, snapshot.FindMatches("match", true, token).Reverse(),
+        [new(5000, 10_005, 0, 6), new(0, 5001, 0, 6)], token);
+    if (allVisible.Incomplete.Count != 5 || !allVisible.Matches.Select(match => match.StartRow)
+        .SequenceEqual(Enumerable.Range(0, TerminalSearch.Limit)))
+        throw new InvalidOperationException("Visible matches exceeded the cache in pane order instead of document order.");
+
+    // The second pane sees only the last cell of the wide character,
+    // and the start of the match is above its visible rows.
+    var rows = Enumerable.Range(0, 10_000).Select(index => new TerminalSnapshot.Row(
+        index, index, 0, "X界", false, default, null, null, 0,
+        Positions: [new(0, 1, 0, 1), new(1, 2, 1, 2)])).ToList();
+    rows.Add(new(10_000, 10_000, 0, "  X", true, default, null, null, 0));
+    rows.Add(new(10_001, 10_000, 3, "界", false, default, null, null, 0, Positions: [new(0, 1, 0, 2)]));
+    var wrapped = new TerminalSnapshot([.. rows], false, 0, 0, 3, 2, 10_000, false, TerminalCursorShape.Block, false, default);
+    var clipped = TerminalSearch.Prioritize(wrapped, wrapped.FindMatches("X界", true, token),
+        [new(0, 2, 0, 3), new(10_001, 10_002, 1, 2)], token);
+    if (clipped.Incomplete.Count != 1 || clipped.Matches.Length != TerminalSearch.Limit ||
+        !clipped.Matches.Contains(new TerminalMatch(10_000, 2, 10_001, 1)))
+        throw new InvalidOperationException("Clipping a wrapped wide character hid a visible search match.");
+    int missing = Enumerable.Range(0, 10_000).Except(clipped.Matches.Select(match => match.StartRow)).Single();
+    var uncached = TerminalSearch.FindNext(wrapped, "X界", true, new(missing - 1, 0, missing - 1, 2), backwards: false, token);
+    if (uncached?.StartRow != missing)
+        throw new InvalidOperationException("Search could not reach the next uncached match.");
+
+    var longLine = new TerminalSnapshot(Enumerable.Range(0, 65).Select(row => new TerminalSnapshot.Row(
+        row, 0, row * 1024, new string('A', 1024), row < 64, default, null, null, 0)).ToArray(),
+        false, 0, 0, 1024, 1, 64, false, TerminalCursorShape.Block, false, default);
+    var dense = TerminalSearch.Prioritize(longLine, longLine.FindMatches("AA", true, token),
+        [new(64, 65, 0, 1024)], token);
+    if (!dense.Incomplete.SetEquals([0]) || dense.Matches.Count(match => match.EndRow == 64) != 1024 ||
+        !dense.Matches.Contains(new TerminalMatch(64, 1022, 64, 1024)))
+        throw new InvalidOperationException("Literal search lost overlapping matches past the rule limits.");
+
+    // Only the first 20 fragments of a 130-row line are visible. Its
+    // final B takes precedence over all 10,000 hits in the preceding rows.
+    var continued = Enumerable.Range(0, 100).Select(row => new TerminalSnapshot.Row(
+        row, row, 0, new string('B', 100), false, default, null, null, 0))
+        .Concat(Enumerable.Range(0, 130).Select(row => new TerminalSnapshot.Row(
+            row + 100, 100, row * 100, row == 129 ? "B" : new string('x', 100), row != 129,
+            default, null, null, 0))).ToArray();
+    var history = new TerminalSnapshot(continued, false, 0, 0, 100, 20, 210, false, TerminalCursorShape.Block, false, default);
+    var near = TerminalSearch.Prioritize(history, history.FindMatches("B", true, token),
+        [new(100, 120, 0, 100)], token);
+    if (!near.Matches.Contains(new TerminalMatch(229, 0, 229, 1)) || !near.Incomplete.SetEquals([0]))
+        throw new InvalidOperationException("Prefetch evicted the tail of a visible logical line.");
+
+    // The entire dense line above two overlapping panes and a single B
+    // below them tie at one row. Keep the first 10,000 in document order.
+    const int fragments = 32_769;
+    var above = new TerminalSnapshot(Enumerable.Range(0, fragments + 4).Select(row =>
+        row < fragments ? new TerminalSnapshot.Row(row, 0, row * 2, "BB", row + 1 < fragments, default, null, null, 0)
+            : new TerminalSnapshot.Row(row, row, 0, row == fragments + 3 ? "B" : "x", false, default, null, null, 0))
+        .ToArray(), false, 0, 0, 2, 2, fragments + 2, false, TerminalCursorShape.Block, false, default);
+    var tied = TerminalSearch.Prioritize(above, above.FindMatches("B", true, token),
+        [new(fragments + 1, fragments + 3, 0, 2), new(fragments, fragments + 2, 0, 2)], token);
+    if (!tied.Incomplete.SetEquals([0, fragments + 3]) || tied.Matches.Length != 10_000 ||
+        tied.Matches[0] != new TerminalMatch(0, 0, 0, 1) || tied.Matches[^1] != new TerminalMatch(4999, 1, 4999, 2))
+        throw new InvalidOperationException("A long prefetched line lost its earliest matches when distances tied.");
 }
 
 static async Task SerialPasteStopsOnShortPhysicalWritesAsync()

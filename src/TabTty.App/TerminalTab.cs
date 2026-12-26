@@ -104,6 +104,8 @@ internal sealed partial class TerminalTab : UserControl
     private TerminalSnapshot? snapshot;
     private TerminalMatch[] searchMatches = [];
     private readonly DispatcherTimer searchRefreshTimer;
+    internal TimeProvider SearchClock { get; init; } = TimeProvider.System;
+    private long? searchChangedAt;
     private readonly ResourceReservation searchMemory = ApplicationResources.SearchCache.Reserve(0);
     private string? searchStatusKey;
     private readonly List<string> sshMessages = [];
@@ -126,6 +128,7 @@ internal sealed partial class TerminalTab : UserControl
         statusBar = new LocalStatusBar(status, recordingStatus) { Height = MainWindow.StatusBarHeight, ClipToBounds = true, LastChildFill = false };
         statusBar.SetResourceReference(MarginProperty, "WindowStatusInset");
         visibleHighlights = new(Dispatcher, highlightState);
+        visibleHighlights.ScopesChanged += () => UpdateSearchScopes();
         this.captureClipboard = captureClipboard ?? ClipboardPaste.CaptureAsync;
         bellTimer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher)
         {
@@ -147,15 +150,8 @@ internal sealed partial class TerminalTab : UserControl
             Interval = TimeSpan.FromMilliseconds(100),
         };
         resizeTimer.Tick += async (_, _) => await ResizeTerminalAsync();
-        searchRefreshTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
-        {
-            Interval = TimeSpan.FromMilliseconds(150),
-        };
-        searchRefreshTimer.Tick += async (_, _) =>
-        {
-            searchRefreshTimer.Stop();
-            if (searchWork is null) await UpdateSearchResultsAsync();
-        };
+        searchRefreshTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher);
+        searchRefreshTimer.Tick += async (_, _) => await UpdateSearchIfDueAsync();
         highlightState.Changed += _ => UpdateHighlightStatus();
         AttachPane(output);
         var catalog = ((App)Application.Current).Highlights;
@@ -599,8 +595,10 @@ internal sealed partial class TerminalTab : UserControl
         CancelPendingDecisions();
         frameTimer.Stop();
         searchRefreshTimer.Stop();
+        searchChangedAt = null;
         HideMouseNotice();
         searchWork?.Cancel();
+        ResetSearchColors();
         CancelSearchMoves();
         searchMatches = [];
         searchMemory.Dispose();
@@ -1596,11 +1594,19 @@ internal sealed partial class TerminalTab : UserControl
             foreach (var pane in panes.Values)
                 pane.CurrentMatch = pane.CurrentMatch is { } match ? updated.MapMatchFrom(previous, match) : null;
             // Shared matches use text offsets, which survive rewriting the same text with new input IDs.
-            if (searchBar.Visibility == Visibility.Visible && !updated.HasSameHighlightText(previous))
+            if (searchBar.Visibility == Visibility.Visible && searchQuery.Text.Length != 0 &&
+                !updated.IsAlternateScreen)
             {
-                SetSearchMatches(searchMatches.Select(match => updated.MapMatchFrom(previous, match))
-                    .OfType<TerminalMatch>().ToArray());
-                ScheduleSearchRefresh();
+                bool editedHitLine = false;
+                if (!updated.TryMapSearchResults(previous, searchMatches, out bool rowTextChanged))
+                {
+                    // New output may keep postponing the recount. Do not leave
+                    // a previous total or "no matches" on screen in the meantime.
+                    if (searchStatusKey != "Searching") SetSearchStatus("Searching");
+                    SetSearchMatches(updated.KeepSearchHighlights(previous, searchMatches, out editedHitLine));
+                    ScheduleSearchRefresh();
+                }
+                RemapSearchCoverage(previous, updated, rowTextChanged, editedHitLine);
             }
         }
         else ClearSearchResults();
@@ -1629,7 +1635,7 @@ internal sealed partial class TerminalTab : UserControl
         UpdateSearchButtons();
         searchQuery.Focus();
         searchQuery.SelectAll();
-        if (opening) _ = UpdateSearchResultsAsync();
+        if (opening) _ = StartSearchAsync();
     }
 
     private void PositionSearchBar()
@@ -1656,6 +1662,7 @@ internal sealed partial class TerminalTab : UserControl
     private void CloseSearch()
     {
         searchRefreshTimer.Stop();
+        searchChangedAt = null;
         searchWork?.Cancel();
         searchBar.Visibility = Visibility.Collapsed;
         ClearSearchResults();
@@ -1718,11 +1725,14 @@ internal sealed partial class TerminalTab : UserControl
                 token.ThrowIfCancellationRequested();
                 if (snapshot is not { IsAlternateScreen: false } captured || !panes.TryGetValue(surface, out var pane)) return;
                 TerminalMatch? anchor = pane.CurrentMatch;
+                bool fromMatch = anchor.HasValue;
+                // Rewriting identical text can erase the original outline.
+                // Retry this command from the pane before dequeuing it.
+                bool LostAnchor() => fromMatch && pane.CurrentMatch is null;
                 if (anchor is null && captured.Count != 0)
                 {
-                    var (first, end) = surface.VisibleRows();
+                    var (first, end, left, right) = surface.SearchViewport();
                     int row = Math.Min(backwards ? Math.Max(first, end - 1) : first, captured.Count - 1);
-                    var (left, right) = surface.VisibleColumns();
                     var (start, finish) = captured.VisibleText(row, left, right);
                     int offset = backwards ? finish : start - 1;
                     anchor = new TerminalMatch(row, offset, row, offset);
@@ -1731,6 +1741,7 @@ internal sealed partial class TerminalTab : UserControl
                 TerminalMatch? found;
                 try
                 {
+                    if (LostAnchor()) continue;
                     found = await Task.Run(() => TerminalSearch.FindNext(captured, query, caseSensitive,
                         anchor, backwards, token), token);
                 }
@@ -1738,11 +1749,10 @@ internal sealed partial class TerminalTab : UserControl
 
                 token.ThrowIfCancellationRequested();
                 if (!panes.ContainsKey(surface) || snapshot is not { IsAlternateScreen: false } current) return;
-                if (!current.HasSameHighlightText(captured)) continue;
+                if (LostAnchor() || !current.TryMapSearchMove(captured, ref found)) continue;
                 pending.Dequeue();
                 pane.CurrentMatch = found;
                 surface.SetSearch(found, searchMatches, scroll: found.HasValue, backwards: backwards);
-                ScheduleSearchRefresh();
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -1757,6 +1767,8 @@ internal sealed partial class TerminalTab : UserControl
     private void ClearSearchResults()
     {
         CancelSearchMoves();
+        ResetSearchColors();
+        searchMatchCount = null;
         foreach (var pane in panes.Values) pane.CurrentMatch = null;
         SetSearchMatches([]);
     }
@@ -1766,7 +1778,7 @@ internal sealed partial class TerminalTab : UserControl
         ClearSearchResults();
         foreach (var pane in panes.Keys) pane.SetSearch(null, [], scroll: false);
         UpdateSearchButtons();
-        if (searchBar.Visibility == Visibility.Visible) await UpdateSearchResultsAsync();
+        if (searchBar.Visibility == Visibility.Visible) await StartSearchAsync();
     }
 
     private void OnSearchKeyDown(object sender, KeyEventArgs e)
@@ -1785,14 +1797,51 @@ internal sealed partial class TerminalTab : UserControl
 
     private void ScheduleSearchRefresh()
     {
-        if (removed || searchBar.Visibility != Visibility.Visible || searchQuery.Text.Length == 0) return;
+        searchChangedAt = SearchClock.GetTimestamp();
+        ArmSearchRefresh();
+    }
+
+    private TimeSpan SearchNow => SearchClock.GetElapsedTime(0);
+
+    private void ArmSearchRefresh()
+    {
         searchRefreshTimer.Stop();
+        if (removed || searchBar.Visibility != Visibility.Visible || searchQuery.Text.Length == 0) return;
+        TimeSpan? next = searchChangedAt is long since && searchWork is null
+            ? TerminalHighlightView.IdleDelay - SearchClock.GetElapsedTime(since) : null;
+        if (colorWork is null)
+        {
+            var now = SearchNow;
+            foreach (var pane in panes.Values)
+                if (pane.SearchDue is { } due && (next is null || due - now < next)) next = due - now;
+        }
+        if (next is null) return;
+        searchRefreshTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(0, Math.Ceiling(next.Value.TotalMilliseconds)));
         searchRefreshTimer.Start();
+    }
+
+    internal async Task UpdateSearchIfDueAsync()
+    {
+        searchRefreshTimer.Stop();
+        var count = searchChangedAt is long since && searchWork is null &&
+            SearchClock.GetElapsedTime(since) >= TerminalHighlightView.IdleDelay
+            ? UpdateSearchResultsAsync() : Task.CompletedTask;
+        await UpdateSearchColorsAsync();
+        await count;
+        ArmSearchRefresh();
+    }
+
+    private async Task StartSearchAsync()
+    {
+        UpdateSearchScopes(immediate: true);
+        var colors = UpdateSearchColorsAsync();
+        await UpdateSearchResultsAsync();
+        await colors;
     }
 
     private async Task UpdateSearchResultsAsync()
     {
-        searchRefreshTimer.Stop();
+        searchChangedAt = null;
         if (removed || searchBar.Visibility != Visibility.Visible) return;
         searchWork?.Cancel();
         if (snapshot is not { IsAlternateScreen: false } captured || searchQuery.Text.Length == 0)
@@ -1804,45 +1853,32 @@ internal sealed partial class TerminalTab : UserControl
         searchWork = work;
         string query = searchQuery.Text;
         bool caseSensitive = matchCase.IsChecked == true;
-        SetSearchStatus("Searching");
+        if (searchMatchCount is null) SetSearchStatus("Searching");
         try
         {
             await TerminalHighlightView.Workers.WaitAsync(work.Token);
-            var viewports = panes.Keys.Select(surface => surface.VisibleRows()).ToArray();
+            int count;
             try
             {
-                using var ranges = ApplicationResources.SearchCache.Reserve(TerminalSearch.Limit * 64);
-                var result = await Task.Run(() => TerminalSearch.Aggregate(captured, query, caseSensitive,
-                    viewports, work.Token), work.Token);
-                if (!IsCurrent())
-                {
-                    if (!work.IsCancellationRequested) ScheduleSearchRefresh();
-                    return;
-                }
-                if (!viewports.SequenceEqual(panes.Keys.Select(surface => surface.VisibleRows())))
-                    ScheduleSearchRefresh();
-                SetSearchMatches(result.Matches);
-                SetSearchStatus(result.Count == 0 ? "NoSearchMatch" : null, result.Count);
-                foreach (var (surface, pane) in panes) surface.SetSearch(pane.CurrentMatch, searchMatches, scroll: false);
+                count = await Task.Run(() => TerminalSearch.Count(captured, query, caseSensitive, work.Token), work.Token);
             }
             finally { TerminalHighlightView.Workers.Release(); }
+            if (!work.IsCancellationRequested && snapshot is { IsAlternateScreen: false } current &&
+                current.TryMapSearchResults(captured, [], out _))
+            {
+                searchChangedAt = null;
+                SetSearchStatus(count == 0 ? "NoSearchMatch" : null, count);
+            }
         }
         catch (OperationCanceledException) when (work.IsCancellationRequested) { }
-        catch (ResourceLimitException) { if (IsCurrent()) SetSearchStatus(null); }
         finally
         {
-            if (searchWork == work) searchWork = null;
+            if (searchWork == work)
+            {
+                searchWork = null;
+                ArmSearchRefresh();
+            }
         }
-        bool IsCurrent() => !removed && !work.IsCancellationRequested && ReferenceEquals(searchWork, work) &&
-            snapshot is { IsAlternateScreen: false } current && current.HasSameHighlightText(captured);
-    }
-
-    private void SetSearchMatches(TerminalMatch[] matches)
-    {
-        if (removed) return;
-        try { searchMemory.Resize(matches.LongLength * 128); }
-        catch (ResourceLimitException) { matches = []; searchMemory.Resize(0); }
-        searchMatches = matches;
     }
 
     private async void OnTextInput(object sender, TextCompositionEventArgs e)

@@ -85,6 +85,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
         InvalidateVisual();
     }
     internal event Action? ViewportRendered;
+    internal Action? DrawingStarted { get; set; }
     internal TerminalSnapshot.AnchoredRange? SelectionAnchor { get; private set; }
     internal TerminalMatch? Selection => SelectionAnchor?.Match;
     internal string AutomationFontFamily => font.Source;
@@ -209,17 +210,30 @@ internal sealed partial class TerminalSurface : FrameworkElement
             Focusable = false,
         };
         RenderTransform = viewportTranslation;
+        double viewportRowHeight = 0;
         Scroller.ScrollChanged += (_, change) =>
         {
-            bool wasFollowing = AtEnd(change.VerticalOffset - change.VerticalChange,
+            // The IME text box has a nested ScrollViewer. Its routed size
+            // changes say nothing about whether the terminal follows output.
+            if (change.OriginalSource != Scroller) return;
+            double oldHeight = viewportRowHeight;
+            bool rowHeightChanged = oldHeight > 0 && oldHeight != rowHeight;
+            viewportRowHeight = rowHeight;
+            double oldOffset = change.VerticalOffset - change.VerticalChange;
+            bool wasFollowing = AtEnd(oldOffset,
                 Math.Max(0, change.ExtentHeight - change.ExtentHeightChange -
                     (change.ViewportHeight - change.ViewportHeightChange)));
-            if (wasFollowing && (change.ExtentHeightChange != 0 || change.ViewportHeightChange != 0) &&
+            // The same pixel offset can point at another line after zoom.
+            // A shorter extent can also clamp the old offset before this event.
+            bool restoreRow = rowHeightChanged && !wasFollowing && pendingScroll is null;
+            if (restoreRow)
+                RequestScroll((int)Math.Floor(oldOffset / oldHeight + 1e-8), automatic: true);
+            else if (wasFollowing && (change.ExtentHeightChange != 0 || change.ViewportHeightChange != 0) &&
                 !FollowsEnd && pendingScroll is null)
                 RequestScroll(null, automatic: true);
             UpdateViewport();
             InvalidateVisual();
-            if (change.VerticalChange != 0)
+            if (change.VerticalChange != 0 && !restoreRow)
             {
                 bool automatic = pendingScroll is { Automatic: true } request && AtScrollTarget(request.Row);
                 pendingScroll = null;
@@ -227,6 +241,8 @@ internal sealed partial class TerminalSurface : FrameworkElement
             }
             else if (change.ViewportHeightChange != 0)
                 ViewportChanged?.Invoke(false);
+            else if (rowHeightChanged)
+                ViewportChanged?.Invoke(true);
         };
         TextCompositionManager.AddPreviewTextInputStartHandler(this, (_, e) =>
         {
@@ -394,8 +410,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
         var (first, end) = VisibleRows();
         for (int row = Math.Max(first, range.StartRow); row < Math.Min(end, range.EndRow + 1); row++)
         {
-            int start = row == range.StartRow ? range.StartOffset : 0;
-            int finish = row == range.EndRow ? range.EndOffset : snapshot[row].Length;
+            var (start, finish) = snapshot.RowOffsets(range, row);
             if (start == finish) continue;
             var (leftColumn, rightColumn) = snapshot.ColumnRange(row, start, finish);
             Rect visible = viewportClip.Rect;
@@ -456,8 +471,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
         searchMatches = matches;
         if (scroll && value is { } current)
         {
-            UpdateMetrics();
-            var (first, _) = VisibleRows();
+            var (first, _) = SearchRows();
             if (current.EndRow - current.StartRow + 1 > VisibleRowCount)
                 RequestScroll(backwards ? current.EndRow + 1 - VisibleRowCount : current.StartRow);
             else if (current.StartRow < first)
@@ -469,10 +483,10 @@ internal sealed partial class TerminalSurface : FrameworkElement
         InvalidateVisual();
     }
 
-    public void SetHighlights(IReadOnlyDictionary<int, ReadOnlyMemory<TerminalHighlightSpan>> value)
+    public void SetHighlights(IReadOnlyDictionary<int, ReadOnlyMemory<TerminalHighlightSpan>> value, bool repaint = true)
     {
         highlights = value;
-        InvalidateVisual();
+        if (repaint) InvalidateVisual();
     }
 
     public (int First, int End) VisibleRows()
@@ -482,6 +496,34 @@ internal sealed partial class TerminalSurface : FrameworkElement
         int first = Math.Clamp((int)Math.Round(VerticalOffset / rowHeight), 0, count);
         int end = Math.Min(count, first + (int)Math.Ceiling(VisibleGridHeight / rowHeight - 1e-8));
         return (first, end);
+    }
+
+    // During output following and history retention the new rows already
+    // belong to the snapshot, but WPF applies the new offset during layout.
+    internal (int First, int End) HighlightRows()
+    {
+        if (pendingScroll is not { Automatic: true } request || snapshot is null) return VisibleRows();
+        UpdateMetrics();
+        int bottom = Math.Max(0, snapshot.Count - VisibleRowCount);
+        if (request.Row is not int first || first >= bottom) return (bottom, snapshot.Count);
+        int count = (int)Math.Ceiling(ViewportHeight / rowHeight - 1e-8);
+        return (first, Math.Min(snapshot.Count, first + count));
+    }
+
+    private (int First, int End) SearchRows()
+    {
+        // A resize can also change the scrollbars and the number of cells
+        // that fit. Settle the automatic adjustment before starting or
+        // revealing a search move, without forcing pending manual commands.
+        if (pendingScroll is { Automatic: true }) Scroller.UpdateLayout();
+        return VisibleRows();
+    }
+
+    internal TerminalSearch.Viewport SearchViewport()
+    {
+        var (first, end) = SearchRows();
+        var (left, right) = VisibleColumns();
+        return new(first, end, left, right);
     }
 
     internal (int First, int End) VisibleColumns()
@@ -501,8 +543,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
         int left = int.MaxValue, right = 0, firstCell = 0, lastCellEnd = 0;
         for (int row = range.StartRow; row <= range.EndRow; row++)
         {
-            int start = row == range.StartRow ? range.StartOffset : 0;
-            int finish = row == range.EndRow ? range.EndOffset : view[row].Length;
+            var (start, finish) = view.RowOffsets(range, row);
             var covered = view.ColumnRange(row, start, finish);
             if (covered.Start == covered.End) continue;
             if (left == int.MaxValue) firstCell = covered.Start;
@@ -645,8 +686,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
         var text = new StringBuilder();
         for (int row = range.StartRow; row <= range.EndRow; row++)
         {
-            int first = row == range.StartRow ? range.StartOffset : 0;
-            int end = row == range.EndRow ? range.EndOffset : snapshot[row].Length;
+            var (first, end) = snapshot.RowOffsets(range, row);
             text.Append(snapshot[row].AsSpan(first, end - first));
             if (row < range.EndRow && !snapshot.IsSoftWrapped(row)) text.AppendLine();
         }
@@ -691,6 +731,7 @@ internal sealed partial class TerminalSurface : FrameworkElement
             ClearLayers();
             return;
         }
+        DrawingStarted?.Invoke();
         var matches = new Dictionary<int, List<TerminalMatch>>();
         foreach (TerminalMatch match in searchMatches)
         {
@@ -773,12 +814,14 @@ internal sealed partial class TerminalSurface : FrameworkElement
                 if (!flags.HasFlag(TerminalStyleFlags.Conceal)) DrawGlyph(drawing, rect, cell.Text, foreground, flags);
                 if (current) drawing.DrawRectangle(null, new Pen(Brushes.White, 1), rect);
             }
-            if (search is { } zero && row >= zero.StartRow && row <= zero.EndRow &&
-                snapshot.ZeroWidthColumn(row, row == zero.StartRow ? zero.StartOffset : 0,
-                    row == zero.EndRow ? zero.EndOffset : snapshot[row].Length) is { } marker)
+            if (search is { } zero && row >= zero.StartRow && row <= zero.EndRow)
             {
-                double x = HorizontalInset + marker * cellWidth;
-                drawing.DrawLine(new Pen(Brushes.White, 1), new Point(x, 0), new Point(x, rowHeight));
+                var (start, finish) = snapshot.RowOffsets(zero, row);
+                if (snapshot.ZeroWidthColumn(row, start, finish) is { } marker)
+                {
+                    double x = HorizontalInset + marker * cellWidth;
+                    drawing.DrawLine(new Pen(Brushes.White, 1), new Point(x, 0), new Point(x, rowHeight));
+                }
             }
             void PaintBackground()
             {

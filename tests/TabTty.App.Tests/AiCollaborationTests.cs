@@ -23,7 +23,7 @@ internal static partial class Program
 
     private static async Task CheckAiHighlightCoverageAsync(App app, string directory)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var token = deadline.Token;
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -72,11 +72,49 @@ internal static partial class Program
                 evaluated.GetProperty("lines")[1].GetProperty("highlights").GetArrayLength() == 0,
                 "An evaluated zero-match row was treated as pending.");
 
+            // Reparenting the original pane during an actual split and merge
+            // must not drop a completed match, even for one dispatcher turn.
+            ChangePanes("SplitPanesSide", 2);
+            ChangePanes("RemovePane", 1);
+            host.Height = 375;
+            host.UpdateLayout();
+            await Exchange("\u001b[32;1HERROR");
+            await WaitForRow(32, 1);
+            surface.ScrollToRow(0);
+            host.UpdateLayout();
+            if (surface.VisibleRows().End >= 32 || surface.PageRowCount * 10 < 32)
+                throw new InvalidOperationException("The AI fixture needs row 32 in the prefetch range only.");
+            await Exchange("\u001b[32;1H\u001b[2KOTHER\u001b[1;6H!");
+            await WaitForRow(32, 0);
+            var prefetched = await Read(32, 1);
+            Check(prefetched.GetProperty("highlight_status").GetString() == "current" &&
+                prefetched.GetProperty("lines")[0].GetProperty("highlights").GetArrayLength() == 0,
+                "A prefetched zero-match row was not current.");
+            await Exchange("\u001b[32;1H\u001b[2KERROR\u001b[1;7H!");
+            await WaitForRow(32, 1);
+            prefetched = await Read(32, 1);
+            Check(prefetched.GetProperty("highlight_status").GetString() == "current" &&
+                prefetched.GetProperty("lines")[0].GetProperty("highlights").GetArrayLength() == 1,
+                "The live-screen read missed a prefetched highlight.");
+
             await Exchange("\u001b[?1049h\u001b[HERROR");
             var alternate = await Read(1, 1);
             Check(alternate.GetProperty("source").GetString() == "alternate" &&
                 alternate.GetProperty("lines")[0].GetProperty("highlights").ValueKind == JsonValueKind.Null,
                 "The alternate screen returned regular-screen highlights.");
+
+            void ChangePanes(string command, int count)
+            {
+                var menu = new MenuItem();
+                tab.FillPaneCommands(menu);
+                menu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, App.Text(command)))
+                    .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                host.UpdateLayout();
+                var panes = FindControls<TerminalSurface>(tab).ToArray();
+                Check(panes.Length == count, $"{command} left {panes.Length} panes.");
+                Check(tab.CaptureAiHighlightRow(1) is { Spans.Length: 1 },
+                    $"{command} lost the original pane's highlight. Active {surface.IsPresentationActive}, rows {surface.VisibleRows()}.");
+            }
 
             async Task Exchange(string text)
             {

@@ -446,6 +446,10 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         return (first, end);
     }
 
+    internal (int Start, int End) RowOffsets(TerminalMatch range, int row) =>
+        (row == range.StartRow ? range.StartOffset : 0,
+         row == range.EndRow ? range.EndOffset : this[row].Length);
+
     internal int? ZeroWidthColumn(int row, int start, int end)
     {
         if (rows[row].Positions is not { } spans) return null;
@@ -461,7 +465,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     public ReadOnlyMemory<TerminalCell> GetCells(int row) => rows[row].Cells;
     internal (long Id, long Revision) DisplayIdentity(int row) => (rows[row].Id, rows[row].DisplayRevision);
 
-    private bool TryGetIndex(long id, out int index)
+    internal bool TryGetIndex(long id, out int index)
     {
         if (indices is not null) return indices.TryGetValue(id, out index);
         index = 0;
@@ -493,16 +497,233 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     internal bool HasSameHighlightText(TerminalSnapshot previous)
     {
         if (ReferenceEquals(this, previous)) return true;
-        if (!IsSameScreen(previous) || TextRowCount != previous.TextRowCount) return false;
+        if (TextRowCount != previous.TextRowCount) return false;
         // Trailing rows added only for background paint cannot change matches in the retained text.
+        return HasSameHighlightText(previous, (0, TextRowCount), (0, TextRowCount));
+    }
+
+    internal bool HasSameHighlightText(TerminalSnapshot previous, (int First, int End) before,
+        (int First, int End) after)
+    {
+        if (!IsSameScreen(previous) || before.End - before.First != after.End - after.First) return false;
         // New output normally changes the tail. Shared row text makes unchanged rows cheap to compare.
-        for (int index = TextRowCount - 1; index >= 0; index--)
+        for (int index = after.End - 1, prior = before.End - 1; index >= after.First; index--, prior--)
         {
-            Row current = rows[index], old = previous.rows[index];
-            if (current.Id != old.Id || current.SoftWrapToNext != old.SoftWrapToNext || current.Text != old.Text)
+            Row current = rows[index], old = previous.rows[prior];
+            // Reflow may replace a continuation's physical row even when
+            // the next published frame restores the original text offsets.
+            if (!SameRowStart(current, old)) return false;
+            if (current.SoftWrapToNext != old.SoftWrapToNext || current.Text != old.Text)
                 return false;
         }
         return true;
+    }
+
+    private static bool SameRowStart(in Row current, in Row old) =>
+        current.Id == old.Id || current.LogicalId == old.LogicalId && current.LogicalOffset == old.LogicalOffset;
+
+    internal bool HasSameLogicalText(TerminalSnapshot previous, (int First, int End) before, (int First, int End) after) =>
+        HasSameHighlightText(previous, before, after) || SameTextAcrossWraps(previous, before, after);
+
+    // A zero-width mark can cross a wrap on rewrite even at a fixed width.
+    // Start at the tail so new output normally fails on the first comparison.
+    private bool SameTextAcrossWraps(TerminalSnapshot previous, (int First, int End) before, (int First, int End) after)
+    {
+        if (!IsSameScreen(previous)) return false;
+        int sourceEnd = before.End, targetEnd = after.End;
+        while (sourceEnd > before.First && targetEnd > after.First)
+        {
+            int source = previous.LineStart(sourceEnd - 1);
+            int target = LineStart(targetEnd - 1);
+            if (source < before.First || target < after.First ||
+                !SameLine(previous, source, sourceEnd, target, targetEnd)) return false;
+            sourceEnd = source;
+            targetEnd = target;
+        }
+        return sourceEnd == before.First && targetEnd == after.First;
+    }
+
+    // Row ranges are half open. A TerminalMatch instead names the row
+    // containing its exclusive UTF-16 end offset.
+    internal (int First, int End) WholeLines(int first, int end)
+    {
+        first = Math.Max(first, 0);
+        end = Math.Min(end, Count);
+        return first >= end ? default : (LineStart(first), LineEnd(end - 1));
+    }
+
+    internal TerminalMatch LogicalLine(int row) => LineAnchor(LineStart(row), LineEnd(row));
+
+    private TerminalMatch LineAnchor(int first, int end) => new(first, 0, end - 1, this[end - 1].Length);
+
+    private int LineStart(int row)
+    {
+        while (row > 0 && IsSoftWrapped(row - 1)) row--;
+        return row;
+    }
+
+    private int LineEnd(int first)
+    {
+        while (first + 1 < Count && IsSoftWrapped(first)) first++;
+        return first + 1;
+    }
+
+    // Compare displayed UTF-16 units across arbitrary wrap boundaries.
+    // Physical gaps, empty continuations and mark offsets need no joined string.
+    private bool SameLine(TerminalSnapshot previous, int source, int sourceEnd, int target, int targetEnd)
+    {
+        if (!SameRowStart(rows[target], previous.rows[source])) return false;
+        if (source + 1 == sourceEnd && target + 1 == targetEnd) return previous[source] == this[target];
+        int left = 0, right = 0;
+        while (true)
+        {
+            while (source < sourceEnd && left == previous[source].Length) { source++; left = 0; }
+            while (target < targetEnd && right == this[target].Length) { target++; right = 0; }
+            if (source == sourceEnd || target == targetEnd) return source == sourceEnd && target == targetEnd;
+            int length = Math.Min(previous[source].Length - left, this[target].Length - right);
+            if (!previous[source].AsSpan(left, length).SequenceEqual(this[target].AsSpan(right, length))) return false;
+            left += length;
+            right += length;
+        }
+    }
+
+    private TerminalMatch? MapUnchangedLine(TerminalSnapshot previous, TerminalMatch anchor)
+    {
+        if (!IsSameScreen(previous)) return null;
+        var old = previous.rows[anchor.StartRow];
+        if (!TryGetIndex(old.Id, out int first) && !LogicalIndices.TryGetValue(old.LogicalId, out first)) return null;
+        if (first > 0 && IsSoftWrapped(first - 1)) return null;
+        int end = LineEnd(first);
+        return SameLine(previous, anchor.StartRow, anchor.EndRow + 1, first, end)
+            ? LineAnchor(first, end) : null;
+    }
+
+    internal TerminalMatch? MapHighlightLine(TerminalSnapshot previous, TerminalMatch anchor)
+    {
+        // An identical rewrite can replace input identities. Prefer matching
+        // by logical text, just as for the shared search highlights.
+        if (MapUnchangedLine(previous, anchor) is { } line) return line;
+        if (MapMatchFrom(previous, anchor) is not { StartOffset: 0 } match ||
+            match.EndOffset != this[match.EndRow].Length) return null;
+        // An input-based mapping ends at the selected text. Reflow can
+        // restore empty continuations on either side of that text.
+        var (first, end) = WholeLines(match.StartRow, match.EndRow + 1);
+        for (int row = first; row < match.StartRow; row++)
+            if (this[row].Length != 0) return null;
+        for (int row = match.EndRow + 1; row < end; row++)
+            if (this[row].Length != 0) return null;
+        return LineAnchor(first, end);
+    }
+
+    // Shared hits and the result of a pending move follow the text. An
+    // established outline follows the original elements through MapMatchFrom.
+    internal bool TryMapSearchResults(TerminalSnapshot previous, Span<TerminalMatch> matches, out bool rowTextChanged)
+    {
+        rowTextChanged = !HasSameHighlightText(previous);
+        if (!rowTextChanged) return true;
+        if (!SameTextAcrossWraps(previous, (0, previous.TextRowCount), (0, TextRowCount))) return false;
+        ProjectSearchRun(previous, matches, 0, 0);
+        return true;
+    }
+
+    // Compare layout row by row. An edit elsewhere in the same pane
+    // cannot mask a change to a wrap or a combining mark at a pane edge.
+    internal bool SameSearchLayout(TerminalSnapshot previous, TerminalSearch.Viewport view)
+    {
+        if (ReferenceEquals(this, previous)) return true;
+        if (view.End > Count || view.End > previous.Count) return false;
+        int end = Math.Min(view.End, Math.Min(TextRowCount, previous.TextRowCount));
+        for (int row = view.First; row < end; row++)
+        {
+            ref readonly var current = ref rows[row];
+            ref readonly var old = ref previous.rows[row];
+            if (!SameRowStart(current, old) || current.SoftWrapToNext != old.SoftWrapToNext) return false;
+            if (current.Text != old.Text)
+            {
+                // A fragment can exchange text with its neighbors without
+                // changing the logical line. Edits to unwrapped lines with
+                // cached hits are already detected by KeepSearchHighlights.
+                if (current.SoftWrapToNext || row > 0 && IsSoftWrapped(row - 1)) return false;
+                continue;
+            }
+            if (current.Positions != old.Positions &&
+                VisibleText(row, view.Left, view.Right) != previous.VisibleText(row, view.Left, view.Right))
+                return false;
+        }
+        return true;
+    }
+
+    internal bool TryMapSearchMove(TerminalSnapshot previous, ref TerminalMatch? found)
+    {
+        Span<TerminalMatch> hits = found is { } hit ? [hit] : [];
+        if (!TryMapSearchResults(previous, hits, out _)) return false;
+        if (!hits.IsEmpty) found = hits[0];
+        return true;
+    }
+
+    // Group adjacent hits on a logical line so an unrelated text change
+    // requires just one comparison and projection per unchanged line.
+    internal TerminalMatch[] KeepSearchHighlights(TerminalSnapshot previous, TerminalMatch[] matches,
+        out bool editedHitLine)
+    {
+        editedHitLine = false;
+        int kept = 0;
+        for (int i = 0; i < matches.Length;)
+        {
+            var line = previous.LogicalLine(matches[i].StartRow);
+            int start = i++;
+            while (i < matches.Length && matches[i].StartRow <= line.EndRow)
+                i++;
+            if (MapUnchangedLine(previous, line) is { } mapped)
+            {
+                var run = matches.AsSpan(start, i - start);
+                ProjectSearchRun(previous, run, line.StartRow, mapped.StartRow);
+                run.CopyTo(matches.AsSpan(kept));
+                kept += run.Length;
+            }
+            else
+            {
+                // Even when every input survives, insertion or deletion can
+                // move an existing hit across a pane edge.
+                editedHitLine = true;
+                for (int j = start; j < i; j++)
+                    if (MapMatchFrom(previous, matches[j]) is { } hit) matches[kept++] = hit;
+            }
+        }
+        return kept == matches.Length ? matches : matches[..kept];
+    }
+
+    private void ProjectSearchRun(TerminalSnapshot previous, Span<TerminalMatch> matches, int source, int target)
+    {
+        var starts = new SearchOffset(source, target);
+        var ends = new SearchOffset(source, target);
+        foreach (ref var match in matches)
+        {
+            var start = starts.Project(previous, this, match.StartRow, match.StartOffset, end: false);
+            var end = ends.Project(previous, this, match.EndRow, match.EndOffset, end: true);
+            match = new(start.Row, start.Offset, end.Row, end.Offset);
+        }
+    }
+
+    // Retained literal matches are sorted in document order. Advance each
+    // endpoint independently so adjacent matches can overlap.
+    private struct SearchOffset(int sourceStart, int targetStart)
+    {
+        private int source = sourceStart, target = targetStart;
+        private long sourceBase, targetBase;
+
+        internal (int Row, int Offset) Project(TerminalSnapshot previous, TerminalSnapshot latest,
+            int row, int offset, bool end)
+        {
+            while (source < row) sourceBase += previous[source++].Length;
+            long last = sourceBase + offset;
+            // At a boundary the exclusive end belongs to the preceding
+            // fragment, while a start skips any empty continuations.
+            while (target + 1 < latest.TextRowCount &&
+                last - targetBase >= latest[target].Length + (end ? 1L : 0L))
+                targetBase += latest[target++].Length;
+            return (target, (int)(last - targetBase));
+        }
     }
 
     internal TerminalSnapshot(Row[] rows, bool isAlternateScreen, int cursorRow, int cursorColumn, int columns,
@@ -590,14 +811,14 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         => FindMatchesFrom(query, matchCase, 0, cancellationToken);
 
     internal IEnumerable<TerminalMatch> FindMatchesFrom(string query, bool matchCase, int firstRow,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, int endRow = int.MaxValue)
     {
         if (query.Length is 0 or > 1024 || query.Contains('\n') || query.Contains('\r') || IsAlternateScreen)
             yield break;
 
         var comparison = matchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
         string carry = "";
-        for (int row = firstRow; row < Count; row++)
+        for (int row = firstRow; row < Math.Min(Count, endRow); row++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             string text = carry + rows[row].Text;
@@ -707,10 +928,6 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         }
         return gap;
     }
-
-    private (int Start, int End) RowOffsets(TerminalMatch range, int row) =>
-        (row == range.StartRow ? range.StartOffset : 0,
-         row == range.EndRow ? range.EndOffset : this[row].Length);
 
     private bool StartsWithBreak(TerminalMatch match) =>
         match.StartRow < match.EndRow && match.StartOffset == this[match.StartRow].Length &&

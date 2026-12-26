@@ -9,52 +9,124 @@ namespace TabTty.App;
 internal sealed class TerminalHighlightView
 {
     internal const int WorkerLimit = 2;
+    internal static readonly TimeSpan IdleDelay = TimeSpan.FromMilliseconds(100);
     internal static SemaphoreSlim Workers { get; } = new(WorkerLimit, WorkerLimit);
-    private readonly Dictionary<TerminalSurface, (Action<bool> Viewport, Action Presentation)> surfaces = [];
+    internal static bool TryAcquirePrefetchWorker() => Workers.CurrentCount == WorkerLimit && Workers.Wait(0);
+    private const long MatchWorkspace = 65536 * 4 + 4096 * 128 + 256;
+    // Keep workspace for concurrent visible matches and searches even while
+    // projecting prefetched spans into per-row overlays.
+    private static bool CanPrefetch => ApplicationResources.SearchCache.Available >= MatchWorkspace * (WorkerLimit + 1);
+    // All tab caches and search reservations are published on the WPF dispatcher.
+    private static readonly HashSet<TerminalHighlightView> prefetchOwners = [];
+
+    internal static void MakeRoom(long bytes)
+    {
+        if (ApplicationResources.SearchCache.Available >= bytes) return;
+        foreach (var owner in prefetchOwners.ToArray())
+        {
+            owner.ReplaceCache(owner.cached.Where(line => !owner.CanReclaim(line)).ToList());
+            owner.PublishProjected();
+            if (ApplicationResources.SearchCache.Available >= bytes) break;
+        }
+        if (ApplicationResources.SearchCache.Available < bytes) TerminalTab.ReleaseSearchPrefetch(bytes);
+    }
+
+    private sealed class Pane(Action<bool> viewport, Action presentation)
+    {
+        internal Action<bool> Viewport { get; } = viewport;
+        internal Action Presentation { get; } = presentation;
+        internal (int First, int End) ViewportRows;
+        internal int PageRows;
+        internal (int First, int End) Rows;
+        internal (int First, int End) Scope;
+        internal double ViewportHeight;
+        internal long Generation;
+        internal PaneScope CurrentScope => new(Generation, ViewportRows, Rows, Scope);
+        internal TimeSpan? Due;
+        internal bool Prefetch;
+        internal CancellationTokenSource? Work;
+    }
+
+    private readonly Dictionary<TerminalSurface, Pane> surfaces = [];
+    internal event Action? ScopesChanged;
+    internal readonly record struct PaneScope(long Generation, (int First, int End) Viewport,
+        (int First, int End) Rows, (int First, int End) Scope);
+
+    internal PaneScope ScopeOf(TerminalSurface surface) => surfaces.TryGetValue(surface, out var pane)
+        ? pane.CurrentScope : default;
     private readonly DispatcherTimer timer;
     private readonly TerminalHighlightState state;
+    private readonly TimeProvider clock;
+    private readonly TimeSpan idleDelay;
+    private readonly long origin;
+    private TimeSpan Now => clock.GetElapsedTime(origin);
+    internal bool IsHighlighting => running || rules is { IsEmpty: false } && surfaces.Values.Any(pane => pane.Due is not null);
+    internal Action<TerminalSnapshot, int>? PrefetchStarted { get; init; }
+    internal Action<Guid>? RuleTimedOut { get; init; }
+    internal Action<TerminalSnapshot, int>? EvaluationStarted { get; init; }
+    internal Action? EvaluationFinished { get; init; }
+    internal Action<int>? EvaluationsDiscarded { get; init; }
     private TerminalSnapshot? snapshot;
     private TerminalHighlightRules? rules;
-    private CancellationTokenSource? work;
+    private bool running;
+    private Action<TerminalSnapshot>? prunePending;
     private List<LineResult> cached = [];
     private Dictionary<int, ReadOnlyMemory<TerminalHighlightSpan>> rowOverlays = [];
-    private (int First, int End)[] visible = [];
-    private long lastOutput;
     private long evaluationRevision;
-    private long projectAfter, retryMatchAfter;
-    private bool pending;
-    private bool immediate;
+    private long cacheRevision;
+    private bool changingLayout;
+    private TimeSpan? projectAfter;
 
-    public TerminalHighlightView(Dispatcher dispatcher, TerminalHighlightState state)
+    public TerminalHighlightView(Dispatcher dispatcher, TerminalHighlightState state,
+        TimeProvider? clock = null, TimeSpan? idleDelay = null)
     {
+        this.clock = clock ?? TimeProvider.System;
+        origin = this.clock.GetTimestamp();
+        this.idleDelay = idleDelay ?? IdleDelay;
         this.state = state;
         state.Changed += RulesChanged;
-        timer = new DispatcherTimer(DispatcherPriority.Background, dispatcher)
-        {
-            Interval = TimeSpan.FromMilliseconds(100),
-        };
-        RulesChanged(HighlightChange.Rules);
+        timer = new DispatcherTimer(DispatcherPriority.Background, dispatcher);
         timer.Tick += async (_, _) => await UpdateAsync();
+        RulesChanged(HighlightChange.Rules);
+    }
+
+    // Reparenting a scroller during a split can briefly hide it. Only the
+    // final arrangement determines which lines still belong to the tab.
+    internal IDisposable ChangeLayout(System.Windows.FrameworkElement parent)
+    {
+        changingLayout = true;
+        return new LayoutChange(this, parent);
+    }
+
+    private sealed class LayoutChange(TerminalHighlightView view, System.Windows.FrameworkElement parent) : IDisposable
+    {
+        public void Dispose()
+        {
+            // A newly inserted ScrollViewer connects its content on layout.
+            try { parent.UpdateLayout(); }
+            finally { view.changingLayout = false; }
+            view.UpdateScope();
+        }
     }
 
     internal void Attach(TerminalSurface surface)
     {
-        Action<bool> viewport = automatic => UpdateScope(immediately: !automatic);
-        Action presentation = () => UpdateScope(immediately: true);
-        surfaces.Add(surface, (viewport, presentation));
-        surface.ViewportChanged += viewport;
-        surface.PresentationChanged += presentation;
+        var pane = new Pane(automatic => UpdateScope(scrolled: automatic ? null : surface), () => UpdateScope());
+        surfaces.Add(surface, pane);
+        surface.ViewportChanged += pane.Viewport;
+        surface.PresentationChanged += pane.Presentation;
         surface.SetHighlights(rowOverlays);
-        UpdateScope(immediately: true);
+        UpdateScope();
     }
 
     internal void Detach(TerminalSurface surface)
     {
-        if (!surfaces.Remove(surface, out var callbacks)) return;
-        surface.ViewportChanged -= callbacks.Viewport;
-        surface.PresentationChanged -= callbacks.Presentation;
+        if (!surfaces.Remove(surface, out var pane)) return;
+        surface.ViewportChanged -= pane.Viewport;
+        surface.PresentationChanged -= pane.Presentation;
+        pane.Work?.Cancel();
         surface.SetHighlights(new Dictionary<int, ReadOnlyMemory<TerminalHighlightSpan>>());
-        UpdateScope(immediately: true);
+        UpdateScope();
     }
 
     public void Detach()
@@ -68,11 +140,17 @@ internal sealed class TerminalHighlightView
     {
         evaluationRevision++;
         timer.Stop();
-        work?.Cancel();
-        pending = immediate = false;
-        projectAfter = retryMatchAfter = 0;
+        foreach (var pane in surfaces.Values)
+        {
+            pane.Work?.Cancel();
+            pane.Due = null;
+            pane.ViewportRows = default;
+            pane.PageRows = 0;
+            pane.Rows = default;
+            pane.Scope = default;
+            pane.Prefetch = false;
+        }
         snapshot = null;
-        visible = [];
         ReplaceCache([]);
         Publish();
     }
@@ -87,21 +165,29 @@ internal sealed class TerminalHighlightView
             foreach (var surface in surfaces.Keys) surface.SetHighlights(rowOverlays);
             return;
         }
+        cacheRevision++;
         if (change == HighlightChange.Rules)
         {
             evaluationRevision++;
-            work?.Cancel();
-            projectAfter = retryMatchAfter = 0;
             ReplaceCache([]);
-            Queue(immediately: true);
         }
-        else if (change == HighlightChange.Suspension)
+        else
         {
+            ReplaceCache(cached.Where(line => line.Status == LineStatus.Complete).ToList());
             foreach (var line in cached)
                 line.Projection?.RemoveSuspended(state.Suspended);
-            Queue(immediately: true);
+        }
+        foreach (var pane in surfaces.Values)
+        {
+            pane.Work?.Cancel();
+            if (pane.Rows != default && (change == HighlightChange.Rules || pane.Due is null || pane.Prefetch))
+            {
+                pane.Prefetch = false;
+                pane.Due = Now;
+            }
         }
         Publish();
+        Schedule();
     }
 
     public void SetSnapshot(TerminalSnapshot updated)
@@ -111,139 +197,267 @@ internal sealed class TerminalHighlightView
         if (textChanged && previous is not null && cached.Count > 0)
             ReplaceCache(Remap(updated, previous, cached));
         snapshot = updated;
-        if (textChanged)
-        {
-            lastOutput = Environment.TickCount64;
-            Queue(immediately: false);
-        }
-        UpdateScope(immediately: false, textChanged);
+        UpdateScope(previous, textChanged);
     }
 
-    private void UpdateScope(bool immediately, bool textChanged = false)
+    private void UpdateScope(TerminalSnapshot? previous = null, bool textChanged = false, TerminalSurface? scrolled = null)
     {
-        if (snapshot is not { } view) return;
-        var ranges = new List<(int First, int End)>();
-        foreach (var viewport in surfaces.Keys.Where(surface => !view.IsAlternateScreen && surface.IsPresentationActive)
-            .Select(surface => surface.VisibleRows()).Where(range => range.First < range.End).OrderBy(range => range.First))
+        if (changingLayout || snapshot is not { } view) return;
+        TimeSpan deadline = Now + idleDelay;
+        foreach (var (surface, pane) in surfaces)
         {
-            int first = Math.Min(viewport.First, view.Count);
-            int end = Math.Min(viewport.End, view.Count);
-            while (first > 0 && view.IsSoftWrapped(first - 1)) first--;
-            while (end > 0 && end < view.Count && view.IsSoftWrapped(end - 1)) end++;
-            if (first >= end) continue;
-            if (ranges.Count != 0 && first <= ranges[^1].End)
-                ranges[^1] = (ranges[^1].First, Math.Max(ranges[^1].End, end));
-            else ranges.Add((first, end));
+            var (first, end) = view.IsAlternateScreen || !surface.IsPresentationActive
+                ? default : surface.HighlightRows();
+            var rows = view.WholeLines(first, end);
+            int pageRows = surface.PageRowCount;
+            int distance = 10 * pageRows;
+            pane.Scope = rows == default ? default : view.WholeLines(first - distance, end + distance);
+            // Following output can move within a wrapped line even when only
+            // the background changed. Compare the top row's mapped position
+            // so history retention alone does not restart the wait.
+            bool rangeChanged = previous is null
+                ? pane.Rows != rows || pane.ViewportRows != (first, end) || pane.PageRows != pageRows
+                : !view.HasSameLogicalText(previous, TextRows(previous, pane.Rows), TextRows(view, rows)) ||
+                    pane.ViewportRows.First != first && view.MapViewportRowFrom(previous, pane.ViewportRows.First) != first;
+            if (surface == scrolled || pane.ViewportHeight != surface.ViewportHeight || rangeChanged)
+            {
+                pane.Generation++;
+                pane.Work?.Cancel();
+                pane.Prefetch = false;
+                pane.Due = rows == default ? null : deadline;
+            }
+            else if (previous is not null && rows.End > view.TextRowCount &&
+                rows.End - view.TextRowCount > pane.Rows.End - previous.TextRowCount)
+            {
+                // New paint-only rows need their own result without delaying
+                // pending work or interrupting matching on unchanged text.
+                if (pane.Prefetch || pane.Due is null) pane.Due = pane.Work is null ? deadline : Now;
+                pane.Prefetch = false;
+            }
+            pane.ViewportRows = (first, end);
+            pane.PageRows = pageRows;
+            pane.Rows = rows;
+            pane.ViewportHeight = surface.ViewportHeight;
         }
-        bool scopeChanged = !ranges.SequenceEqual(visible);
-        if (scopeChanged) visible = ranges.ToArray();
+        if (surfaces.Values.All(pane => pane.Scope == default)) cacheRevision++;
+        prunePending?.Invoke(view);
         bool evicted = cached.Any(line => !InScope(line));
-        if (evicted || scopeChanged && visible.Length == 0)
-        {
-            work?.Cancel();
-            ReplaceCache(cached.Where(InScope).ToList());
-        }
-        if (scopeChanged || evicted || textChanged) Publish();
-        if (scopeChanged || evicted) Queue(immediately);
+        if (evicted) ReplaceCache(cached.Where(InScope).ToList());
+        else TrackPrefetch();
+        if (evicted || textChanged) Publish();
+        ScopesChanged?.Invoke();
+        Schedule();
+
+        static (int First, int End) TextRows(TerminalSnapshot snapshot, (int First, int End) range) =>
+            (Math.Min(range.First, snapshot.TextRowCount), Math.Min(range.End, snapshot.TextRowCount));
     }
 
-    private bool InScope(LineResult line) => visible.Any(range =>
-        line.Anchor.StartRow < range.End && line.Anchor.EndRow >= range.First);
+    // Scope boundaries include whole logical lines.
+    private bool InScope(LineResult line) => InScope(line.Anchor.StartRow);
+    private bool InScope(int first) => surfaces.Values.Any(pane =>
+        first >= pane.Scope.First && first < pane.Scope.End);
 
-    private void Queue(bool immediately)
+    private bool Visible(LineResult line) => surfaces.Values.Any(pane =>
+        line.Anchor.StartRow < pane.Rows.End && line.Anchor.EndRow >= pane.Rows.First);
+
+    internal static IEnumerable<TerminalMatch> Lines(TerminalSnapshot view, PaneScope pane, bool prefetch)
     {
-        if (snapshot is null || rules is null || rules.IsEmpty || visible.Length == 0) return;
-        pending = true;
-        immediate |= immediately;
+        var (_, viewport, rows, scope) = pane;
+        if (!prefetch)
+        {
+            for (int row = rows.First; row < rows.End;)
+            {
+                var line = view.LogicalLine(row);
+                yield return line;
+                row = line.EndRow + 1;
+            }
+            yield break;
+        }
+        // A visible line can span many rows outside the pane. Measure the
+        // nearest fragment of each candidate from the actual viewport.
+        int above = rows.First, below = rows.End;
+        while (above > scope.First || below < scope.End)
+        {
+            if (above > scope.First && (below >= scope.End || viewport.First - above <= below - viewport.End))
+            {
+                var line = view.LogicalLine(above - 1);
+                yield return line;
+                above = line.StartRow;
+            }
+            else
+            {
+                var line = view.LogicalLine(below);
+                yield return line;
+                below = line.EndRow + 1;
+            }
+        }
+    }
+
+    private void Schedule()
+    {
+        timer.Stop();
+        if (running || rules is not { IsEmpty: false }) return;
+        TimeSpan? next = projectAfter;
+        foreach (var pane in surfaces.Values)
+            if (pane.Due is { } due && (next is null || due < next)) next = due;
+        if (next is null) return;
+        timer.Interval = TimeSpan.FromMilliseconds(Math.Max(0, Math.Ceiling((next.Value - Now).TotalMilliseconds)));
         timer.Start();
     }
 
-    private async Task UpdateAsync()
+    internal async Task UpdateAsync()
     {
-        if (work is not null) return;
-        long now = Environment.TickCount64;
-        if (projectAfter != 0 && now >= projectAfter) Publish();
-        if (retryMatchAfter != 0 && now >= retryMatchAfter)
+        timer.Stop();
+        if (running || snapshot is not { } captured || rules is not { IsEmpty: false } matcher) return;
+        var now = Now;
+        if (projectAfter <= now) Publish();
+        var pane = surfaces.Values.FirstOrDefault(candidate => !candidate.Prefetch && candidate.Due <= now)
+            ?? surfaces.Values.FirstOrDefault(candidate => candidate.Due <= now);
+        if (pane is null)
         {
-            pending = true;
-            retryMatchAfter = 0;
-        }
-        if (!pending || snapshot is not { } captured ||
-            rules is not { IsEmpty: false } matcher || visible.Length == 0)
-        {
-            if (projectAfter == 0 && retryMatchAfter == 0) timer.Stop();
+            Schedule();
             return;
         }
-        if (!immediate && now - lastOutput < 500) return;
-        pending = false;
-        immediate = false;
-        if (projectAfter == 0 && retryMatchAfter == 0) timer.Stop();
+
+        // Only this pane owns the pending work. Other panes may keep scrolling
+        // while it waits for a shared worker or evaluates a slice.
+        pane.Due = null;
+        running = true;
         using var cancellation = new CancellationTokenSource();
-        work = cancellation;
+        pane.Work = cancellation;
         var token = cancellation.Token;
-        var scope = visible;
+        bool prefetch = pane.Prefetch;
         long revision = evaluationRevision;
+        long capturedCache = cacheRevision;
         var calculatedResults = new List<LineResult>();
         var excluded = new HashSet<Guid>(state.Suspended);
         var timeouts = new HashSet<Guid>();
         bool retryMatch = false;
-        var existing = cached.ToDictionary(line => line.Anchor.StartRow, line => line.Anchor.EndRow);
+        int started = 0;
+        var existing = cached.Where(line => prefetch || line.Status != LineStatus.PrefetchTimeout)
+            .Select(line => line.Anchor.StartRow).ToHashSet();
+        var scope = pane.CurrentScope;
+        IEnumerable<TerminalMatch> Candidates() => Lines(captured, scope, prefetch)
+            .Where(line => !existing.Contains(line.StartRow));
+        using var pending = Candidates().GetEnumerator();
+        HashSet<int>? retainedRows = null;
+        prunePending = latest =>
+        {
+            // A worker may still hold completed lines when the dispatcher
+            // handles several viewport changes. Keep only continuous coverage.
+            // Publish an immutable view. The worker can be in the middle
+            // of a slice while this dispatcher prunes its remaining lines.
+            var next = (retainedRows ?? Candidates().Select(line => line.StartRow)).ToHashSet();
+            bool unchanged = latest.HasSameHighlightText(captured);
+            next.RemoveWhere(first =>
+            {
+                if (unchanged) return !InScope(first);
+                return latest.MapHighlightLine(captured, captured.LogicalLine(first)) is not { } mapped ||
+                    !InScope(mapped.StartRow);
+            });
+            Volatile.Write(ref retainedRows, next);
+        };
+        bool SkipSuperseded()
+        {
+            while (Volatile.Read(ref retainedRows) is { } kept && !kept.Contains(pending.Current.StartRow))
+                if (!pending.MoveNext()) return false;
+            return true;
+        }
         try
         {
-            foreach (var (first, end) in scope)
-            for (int row = first; row < end;)
+            bool more = pending.MoveNext();
+            while (true)
             {
-                await Workers.WaitAsync(token);
+                // A dispatcher turn between slices can replace the pane's
+                // deadline even if a paint-only change kept this work alive.
+                if (token.IsCancellationRequested || pane.Due is not null) return;
+                if (!more || !SkipSuperseded()) break;
+                if (prefetch)
+                {
+                    if (surfaces.Values.Any(other => !other.Prefetch && other.Due <= Now) ||
+                        !TryAcquirePrefetchWorker())
+                    {
+                        pane.Due = Now + TimeSpan.FromMilliseconds(20);
+                        break;
+                    }
+                }
+                else await Workers.WaitAsync(token);
                 try
                 {
-                    int start = row;
-                    row = await Task.Run(() =>
+                    if (!prefetch) MakeRoom(MatchWorkspace);
+                    more = await Task.Run(() =>
                     {
                         long slice = Stopwatch.GetTimestamp();
                         do
                         {
-                            if (existing.TryGetValue(start, out int last))
-                                start = last + 1;
-                            else
+                            if (!SkipSuperseded()) return false;
+                            LineResult calculated = MatchLine(captured, pending.Current, matcher, excluded, token, rule =>
                             {
-                                LineResult calculated = MatchLine(captured, start, matcher, excluded, token, rule =>
-                                {
-                                    timeouts.Add(rule);
-                                    excluded.Add(rule);
-                                });
-                                if (calculated.Memory is not null) calculatedResults.Add(calculated);
-                                retryMatch |= calculated.ResourceLimited;
-                                start = calculated.Anchor.EndRow + 1;
-                            }
+                                RuleTimedOut?.Invoke(rule);
+                                if (prefetch) return;
+                                timeouts.Add(rule);
+                                excluded.Add(rule);
+                            }, ref started, prefetch);
+                            if (calculated.Memory is not null) calculatedResults.Add(calculated);
+                            if (calculated.ResourceLimited) { retryMatch = !prefetch; return false; }
+                            if (!pending.MoveNext()) return false;
                         }
-                        while (start < end && Stopwatch.GetElapsedTime(slice).TotalMilliseconds < 20);
-                        return start;
+                        while (Stopwatch.GetElapsedTime(slice).TotalMilliseconds < 20);
+                        return true;
                     }, token);
                 }
                 finally { Workers.Release(); }
+                // Share completed lines before a slower slice can delay a
+                // waiting pane or a live-screen read. A visible timeout first
+                // needs the tab-wide suspension transition below.
+                if (more && timeouts.Count == 0) PublishSlice();
             }
-            if (token.IsCancellationRequested || revision != evaluationRevision || snapshot is not { } latest) return;
-            var updated = latest.HasSameHighlightText(captured) ? calculatedResults : Remap(latest, captured, calculatedResults);
-            var merged = cached.ToDictionary(line => line.Anchor.StartRow);
-            foreach (LineResult line in updated)
-                if (InScope(line)) merged.TryAdd(line.Anchor.StartRow, line);
-            ReplaceCache(merged.Values.ToList());
-            if (retryMatch)
+            if (retryMatch) pane.Due = Now + TimeSpan.FromMilliseconds(500);
+            else if (!prefetch && pane.Scope != pane.Rows)
             {
-                retryMatchAfter = Environment.TickCount64 + 500;
-                timer.Start();
+                pane.Prefetch = true;
+                pane.Due = Now;
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         finally
         {
+            prunePending = null;
+            pane.Work = null;
+            running = false;
+            PublishSlice(finishing: true);
+        }
+
+        void PublishSlice(bool finishing = false)
+        {
+            // Moving a pane cancels unstarted work. Completed lines can still
+            // belong to another pane, including one waiting for its deadline.
+            bool changed = false;
+            if (calculatedResults.Count != 0 && revision == evaluationRevision && capturedCache == cacheRevision &&
+                snapshot is { } latest)
+            {
+                var kept = calculatedResults.Where(line => retainedRows is null || retainedRows.Contains(line.Anchor.StartRow));
+                var updated = latest.HasSameHighlightText(captured) ? kept : Remap(latest, captured, kept);
+                var merged = cached.ToDictionary(line => line.Anchor.StartRow);
+                foreach (LineResult line in updated)
+                {
+                    if (!InScope(line)) continue;
+                    merged[line.Anchor.StartRow] = line;
+                    changed = true;
+                }
+                ReplaceCache(merged.Values.ToList());
+            }
             var retained = cached.Select(line => line.Memory).ToHashSet();
             foreach (var line in calculatedResults)
                 if (!retained.Contains(line.Memory)) line.Memory!.Dispose();
-            work = null;
+            EvaluationsDiscarded?.Invoke(started - calculatedResults.Count(line =>
+                line.Status == LineStatus.Complete && retained.Contains(line.Memory)));
+            calculatedResults.Clear();
+            started = 0;
             // A viewport can leave after a regex times out, while the session and matcher still own that timeout.
-            if (revision == evaluationRevision && !state.Suspend(timeouts) && !token.IsCancellationRequested)
-                Publish();
+            if (finishing && revision == evaluationRevision && state.Suspend(timeouts)) return;
+            if (changed) Publish(repaint: false);
+            if (finishing) Schedule();
         }
     }
 
@@ -257,34 +471,59 @@ internal sealed class TerminalHighlightView
             if (!projections.Contains(line.Projection)) line.Projection?.Memory.Dispose();
         }
         cached = next;
+        TrackPrefetch();
     }
 
-    private static LineResult MatchLine(TerminalSnapshot snapshot, int first, TerminalHighlightRules matcher,
-        HashSet<Guid> excluded, CancellationToken token, Action<Guid> onTimeout)
+    // Reclaim only speculative results. The charged limit and timeout
+    // markers have no color ranges and suppress repeated expensive work.
+    private bool CanReclaim(LineResult line) => line.Status == LineStatus.Complete && !Visible(line);
+
+    private void TrackPrefetch()
+    {
+        if (cached.Any(CanReclaim)) prefetchOwners.Add(this);
+        else prefetchOwners.Remove(this);
+    }
+
+    private LineResult MatchLine(TerminalSnapshot snapshot, TerminalMatch anchor, TerminalHighlightRules matcher,
+        HashSet<Guid> excluded, CancellationToken token, Action<Guid> onTimeout, ref int started, bool prefetch)
     {
         ResourceReservation? memory;
-        try { memory = ApplicationResources.SearchCache.Reserve(65536 * 4 + 4096 * 128 + 256); }
+        if (prefetch && !CanPrefetch)
+            return new LineResult(default, [], null, ResourceLimited: true);
+        try { memory = ApplicationResources.SearchCache.Reserve(MatchWorkspace); }
         catch (ResourceLimitException) { memory = null; }
         var text = new StringBuilder();
-        int last = first;
         bool limit = false;
         try
         {
-            while (true)
+            for (int index = anchor.StartRow; index <= anchor.EndRow; index++)
             {
                 token.ThrowIfCancellationRequested();
-                string row = snapshot[last];
+                string row = snapshot[index];
                 limit |= row.Length > 65536 - text.Length;
                 if (!limit && memory is not null) text.Append(row);
-                if (last + 1 == snapshot.Count || !snapshot.IsSoftWrapped(last)) break;
-                last++;
             }
-            var anchor = new TerminalMatch(first, 0, last, snapshot[last].Length);
-            if (limit || memory is null) return new LineResult(anchor, [], null, ResourceLimited: !limit);
-            TerminalHighlightResult matches = matcher.MatchWithRuleIds(text.ToString(), excluded, token, onTimeout);
-            if (matches.LimitReached) return new LineResult(anchor, [], null);
-            memory.Resize(128 + matches.Spans.LongLength * 128);
-            var result = new LineResult(anchor, matches.Spans, memory);
+            if (memory is null) return new LineResult(anchor, [], null, ResourceLimited: true);
+            LineStatus status = LineStatus.Limited;
+            TerminalHighlightSpan[] spans = [];
+            if (!limit)
+            {
+                string input = text.ToString();
+                TerminalHighlightResult matches;
+                started++;
+                if (prefetch) PrefetchStarted?.Invoke(snapshot, anchor.StartRow);
+                EvaluationStarted?.Invoke(snapshot, anchor.StartRow);
+                try { matches = matcher.MatchWithRuleIds(input, excluded, token, onTimeout); }
+                finally { EvaluationFinished?.Invoke(); }
+                if (prefetch && matches.TimedOut.Length != 0) status = LineStatus.PrefetchTimeout;
+                else if (!matches.LimitReached)
+                {
+                    status = LineStatus.Complete;
+                    spans = matches.Spans;
+                }
+            }
+            memory.Resize(128 + spans.LongLength * 128);
+            var result = new LineResult(anchor, spans, memory, Status: status);
             memory = null;
             return result;
         }
@@ -295,51 +534,72 @@ internal sealed class TerminalHighlightView
         IEnumerable<LineResult> old)
     {
         var result = new List<LineResult>();
+        var mapped = new HashSet<int>();
         foreach (var line in old)
         {
-            if (latest.MapMatchFrom(previous, line.Anchor) is not { } match || match.StartOffset != 0 ||
-                match.EndOffset != latest[match.EndRow].Length ||
-                match.StartRow > 0 && latest.IsSoftWrapped(match.StartRow - 1) ||
-                match.EndRow + 1 < latest.Count && latest.IsSoftWrapped(match.EndRow)) continue;
+            // Several empty lines can join into one wrapped line between frames.
+            if (latest.MapHighlightLine(previous, line.Anchor) is not { } match || !mapped.Add(match.StartRow)) continue;
             bool sameRows = line.Anchor.EndRow - line.Anchor.StartRow == match.EndRow - match.StartRow;
             for (int offset = 0; sameRows && match.StartRow + offset <= match.EndRow; offset++)
                 sameRows = previous[line.Anchor.StartRow + offset].Length == latest[match.StartRow + offset].Length;
-            result.Add(line with { Anchor = match, Projection = sameRows ? line.Projection : null });
+            result.Add(sameRows && match == line.Anchor ? line :
+                line with { Anchor = match, Projection = sameRows ? line.Projection : null });
         }
         return result;
     }
 
-    private void Publish()
+    private void Publish(bool repaint = true)
     {
-        var overlays = new Dictionary<int, ReadOnlyMemory<TerminalHighlightSpan>>();
         bool needsProjection = false;
-        long now = Environment.TickCount64;
-        if (snapshot is { } view)
+        TimeSpan now = Now;
+        if (snapshot is { } view && (projectAfter is null || now >= projectAfter))
         {
-            foreach (LineResult line in cached)
+            // A visible result can fit the matcher but still need more room
+            // for its wrapped overlays. Reclaim speculative entries first.
+            foreach (var line in cached.Where(NeedsProjection).Where(Visible).ToArray())
             {
-                if (line.Spans.Length == 0) continue;
-                if (line.Projection is null && now >= projectAfter)
+                try { line.Projection = ProjectLine(view, line); }
+                catch (ResourceLimitException)
                 {
+                    MakeRoom(long.MaxValue);
                     try { line.Projection = ProjectLine(view, line); }
                     catch (ResourceLimitException) { }
                 }
-                if (line.Projection is { } projection)
-                {
-                    foreach (var row in projection.Rows)
-                        if (!row.Spans.IsEmpty) overlays.Add(line.Anchor.StartRow + row.Offset, row.Spans);
-                }
-                else needsProjection = true;
+                needsProjection |= line.Projection is null;
+                // An offscreen slice can also complete a deferred visible line.
+                repaint |= line.Projection is not null;
             }
+            bool drop = false;
+            foreach (var line in cached.Where(NeedsProjection))
+            {
+                if (Visible(line)) continue;
+                if (!CanPrefetch)
+                {
+                    drop = true;
+                    break;
+                }
+                try { line.Projection = ProjectLine(view, line); }
+                catch (ResourceLimitException) { drop = true; break; }
+            }
+            if (drop) ReplaceCache(cached.Where(line => !NeedsProjection(line) || Visible(line)).ToList());
         }
-        if (needsProjection)
-        {
-            if (now >= projectAfter) projectAfter = now + 500;
-            timer.Start();
-        }
-        else projectAfter = 0;
+        else needsProjection = cached.Any(NeedsProjection);
+        if (!needsProjection) projectAfter = null;
+        else if (projectAfter is null || now >= projectAfter) projectAfter = now + TimeSpan.FromMilliseconds(500);
+        PublishProjected(repaint);
+
+        static bool NeedsProjection(LineResult line) => line.Spans.Length > 0 && line.Projection is null;
+    }
+
+    private void PublishProjected(bool repaint = true)
+    {
+        var overlays = new Dictionary<int, ReadOnlyMemory<TerminalHighlightSpan>>();
+        foreach (var line in cached)
+            if (line.Projection is { } projection)
+                foreach (var row in projection.Rows)
+                    if (!row.Spans.IsEmpty) overlays.Add(line.Anchor.StartRow + row.Offset, row.Spans);
         rowOverlays = overlays;
-        foreach (var surface in surfaces.Keys) surface.SetHighlights(overlays);
+        foreach (var surface in surfaces.Keys) surface.SetHighlights(overlays, repaint);
     }
 
     private LineProjection ProjectLine(TerminalSnapshot view, LineResult line)
@@ -381,8 +641,12 @@ internal sealed class TerminalHighlightView
         catch { projected.Dispose(); throw; }
     }
 
+    // Limited lines stay pending for observation. Only visible matching retries
+    // a timeout seen while looking ahead.
+    private enum LineStatus { Complete, Limited, PrefetchTimeout }
+
     private sealed record LineResult(TerminalMatch Anchor, TerminalHighlightSpan[] Spans, ResourceReservation? Memory,
-        bool ResourceLimited = false)
+        bool ResourceLimited = false, LineStatus Status = LineStatus.Complete)
     {
         internal LineProjection? Projection { get; set; }
     }
@@ -416,7 +680,8 @@ internal sealed class TerminalHighlightView
     {
         if (snapshot is not { } view) return null;
         int index = view.ScreenStartRow + row - 1;
-        if (index >= view.Count || !cached.Any(line => InScope(line) && line.Anchor.StartRow <= index && index <= line.Anchor.EndRow &&
+        if (index >= view.Count || !cached.Any(line => line.Status == LineStatus.Complete &&
+            line.Anchor.StartRow <= index && index <= line.Anchor.EndRow &&
             (line.Spans.Length == 0 || line.Projection is not null))) return null;
         var identity = view.DisplayIdentity(index);
         return (identity.Id, identity.Revision, rowOverlays.GetValueOrDefault(index));
