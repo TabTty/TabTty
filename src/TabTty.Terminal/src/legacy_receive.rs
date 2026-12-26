@@ -8,7 +8,7 @@ const EUC_JP: LegacyEncoding = LegacyEncoding::Icu(IcuEncoding::EucJp);
 pub(crate) const ICU_RECEIVE_INITIALIZATION: i32 = 9;
 
 #[derive(Default)]
-pub(crate) struct BatchConverter {
+struct BatchConverter {
     // Close the converter before releasing the apartment that opened it.
     icu: Option<(Converter, Apartment)>,
 }
@@ -53,9 +53,12 @@ fn receive_apartment() -> Result<Apartment, i32> {
     Apartment::enter().map_err(|_| ICU_RECEIVE_INITIALIZATION)
 }
 
-pub(crate) fn in_receive_apartment<T>(f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
-    let _apartment = receive_apartment()?;
-    f()
+fn with_jis_apartment_if_needed<T>(jis: bool, operation: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
+    // The apartment covers the whole JIS walk, including cleanup of a preview
+    // or filename converter on error. A live source keeps its converter across walks.
+    // Stateless ICU converters enter lazily on the first accepted unit.
+    let _apartment = jis.then(receive_apartment).transpose()?;
+    operation()
 }
 
 #[cfg(test)]
@@ -68,14 +71,12 @@ std::thread_local! {
 // complete so malformed input never exposes a usable filename prefix.
 pub(crate) fn decode_component(page: u32, bytes: &[u8]) -> Result<Vec<u16>, i32> {
     let encoding = LegacyEncoding::select(page)?;
-    let decode = || {
+    with_jis_apartment_if_needed(encoding == JIS, || {
         let mut codec = Receiver::new(encoding, false);
         let mut pending_bytes = SourceBytes::default();
-        let mut receiver = codec.with_pending(&mut pending_bytes);
-        let mut batch = BatchConverter::default();
         let mut name = Vec::new();
         name.try_reserve_exact(bytes.len()).map_err(|_| 2)?;
-        for byte in bytes.iter().copied().map(Some).chain([None]) {
+        codec.walk(&mut pending_bytes, bytes, true, |receiver, _, byte| {
             // An interrupted JIS designation in a name is literal text.
             // There is no terminal parser to execute the intervening control.
             if encoding == JIS && receiver.pending.raw().first() == Some(&27)
@@ -85,7 +86,7 @@ pub(crate) fn decode_component(page: u32, bytes: &[u8]) -> Result<Vec<u16>, i32>
                 name.extend(pending.raw().iter().copied().map(u16::from));
             }
             let input = DecodeInput { byte, in_vt: || false, recording: false };
-            receiver.decode_unit(&mut batch, input, |event| {
+            receiver.decode_unit(input, |event| {
                 match event {
                     Event::Character(unit) => {
                         let scalar = char::from_u32(unit.scalar()).ok_or(1)?;
@@ -96,12 +97,11 @@ pub(crate) fn decode_component(page: u32, bytes: &[u8]) -> Result<Vec<u16>, i32>
                     Event::Codec(_) => {}
                 }
                 Ok(())
-            })?;
-        }
-        if receiver.pending.len != 0 { return Err(1); }
+            })
+        })?;
+        if pending_bytes.len != 0 { return Err(1); }
         Ok(name)
-    };
-    if encoding == JIS { in_receive_apartment(decode) } else { decode() }
+    })
 }
 
 pub(crate) enum Event {
@@ -110,11 +110,11 @@ pub(crate) enum Event {
     Fragment(SourceBytes),
 }
 
-pub(crate) struct DecodeInput<F> {
-    pub byte: Option<u8>,
+struct DecodeInput<F> {
+    byte: Option<u8>,
     // Rejecting a pending lead can end a VT sequence before this byte is retried.
-    pub in_vt: F,
-    pub recording: bool,
+    in_vt: F,
+    recording: bool,
 }
 
 pub(crate) enum Receiver {
@@ -131,7 +131,7 @@ impl Receiver {
         }
     }
 
-    pub(crate) fn clone_state(&self) -> Result<Self, i32> {
+    fn clone_state(&self) -> Result<Self, i32> {
         match self {
             Self::Jis(jis) => Ok(Self::Jis(jis.clone_state()?)),
             Self::Units(units) => Ok(Self::Units(*units)),
@@ -142,26 +142,72 @@ impl Receiver {
         matches!(self, Self::Jis(_))
     }
 
-    pub(crate) fn with_pending<'a>(&'a mut self, pending: &'a mut SourceBytes) -> LegacyInput<'a> {
-        LegacyInput { codec: self, pending }
+    fn walk(
+        &mut self,
+        pending: &mut SourceBytes,
+        payload: &[u8],
+        flush: bool,
+        mut step: impl FnMut(&mut LegacyInput<'_>, usize, Option<u8>) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let mut receiver = LegacyInput { codec: self, pending, batch: BatchConverter::default() };
+        for (offset, byte) in payload.iter().copied().map(Some).chain(flush.then_some(None)).enumerate() {
+            step(&mut receiver, offset, byte)?;
+        }
+        Ok(())
     }
 }
 
-pub(crate) struct LegacyInput<'a> {
+pub(crate) enum LegacyBatch<'a> {
+    Live(&'a mut Receiver, &'a mut SourceBytes, bool),
+    Estimate(&'a Receiver, SourceBytes),
+}
+
+impl LegacyBatch<'_> {
+    pub(crate) fn decode_terminal(
+        self,
+        payload: &[u8],
+        flush: bool,
+        in_vt: impl Fn(Option<u8>) -> bool,
+        mut apply: impl FnMut(Event, usize) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let jis = match &self {
+            Self::Live(receiver, ..) => receiver.requires_apartment(),
+            Self::Estimate(receiver, ..) => receiver.requires_apartment(),
+        };
+        with_jis_apartment_if_needed(jis, || {
+            let mut preview;
+            let mut prefix;
+            let (codec, pending, recording) = match self {
+                Self::Live(receiver, pending, recording) => (receiver, pending, recording),
+                Self::Estimate(receiver, pending) => {
+                    preview = receiver.clone_state()?;
+                    prefix = pending;
+                    (&mut preview, &mut prefix, false)
+                }
+            };
+            codec.walk(pending, payload, flush, |receiver, offset, byte| {
+                let input = DecodeInput { byte, in_vt: || in_vt(byte), recording };
+                receiver.decode_byte(input, |event| apply(event, offset))
+            })
+        })
+    }
+}
+
+struct LegacyInput<'a> {
     codec: &'a mut Receiver,
     pending: &'a mut SourceBytes,
+    batch: BatchConverter,
 }
 
 impl LegacyInput<'_> {
-    pub(crate) fn decode_byte(
+    fn decode_byte(
         &mut self,
-        batch: &mut BatchConverter,
         input: DecodeInput<impl Fn() -> bool>,
         mut emit: impl FnMut(Event) -> Result<(), i32>,
     ) -> Result<(), i32> {
         // Only a terminal has a G0 set to restore. Let its parser handle
         // the ASCII return once, keeping the codec's scalar stream clean.
-        self.decode_unit(batch, input, |event| match event {
+        self.decode_unit(input, |event| match event {
             Event::Codec(bytes) if bytes.raw() == b"\x1b(B" => emit_vt_bytes(bytes, &mut emit),
             _ => emit(event),
         })
@@ -169,13 +215,12 @@ impl LegacyInput<'_> {
 
     fn decode_unit(
         &mut self,
-        batch: &mut BatchConverter,
         input: DecodeInput<impl Fn() -> bool>,
         mut emit: impl FnMut(Event) -> Result<(), i32>,
     ) -> Result<(), i32> {
         match self.codec {
             Receiver::Jis(jis) => jis.decode_unit(self.pending, input, &mut emit),
-            Receiver::Units(units) => units.decode_unit(self.pending, batch, input, &mut emit),
+            Receiver::Units(units) => units.decode_unit(self.pending, &mut self.batch, input, &mut emit),
         }
     }
 }

@@ -6,7 +6,7 @@ use crate::{
     ScreenState, SnapshotView, Stats, LIVE_MODELS, MAX_COLUMNS,
 };
 #[cfg(windows)]
-use crate::legacy_receive::{in_receive_apartment, BatchConverter, Event, Receiver};
+use crate::legacy_receive::{Event, LegacyBatch, Receiver};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -6138,12 +6138,6 @@ fn apply_codec_control(bytes: SourceBytes, escape: &mut ParserState, mut paramet
 }
 
 #[cfg(windows)]
-enum LegacyBatch<'a> {
-    Live(&'a mut Receiver, &'a mut SourceBytes, bool),
-    Estimate(&'a Receiver, SourceBytes),
-}
-
-#[cfg(windows)]
 impl LegacyBatch<'_> {
     fn decode(
         self,
@@ -6152,38 +6146,12 @@ impl LegacyBatch<'_> {
         escape: ParserState,
         mut apply: impl FnMut(Event, usize) -> Result<ParserState, i32>,
     ) -> Result<(), i32> {
-        let requires_apartment = match &self {
-            Self::Live(receiver, ..) => receiver.requires_apartment(),
-            Self::Estimate(receiver, ..) => receiver.requires_apartment(),
-        };
-        let batch = || {
-            // Clone and release the preview inside the same ICU apartment.
-            let mut preview;
-            let mut prefix;
-            let (mut receiver, recording) = match self {
-                Self::Live(receiver, pending, recording) => (receiver.with_pending(pending), recording),
-                Self::Estimate(receiver, pending) => {
-                    prefix = pending;
-                    preview = receiver.clone_state()?;
-                    (preview.with_pending(&mut prefix), false)
-                }
-            };
-            let mut converter = BatchConverter::default();
-            let escape = std::cell::Cell::new(escape);
-            for (offset, byte) in payload.iter().copied().map(Some).chain(flush.then_some(None)).enumerate() {
-                let input = crate::legacy_receive::DecodeInput {
-                    byte,
-                    in_vt: || legacy_vt_byte(escape.get(), byte),
-                    recording,
-                };
-                receiver.decode_byte(&mut converter, input, |event| {
-                    escape.set(apply(event, offset)?);
-                    Ok(())
-                })?;
-            }
+        // A retried byte must see the parser state after the rejected lead.
+        let escape = std::cell::Cell::new(escape);
+        self.decode_terminal(payload, flush, |byte| legacy_vt_byte(escape.get(), byte), |event, offset| {
+            escape.set(apply(event, offset)?);
             Ok(())
-        };
-        if requires_apartment { in_receive_apartment(batch) } else { batch() }
+        })
     }
 }
 
