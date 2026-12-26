@@ -114,6 +114,8 @@ internal static partial class Program
         Run(LostMatchUsesTheNearestGraphemeBoundary);
         Run(OverwrittenSelectionFollowsAWidenedGlyphAcrossAWrap);
         Run(WidenedGlyphReplacesTheHardBreakBeforeSelection);
+        Run(RecreatedBreakStillFollowsTheWidenedGlyph);
+        Run(InsertingALineKeepsAnUnrelatedWidenedGlyphOutOfThePrefix);
         Run(AlternateClipDistinguishesWideningFromShifting);
         Run(OverwrittenSelectionFollowsAWidenedGlyphAcrossASplit);
         Run(SelectionRetiredByReflowOfALongLine);
@@ -1960,6 +1962,55 @@ internal static partial class Program
             surface.SetSnapshot(terminal.GetRows());
             Equal(selection.Document, "XYZ❤️" + tail);
             selection.CheckRetired("XYZ❤️");
+        });
+    }
+
+    private static void RecreatedBreakStillFollowsTheWidenedGlyph()
+    {
+        foreach (var intermediate in Enum.GetValues<IntermediateSnapshot>())
+        foreach (string query in new[] { "B", "C", "\n" })
+        foreach (var (page, columns, height, width, restore) in new[]
+        {
+            ("", 4, 3, 4, true),
+            ("", 4, 1, 4, true),
+            ("", 4, 3, 5, true),
+            ("", 5, 3, 4, true),
+            ("\x1b[?47h", 4, 3, 4, true),
+            ("\x1b[?47h", 4, 3, 5, false),
+            ("\x1b[?47h", 4, 3, 3, false),
+        })
+        WithTerminal(columns, 3, terminal =>
+        {
+            var (surface, selection) = SelectInput(terminal, page + "XYZ❤\r\nBC\x1b[1;4H❤", query);
+            if (columns != 4 || height != 3) terminal.Resize(4, height);
+            if (restore && height == 3 && intermediate == IntermediateSnapshot.None)
+                terminal.Receive(TerminalReceiveSource.Data, "\ufe0f\x1b[H\r\n"u8);
+            else
+            {
+                // On the alternate screen a resize alone can detach the
+                // second row. The collapsed range must still precede Q.
+                terminal.Receive(TerminalReceiveSource.Data, restore ? "\ufe0f"u8 : "\ufe0fQ"u8);
+                UpdateSnapshot(terminal, surface, intermediate);
+                if (height != 3) terminal.Resize(4, 3);
+                if (restore) terminal.Receive(TerminalReceiveSource.Data, "\x1b[H\r\n"u8);
+            }
+            if (width != 4) terminal.Resize(width, 3);
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(selection.Document, restore ? "XYZ\n❤️" : "XYZ\n❤️Q");
+            selection.CheckRetired("XYZ\n❤️");
+        });
+    }
+
+    private static void InsertingALineKeepsAnUnrelatedWidenedGlyphOutOfThePrefix()
+    {
+        foreach (string page in new[] { "", "\x1b[?47h" })
+        WithTerminal(5, 3, terminal =>
+        {
+            var (surface, selection) = SelectInput(terminal, page + "XYZ❤\r\nBC\x1b[1;4H❤", "B");
+            terminal.Receive(TerminalReceiveSource.Data, "\ufe0f\x1b[2;1H\x1b[L\x1b[3;1HX"u8);
+            surface.SetSnapshot(terminal.GetRows());
+            Equal(selection.Document, "XYZ❤️\n\nXC");
+            selection.CheckRetired("XYZ❤️\n\n");
         });
     }
 

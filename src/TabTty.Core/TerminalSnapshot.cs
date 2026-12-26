@@ -60,11 +60,11 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
             return index >= 0 && index < before && (Positions == null || Positions[index].Width == 1);
         }
 
-        public ulong NarrowMarginGlyph(int columns)
+        public ulong LastNarrowGlyph()
         {
             int index = ElementCount - 1;
             while (index >= 0 && Positions?[index].Width == 0) index--;
-            return index >= 0 && ElementColumn(index) == columns - 1 ? ElementId(index) : 0;
+            return index >= 0 && (Positions == null || Positions[index].Width == 1) ? ElementId(index) : 0;
         }
 
         public int? WideGlyphEnd(ulong id)
@@ -951,20 +951,25 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
                     yield return continuation;
                 }
             }
-            // A subsequent edit or alternate-screen resize may have broken
-            // the wrap before the relocated glyph was displayed.
-            if (source + 1 < previous.TextRowCount && previous.IsSoftWrapped(source) &&
+            // The wrap may have appeared and disappeared between snapshots.
+            // A new break can separate the same rows after the glyph moved.
+            if (source + 1 < previous.TextRowCount &&
                 TryGetIndex(previous.rows[source + 1].Id, out int next) &&
-                next != continuation && next < TextRowCount) yield return next;
+                next != continuation && next < TextRowCount &&
+                (previous.IsSoftWrapped(source) || rows[next].EntryRevision != previous.rows[source + 1].EntryRevision))
+                yield return next;
             yield break;
         }
         var from = SourceFor(previous, source);
-        // A widened glyph can move into the old continuation before a
-        // hard break detaches it. Follow both origins through later reflows.
-        var nextRow = source + 1 < previous.TextRowCount && previous.IsSoftWrapped(source)
+        // A resize can put the last narrow glyph at the margin before
+        // it widens. The next row may have been a separate line then.
+        var nextRow = source + 1 < previous.TextRowCount &&
+            (previous.IsSoftWrapped(source) || previous.rows[source].LastNarrowGlyph() != 0)
             ? SourceFor(previous, source + 1) : null;
         if ((from ?? nextRow) is not { } fragment) yield break;
-        foreach (long line in DestinationLines(fragment, nextRow?.Origin?.Line))
+        long? nextLine = nextRow is { } following
+            ? following.Origin?.Line ?? previous.rows[following.Row].LogicalId : null;
+        foreach (long line in DestinationLines(fragment, nextLine))
         {
             if (!LogicalIndices.TryGetValue(line, out int first)) continue;
             for (int i = first; i < TextRowCount && rows[i].LogicalId == line; i++)
@@ -1001,12 +1006,14 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
     private (int Row, int Offset)? WidenedEndAcrossBreak(TerminalSnapshot previous, int outgoing)
     {
         var before = previous.rows[outgoing];
-        ulong id = before.NarrowMarginGlyph(previous.Columns);
+        ulong id = before.LastNarrowGlyph();
         if (id == 0) return null;
         var affinity = new WrapAffinity(true, null);
         if (MapPoint(previous, outgoing, before.Text.Length, ref affinity, PointKind.BeforeBreak) != null)
             return null;
-        foreach (int row in ElementRows(previous, outgoing))
+        // The glyph must have moved into the following line. An insertion
+        // can replace a break while the widened glyph stays on its own line.
+        foreach (int row in ElementRows(previous, outgoing + 1))
             if (rows[row].WideGlyphEnd(id) is int end) return (row, end);
         return null;
     }
@@ -1353,7 +1360,7 @@ public sealed class TerminalSnapshot : IReadOnlyList<string>
         ulong id = current.WideGlyphAt(rows[row].ElementColumn(index));
         if (id == 0) return false;
         return rows[row].HasNarrowGlyph(id, index) ||
-            row > 0 && IsSoftWrapped(row - 1) && rows[row - 1].HasNarrowGlyph(id);
+            row > 0 && rows[row - 1].HasNarrowGlyph(id);
     }
 
     private (int Row, int Offset)? CollapsePosition(TerminalSnapshot previous, TerminalMatch lost)
