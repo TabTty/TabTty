@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -18,8 +17,7 @@ internal static partial class Program
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var token = deadline.Token;
         byte[] cycle = await File.ReadAllBytesAsync(cyclePath, token);
-        if (Digest(cycle) != "60DE481A2DEC1F4446B0773E64A5C18E43311DEFD4D86CD48702779A50581EC9")
-            throw new InvalidDataException("Expected the 4,096-line performance cycle.");
+        string cycleSha256 = CheckComparisonCycle(cycle);
         const int repeats = 4;
         const int edits = 4096;
         const int columns = 120, rows = 40, retainedRows = 5000;
@@ -60,10 +58,7 @@ internal static partial class Program
                     next += 64 * 1024;
                     var snapshot = (TerminalSnapshot)await session.GetViewportOutputAsync();
                     await window.Dispatcher.InvokeAsync(() => surface.SetSnapshot(snapshot), DispatcherPriority.Render, token);
-                    Task? sent = null;
-                    uiMs.Add(await MeasureAcceptanceAsync(window.Dispatcher, () =>
-                        sent = session.DeliverInputAsync(new(TerminalInputKind.Text, "x"), token), token));
-                    await sent!;
+                    uiMs.Add(await MeasureComparisonInputAsync(window.Dispatcher, session, token));
                     process.Refresh();
                     peakPrivate = Math.Max(peakPrivate, process.PrivateMemorySize64);
                     peakWorking = Math.Max(peakWorking, process.WorkingSet64);
@@ -91,13 +86,12 @@ internal static partial class Program
                 CheckFile(".log", bom, encoding.GetBytes(text));
                 CheckFile(".term.tttylog", bom, encoding.GetBytes(terminal));
             }
-            var build = new[] { "TabTty.App.Tests.dll", "TabTty.dll", "TabTty.Core.dll", "tabtty_terminal.dll" }
-                .ToDictionary(name => name, name => Digest(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, name))));
+            var build = ComparisonBuild();
             await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new
             {
                 startedUtc, build, mode, os = RuntimeInformation.OSDescription, runtime = RuntimeInformation.FrameworkDescription,
                 processors = Environment.ProcessorCount, columns, rows, retainedRows,
-                cycleSha256 = Digest(cycle), repeats, edits, splits = ComparisonWire.Splits,
+                cycleSha256, repeats, edits, splits = ComparisonWire.Splits,
                 payloadSha256 = Digest(payload), session.ReceivedPayloadBytes, files,
                 seconds = watch.Elapsed.TotalSeconds, bytesPerSecond = payload.Length / watch.Elapsed.TotalSeconds,
                 cpuSeconds = cpu.TotalSeconds, managedAllocatedBytes = allocated, gc, peakPrivate, peakWorking,
@@ -116,7 +110,6 @@ internal static partial class Program
         }
         finally { window.Close(); }
 
-        static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
         static int[] Collections() => [GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2)];
     }
 
@@ -146,29 +139,5 @@ internal static partial class Program
             }
         }
         return (Encoding.UTF8.GetBytes(raw.ToString()), text.ToString(), terminal.ToString());
-    }
-
-    private sealed class ComparisonWire(byte[] input) : ISessionWire
-    {
-        internal static readonly int[] Splits = [1, 7, 64, 4096];
-        private int offset, part;
-        internal int Inputs { get; private set; }
-
-        public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
-        {
-            int length = Math.Min(input.Length - offset, Math.Min(buffer.Length, Splits[part++ % Splits.Length]));
-            input.AsMemory(offset, length).CopyTo(buffer);
-            offset += length;
-            return ValueTask.FromResult(length);
-        }
-
-        public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
-        {
-            if (!buffer.Span.SequenceEqual("x"u8)) throw new InvalidDataException("Unexpected terminal input.");
-            Inputs++;
-            return ValueTask.CompletedTask;
-        }
-
-        public void Dispose() { }
     }
 }
