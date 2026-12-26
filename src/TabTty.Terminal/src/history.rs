@@ -1960,7 +1960,8 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{row_text, utf16le};
+    use crate::test_effects::utf16le;
+    use crate::tests::row_text;
 
     fn prepare(model: &mut Model) {
         model.prepare_history([31337, 65537], true).unwrap();
@@ -4903,8 +4904,7 @@ mod tests {
         model.feed(0, input, 1).unwrap();
         assert_eq!(model.terminal_log.bytes, b"X\0X\0");
         assert!(model.end_part(1, 1, false).unwrap());
-        let remaining: Vec<_> = "\r\nZ\r\nABCDE".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_eq!(model.terminal_log.bytes, remaining);
+        assert_eq!(model.terminal_log.bytes, utf16le("\r\nZ\r\nABCDE"));
     }
 
     #[test]

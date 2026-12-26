@@ -3,6 +3,7 @@ use tabtty_terminal::*;
 
 #[path = "support/effects.rs"]
 mod effects;
+use effects::utf16le;
 #[path = "support/feed.rs"]
 mod feed;
 #[path = "support/handle.rs"]
@@ -68,10 +69,6 @@ impl Output {
         self.text.clear();
         self.terminal.clear();
     }
-}
-
-fn utf16le(text: &str) -> Vec<u8> {
-    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -542,7 +539,7 @@ fn overwrite_records_original_raw_received_text_and_only_surviving_display() {
         assert_eq!(session.output.raw, &input[..=i]);
         assert_eq!(session.output.text, utf16le(text));
         let expected = if input[i] == b'\n' { "AC\n" } else { "" };
-        assert_eq!(session.output.terminal, expected.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        assert_eq!(session.output.terminal, utf16le(expected));
     }
     let out = session.cutoff();
     assert_eq!(out.raw, input);

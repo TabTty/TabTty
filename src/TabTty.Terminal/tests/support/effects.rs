@@ -72,6 +72,11 @@ pub unsafe fn assert_replies(out: &Effects, expected: &[u8]) {
     assert_bytes("reply", out.replies, out.reply_length, expected, "");
 }
 
+/// Expected native recording bytes, independent of the terminal encoder.
+pub(crate) fn utf16le(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
 /// Compare the borrowed ABI buffers before the display's next operation.
 #[track_caller]
 pub unsafe fn assert_recording(out: &Effects, text: &[u8], terminal: &str) {
@@ -85,8 +90,7 @@ pub unsafe fn assert_recording_at(out: &Effects, text: &[u8], terminal: &str, co
         ("Text", out.text, out.text_length, std::str::from_utf8(text).unwrap()),
         ("Terminal", out.terminal, out.terminal_length, terminal),
     ] {
-        let bytes: Vec<_> = expected.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_bytes(label, data, length, &bytes, context);
+        assert_bytes(label, data, length, &utf16le(expected), context);
     }
 }
 

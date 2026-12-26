@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::utf16le;
+use crate::test_effects::utf16le;
 
 #[test]
 fn recording_growth_covers_the_managed_chunk_contract() {

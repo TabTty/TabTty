@@ -1167,6 +1167,7 @@ mod tests {
     use super::*;
     use model::recording_work::GRAPHIC_UTF16;
     use std::mem::size_of;
+    use test_effects::utf16le;
     use test_formats::{RECORDING_MASKS, TERMINAL, TEXT};
     use test_recording_script::{ExpectedReceive, RecordingScript};
     use test_resize::Resize;
@@ -1178,9 +1179,6 @@ mod tests {
                 slice::from_raw_parts(e.terminal, e.terminal_length as usize),
             )
         }
-    }
-    pub(super) fn utf16le(text: &str) -> Vec<u8> {
-        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     }
 
     pub(super) fn row_text(t: &mut Model, index: usize) -> String {
